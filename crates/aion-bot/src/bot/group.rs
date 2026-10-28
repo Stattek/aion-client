@@ -46,6 +46,16 @@ const FIGHT_FRESH: Duration = Duration::from_secs(8);
 /// Leave a group whose leader has been offline this long.
 const LEADER_GONE: Duration = Duration::from_secs(180);
 
+/// What a member did on its turn.
+pub(super) enum FollowerTurn {
+    /// Fighting, or on the way to the leader.
+    Busy,
+    /// Next to the leader with nothing to fight: wait.
+    WithLeader,
+    /// The leader is offline or somewhere we can't get to: do our own things meanwhile.
+    LeaderOutOfReach,
+}
+
 #[derive(Debug)]
 pub(super) struct GroupPlan {
     deaths: Vec<Instant>,
@@ -308,28 +318,37 @@ impl Bot<'_> {
     }
 
     /// A member's turn: fight with the group, else stay with the leader (travelling to its map
-    /// if it is elsewhere). Returns false when there is nothing to do.
-    pub(super) fn follower_step(&mut self, s: &Session) -> Result<bool, ClientError> {
+    /// if it is elsewhere).
+    pub(super) fn follower_step(&mut self, s: &Session) -> Result<FollowerTurn, ClientError> {
         if let Some((id, pos)) = self.group_enemy() {
+            debug!(target = id, "assisting the group");
             self.engage(s, id, pos)?;
-            return Ok(true);
+            return Ok(FollowerTurn::Busy);
         }
         let Some(leader) = self.world.group.as_ref().and_then(|g| g.members.get(&g.leader)).filter(|m| m.online).map(|m| m.info.clone()) else {
-            return Ok(false);
+            return Ok(FollowerTurn::LeaderOutOfReach);
         };
         if leader.map_id != self.world.world_id {
-            let Some(brain) = self.brain.take() else { return Ok(false) };
+            let Some(brain) = self.brain.take() else { return Ok(FollowerTurn::LeaderOutOfReach) };
             let r = match brain.route(&self.world, &[leader.map_id]) {
-                Some((npc, hop)) => self.go(s, &brain, 0, npc, Location::Travel { npc, hop }, |object_id| (Goal::Hop { object_id, hop, quest: 0 }, 1.5)),
+                Some((npc, hop)) => {
+                    debug!(map = leader.map_id, npc, "travelling to the leader's map");
+                    self.go(s, &brain, 0, npc, Location::Travel { npc, hop }, |object_id| (Goal::Hop { object_id, hop, quest: 0 }, 1.5))
+                }
                 None => Ok(false),
             };
             self.brain = Some(brain);
-            return r;
+            return Ok(if r? { FollowerTurn::Busy } else { FollowerTurn::LeaderOutOfReach });
         }
         if leader.position.distance(&self.world.position) > FOLLOW_DIST {
+            debug!(distance = leader.position.distance(&self.world.position), "following the leader");
             self.move_to(s, leader.position, FOLLOW_DIST / 2.0, Goal::Follow)?;
-            return Ok(matches!(self.state, State::Moving { .. }));
+            if matches!(self.state, State::Moving { .. }) {
+                return Ok(FollowerTurn::Busy);
+            }
+            // no path to the leader (it flies, or is across a gap)
+            return Ok(FollowerTurn::LeaderOutOfReach);
         }
-        Ok(false)
+        Ok(FollowerTurn::WithLeader)
     }
 }

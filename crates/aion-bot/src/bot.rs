@@ -19,7 +19,7 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use crate::quests::{Brain, Flight, Hop, Location, TalkRun, TalkStep, Task};
-use group::GroupPlan;
+use group::{FollowerTurn, GroupPlan};
 
 mod group;
 use aion_data::FlyPath;
@@ -200,7 +200,8 @@ async fn session(
     let (world_id, spawn) = s.enter_world(character.object_id, MAP_LOAD).await?;
     let in_world = InWorld::new(stats);
     let world = World::new(character.object_id, world_id, spawn);
-    let recruit_now = args.recruit_first && index == args.first;
+    let first = args.bots.as_ref().and_then(|b| b.first().copied()).unwrap_or(args.first);
+    let recruit_now = args.recruit_first && index == first;
     let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, recruit_now).await;
     drop(in_world);
     match result {
@@ -745,7 +746,11 @@ impl Bot<'_> {
                                 b.npc_useless(&self.world, quest, npc);
                             }
                         }
-                        Goal::Wander | Goal::Follow => {}
+                        Goal::Follow => {}
+                        Goal::Wander => {
+                            // home itself is out of reach (moved by a teleport or flight): wander here
+                            self.home = from;
+                        }
                     }
                     self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
                     return Ok(());
@@ -1638,6 +1643,7 @@ impl Bot<'_> {
                             s.send(cm::move_in_air(world, &end, total))?;
                             self.world.position = end;
                             debug!(id = *id, "landing");
+                            self.home = end;
                             s.send(cm::emotion(emotion_type::LAND_FLYTELEPORT))?;
                             self.state = State::Idle { until: now + Duration::from_secs(2) };
                         } else if last_update.elapsed() >= Duration::from_secs(1) {
@@ -1792,12 +1798,17 @@ impl Bot<'_> {
             if let Some(corpse) = corpse {
                 return self.move_to(s, corpse.1, 1.5, Goal::Loot(corpse.0));
             }
-            // group member: fight with the group and follow the leader, no own quests
+            // group member: fight with the group and follow the leader; own quests only while
+            // the leader can't be reached (another map without a way there, an instance)
             if self.is_follower() {
-                if !self.follower_step(s)? {
-                    self.state = State::Idle { until: Instant::now() + Duration::from_millis(800) };
+                match self.follower_step(s)? {
+                    FollowerTurn::Busy => return Ok(()),
+                    FollowerTurn::WithLeader => {
+                        self.state = State::Idle { until: Instant::now() + Duration::from_millis(800) };
+                        return Ok(());
+                    }
+                    FollowerTurn::LeaderOutOfReach => {}
                 }
-                return Ok(());
             }
             // leader: help members that are being hit first
             if self.world.group.is_some() {

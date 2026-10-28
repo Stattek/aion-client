@@ -99,6 +99,9 @@ pub struct Args {
     /// Print what each race's campaign and side quests need and which needs the bot handles, then exit.
     #[arg(long)]
     pub audit_quests: bool,
+    /// Bot indices to run instead of `--first`/`--count`, e.g. `400-405,500,501`.
+    #[arg(long, value_parser = parse_indices)]
+    pub bots: Option<Vec<u32>>,
     /// Testing groups: the first bot of the run posts a group recruitment right away (normally
     /// a bot only does after dying 3 times in 20 minutes); the others answer it.
     #[arg(long)]
@@ -106,6 +109,22 @@ pub struct Args {
     /// Seconds between status lines.
     #[arg(long, default_value_t = 30)]
     pub report_every: u64,
+}
+
+/// `400-405,500,501` → [400, 401, …, 405, 500, 501].
+fn parse_indices(s: &str) -> Result<Vec<u32>, String> {
+    let mut out = Vec::new();
+    for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let num = |v: &str| v.trim().parse::<u32>().map_err(|e| format!("{part}: {e}"));
+        match part.split_once('-') {
+            Some((a, b)) => out.extend(num(a)?..=num(b)?),
+            None => out.push(num(part)?),
+        }
+    }
+    if out.is_empty() {
+        return Err("no bot indices".into());
+    }
+    Ok(out)
 }
 
 #[tokio::main]
@@ -145,11 +164,11 @@ async fn main() -> anyhow::Result<()> {
     }
     let (stop_tx, stop_rx) = watch::channel(false);
 
-    info!(count = args.count, login = %args.login, behavior = ?args.behavior, "starting bots");
+    let indices: Vec<u32> = args.bots.clone().unwrap_or_else(|| (args.first..args.first + args.count).collect());
+    info!(count = indices.len(), login = %args.login, behavior = ?args.behavior, "starting bots");
     let mut handles = Vec::new();
-    for i in 0..args.count {
+    for &index in &indices {
         let (bot_args, bot_stats, stop, bot_data, bot_nav) = (args.clone(), stats.clone(), stop_rx.clone(), data.clone(), nav.clone());
-        let index = args.first + i;
         let span = tracing::info_span!("bot", n = index);
         handles.push(tokio::spawn(tracing::Instrument::instrument(
             async move { bot::run(bot_args, index, bot_data, bot_nav, bot_stats, stop).await },
