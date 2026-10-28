@@ -48,6 +48,12 @@ pub struct World {
     pub inventory: HashMap<u32, (u32, u64)>,
     /// Gatherables and static objects in sight: object id → (template id, position).
     pub gatherables: HashMap<u32, (u32, Position)>,
+    /// Flight time left and maximum, in seconds of flight (SM_FLY_TIME).
+    pub fp: u32,
+    pub max_fp: u32,
+    /// Flying (own SM_EMOTION FLY until LAND), and the speed the server gave with it.
+    pub flying: bool,
+    pub fly_speed: Option<f32>,
 }
 
 /// An open NPC dialog page.
@@ -85,6 +91,10 @@ pub enum WorldEvent {
     Gather(u8),
     /// Own item use cast started (`Some(ms)`) or done.
     ItemUse { item_id: u32, cast_ms: u32 },
+    /// The server confirmed our take-off (SM_EMOTION FLY).
+    TookOff,
+    /// We landed: answer to CM_EMOTION LAND, or the server ended the flight.
+    Landed,
     /// A cutscene started; moves are ignored until CM_PLAY_MOVIE_END is sent.
     MovieStarted(aion_proto::game::sm::PlayMovie),
 }
@@ -220,6 +230,19 @@ impl World {
             ServerPacket::StatUpdateMp { mp, max_mp } => {
                 self.stats.mp = *mp;
                 self.stats.max_mp = *max_mp;
+            }
+            ServerPacket::FlyTime { current, max } => {
+                self.fp = *current;
+                self.max_fp = *max;
+            }
+            ServerPacket::Emotion { sender, emotion: emotion::FLY, speed, .. } if *sender == self.me => {
+                self.flying = true;
+                self.fly_speed = Some(*speed);
+                return Some(WorldEvent::TookOff);
+            }
+            ServerPacket::Emotion { sender, emotion: emotion::LAND, .. } if *sender == self.me => {
+                self.flying = false;
+                return Some(WorldEvent::Landed);
             }
             ServerPacket::StatUpdateHp { hp, max_hp } => {
                 self.stats.hp = *hp;

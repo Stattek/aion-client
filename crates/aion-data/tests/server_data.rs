@@ -82,3 +82,19 @@ fn poeta_quests() {
     assert!(q.spots(203071, 210010000).next().is_some());
     assert!(q.zones.contains_key("QUEST_1123_210010000"));
 }
+
+#[test]
+fn fly_areas() {
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        eprintln!("AION_STATIC_DATA not set, skipping");
+        return;
+    };
+    let t = aion_data::TravelData::load(&dir).unwrap();
+    // the Abyss: anywhere; Poeta: nowhere; Morheim: only in its FLY zones
+    assert!(t.can_fly_at(400010000, 1000.0, 1000.0, 2000.0));
+    assert!(!t.can_fly_at(210010000, 1000.0, 1000.0, 200.0));
+    assert!(t.can_fly_at(220020000, 300.0, 2250.0, 500.0));
+    assert!(!t.can_fly_at(220020000, 300.0, 2250.0, 300.0));
+    // Disillon has a NO_FLY zone inside a FLY map
+    assert!(t.no_fly_zones.contains_key(&400060000) && t.maps[&400060000].fly);
+}

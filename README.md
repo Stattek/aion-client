@@ -98,13 +98,23 @@ IP + MAC (`gameserver.security.multi_client.max_clients_per_computer`).
    path every second and lands with CM_EMOTION LAND_FLYTELEPORT at the path's end. Quest flights
    (SM_EMOTION START_FLYTELEPORT from a handler) are flown the same way. Windstreams: fly to the
    first point that allows entry, CM_WINDSTREAM ENTER → ENTERED, CM_MOVE_IN_AIR along it, LEAVE at
-   the last exit point → LEFT. In an instance with nothing to do: CM_INSTANCE_LEAVE after 30 s;
+   the last exit point → LEFT. Flying (Daevas: Ascension quest 1006 / 2008 done; level 10 alone
+   isn't enough for the server): a quest goal the navmesh can't reach is flown to when the whole
+   route (take-off, cruise 4–25 m above the higher end, landing at most 8 m above the goal) stays in
+   the fly area — the whole map on maps with the `FLY` flag (the Abyss) minus `NO_FLY` zones,
+   elsewhere only inside `FLY` zones — and fits the flight time (SM_FLY_TIME; 1 per second, with an
+   8 s margin; the bot waits on the ground for it to regenerate when the maximum is enough).
+   CM_EMOTION FLY, moving only once the server answers with our SM_EMOTION FLY, CM_MOVE straight
+   along the route, CM_EMOTION LAND at the end; a landing by the server (flight time, fly area)
+   drops the bot to the ground. Flying rings and windstream entries take off the same way.
+   Flying needs no navmesh, so it goes through hills: the server doesn't check flight against the
+   geodata. In an instance with nothing to do: CM_INSTANCE_LEAVE after 30 s;
    after 3 min, log out until the server destroys the empty instance (600 s), then log in at its exit.
 9. Shutdown: CM_MAY_QUIT, wait 11 s, CM_QUIT.
 
 ## Known limits
 
-- Navmesh: doors are always treated as open; no jumping, gliding or flying. Recast
+- Navmesh: doors are always treated as open; no jumping or gliding (flying is separate, see above). Recast
   contours that can't be triangulated are dropped (a few small holes per map).
 - When retail draws and sheathes its weapon is not mapped yet (see `minimal-client.md` item 10).
 - The CM_ATTACK hit delay is an estimate (retail reads it from its animation files); confirm visually.

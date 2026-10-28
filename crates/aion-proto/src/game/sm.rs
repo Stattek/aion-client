@@ -116,7 +116,10 @@ pub enum ServerPacket {
     /// Own death: revive options.
     Die { revive_by_skill: bool, revive_by_item: bool },
     /// `target`: the target object for DIE/START_LOOT/END_LOOT, the flight path id for START_FLYTELEPORT.
-    Emotion { sender: u32, emotion: u8, target: Option<u32> },
+    /// `speed`: the sender's movement speed after the emotion (the fly speed after FLY).
+    Emotion { sender: u32, emotion: u8, speed: f32, target: Option<u32> },
+    /// SM_FLY_TIME: own flight time (FP) in seconds of flight.
+    FlyTime { current: u32, max: u32 },
     LootStatus { object_id: u32, status: u8 },
     LootItemList { corpse: u32, items: Vec<LootItem> },
     /// Cutscene start. The server ignores CM_MOVE until the client answers CM_PLAY_MOVIE_END.
@@ -185,6 +188,10 @@ pub mod emotion {
     /// Quest/teleporter flight along a path (value: flight path id); the client flies it and
     /// answers CM_EMOTION LAND_FLYTELEPORT (7) at the end.
     pub const START_FLYTELEPORT: u8 = 6;
+    /// Took off (answer to CM_EMOTION FLY; no answer when the server refuses).
+    pub const FLY: u8 = 13;
+    /// Landed: CM_EMOTION LAND, or the server ended the flight (flight time used up, left the fly zone).
+    pub const LAND: u8 = 14;
     pub const DIE: u8 = 18;
     pub const START_LOOT: u8 = 40;
     pub const END_LOOT: u8 = 41;
@@ -275,6 +282,7 @@ impl ServerPacket {
                 let attack_speed = r.u16()?;
                 ServerPacket::StatsInfo(StatsInfo { object_id, level, max_hp, hp, max_mp, mp, attack_range, attack_speed })
             }
+            sm::FLY_TIME => ServerPacket::FlyTime { current: r.u32()?, max: r.u32()? },
             sm::STATUPDATE_HP => ServerPacket::StatUpdateHp { hp: r.u32()?, max_hp: r.u32()? },
             sm::ATTACK_STATUS => {
                 ServerPacket::AttackStatus { object_id: r.u32()?, value: r.i32()?, kind: r.u8()?, percent: r.u8()? }
@@ -296,13 +304,14 @@ impl ServerPacket {
             sm::EMOTION => {
                 let sender = r.u32()?;
                 let emotion = r.u8()?;
-                r.skip(2 + 4)?;
+                r.skip(2)?;
+                let speed = r.f32()?;
                 let target = if matches!(emotion, emotion::DIE | emotion::START_LOOT | emotion::END_LOOT | emotion::START_FLYTELEPORT) && r.remaining() >= 4 {
                     Some(r.u32()?)
                 } else {
                     None
                 };
-                ServerPacket::Emotion { sender, emotion, target }
+                ServerPacket::Emotion { sender, emotion, speed, target }
             }
             sm::LOOT_STATUS => ServerPacket::LootStatus { object_id: r.u32()?, status: r.u8()? },
             sm::LOOT_ITEMLIST => {

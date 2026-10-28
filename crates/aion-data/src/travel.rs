@@ -1,7 +1,8 @@
 //! Ways between and around maps: teleporter NPCs (`npc_teleporter.xml` + `teleport_location.xml`),
 //! portals (`portals/portal_template2.xml` + `portal_loc.xml`), flight paths and windstreams
-//! (`flypath_template.xml`), flying rings (`fly_rings/fly_rings.xml`) and the map list
-//! (`world_maps.xml`).
+//! (`flypath_template.xml`), flying rings (`fly_rings/fly_rings.xml`), the map list
+//! (`world_maps.xml`) and where players may fly (`FLY` map flag, `FLY`/`NO_FLY` zones in
+//! `zones/*.xml`).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -109,6 +110,34 @@ pub struct FlyRing {
 pub struct MapInfo {
     pub name: String,
     pub instance: bool,
+    /// Flying allowed on the whole map (`FLY` flag: the Abyss maps), except in `NO_FLY` zones.
+    pub fly: bool,
+}
+
+/// A polygon zone: inside when `bottom <= z <= top` and (x, y) is in the polygon (`PolyArea`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prism {
+    pub points: Vec<[f32; 2]>,
+    pub bottom: f32,
+    pub top: f32,
+}
+
+impl Prism {
+    pub fn contains(&self, x: f32, y: f32, z: f32) -> bool {
+        if z < self.bottom || z > self.top {
+            return false;
+        }
+        // even-odd ray cast (same as `Path2D.contains` for simple polygons)
+        let mut inside = false;
+        let n = self.points.len();
+        for i in 0..n {
+            let ([xi, yi], [xj, yj]) = (self.points[i], self.points[(i + n - 1) % n]);
+            if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+                inside = !inside;
+            }
+        }
+        inside
+    }
 }
 
 #[derive(Debug, Default)]
@@ -123,6 +152,9 @@ pub struct TravelData {
     pub flypaths: HashMap<u32, FlyPath>,
     pub rings: HashMap<String, FlyRing>,
     pub maps: HashMap<u32, MapInfo>,
+    /// Map → `FLY` zones (flying allowed inside) and `NO_FLY` zones (never allowed inside).
+    pub fly_zones: HashMap<u32, Vec<Prism>>,
+    pub no_fly_zones: HashMap<u32, Vec<Prism>>,
 }
 
 fn xml_error(path: &Path, e: impl std::fmt::Display) -> DataError {
@@ -284,11 +316,63 @@ impl TravelData {
             if tag == b"map" {
                 if let Some(id) = parse(e, b"id") {
                     let name = attr(e, b"name").or_else(|| attr(e, b"cName")).unwrap_or_default();
-                    d.maps.insert(id, MapInfo { name, instance: attr(e, b"instance").as_deref() == Some("true") });
+                    let fly = attr(e, b"flags").is_some_and(|f| f.split_whitespace().any(|f| f == "FLY"));
+                    d.maps.insert(id, MapInfo { name, instance: attr(e, b"instance").as_deref() == Some("true"), fly });
                 }
             }
         })?;
+        d.load_fly_zones(&static_data.join("zones"))?;
         Ok(d)
+    }
+
+    fn load_fly_zones(&mut self, dir: &Path) -> Result<()> {
+        let Ok(entries) = std::fs::read_dir(dir) else { return Ok(()) };
+        let mut files: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "xml")).collect();
+        files.sort();
+        for path in files {
+            // (map, no-fly, zone)
+            let mut cur: Option<(u32, bool, Prism)> = None;
+            let (fly, no_fly) = (&mut self.fly_zones, &mut self.no_fly_zones);
+            each_element(&path, |tag, e, _| match tag {
+                b"zone" => {
+                    if let Some((map, nf, p)) = cur.take() {
+                        (if nf { &mut *no_fly } else { &mut *fly }).entry(map).or_default().push(p);
+                    }
+                    cur = match attr(e, b"zone_type").as_deref() {
+                        Some(t @ ("FLY" | "NO_FLY")) => {
+                            parse(e, b"mapid").map(|m| (m, t == "NO_FLY", Prism { points: Vec::new(), bottom: 0.0, top: 0.0 }))
+                        }
+                        _ => None,
+                    };
+                }
+                b"points" => {
+                    if let Some((_, _, p)) = cur.as_mut() {
+                        p.bottom = parse(e, b"bottom").unwrap_or(0.0);
+                        p.top = parse(e, b"top").unwrap_or(0.0);
+                    }
+                }
+                b"point" => {
+                    if let Some((_, _, p)) = cur.as_mut() {
+                        p.points.push([parse(e, b"x").unwrap_or(0.0), parse(e, b"y").unwrap_or(0.0)]);
+                    }
+                }
+                _ => {}
+            })?;
+            if let Some((map, nf, p)) = cur.take() {
+                (if nf { &mut self.no_fly_zones } else { &mut self.fly_zones }).entry(map).or_default().push(p);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a Daeva may fly at this point (`Creature.isInsideFlyZone`): not in a `NO_FLY` zone,
+    /// and in a `FLY` zone or on a map with the `FLY` flag.
+    pub fn can_fly_at(&self, map_id: u32, x: f32, y: f32, z: f32) -> bool {
+        let inside = |zones: &HashMap<u32, Vec<Prism>>| zones.get(&map_id).is_some_and(|zs| zs.iter().any(|p| p.contains(x, y, z)));
+        if inside(&self.no_fly_zones) {
+            return false;
+        }
+        self.maps.get(&map_id).is_some_and(|m| m.fly) || inside(&self.fly_zones)
     }
 
     pub fn is_instance(&self, map_id: u32) -> bool {
@@ -304,6 +388,20 @@ impl TravelData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prism_contains() {
+        let p = Prism { points: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], bottom: 100.0, top: 200.0 };
+        assert!(p.contains(5.0, 5.0, 150.0));
+        assert!(!p.contains(5.0, 5.0, 99.0));
+        assert!(!p.contains(11.0, 5.0, 150.0));
+        let mut d = TravelData::default();
+        d.maps.insert(1, MapInfo { name: String::new(), instance: false, fly: true });
+        d.no_fly_zones.insert(1, vec![p.clone()]);
+        d.fly_zones.insert(2, vec![p]);
+        assert!(d.can_fly_at(1, 50.0, 50.0, 150.0) && !d.can_fly_at(1, 5.0, 5.0, 150.0));
+        assert!(d.can_fly_at(2, 5.0, 5.0, 150.0) && !d.can_fly_at(2, 50.0, 5.0, 150.0));
+    }
 
     #[test]
     fn windstream_positions() {

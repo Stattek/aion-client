@@ -17,7 +17,7 @@ use thiserror::Error;
 
 pub use motion::{weapon_key, BodyType, MotionData, Times};
 pub use quests::{NpcTemplate, QuestData, QuestDrop, QuestKill, QuestRace, QuestScript, QuestTemplate, Spot, ZoneCenter};
-pub use travel::{FlyPath, FlyRing, MapInfo, Point, PortalPath, TeleLocation, TeleportKind, TravelData, WindstreamPoint};
+pub use travel::{FlyPath, FlyRing, MapInfo, Point, PortalPath, Prism, TeleLocation, TeleportKind, TravelData, WindstreamPoint};
 pub use skills::{Activation, Chain, SkillData, SkillMotion, SkillTemplate};
 
 #[derive(Debug, Error)]
