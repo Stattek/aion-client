@@ -1,0 +1,13 @@
+[package]
+name = "aion-client"
+description = "Async (tokio) headless client for Aion 4.8 servers, built on aion-proto"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+aion-proto.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

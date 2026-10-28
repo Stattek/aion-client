@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = ["crates/aion-proto", "crates/aion-client", "crates/aion-bot"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+aion-proto = { path = "crates/aion-proto" }
+aion-client = { path = "crates/aion-client" }
+anyhow = "1.0.86"
+blowfish = "0.9.1"
+clap = { version = "4.5.16", features = ["derive"] }
+md-5 = "0.10.6"
+num-bigint = "0.4.6"
+rand = "0.8.5"
+serde = { version = "1.0.209", features = ["derive"] }
+thiserror = "1.0.63"
+tokio = { version = "1.40.0", features = ["full"] }
+toml = "0.8.19"
+tracing = "0.1.40"
+tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }

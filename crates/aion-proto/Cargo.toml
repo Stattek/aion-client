@@ -1,0 +1,12 @@
+[package]
+name = "aion-proto"
+description = "Sans-IO packet codec and crypto for the Aion 4.8 client protocol (login, game and chat servers)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+blowfish.workspace = true
+md-5.workspace = true
+num-bigint.workspace = true
+thiserror.workspace = true
