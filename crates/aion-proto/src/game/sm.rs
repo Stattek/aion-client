@@ -177,6 +177,8 @@ pub enum ServerPacket {
     LeftGroup,
     Recruitments(Vec<Recruitment>),
     Applications(Vec<Application>),
+    /// SM_BIND_POINT_INFO: where we revive (`kind` 0 obelisk, 4 kisk).
+    BindPoint { kind: u8, map_id: u32, position: Position },
     /// SM_FLY_TIME: own flight time (FP) in seconds of flight.
     FlyTime { current: u32, max: u32 },
     LootStatus { object_id: u32, status: u8 },
@@ -342,6 +344,13 @@ impl ServerPacket {
                 ServerPacket::StatsInfo(StatsInfo { object_id, level, max_hp, hp, max_mp, mp, attack_range, attack_speed })
             }
             sm::FLY_TIME => ServerPacket::FlyTime { current: r.u32()?, max: r.u32()? },
+            sm::BIND_POINT_INFO => {
+                let kind = r.u8()?;
+                r.skip(1)?;
+                let map_id = r.u32()?;
+                let (x, y, z) = (r.f32()?, r.f32()?, r.f32()?);
+                ServerPacket::BindPoint { kind, map_id, position: Position { x, y, z, heading: 0 } }
+            }
             sm::QUESTION_WINDOW => {
                 let code = r.u32()?;
                 let params = (0..3).map(|_| r.str_z()).collect::<Result<Vec<_>>>()?;

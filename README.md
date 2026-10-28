@@ -124,7 +124,14 @@ IP + MAC (`gameserver.security.multi_client.max_clients_per_computer`).
    lowest one under 35 %, ourselves included. A member leaves a group whose leader has been offline
    for 3 minutes (CM_PLAYER_STATUS_INFO 6). `--recruit-first` makes the run's first bot recruit at
    once (for testing).
-10. Shutdown: CM_MAY_QUIT, wait 11 s, CM_QUIT.
+10. Obelisks (`--behavior quest`): a death counts as far when the bot revives more than 300 m from
+    where it died (or on another map). After 2 far deaths in 30 minutes, or one more than 800 m
+    away, it binds at the obelisk of its race nearest to where it died (within 350 m, and less than
+    half as far from there as the current bind point), but only with at least 4× the price on hand
+    and 300 kinah left after paying (`bind_points.xml`). CM_SHOW_DIALOG on the obelisk →
+    SM_QUESTION_WINDOW 160012 → CM_QUESTION_RESPONSE yes → SM_BIND_POINT_INFO. `--bind-first`
+    makes the run's first bot bind at the nearest other obelisk at once (for testing).
+11. Shutdown: CM_MAY_QUIT, wait 11 s, CM_QUIT.
 
 ## Known limits
 

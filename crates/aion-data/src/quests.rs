@@ -182,10 +182,11 @@ impl NpcTemplate {
     }
 
     /// Whether players of `race` can use this NPC's services (the server wants FRIEND or SUPPORT):
-    /// `*_DARK` tribes serve Asmodians, `GENERAL`/`GUARD` serve Elyos, anything else both.
+    /// `*_DARK` tribes serve Asmodians, `GENERAL`/`GUARD`/`*_LIGHT` serve Elyos, anything else
+    /// (`*_ALL`, monsters) both.
     pub fn serves(&self, race: QuestRace) -> bool {
         let dark = self.tribe.ends_with("_DARK");
-        let light = matches!(self.tribe.as_str(), "GENERAL" | "GUARD");
+        let light = matches!(self.tribe.as_str(), "GENERAL" | "GUARD") || self.tribe.ends_with("_LIGHT");
         match race {
             QuestRace::Elyos => !dark,
             QuestRace::Asmodians => !light,

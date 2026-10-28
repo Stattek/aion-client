@@ -105,6 +105,8 @@ pub struct World {
     pub damage: Vec<(Instant, u32)>,
     /// The NPC that last hit us, and when.
     pub attacked_by: Option<(u32, Instant)>,
+    /// Obelisk bind point `(map, position)`: where CM_REVIVE BIND_POINT brings us.
+    pub bind_point: Option<(u32, Position)>,
 }
 
 /// An open NPC dialog page.
@@ -142,6 +144,10 @@ pub enum WorldEvent {
     Gather(u8),
     /// Own item use cast started (`Some(ms)`) or done.
     ItemUse { item_id: u32, cast_ms: u32 },
+    /// Any other yes/no question (e.g. 160012: bind at this obelisk for `params[0]` kinah).
+    Question { code: u32, sender_id: u32 },
+    /// The obelisk bind point changed.
+    BindPointChanged,
     /// Someone invites us to a group (answer with CM_QUESTION_RESPONSE `code`, `sender_id`).
     GroupInvite { inviter: String, code: u32, sender_id: u32 },
     /// Joined, left, or the members or leader changed.
@@ -260,6 +266,13 @@ impl World {
             }
             ServerPacket::QuestionWindow { code: 60000, params, sender_id } => {
                 Some(WorldEvent::GroupInvite { inviter: params.first().cloned().unwrap_or_default(), code: 60000, sender_id: *sender_id })
+            }
+            ServerPacket::QuestionWindow { code, sender_id, .. } => Some(WorldEvent::Question { code: *code, sender_id: *sender_id }),
+            ServerPacket::BindPoint { kind: 0, map_id, position } => {
+                let new = Some((*map_id, *position));
+                let changed = self.bind_point.is_some() && self.bind_point != new;
+                self.bind_point = new;
+                changed.then_some(WorldEvent::BindPointChanged)
             }
             ServerPacket::Recruitments(list) => Some(WorldEvent::Recruitments(list.clone())),
             ServerPacket::Applications(list) => Some(WorldEvent::Applications(list.clone())),

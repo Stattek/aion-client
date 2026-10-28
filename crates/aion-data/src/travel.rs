@@ -152,6 +152,8 @@ pub struct TravelData {
     pub flypaths: HashMap<u32, FlyPath>,
     pub rings: HashMap<String, FlyRing>,
     pub maps: HashMap<u32, MapInfo>,
+    /// Obelisk NPC id → price of binding there (`bind_points/bind_points.xml`; -1 = free).
+    pub bind_points: HashMap<u32, u32>,
     /// Map → `FLY` zones (flying allowed inside) and `NO_FLY` zones (never allowed inside).
     pub fly_zones: HashMap<u32, Vec<Prism>>,
     pub no_fly_zones: HashMap<u32, Vec<Prism>>,
@@ -322,6 +324,13 @@ impl TravelData {
             }
         })?;
         d.load_fly_zones(&static_data.join("zones"))?;
+        each_element(&static_data.join("bind_points/bind_points.xml"), |tag, e, _| {
+            if tag == b"bind_point" {
+                if let Some(npc) = parse(e, b"npcid") {
+                    d.bind_points.insert(npc, parse::<i64>(e, b"price").unwrap_or(0).max(0) as u32);
+                }
+            }
+        })?;
         Ok(d)
     }
 

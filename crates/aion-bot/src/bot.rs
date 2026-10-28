@@ -19,8 +19,10 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use crate::quests::{Brain, Flight, Hop, Location, TalkRun, TalkStep, Task};
+use bind::BindPlan;
 use group::{FollowerTurn, GroupPlan};
 
+mod bind;
 mod group;
 use aion_data::FlyPath;
 use crate::stats::Stats;
@@ -209,7 +211,8 @@ async fn session(
     let world = World::new(character.object_id, world_id, spawn);
     let first = args.bots.as_ref().and_then(|b| b.0.first().copied()).unwrap_or(args.first);
     let recruit_now = args.recruit_first && index == first;
-    let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, recruit_now).await;
+    let bind_now = args.bind_first && index == first;
+    let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, character.race, recruit_now, bind_now).await;
     drop(in_world);
     match result {
         Ok(()) => {
@@ -273,6 +276,8 @@ enum Goal {
     FlyTo { quest: u32 },
     /// Keep up with the group leader.
     Follow,
+    /// Walk to an obelisk and bind there (`object_id` 0: only its spawn spot is known).
+    Bind { object_id: u32 },
 }
 
 /// What flying can do for a walk the navmesh can't make.
@@ -327,6 +332,8 @@ enum State {
     Gathering { quest: u32, since: Instant },
     /// In a windstream (see `step`).
     Windstream(WindstreamRun),
+    /// Talking to an obelisk: answer its bind question, wait for SM_BIND_POINT_INFO.
+    Binding { since: Instant },
     /// CM_EMOTION FLY sent: fly along `corners` once the server confirms (own SM_EMOTION FLY).
     TakingOff { corners: Vec<Position>, goal: Goal, since: Instant },
     /// At a merchant: dialog → BUY (SM_TRADELIST) → CM_BUY_ITEM, until the item arrives.
@@ -408,6 +415,9 @@ struct Bot<'a> {
     group_plan: GroupPlan,
     /// Character class (for group applications).
     class_id: u8,
+    race: Race,
+    /// Deaths far from the bind point, and the obelisk to bind at.
+    bind: BindPlan,
     /// Kill task watch: quest, its status/vars and the inventory total when last changed, kills since.
     kill_watch: Option<(u32, (u8, u32), u64, u32)>,
 }
@@ -422,7 +432,9 @@ async fn play(
     stats: &Stats,
     stop: &mut watch::Receiver<bool>,
     class_id: u32,
+    race: Race,
     recruit_now: bool,
+    bind_now: bool,
 ) -> Result<(), ClientError> {
     let mut bot = Bot {
         behavior: args.behavior,
@@ -450,6 +462,8 @@ async fn play(
         last_threat_check: Instant::now(),
         group_plan: GroupPlan::new(recruit_now),
         class_id: class_id as u8,
+        race,
+        bind: BindPlan::new(bind_now),
         stats,
     };
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -760,7 +774,7 @@ impl Bot<'_> {
                                 b.npc_useless(&self.world, quest, npc);
                             }
                         }
-                        Goal::Follow => {}
+                        Goal::Follow | Goal::Bind { .. } => {}
                         Goal::Wander => {
                             // home itself is out of reach (moved by a teleport or flight): wander here
                             self.home = from;
@@ -825,6 +839,7 @@ impl Bot<'_> {
                 self.weapon_drawn = false;
                 Stats::inc(&self.stats.deaths);
                 self.group_plan.died();
+                self.bind.died(self.world.world_id, self.world.position);
                 self.state = State::Dead { since: Instant::now(), revive_sent: None };
             }
             WorldEvent::NpcDied(id) => {
@@ -907,6 +922,7 @@ impl Bot<'_> {
             ev @ (WorldEvent::GroupInvite { .. } | WorldEvent::GroupChanged | WorldEvent::Recruitments(_) | WorldEvent::Applications(_)) => {
                 self.on_group_event(s, ev)?;
             }
+            ev @ (WorldEvent::Question { .. } | WorldEvent::BindPointChanged) => self.on_bind_event(s, &ev)?,
             WorldEvent::TookOff => {
                 if let State::TakingOff { .. } = self.state {
                     let State::TakingOff { corners, goal, .. } = std::mem::replace(&mut self.state, State::Idle { until: Instant::now() }) else { unreachable!() };
@@ -935,6 +951,7 @@ impl Bot<'_> {
                 }
             }
             WorldEvent::Respawned => {
+                self.after_revive();
                 self.world.flying = false;
                 self.weapon_drawn = false;
                 self.home = self.world.position;
@@ -1548,6 +1565,7 @@ impl Bot<'_> {
                             State::Idle { until: now + Duration::from_secs(2) }
                         }
                         Goal::Follow => State::Idle { until: now + Duration::from_millis(500) },
+                        Goal::Bind { object_id } => self.arrive_at_obelisk(s, object_id)?,
                         Goal::FlyTo { quest } => {
                             debug!(quest, "landing");
                             self.land(s)?;
@@ -1717,6 +1735,10 @@ impl Bot<'_> {
                     self.state = State::Idle { until: now };
                 }
             }
+            State::Binding { since } => {
+                let since = *since;
+                self.binding_tick(since);
+            }
             State::Shopping { object_id, quest, item, had, stage, since, .. } => {
                 let (object_id, quest) = (*object_id, *quest);
                 let got = self.world.item_count(*item) > *had;
@@ -1843,6 +1865,10 @@ impl Bot<'_> {
                 .map(|n| (n.info.object_id, n.position));
             if let Some(corpse) = corpse {
                 return self.move_to(s, corpse.1, 1.5, Goal::Loot(corpse.0));
+            }
+            // bind near where we keep dying, before going back to it
+            if self.bind_step(s)? {
+                return Ok(());
             }
             // group member: fight with the group and follow the leader; own quests only while
             // the leader can't be reached (another map without a way there, an instance)

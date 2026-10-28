@@ -106,6 +106,9 @@ pub struct Args {
     /// a bot only does after dying 3 times in 20 minutes); the others answer it.
     #[arg(long)]
     pub recruit_first: bool,
+    /// Testing obelisks: the first bot of the run binds at the nearest other obelisk right away.
+    #[arg(long)]
+    pub bind_first: bool,
     /// Seconds between status lines.
     #[arg(long, default_value_t = 30)]
     pub report_every: u64,
