@@ -1,6 +1,16 @@
 [package]
 name = "aion-bot"
-version = "0.1.0"
-edition = "2024"
+description = "Bots that play on a Beyond Aion 4.8 server, for functional and load testing"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
 
 [dependencies]
+aion-client.workspace = true
+aion-proto.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+rand.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

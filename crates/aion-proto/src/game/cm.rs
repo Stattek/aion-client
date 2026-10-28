@@ -112,24 +112,84 @@ pub fn disconnect() -> Vec<u8> {
     w.into_inner()
 }
 
-/// Movement types (server `MovementMask`).
+/// Movement mask bits (server `MovementMask`).
 pub mod move_type {
+    /// Stop / turn in place.
     pub const STOP: u8 = 0x00;
-    pub const POSITION: u8 = 0x40;
-    pub const MOUSE: u8 = 0x20;
-    pub const START_MOUSE: u8 = 0xE0;
-    pub const START_KEYBOARD: u8 = 0xC0;
+    pub const GLIDE: u8 = 0x04;
+    pub const FALL: u8 = 0x08;
+    pub const VEHICLE: u8 = 0x10;
+    pub const ABSOLUTE: u8 = 0x20;
+    pub const MANUAL: u8 = 0x40;
+    pub const POSITION: u8 = 0x80;
+    /// Start moving towards a point (mouse click): followed by the target xyz.
+    pub const START_TO_POINT: u8 = POSITION | MANUAL | ABSOLUTE;
+    /// Start moving in a direction (keyboard): followed by the direction vector.
+    pub const START_DIRECTION: u8 = POSITION | MANUAL;
+    /// Position update while moving towards the point set by `START_TO_POINT`.
+    pub const UPDATE_TO_POINT: u8 = POSITION | ABSOLUTE;
 }
 
-/// CM_MOVE: f x, f y, f z, u8 heading, u8 type, then for 0xC0/0xE0 (ABSOLUTE bit 0x20 set) the
-/// target xyz, else (keyboard) the direction vector.
-pub fn move_to(pos: &Position, move_type: u8, target: Option<&Position>) -> Vec<u8> {
+/// CM_MOVE: f x, f y, f z, u8 heading, u8 type; with POSITION|MANUAL set, the target xyz
+/// (ABSOLUTE) or the direction vector (without ABSOLUTE) follows. `extra` is that point/vector.
+pub fn move_packet(pos: &Position, move_type: u8, extra: Option<(f32, f32, f32)>) -> Vec<u8> {
+    use move_type::*;
     let mut w = client_packet(cm::MOVE);
     w.f32(pos.x).f32(pos.y).f32(pos.z).u8(pos.heading).u8(move_type);
-    if move_type & 0xC0 == 0xC0 {
-        let t = target.copied().unwrap_or(*pos);
-        w.f32(t.x).f32(t.y).f32(t.z);
+    if move_type & (POSITION | MANUAL) == POSITION | MANUAL {
+        let (a, b, c) = extra.unwrap_or((pos.x, pos.y, pos.z));
+        w.f32(a).f32(b).f32(c);
     }
+    w.into_inner()
+}
+
+/// CM_TARGET_SELECT: u32 object id (0 clears), u8 1 = select the target's target.
+pub fn target_select(object_id: u32, target_of_target: bool) -> Vec<u8> {
+    let mut w = client_packet(cm::TARGET_SELECT);
+    w.u32(object_id).u8(target_of_target as u8);
+    w.into_inner()
+}
+
+/// CM_ATTACK (`Player_SendAutoAttack`): u32 target, u8 attack number (increments), u16 attack
+/// delay ms, u8 type. The server rejects hits faster than the attack speed minus 300 ms.
+pub fn attack(target: u32, attack_no: u8, delay_ms: u16) -> Vec<u8> {
+    let mut w = client_packet(cm::ATTACK);
+    w.u32(target).u8(attack_no).u16(delay_ms).u8(1);
+    w.into_inner()
+}
+
+/// CM_START_LOOT: u32 corpse id, u8 action (0 open, 1 close).
+pub fn start_loot(corpse: u32, close: bool) -> Vec<u8> {
+    let mut w = client_packet(cm::START_LOOT);
+    w.u32(corpse).u8(close as u8);
+    w.into_inner()
+}
+
+/// CM_LOOT_ITEM: u32 corpse id, u8 index from SM_LOOT_ITEMLIST.
+pub fn loot_item(corpse: u32, index: u8) -> Vec<u8> {
+    let mut w = client_packet(cm::LOOT_ITEM);
+    w.u32(corpse).u8(index);
+    w.into_inner()
+}
+
+/// CM_PLAY_MOVIE_END: echoes SM_PLAY_MOVIE (u8 type, u32 object, u32 quest, u32 movie, u8, u8 skip flag).
+/// Ends the server's WATCHING_CUTSCENE state and fires quest movie-end triggers.
+pub fn play_movie_end(m: &crate::game::sm::PlayMovie) -> Vec<u8> {
+    let mut w = client_packet(cm::PLAY_MOVIE_END);
+    w.u8(m.is_movie).u32(m.object_id).u32(m.quest_id).u32(m.movie_id).u8(m.unk).u8(m.no_skip);
+    w.into_inner()
+}
+
+/// Revive types (server `ReviveType`).
+pub mod revive_type {
+    pub const BIND_POINT: u8 = 0;
+    pub const OBELISK: u8 = 8;
+}
+
+/// CM_REVIVE: u8 revive type.
+pub fn revive(revive_type: u8) -> Vec<u8> {
+    let mut w = client_packet(cm::REVIVE);
+    w.u8(revive_type);
     w.into_inner()
 }
 

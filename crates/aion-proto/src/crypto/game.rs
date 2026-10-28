@@ -16,7 +16,7 @@ pub const SERVER_STATIC_CODE: u8 = 0x44;
 
 /// Wire opcode of client packet `index` (inverse of `Crypt.decodeClientPacketOpcode`).
 pub fn encode_client_opcode(index: u16) -> u16 {
-    ((((index + INTERNAL_VERSION) ^ 0xEF) + 0x0C) ^ 0xEF) & 0xFFFF
+    (((index + INTERNAL_VERSION) ^ 0xEF) + 0x0C) ^ 0xEF
 }
 
 /// Packet index of a server wire opcode (inverse of `Crypt.encodeServerPacketOpcode`).

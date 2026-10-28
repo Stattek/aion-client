@@ -1,3 +1,120 @@
-fn main() {
-    println!("Hello, world!");
+//! Runs many bots against a Beyond Aion server.
+//!
+//! `cargo run --release -p aion-bot -- --login 127.0.0.1:2106 --count 10 --duration 600`
+
+mod bot;
+mod stats;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::{Parser, ValueEnum};
+use tokio::sync::watch;
+use tracing::info;
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum Behavior {
+    /// Stay in the world and keep the connection alive.
+    Idle,
+    /// Walk around the spawn point.
+    Wander,
+    /// Hunt nearby monsters, loot them, wander when there is nothing to fight.
+    Hunt,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum RaceChoice {
+    Elyos,
+    Asmodian,
+    /// Alternate by bot index.
+    Mixed,
+}
+
+#[derive(Debug, Clone, Parser)]
+#[command(about = "Bots that play on a Beyond Aion 4.8 server")]
+pub struct Args {
+    /// Login server address.
+    #[arg(long, default_value = "127.0.0.1:2106")]
+    pub login: String,
+    /// Number of bots.
+    #[arg(long, default_value_t = 1)]
+    pub count: u32,
+    /// Index of the first bot (account `<prefix><index:04>`).
+    #[arg(long, default_value_t = 100)]
+    pub first: u32,
+    /// Account name prefix (accounts are auto-created by the login server).
+    #[arg(long, default_value = "bot")]
+    pub prefix: String,
+    #[arg(long, default_value = "botpass")]
+    pub password: String,
+    /// Game server id (default: the first online server).
+    #[arg(long)]
+    pub server: Option<u8>,
+    #[arg(long, value_enum, default_value_t = Behavior::Hunt)]
+    pub behavior: Behavior,
+    #[arg(long, value_enum, default_value_t = RaceChoice::Mixed)]
+    pub race: RaceChoice,
+    /// Delay between bot starts in ms.
+    #[arg(long, default_value_t = 1500)]
+    pub stagger_ms: u64,
+    /// Run time in seconds (0 = until Ctrl-C).
+    #[arg(long, default_value_t = 0)]
+    pub duration: u64,
+    /// Reconnect after a disconnect instead of stopping the bot.
+    #[arg(long, default_value_t = true)]
+    pub reconnect: bool,
+    /// Seconds between status lines.
+    #[arg(long, default_value_t = 30)]
+    pub report_every: u64,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_target(false)
+        .init();
+    let args = Arc::new(Args::parse());
+    let stats = Arc::new(stats::Stats::default());
+    let (stop_tx, stop_rx) = watch::channel(false);
+
+    info!(count = args.count, login = %args.login, behavior = ?args.behavior, "starting bots");
+    let mut handles = Vec::new();
+    for i in 0..args.count {
+        let (bot_args, bot_stats, stop) = (args.clone(), stats.clone(), stop_rx.clone());
+        let index = args.first + i;
+        handles.push(tokio::spawn(async move { bot::run(bot_args, index, bot_stats, stop).await }));
+        tokio::time::sleep(Duration::from_millis(args.stagger_ms)).await;
+    }
+
+    let reporter = {
+        let (stats, every) = (stats.clone(), args.report_every);
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(Duration::from_secs(every.max(1)));
+            t.tick().await;
+            loop {
+                t.tick().await;
+                info!("{}", stats.summary());
+            }
+        })
+    };
+
+    let run_for = async {
+        if args.duration == 0 {
+            std::future::pending::<()>().await
+        } else {
+            tokio::time::sleep(Duration::from_secs(args.duration)).await
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => info!("Ctrl-C: stopping bots"),
+        _ = run_for => info!("run time over: stopping bots"),
+    }
+    let _ = stop_tx.send(true);
+    for h in handles {
+        let _ = tokio::time::timeout(Duration::from_secs(20), h).await;
+    }
+    reporter.abort();
+    info!("final: {}", stats.summary());
+    Ok(())
 }

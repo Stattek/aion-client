@@ -1,0 +1,41 @@
+//! Counters shared by all bots.
+
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+
+#[derive(Debug, Default)]
+pub struct Stats {
+    pub in_world: AtomicI64,
+    pub logins: AtomicU64,
+    pub login_failures: AtomicU64,
+    pub disconnects: AtomicU64,
+    pub kills: AtomicU64,
+    pub deaths: AtomicU64,
+    pub attacks: AtomicU64,
+    pub attack_rejects: AtomicU64,
+    pub loots: AtomicU64,
+    pub moves: AtomicU64,
+    pub packets_in: AtomicU64,
+}
+
+impl Stats {
+    pub fn inc(c: &AtomicU64) {
+        c.fetch_add(1, Relaxed);
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "in_world={} logins={} login_failures={} disconnects={} kills={} deaths={} attacks={} attack_rejects={} loots={} moves={} packets_in={}",
+            self.in_world.load(Relaxed),
+            self.logins.load(Relaxed),
+            self.login_failures.load(Relaxed),
+            self.disconnects.load(Relaxed),
+            self.kills.load(Relaxed),
+            self.deaths.load(Relaxed),
+            self.attacks.load(Relaxed),
+            self.attack_rejects.load(Relaxed),
+            self.loots.load(Relaxed),
+            self.moves.load(Relaxed),
+            self.packets_in.load(Relaxed),
+        )
+    }
+}
