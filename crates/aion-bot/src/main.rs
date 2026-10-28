@@ -99,6 +99,10 @@ pub struct Args {
     /// Print what each race's campaign and side quests need and which needs the bot handles, then exit.
     #[arg(long)]
     pub audit_quests: bool,
+    /// Testing groups: the first bot of the run posts a group recruitment right away (normally
+    /// a bot only does after dying 3 times in 20 minutes); the others answer it.
+    #[arg(long)]
+    pub recruit_first: bool,
     /// Seconds between status lines.
     #[arg(long, default_value_t = 30)]
     pub report_every: u64,

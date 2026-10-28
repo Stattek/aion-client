@@ -71,6 +71,8 @@ impl Refusal {
 pub enum SkillTarget {
     Me,
     Enemy,
+    /// Another player (a group member being healed).
+    Friend,
 }
 
 #[derive(Debug, Clone)]
@@ -143,7 +145,7 @@ impl SkillBook {
         t.activation == Activation::Active
             && t.unsupported_condition.is_none()
             && t.weapons.as_ref().is_none_or(|w| w.iter().any(|g| g == self.weapon_group))
-            && (t.is_offensive() || t.is_self_heal() || t.is_self_buff())
+            && (t.is_offensive() || t.is_self_heal() || t.is_self_buff() || t.is_friend_heal())
     }
 
     /// Applies SM_SKILL_LIST (full list or additions).
@@ -236,6 +238,36 @@ impl SkillBook {
         let offensive = candidates.iter().filter(|t| t.is_offensive() && in_range(t));
         let best = offensive.max_by_key(|t| (t.chain.as_ref().is_some_and(|c| c.precategory.is_some()), t.cooldown, t.id))?;
         Some(make(best, SkillTarget::Enemy, dist))
+    }
+
+    /// Whether we know a heal that can be cast on others.
+    pub fn has_friend_heal(&self) -> bool {
+        self.known().any(|t| t.is_friend_heal())
+    }
+
+    /// A heal for a group member `distance` meters away (`Friend`), or for ourselves (`Me`, at
+    /// distance 0): instant ones first, then the strongest (longest cooldown).
+    pub fn choose_heal(&self, mp: u32, distance: f32, me: bool) -> Option<Choice> {
+        if self.busy() {
+            return None;
+        }
+        let now = Instant::now();
+        let t = self
+            .known()
+            .filter(|t| t.is_friend_heal() || (me && t.is_self_heal()))
+            .filter(|t| self.ready(t, now) && t.mp_cost <= mp && distance <= t.range.unwrap_or(25.0))
+            .min_by_key(|t| (t.cast_ms, u32::MAX - t.cooldown))?;
+        let (hit, _) = self.data.skill_hit_times(t, self.body, self.weapon_key, 1.0, distance).unwrap_or((0, 0));
+        let level = self.known.iter().find(|&&(id, _)| id == t.id).map(|&(_, l)| l).unwrap_or(1);
+        Some(Choice {
+            skill_id: t.id,
+            level,
+            name: t.name.clone(),
+            target: if me { SkillTarget::Me } else { SkillTarget::Friend },
+            hit_time_ms: hit.min(u16::MAX as u32) as u16,
+            cast_ms: t.cast_ms,
+            range: t.range.unwrap_or(25.0),
+        })
     }
 
     /// Call right after sending the CM_CASTSPELL for `choice`.

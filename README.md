@@ -110,7 +110,21 @@ IP + MAC (`gameserver.security.multi_client.max_clients_per_computer`).
    Flying needs no navmesh, so it goes through hills: the server doesn't check flight against the
    geodata. In an instance with nothing to do: CM_INSTANCE_LEAVE after 30 s;
    after 3 min, log out until the server destroys the empty instance (600 s), then log in at its exit.
-9. Shutdown: CM_MAY_QUIT, wait 11 s, CM_QUIT.
+9. Groups (`--behavior quest|hunt`): a bot that dies 3 times in 20 minutes while questing posts a
+   recruitment on the group finder board (CM_FIND_GROUP 2, the quest's name as text), lists the
+   applications every 20 s (4) and invites applicants within 5 levels (CM_INVITE_TO_GROUP) until the
+   group has 3 members; it drops the recruitment after 15 minutes without takers. Solo bots look at
+   the board every minute (0) and apply to a recruitment within 5 levels (6), withdrawing after 3
+   minutes without an invite (5). Every bot accepts group invites, from bots or players
+   (SM_QUESTION_WINDOW 60000 → CM_QUESTION_RESPONSE). Members follow the leader (SM_GROUP_MEMBER_INFO
+   positions, every 2 s while it moves; travelling to its map when it changes maps), fight what the
+   leader fights (its SM_ATTACK / SM_CASTSPELL_RESULT targets) and what hits a member, and do no
+   quests of their own; the leader keeps questing and helps members that are hit. Bots with heals
+   that can target others heal the member who lost the most HP in the last 10 s (the tank), or the
+   lowest one under 35 %, ourselves included. A member leaves a group whose leader has been offline
+   for 3 minutes (CM_PLAYER_STATUS_INFO 6). `--recruit-first` makes the run's first bot recruit at
+   once (for testing).
+10. Shutdown: CM_MAY_QUIT, wait 11 s, CM_QUIT.
 
 ## Known limits
 

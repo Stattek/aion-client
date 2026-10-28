@@ -105,6 +105,67 @@ pub fn quit(stay_connected: bool) -> Vec<u8> {
     w.into_inner()
 }
 
+/// CM_INVITE_TO_GROUP: u8 type (0 group), name.
+pub fn invite_to_group(name: &str) -> Vec<u8> {
+    let mut w = client_packet(cm::INVITE_TO_GROUP);
+    w.u8(0).str_z(name);
+    w.into_inner()
+}
+
+/// CM_QUESTION_RESPONSE: u32 question code, u8 answer (1 yes), u8 0, u16 0, u32 sender, u32 0, u16 0.
+pub fn question_response(code: u32, yes: bool, sender_id: u32) -> Vec<u8> {
+    let mut w = client_packet(cm::QUESTION_RESPONSE);
+    w.u32(code).u8(yes as u8).u8(0).u16(0).u32(sender_id).u32(0).u16(0);
+    w.into_inner()
+}
+
+/// CM_PLAYER_STATUS_INFO GROUP_REMOVE_MEMBER (6) on ourselves: leave the group.
+pub fn leave_group(own_id: u32) -> Vec<u8> {
+    let mut w = client_packet(cm::PLAYER_STATUS_INFO);
+    w.u8(6).u32(own_id).u32(0).u32(0);
+    w.into_inner()
+}
+
+/// CM_FIND_GROUP (group finder board, own race). Group type 0 = group.
+pub mod find_group {
+    use super::{client_packet, cm};
+
+    /// 0: list the recruitments (SM_FIND_GROUP 0).
+    pub fn list_recruitments() -> Vec<u8> {
+        let mut w = client_packet(cm::FIND_GROUP);
+        w.u8(0);
+        w.into_inner()
+    }
+
+    /// 2: post a recruitment (`id`: own object id while solo).
+    pub fn recruit(id: u32, message: &str) -> Vec<u8> {
+        let mut w = client_packet(cm::FIND_GROUP);
+        w.u8(2).u32(id).str_z(message).u8(0);
+        w.into_inner()
+    }
+
+    /// 4: list the players looking for a group (SM_FIND_GROUP 4).
+    pub fn list_applications() -> Vec<u8> {
+        let mut w = client_packet(cm::FIND_GROUP);
+        w.u8(4);
+        w.into_inner()
+    }
+
+    /// 5: take our application down.
+    pub fn withdraw(id: u32) -> Vec<u8> {
+        let mut w = client_packet(cm::FIND_GROUP);
+        w.u8(5).u32(id);
+        w.into_inner()
+    }
+
+    /// 6: post ourselves as looking for a group.
+    pub fn apply(id: u32, message: &str, class_id: u8, level: u8) -> Vec<u8> {
+        let mut w = client_packet(cm::FIND_GROUP);
+        w.u8(6).u32(id).str_z(message).u8(0).u8(class_id).u8(level);
+        w.into_inner()
+    }
+}
+
 /// CM_INSTANCE_LEAVE: empty (the "leave instance" button; only some instance handlers act on it).
 pub fn instance_leave() -> Vec<u8> {
     client_packet(cm::INSTANCE_LEAVE).into_inner()

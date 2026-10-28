@@ -58,6 +58,56 @@ pub struct LootItem {
     pub needs_confirmation: bool,
 }
 
+/// SM_GROUP_MEMBER_INFO: a group member's state (sent on joins, stat changes and every 2 s
+/// while the member moves).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupMember {
+    pub group_id: u32,
+    pub object_id: u32,
+    pub max_hp: u32,
+    pub hp: u32,
+    pub max_mp: u32,
+    pub mp: u32,
+    pub map_id: u32,
+    pub position: Position,
+    pub class_id: u8,
+    pub level: u8,
+    /// `GroupEvent`: 0 leave, 1 movement, 3 disconnected, 5 join, 7 enter offline, 13 enter/update.
+    pub event: u8,
+    pub flying: bool,
+    /// With join/enter/update events.
+    pub name: Option<String>,
+}
+
+/// SM_FIND_GROUP 0: a recruitment on the group finder board (own race only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recruitment {
+    /// Team id, or the recruiter's object id while solo.
+    pub id: u32,
+    pub solo: bool,
+    pub message: String,
+    pub name: String,
+    pub size: u8,
+    pub min_level: u8,
+    pub max_level: u8,
+}
+
+/// SM_FIND_GROUP 4: a player looking for a group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Application {
+    pub player: u32,
+    pub message: String,
+    pub name: String,
+    pub class_id: u8,
+    pub level: u8,
+}
+
+pub mod group_event {
+    pub const LEAVE: u8 = 0;
+    pub const MOVEMENT: u8 = 1;
+    pub const DISCONNECTED: u8 = 3;
+}
+
 /// Quest state as SM_QUEST_LIST / SM_QUEST_ACTION carry it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuestEntry {
@@ -118,6 +168,15 @@ pub enum ServerPacket {
     /// `target`: the target object for DIE/START_LOOT/END_LOOT, the flight path id for START_FLYTELEPORT.
     /// `speed`: the sender's movement speed after the emotion (the fly speed after FLY).
     Emotion { sender: u32, emotion: u8, speed: f32, target: Option<u32> },
+    /// SM_QUESTION_WINDOW: a yes/no question (`code` 60000: group invite, `params[0]` the inviter).
+    QuestionWindow { code: u32, params: Vec<String>, sender_id: u32 },
+    /// SM_GROUP_INFO: we are in a group (created, joined, leader or rules changed).
+    GroupInfo { group_id: u32, leader_id: u32 },
+    GroupMemberInfo(GroupMember),
+    /// SM_LEAVE_GROUP_MEMBER: we left the group (or it was disbanded).
+    LeftGroup,
+    Recruitments(Vec<Recruitment>),
+    Applications(Vec<Application>),
     /// SM_FLY_TIME: own flight time (FP) in seconds of flight.
     FlyTime { current: u32, max: u32 },
     LootStatus { object_id: u32, status: u8 },
@@ -283,6 +342,78 @@ impl ServerPacket {
                 ServerPacket::StatsInfo(StatsInfo { object_id, level, max_hp, hp, max_mp, mp, attack_range, attack_speed })
             }
             sm::FLY_TIME => ServerPacket::FlyTime { current: r.u32()?, max: r.u32()? },
+            sm::QUESTION_WINDOW => {
+                let code = r.u32()?;
+                let params = (0..3).map(|_| r.str_z()).collect::<Result<Vec<_>>>()?;
+                r.skip(4 + 1)?;
+                ServerPacket::QuestionWindow { code, params, sender_id: r.u32()? }
+            }
+            sm::GROUP_INFO => ServerPacket::GroupInfo { group_id: r.u32()?, leader_id: r.u32()? },
+            sm::GROUP_MEMBER_INFO => {
+                let (group_id, object_id) = (r.u32()?, r.u32()?);
+                let (max_hp, hp, max_mp, mp) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                r.skip(4 + 4 + 4)?; // max fp, fp, unk
+                let map_id = r.u32()?;
+                r.skip(4)?; // map + instance - 1
+                let (x, y, z) = (r.f32()?, r.f32()?, r.f32()?);
+                let class_id = r.u8()?;
+                r.skip(1)?; // gender
+                let level = r.u8()?;
+                let event = r.u8()?;
+                r.skip(1)?;
+                let flying = r.u8()? != 0;
+                r.skip(1)?; // mentor
+                let name = if matches!(event, 5 | 7 | 13) { Some(r.str_z()?) } else { None };
+                ServerPacket::GroupMemberInfo(GroupMember {
+                    group_id,
+                    object_id,
+                    max_hp,
+                    hp,
+                    max_mp,
+                    mp,
+                    map_id,
+                    position: Position { x, y, z, heading: 0 },
+                    class_id,
+                    level,
+                    event,
+                    flying,
+                    name,
+                })
+            }
+            sm::LEAVE_GROUP_MEMBER => ServerPacket::LeftGroup,
+            sm::FIND_GROUP => match r.u8()? {
+                0 => {
+                    let n = r.u16()?;
+                    r.skip(2 + 4)?;
+                    let mut list = Vec::with_capacity(n as usize);
+                    for _ in 0..n {
+                        let id = r.u32()?;
+                        r.skip(3)?; // server id, 0, 0
+                        let solo = r.u8()? == 16;
+                        r.skip(1)?; // group type
+                        let (message, name) = (r.str_z()?, r.str_z()?);
+                        let (size, min_level, max_level) = (r.u8()?, r.u8()?, r.u8()?);
+                        r.skip(4)?;
+                        list.push(Recruitment { id, solo, message, name, size, min_level, max_level });
+                    }
+                    ServerPacket::Recruitments(list)
+                }
+                4 => {
+                    let n = r.u16()?;
+                    r.skip(2 + 4)?;
+                    let mut list = Vec::with_capacity(n as usize);
+                    for _ in 0..n {
+                        let player = r.u32()?;
+                        r.skip(1)?; // group type
+                        let (message, name) = (r.str_z()?, r.str_z()?);
+                        let (class_id, level) = (r.u8()?, r.u8()?);
+                        r.skip(4)?;
+                        list.push(Application { player, message, name, class_id, level });
+                    }
+                    ServerPacket::Applications(list)
+                }
+                _ => ServerPacket::Other { index: sm::FIND_GROUP },
+            },
             sm::STATUPDATE_HP => ServerPacket::StatUpdateHp { hp: r.u32()?, max_hp: r.u32()? },
             sm::ATTACK_STATUS => {
                 ServerPacket::AttackStatus { object_id: r.u32()?, value: r.i32()?, kind: r.u8()?, percent: r.u8()? }
@@ -586,6 +717,29 @@ fn character_info(r: &mut Reader) -> Result<CharacterInfo> {
 mod tests {
     use super::*;
     use crate::codec::Writer;
+
+    #[test]
+    fn group_packets() {
+        // SM_GROUP_MEMBER_INFO, join event: name follows
+        let mut w = Writer::new();
+        w.u32(77).u32(5001).u32(500).u32(250).u32(300).u32(300).u32(60).u32(60).u32(0).u32(210010000).u32(210010000);
+        w.f32(1.0).f32(2.0).f32(3.0).u8(10).u8(0).u8(9).u8(5).u8(1).u8(0).u8(0).str_z("Bota");
+        let ServerPacket::GroupMemberInfo(m) = ServerPacket::decode(sm::GROUP_MEMBER_INFO, &w.into_inner()).unwrap() else { panic!() };
+        assert_eq!((m.object_id, m.hp, m.max_hp, m.map_id, m.class_id, m.level, m.event), (5001, 250, 500, 210010000, 10, 9, 5));
+        assert_eq!((m.position.z, m.name.as_deref()), (3.0, Some("Bota")));
+        // SM_QUESTION_WINDOW group invite
+        let mut w = Writer::new();
+        w.u32(60000).str_z("Leader").str_z("").str_z("").u32(0).u8(0).u32(0).u32(0);
+        let ServerPacket::QuestionWindow { code, params, sender_id } = ServerPacket::decode(sm::QUESTION_WINDOW, &w.into_inner()).unwrap() else {
+            panic!()
+        };
+        assert_eq!((code, params[0].as_str(), sender_id), (60000, "Leader", 0));
+        // SM_FIND_GROUP recruitments
+        let mut w = Writer::new();
+        w.u8(0).u16(1).u16(1).u32(0).u32(5001).u8(1).u8(0).u8(0).u8(16).u8(0).str_z("help").str_z("Bota").u8(1).u8(9).u8(9).u32(0);
+        let ServerPacket::Recruitments(r) = ServerPacket::decode(sm::FIND_GROUP, &w.into_inner()).unwrap() else { panic!() };
+        assert_eq!(r[0], Recruitment { id: 5001, solo: true, message: "help".into(), name: "Bota".into(), size: 1, min_level: 9, max_level: 9 });
+    }
 
     #[test]
     fn quest_action_update_vars() {

@@ -19,6 +19,9 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use crate::quests::{Brain, Flight, Hop, Location, TalkRun, TalkStep, Task};
+use group::GroupPlan;
+
+mod group;
 use aion_data::FlyPath;
 use crate::stats::Stats;
 use crate::{Args, Behavior, ClassChoice, RaceChoice};
@@ -188,6 +191,7 @@ async fn session(
         }
     };
 
+    info!(%account, name = %character.name, level = character.level, race = ?character.race, class = character.class_id, map = character.map_id, "character");
     let brain = match (&data, args.behavior) {
         (Some(d), Behavior::Quest) => Some(Brain::new(d.clone(), args.quests, character.race, character.class_id)),
         _ => None,
@@ -196,7 +200,8 @@ async fn session(
     let (world_id, spawn) = s.enter_world(character.object_id, MAP_LOAD).await?;
     let in_world = InWorld::new(stats);
     let world = World::new(character.object_id, world_id, spawn);
-    let result = play(args, &mut s, world, skills, brain, nav, stats, stop).await;
+    let recruit_now = args.recruit_first && index == args.first;
+    let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, recruit_now).await;
     drop(in_world);
     match result {
         Ok(()) => {
@@ -258,6 +263,8 @@ enum Goal {
     Buy { object_id: u32, quest: u32, item: u32, count: u64 },
     /// Fly to a point the navmesh can't reach, then land.
     FlyTo { quest: u32 },
+    /// Keep up with the group leader.
+    Follow,
 }
 
 /// What flying can do for a walk the navmesh can't make.
@@ -383,6 +390,10 @@ struct Bot<'a> {
     stranded: Option<(Instant, bool)>,
     /// No take-off before this (server reuse time, or after a refusal).
     fly_ready_at: Instant,
+    /// Group finder board, deaths, membership.
+    group_plan: GroupPlan,
+    /// Character class (for group applications).
+    class_id: u8,
     /// Kill task watch: quest, its status/vars and the inventory total when last changed, kills since.
     kill_watch: Option<(u32, (u8, u32), u64, u32)>,
 }
@@ -396,6 +407,8 @@ async fn play(
     nav: Option<Arc<NavRegistry>>,
     stats: &Stats,
     stop: &mut watch::Receiver<bool>,
+    class_id: u32,
+    recruit_now: bool,
 ) -> Result<(), ClientError> {
     let mut bot = Bot {
         behavior: args.behavior,
@@ -420,6 +433,8 @@ async fn play(
         stranded: None,
         kill_watch: None,
         fly_ready_at: Instant::now(),
+        group_plan: GroupPlan::new(recruit_now),
+        class_id: class_id as u8,
         stats,
     };
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -546,6 +561,7 @@ impl Bot<'_> {
         let target_id = match choice.target {
             SkillTarget::Me => self.world.me,
             SkillTarget::Enemy => target.map(|(id, _)| id).unwrap_or(self.world.me),
+            SkillTarget::Friend => self.world.me,
         };
         debug!(skill = choice.skill_id, name = choice.name, hit = choice.hit_time_ms, cast = choice.cast_ms, ?choice.target, "cast");
         s.send(cm::cast_spell(choice.skill_id, choice.level, target_id, choice.hit_time_ms))?;
@@ -729,7 +745,7 @@ impl Bot<'_> {
                                 b.npc_useless(&self.world, quest, npc);
                             }
                         }
-                        Goal::Wander => {}
+                        Goal::Wander | Goal::Follow => {}
                     }
                     self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
                     return Ok(());
@@ -789,6 +805,7 @@ impl Bot<'_> {
                 self.stop_moving(s)?;
                 self.weapon_drawn = false;
                 Stats::inc(&self.stats.deaths);
+                self.group_plan.died();
                 self.state = State::Dead { since: Instant::now(), revive_sent: None };
             }
             WorldEvent::NpcDied(id) => {
@@ -866,6 +883,9 @@ impl Bot<'_> {
                         self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
                     }
                 }
+            }
+            ev @ (WorldEvent::GroupInvite { .. } | WorldEvent::GroupChanged | WorldEvent::Recruitments(_) | WorldEvent::Applications(_)) => {
+                self.on_group_event(s, ev)?;
             }
             WorldEvent::TookOff => {
                 if let State::TakingOff { .. } = self.state {
@@ -1351,6 +1371,12 @@ impl Bot<'_> {
             || matches!(refused, Some(Refusal::Obstacle | Refusal::InvalidTarget));
         let range = self.attack_range();
         let engage = self.engage_range();
+        if !matches!(self.state, State::Dead { .. }) {
+            self.group_tick(s)?;
+        }
+        if matches!(self.state, State::Idle { .. } | State::Moving { .. } | State::Attacking { .. } | State::Looting { .. }) && self.try_heal_group(s)? {
+            return Ok(());
+        }
         match &mut self.state {
             State::Dead { since, revive_sent } => {
                 if since.elapsed() > Duration::from_secs(5) && revive_sent.is_none_or(|t| t.elapsed() > REVIVE_RETRY) {
@@ -1383,6 +1409,17 @@ impl Bot<'_> {
                             self.stop_moving(s)?;
                             self.state = State::Idle { until: now };
                             return Ok(());
+                        }
+                    }
+                }
+                // keep up with a leader that moved on
+                if matches!(goal, Goal::Follow) && self.last_path.elapsed() >= Duration::from_secs(2) {
+                    let map = self.world.world_id;
+                    let leader = self.world.group.as_ref().and_then(|g| g.members.get(&g.leader)).filter(|m| m.info.map_id == map).map(|m| m.info.position);
+                    if let Some(to) = leader {
+                        if to.distance_2d(&mover.destination()) > 6.0 {
+                            self.world.position = mover.position();
+                            return self.move_to(s, to, 3.0, Goal::Follow);
                         }
                     }
                 }
@@ -1464,6 +1501,7 @@ impl Bot<'_> {
                             self.land(s)?;
                             State::Idle { until: now + Duration::from_secs(2) }
                         }
+                        Goal::Follow => State::Idle { until: now + Duration::from_millis(500) },
                         Goal::FlyTo { quest } => {
                             debug!(quest, "landing");
                             self.land(s)?;
@@ -1573,7 +1611,12 @@ impl Bot<'_> {
             }
             State::Using { quest, until, items } => {
                 let (quest, until, items) = (*quest, *until, *items);
-                if self.inventory_total() != items {
+                // objects that spawn the quest's monster (2004's tombstone) work too
+                let monsters = self.brain.as_ref().map(|b| b.quest_monsters(quest)).unwrap_or_default();
+                let spawned = self.world.npcs.values().any(|n| {
+                    monsters.contains(&n.info.template_id) && !n.dead && n.seen.elapsed() < Duration::from_secs(10) && n.position.distance(&self.world.position) < 25.0
+                });
+                if self.inventory_total() != items || spawned {
                     self.state = State::Idle { until: now + Duration::from_millis(500) };
                 } else if now >= until {
                     if let Some(b) = self.brain.as_mut() {
@@ -1748,6 +1791,19 @@ impl Bot<'_> {
                 .map(|n| (n.info.object_id, n.position));
             if let Some(corpse) = corpse {
                 return self.move_to(s, corpse.1, 1.5, Goal::Loot(corpse.0));
+            }
+            // group member: fight with the group and follow the leader, no own quests
+            if self.is_follower() {
+                if !self.follower_step(s)? {
+                    self.state = State::Idle { until: Instant::now() + Duration::from_millis(800) };
+                }
+                return Ok(());
+            }
+            // leader: help members that are being hit first
+            if self.world.group.is_some() {
+                if let Some((id, pos)) = self.group_enemy() {
+                    return self.engage(s, id, pos);
+                }
             }
             if let Some(mut brain) = self.brain.take() {
                 // quests first; grind when none can be advanced right now

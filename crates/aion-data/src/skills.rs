@@ -106,6 +106,11 @@ impl SkillTemplate {
         self.sub_type == "HEAL" && matches!(self.first_target.as_str(), "ME" | "TARGETORME")
     }
 
+    /// A heal that can be cast on another player (a group member).
+    pub fn is_friend_heal(&self) -> bool {
+        self.sub_type == "HEAL" && matches!(self.first_target.as_str(), "TARGET" | "TARGETORME") && matches!(self.target_relation.as_str(), "FRIEND" | "MYPARTY" | "ALL")
+    }
+
     pub fn is_self_buff(&self) -> bool {
         self.sub_type == "BUFF" && matches!(self.first_target.as_str(), "ME" | "TARGETORME")
     }

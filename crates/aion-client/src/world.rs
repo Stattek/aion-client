@@ -1,11 +1,52 @@
 //! World state built from server packets: own character, nearby NPCs, target, loot, quests,
-//! the open NPC dialog and the inventory.
+//! the open NPC dialog, the inventory and the group.
 
 use std::collections::HashMap;
 use std::time::Instant;
 
-use aion_proto::game::sm::{emotion, loot_status, quest_status, NpcInfo, QuestEntry, ServerPacket, StatsInfo};
+use aion_proto::game::sm::{
+    emotion, group_event, loot_status, quest_status, Application, GroupMember, NpcInfo, QuestEntry, Recruitment, ServerPacket, StatsInfo,
+};
 use aion_proto::game::types::Position;
+
+/// How long damage taken counts for "who is tanking".
+const DAMAGE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Our group (SM_GROUP_INFO / SM_GROUP_MEMBER_INFO).
+#[derive(Debug, Clone, Default)]
+pub struct Group {
+    pub id: u32,
+    pub leader: u32,
+    /// Other members (not us).
+    pub members: HashMap<u32, Member>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Member {
+    pub info: GroupMember,
+    pub online: bool,
+    /// HP lost recently `(when, amount)`, from successive member updates.
+    pub damage: Vec<(Instant, u32)>,
+    /// The NPC this member last attacked or cast at, and when.
+    pub target: Option<(u32, Instant)>,
+    /// The NPC that last hit this member, and when.
+    pub attacked_by: Option<(u32, Instant)>,
+}
+
+impl Member {
+    pub fn hp_percent(&self) -> u32 {
+        if self.info.max_hp == 0 {
+            100
+        } else {
+            self.info.hp * 100 / self.info.max_hp
+        }
+    }
+
+    /// HP lost in the last 10 s.
+    pub fn recent_damage(&self) -> u32 {
+        self.damage.iter().filter(|(t, _)| t.elapsed() < DAMAGE_WINDOW).map(|(_, d)| d).sum()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Npc {
@@ -54,6 +95,11 @@ pub struct World {
     /// Flying (own SM_EMOTION FLY until LAND), and the speed the server gave with it.
     pub flying: bool,
     pub fly_speed: Option<f32>,
+    pub group: Option<Group>,
+    /// Own HP lost recently (for "who is tanking").
+    pub damage: Vec<(Instant, u32)>,
+    /// The NPC that last hit us, and when.
+    pub attacked_by: Option<(u32, Instant)>,
 }
 
 /// An open NPC dialog page.
@@ -91,6 +137,12 @@ pub enum WorldEvent {
     Gather(u8),
     /// Own item use cast started (`Some(ms)`) or done.
     ItemUse { item_id: u32, cast_ms: u32 },
+    /// Someone invites us to a group (answer with CM_QUESTION_RESPONSE `code`, `sender_id`).
+    GroupInvite { inviter: String, code: u32, sender_id: u32 },
+    /// Joined, left, or the members or leader changed.
+    GroupChanged,
+    Recruitments(Vec<Recruitment>),
+    Applications(Vec<Application>),
     /// The server confirmed our take-off (SM_EMOTION FLY).
     TookOff,
     /// We landed: answer to CM_EMOTION LAND, or the server ended the flight.
@@ -125,7 +177,103 @@ impl World {
         self.inventory.values().filter(|(id, _)| *id == item_id).map(|(_, n)| n).sum()
     }
 
+    pub fn is_leader(&self) -> bool {
+        self.group.as_ref().is_some_and(|g| g.leader == self.me)
+    }
+
+    fn took_damage(&mut self, new_hp: u32) {
+        if new_hp < self.stats.hp {
+            self.damage.push((Instant::now(), self.stats.hp - new_hp));
+            self.damage.retain(|(t, _)| t.elapsed() < DAMAGE_WINDOW);
+        }
+    }
+
+    /// Own HP lost in the last 10 s.
+    pub fn recent_damage(&self) -> u32 {
+        self.damage.iter().filter(|(t, _)| t.elapsed() < DAMAGE_WINDOW).map(|(_, d)| d).sum()
+    }
+
+    /// Who attacks what among the group, from SM_ATTACK / SM_CASTSPELL_RESULT.
+    fn track_fights(&mut self, attacker: u32, target: u32) {
+        let now = Instant::now();
+        let target_is_npc = self.npcs.contains_key(&target);
+        let attacker_is_npc = self.npcs.contains_key(&attacker);
+        if attacker_is_npc && target == self.me {
+            self.attacked_by = Some((attacker, now));
+        }
+        let Some(g) = self.group.as_mut() else { return };
+        if target_is_npc {
+            if let Some(m) = g.members.get_mut(&attacker) {
+                m.target = Some((target, now));
+            }
+        }
+        if attacker_is_npc {
+            if let Some(m) = g.members.get_mut(&target) {
+                m.attacked_by = Some((attacker, now));
+            }
+        }
+    }
+
+    fn apply_group(&mut self, packet: &ServerPacket) -> Option<WorldEvent> {
+        match packet {
+            ServerPacket::GroupInfo { group_id, leader_id } => {
+                match self.group.as_mut() {
+                    Some(g) if g.id == *group_id => g.leader = *leader_id,
+                    _ => self.group = Some(Group { id: *group_id, leader: *leader_id, members: HashMap::new() }),
+                }
+                Some(WorldEvent::GroupChanged)
+            }
+            ServerPacket::GroupMemberInfo(m) if m.object_id != self.me => {
+                let g = self.group.get_or_insert_with(|| Group { id: m.group_id, ..Default::default() });
+                if m.event == group_event::LEAVE {
+                    g.members.remove(&m.object_id);
+                    return Some(WorldEvent::GroupChanged);
+                }
+                let new = !g.members.contains_key(&m.object_id);
+                let entry = g.members.entry(m.object_id).or_insert_with(|| Member {
+                    info: m.clone(),
+                    online: true,
+                    damage: Vec::new(),
+                    target: None,
+                    attacked_by: None,
+                });
+                if m.hp < entry.info.hp && entry.info.map_id == m.map_id {
+                    entry.damage.push((Instant::now(), entry.info.hp - m.hp));
+                    entry.damage.retain(|(t, _)| t.elapsed() < DAMAGE_WINDOW);
+                }
+                let name = entry.info.name.take();
+                entry.info = m.clone();
+                if entry.info.name.is_none() {
+                    entry.info.name = name;
+                }
+                entry.online = m.event != group_event::DISCONNECTED;
+                new.then_some(WorldEvent::GroupChanged)
+            }
+            ServerPacket::LeftGroup => {
+                self.group = None;
+                Some(WorldEvent::GroupChanged)
+            }
+            ServerPacket::QuestionWindow { code: 60000, params, sender_id } => {
+                Some(WorldEvent::GroupInvite { inviter: params.first().cloned().unwrap_or_default(), code: 60000, sender_id: *sender_id })
+            }
+            ServerPacket::Recruitments(list) => Some(WorldEvent::Recruitments(list.clone())),
+            ServerPacket::Applications(list) => Some(WorldEvent::Applications(list.clone())),
+            ServerPacket::Attack { attacker, target, .. } => {
+                self.track_fights(*attacker, *target);
+                None
+            }
+            ServerPacket::CastSpellResult { effector, target: Some(target), .. } => {
+                self.track_fights(*effector, *target);
+                None
+            }
+            _ => None,
+        }
+    }
+
     pub fn apply(&mut self, packet: &ServerPacket) -> Option<WorldEvent> {
+        if let Some(ev) = self.apply_group(packet) {
+            return Some(ev);
+        }
         match packet {
             ServerPacket::QuestList { quests } => {
                 for q in quests {
@@ -245,6 +393,7 @@ impl World {
                 return Some(WorldEvent::Landed);
             }
             ServerPacket::StatUpdateHp { hp, max_hp } => {
+                self.took_damage(*hp);
                 self.stats.hp = *hp;
                 self.stats.max_hp = *max_hp;
                 return Some(WorldEvent::HpChanged);
@@ -257,6 +406,7 @@ impl World {
                     if matches!(kind, 19..=23) {
                         self.stats.mp = value;
                     } else {
+                        self.took_damage(value);
                         self.stats.hp = value;
                     }
                     return Some(WorldEvent::HpChanged);

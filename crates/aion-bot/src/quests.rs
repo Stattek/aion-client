@@ -224,6 +224,12 @@ impl Brain {
     }
 
     /// Rewards to choose from for this character.
+    /// Monsters the quest wants killed or looted.
+    pub fn quest_monsters(&self, quest: u32) -> Vec<u32> {
+        let Some(t) = self.data.quests.get(quest) else { return Vec::new() };
+        t.kills.iter().flat_map(|k| k.npc_ids.iter().copied()).chain(t.drops.iter().map(|d| d.npc)).chain(t.script.kill_npcs.iter().copied()).collect()
+    }
+
     /// SETPRO buttons of `npc` the quest handler acts on, with the quest vars it acts at.
     pub fn buttons(&self, quest: u32, npc: u32) -> Vec<(u16, Vec<u8>)> {
         let Some(t) = self.data.quests.get(quest) else { return Vec::new() };
