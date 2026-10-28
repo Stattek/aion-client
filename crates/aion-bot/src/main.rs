@@ -101,7 +101,7 @@ pub struct Args {
     pub audit_quests: bool,
     /// Bot indices to run instead of `--first`/`--count`, e.g. `400-405,500,501`.
     #[arg(long, value_parser = parse_indices)]
-    pub bots: Option<Vec<u32>>,
+    pub bots: Option<BotIndices>,
     /// Testing groups: the first bot of the run posts a group recruitment right away (normally
     /// a bot only does after dying 3 times in 20 minutes); the others answer it.
     #[arg(long)]
@@ -111,8 +111,12 @@ pub struct Args {
     pub report_every: u64,
 }
 
+/// Bot indices from `--bots`.
+#[derive(Debug, Clone)]
+pub struct BotIndices(pub Vec<u32>);
+
 /// `400-405,500,501` → [400, 401, …, 405, 500, 501].
-fn parse_indices(s: &str) -> Result<Vec<u32>, String> {
+fn parse_indices(s: &str) -> Result<BotIndices, String> {
     let mut out = Vec::new();
     for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         let num = |v: &str| v.trim().parse::<u32>().map_err(|e| format!("{part}: {e}"));
@@ -124,7 +128,7 @@ fn parse_indices(s: &str) -> Result<Vec<u32>, String> {
     if out.is_empty() {
         return Err("no bot indices".into());
     }
-    Ok(out)
+    Ok(BotIndices(out))
 }
 
 #[tokio::main]
@@ -164,7 +168,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let (stop_tx, stop_rx) = watch::channel(false);
 
-    let indices: Vec<u32> = args.bots.clone().unwrap_or_else(|| (args.first..args.first + args.count).collect());
+    let indices: Vec<u32> = args.bots.clone().map(|b| b.0).unwrap_or_else(|| (args.first..args.first + args.count).collect());
     info!(count = indices.len(), login = %args.login, behavior = ?args.behavior, "starting bots");
     let mut handles = Vec::new();
     for &index in &indices {
@@ -209,4 +213,17 @@ async fn main() -> anyhow::Result<()> {
     reporter.abort();
     info!("final: {}", stats.summary());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bot_index_lists() {
+        assert_eq!(parse_indices("400-402, 500,501").unwrap().0, vec![400, 401, 402, 500, 501]);
+        assert!(parse_indices("").is_err() && parse_indices("4x").is_err());
+        let args = Args::try_parse_from(["aion-bot", "--bots", "1-2,7"]).unwrap();
+        assert_eq!(args.bots.unwrap().0, vec![1, 2, 7]);
+    }
 }

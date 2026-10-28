@@ -200,7 +200,7 @@ async fn session(
     let (world_id, spawn) = s.enter_world(character.object_id, MAP_LOAD).await?;
     let in_world = InWorld::new(stats);
     let world = World::new(character.object_id, world_id, spawn);
-    let first = args.bots.as_ref().and_then(|b| b.first().copied()).unwrap_or(args.first);
+    let first = args.bots.as_ref().and_then(|b| b.0.first().copied()).unwrap_or(args.first);
     let recruit_now = args.recruit_first && index == first;
     let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, recruit_now).await;
     drop(in_world);
