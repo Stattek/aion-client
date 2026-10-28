@@ -1,0 +1,332 @@
+//! Skill selection and timing driven by the server's static data.
+//!
+//! The rules mirror what the server enforces (`Skill.updateHitTime`, `PlayerController.useSkill`,
+//! `CM_CASTSPELL` "too early" audit): hit times from motion data, no new skill before the
+//! previous animation's last hit, cooldowns per cooldown id, chain follow-ups only inside the
+//! previous skill's chain window and only after a successful chain.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use aion_data::{weapon_key, Activation, BodyType, GameData, SkillTemplate};
+use tracing::debug;
+
+/// Starting weapon group per class (`player_initial_data.xml`); specializations inherit it.
+pub fn starting_weapon_group(class_id: u32) -> &'static str {
+    match class_id {
+        0..=2 => "SWORD",
+        3..=5 => "DAGGER",
+        6..=8 => "SPELLBOOK",
+        9..=11 => "MACE",
+        12..=14 => "GUN",
+        _ => "HARP",
+    }
+}
+
+/// Hit delay for CM_ATTACK. Retail sends the attack animation's time-to-hit (plus projectile
+/// flight), read from its animation files; that data isn't in the server's static data, so
+/// this is an estimate. It must stay well below the attack interval: the observers' clients
+/// queue the swing to land at this time (`SM_ATTACK_Handler` → `CharacterObject` vtable +0x438).
+pub fn auto_attack_hit_ms(attack_speed_ms: u16) -> u16 {
+    ((attack_speed_ms as f32 * 0.35).round() as u16).clamp(200, 700)
+}
+
+/// Skill refusals the server reports with SM_SYSTEM_MESSAGE (`SM_SYSTEM_MESSAGE.STR_SKILL_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// 1300030: no line of sight.
+    Obstacle,
+    /// 1300013: target dead, wrong relation, …
+    InvalidTarget,
+    /// 1300022
+    TooFar,
+    /// 1300015
+    NotEnoughMp,
+    /// 1300021
+    NotReady,
+    /// 1300026, 1300066, 1300006
+    CantCast,
+}
+
+impl Refusal {
+    pub fn from_msg_id(id: u32) -> Option<Self> {
+        Some(match id {
+            1300030 => Refusal::Obstacle,
+            1300013 => Refusal::InvalidTarget,
+            1300022 => Refusal::TooFar,
+            1300015 => Refusal::NotEnoughMp,
+            1300021 => Refusal::NotReady,
+            1300026 | 1300066 | 1300006 => Refusal::CantCast,
+            _ => return None,
+        })
+    }
+}
+
+/// What a chosen skill is aimed at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillTarget {
+    Me,
+    Enemy,
+}
+
+#[derive(Debug, Clone)]
+pub struct Choice {
+    pub skill_id: u16,
+    pub level: u8,
+    pub name: String,
+    pub target: SkillTarget,
+    pub hit_time_ms: u16,
+    pub cast_ms: u32,
+    pub range: f32,
+}
+
+/// Situation the skill choice depends on.
+#[derive(Debug, Clone, Copy)]
+pub struct Context {
+    pub hp_percent: u32,
+    pub mp: u32,
+    /// Distance to the enemy target, if there is one.
+    pub target_distance: Option<f32>,
+    /// Weapon attack range (meters) from SM_STATS_INFO.
+    pub attack_range: f32,
+}
+
+#[derive(Debug)]
+struct Pending {
+    skill_id: u16,
+    sent: Instant,
+    cast_ms: u32,
+}
+
+#[derive(Debug)]
+pub struct SkillBook {
+    data: Arc<GameData>,
+    body: BodyType,
+    weapon_group: &'static str,
+    weapon_key: &'static str,
+    /// Usable active skills (id, level), best rank per skill group kept as the server sends it.
+    known: Vec<(u16, u8)>,
+    cooldown_until: HashMap<u32, Instant>,
+    disabled_until: HashMap<u16, Instant>,
+    next_skill_at: Instant,
+    pending: Option<Pending>,
+    last_chain: Option<(String, Instant)>,
+    last_buff: HashMap<u16, Instant>,
+    /// Consecutive unanswered casts per skill.
+    failures: HashMap<u16, u32>,
+}
+
+impl SkillBook {
+    pub fn new(data: Arc<GameData>, asmodian: bool, female: bool, class_id: u32) -> Self {
+        let weapon_group = starting_weapon_group(class_id);
+        Self {
+            data,
+            body: BodyType::new(asmodian, female),
+            weapon_group,
+            weapon_key: weapon_key(weapon_group),
+            known: Vec::new(),
+            cooldown_until: HashMap::new(),
+            disabled_until: HashMap::new(),
+            next_skill_at: Instant::now(),
+            pending: None,
+            last_chain: None,
+            last_buff: HashMap::new(),
+            failures: HashMap::new(),
+        }
+    }
+
+    fn usable(&self, t: &SkillTemplate) -> bool {
+        t.activation == Activation::Active
+            && t.unsupported_condition.is_none()
+            && t.weapons.as_ref().is_none_or(|w| w.iter().any(|g| g == self.weapon_group))
+            && (t.is_offensive() || t.is_self_heal() || t.is_self_buff())
+    }
+
+    /// Applies SM_SKILL_LIST (full list or additions).
+    pub fn learn(&mut self, skills: &[(u16, u16)]) {
+        for &(id, level) in skills {
+            let Some(t) = self.data.skills.get(id) else { continue };
+            if !self.usable(t) {
+                continue;
+            }
+            if !self.known.iter().any(|&(k, _)| k == id) {
+                debug!(id, name = t.name, "usable skill");
+                self.known.push((id, level.min(255) as u8));
+            }
+        }
+    }
+
+    pub fn known(&self) -> impl Iterator<Item = &SkillTemplate> {
+        self.known.iter().filter_map(|&(id, _)| self.data.skills.get(id))
+    }
+
+    /// Casting or still inside the previous skill's animation.
+    pub fn busy(&self) -> bool {
+        self.pending.is_some() || Instant::now() < self.next_skill_at
+    }
+
+    pub fn is_casting(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.sent.elapsed() < Duration::from_millis(p.cast_ms as u64))
+    }
+
+    /// Longest range among usable offensive skills, if the class fights at range.
+    pub fn preferred_range(&self) -> Option<f32> {
+        self.known().filter(|t| t.is_offensive()).filter_map(|t| t.range).filter(|&r| r >= 10.0).reduce(f32::max)
+    }
+
+    fn ready(&self, t: &SkillTemplate, now: Instant) -> bool {
+        self.cooldown_until.get(&t.cooldown_key()).is_none_or(|&u| now >= u)
+            && self.disabled_until.get(&t.id).is_none_or(|&u| now >= u)
+    }
+
+    fn chain_ok(&self, t: &SkillTemplate, now: Instant) -> bool {
+        match t.chain.as_ref().and_then(|c| c.precategory.as_ref().map(|p| (p, c.time_ms))) {
+            None => true,
+            Some((pre, window)) => self
+                .last_chain
+                .as_ref()
+                .is_some_and(|(cat, at)| cat == pre && now.duration_since(*at) < Duration::from_millis(window as u64)),
+        }
+    }
+
+    /// Picks the next skill, or `None` to keep auto-attacking.
+    pub fn choose(&self, ctx: &Context) -> Option<Choice> {
+        if self.busy() {
+            return None;
+        }
+        let now = Instant::now();
+        let affordable = |t: &SkillTemplate| t.mp_cost <= ctx.mp;
+        let candidates: Vec<&SkillTemplate> =
+            self.known().filter(|t| self.ready(t, now) && affordable(t) && self.chain_ok(t, now)).collect();
+
+        let make = |t: &SkillTemplate, target: SkillTarget, distance: f32| {
+            let (hit, _) = self.data.skill_hit_times(t, self.body, self.weapon_key, 1.0, distance).unwrap_or((0, 0));
+            let level = self.known.iter().find(|&&(id, _)| id == t.id).map(|&(_, l)| l).unwrap_or(1);
+            Choice {
+                skill_id: t.id,
+                level,
+                name: t.name.clone(),
+                target,
+                hit_time_ms: hit.min(u16::MAX as u32) as u16,
+                cast_ms: t.cast_ms,
+                range: t.range.unwrap_or(ctx.attack_range),
+            }
+        };
+
+        if ctx.hp_percent < 50 {
+            if let Some(t) = candidates.iter().find(|t| t.is_self_heal()) {
+                return Some(make(t, SkillTarget::Me, 0.0));
+            }
+        }
+        let buff_due = |t: &&&SkillTemplate| {
+            self.last_buff.get(&t.id).is_none_or(|at| at.elapsed() > Duration::from_secs((t.cooldown as u64 / 10).max(120)))
+        };
+        if let Some(t) = candidates.iter().filter(|t| t.is_self_buff()).find(buff_due) {
+            return Some(make(t, SkillTarget::Me, 0.0));
+        }
+        let dist = ctx.target_distance?;
+        let in_range = |t: &SkillTemplate| dist <= t.range.unwrap_or(ctx.attack_range) + 1.0;
+        // chain follow-ups first (they expire), then the skill with the longest cooldown
+        let offensive = candidates.iter().filter(|t| t.is_offensive() && in_range(t));
+        let best = offensive.max_by_key(|t| (t.chain.as_ref().is_some_and(|c| c.precategory.is_some()), t.cooldown, t.id))?;
+        Some(make(best, SkillTarget::Enemy, dist))
+    }
+
+    /// Call right after sending the CM_CASTSPELL for `choice`.
+    pub fn on_sent(&mut self, choice: &Choice) {
+        let now = Instant::now();
+        self.pending = Some(Pending { skill_id: choice.skill_id, sent: now, cast_ms: choice.cast_ms });
+        if let Some(t) = self.data.skills.get(choice.skill_id) {
+            if t.is_self_buff() {
+                self.last_buff.insert(t.id, now);
+            }
+        }
+    }
+
+    /// Own SM_CASTSPELL_RESULT.
+    pub fn on_result(&mut self, skill_id: u16, cooldown_100ms: u32, chain_success: bool) {
+        let now = Instant::now();
+        if self.pending.as_ref().is_some_and(|p| p.skill_id == skill_id) {
+            self.pending = None;
+        }
+        self.failures.remove(&skill_id);
+        let Some(t) = self.data.skills.get(skill_id) else { return };
+        let cd = if cooldown_100ms > 0 { cooldown_100ms } else { t.cooldown };
+        self.cooldown_until.insert(t.cooldown_key(), now + Duration::from_millis(cd as u64 * 100));
+        let last_hit = self.data.skill_hit_times(t, self.body, self.weapon_key, 1.0, 0.0).map(|(_, l)| l).unwrap_or(500);
+        self.next_skill_at = now + Duration::from_millis(last_hit as u64 + 150);
+        match &t.chain {
+            Some(c) if chain_success || c.precategory.is_none() => self.last_chain = Some((c.category.clone(), now)),
+            _ => {}
+        }
+    }
+
+    /// The server refused the pending cast with a system message. Returns the reason if the
+    /// message is a skill refusal (the caller decides what to do with the target).
+    pub fn on_system_message(&mut self, msg_id: u32) -> Option<Refusal> {
+        let reason = Refusal::from_msg_id(msg_id)?;
+        let p = self.pending.take()?;
+        debug!(skill = p.skill_id, ?reason, "cast refused");
+        self.next_skill_at = Instant::now() + Duration::from_millis(300);
+        if matches!(reason, Refusal::NotEnoughMp | Refusal::NotReady) {
+            // our MP or cooldown view was off: back off this skill for a moment
+            self.disabled_until.insert(p.skill_id, Instant::now() + Duration::from_secs(5));
+        }
+        Some(reason)
+    }
+
+    /// Own SM_SKILL_CANCEL.
+    pub fn on_cancel(&mut self, skill_id: u16) {
+        if self.pending.as_ref().is_some_and(|p| p.skill_id == skill_id) {
+            self.pending = None;
+            self.next_skill_at = Instant::now() + Duration::from_millis(500);
+        }
+    }
+
+    /// SM_SKILL_COOLDOWN entries `(skill id, remaining seconds)`.
+    pub fn on_cooldowns(&mut self, cooldowns: &[(u16, u32)]) {
+        let now = Instant::now();
+        for &(id, secs) in cooldowns {
+            if let Some(t) = self.data.skills.get(id) {
+                self.cooldown_until.insert(t.cooldown_key(), now + Duration::from_secs(secs as u64));
+            }
+        }
+    }
+
+    /// Gives up on a cast the server never answered. That usually means the target is out of
+    /// sight or range (the caller should drop the target); after three unanswered casts in a row
+    /// the skill itself is skipped for two minutes (missing weapon, unmet condition, …).
+    /// Returns the skill id of a cast that was given up.
+    pub fn tick(&mut self) -> Option<u16> {
+        let p = self.pending.as_ref()?;
+        if p.sent.elapsed() <= Duration::from_millis(p.cast_ms as u64 + 3000) {
+            return None;
+        }
+        let id = p.skill_id;
+        self.pending = None;
+        self.next_skill_at = Instant::now() + Duration::from_millis(300);
+        let n = self.failures.entry(id).or_insert(0);
+        *n += 1;
+        if *n >= 3 {
+            debug!(skill = id, "3 unanswered casts, disabling skill for 2 min");
+            self.disabled_until.insert(id, Instant::now() + Duration::from_secs(120));
+            self.failures.remove(&id);
+        } else {
+            debug!(skill = id, "no SM_CASTSPELL_RESULT");
+        }
+        Some(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_attack_hit_time_stays_below_interval() {
+        assert_eq!(auto_attack_hit_ms(1500), 525);
+        assert!(auto_attack_hit_ms(5000) < 5000);
+        assert_eq!(starting_weapon_group(9), "MACE");
+    }
+}

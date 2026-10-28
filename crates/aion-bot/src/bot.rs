@@ -5,17 +5,20 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use aion_client::combat::{auto_attack_hit_ms, Context, Refusal, SkillBook, SkillTarget};
 use aion_client::movement::{approach_point, Mover, RUN_SPEED};
 use aion_client::{ClientError, Identity, Session, World, WorldEvent};
 use aion_proto::game::cm;
-use aion_proto::game::sm::PlayMovie;
+use aion_data::GameData;
+use aion_proto::game::cm::move_type;
+use aion_proto::game::sm::{PlayMovie, ServerPacket};
 use aion_proto::game::types::{Gender, Position, Race, StartClass};
 use rand::Rng;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use crate::stats::Stats;
-use crate::{Args, Behavior, RaceChoice};
+use crate::{Args, Behavior, ClassChoice, RaceChoice};
 
 const MAP_LOAD: Duration = Duration::from_secs(3);
 const HUNT_RADIUS: f32 = 30.0;
@@ -25,10 +28,21 @@ const BLACKLIST_FOR: Duration = Duration::from_secs(120);
 /// Run time before a bot gives up waiting for the server to answer a revive.
 const REVIVE_RETRY: Duration = Duration::from_secs(30);
 
-pub async fn run(args: Arc<Args>, index: u32, stats: Arc<Stats>, mut stop: watch::Receiver<bool>) {
+pub async fn run(args: Arc<Args>, index: u32, data: Option<Arc<GameData>>, stats: Arc<Stats>, mut stop: watch::Receiver<bool>) {
     let identity = Identity::for_bot(&args.prefix, index, &args.password);
     loop {
-        let result = session(&args, index, identity.clone(), &stats, &mut stop).await;
+        // each session runs in its own task so a panic only costs a reconnect
+        let session_task = {
+            let (args, identity, data, stats, mut stop) = (args.clone(), identity.clone(), data.clone(), stats.clone(), stop.clone());
+            async move { session(&args, index, identity, data, &stats, &mut stop).await }
+        };
+        let result = match tokio::spawn(tracing::Instrument::in_current_span(session_task)).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(account = %identity.account, "bot session panicked: {e}");
+                Err(ClientError::Unexpected(format!("session panicked: {e}")))
+            }
+        };
         match &result {
             Ok(()) => return,
             Err(e) => warn!(account = %identity.account, "bot stopped: {e}"),
@@ -60,10 +74,25 @@ fn character_name(index: u32, attempt: u32) -> String {
     format!("Bot{letters}{suffix}")
 }
 
+fn start_class(choice: ClassChoice, index: u32) -> StartClass {
+    const ALL: [StartClass; 6] =
+        [StartClass::Warrior, StartClass::Scout, StartClass::Mage, StartClass::Priest, StartClass::Engineer, StartClass::Artist];
+    match choice {
+        ClassChoice::Warrior => StartClass::Warrior,
+        ClassChoice::Scout => StartClass::Scout,
+        ClassChoice::Mage => StartClass::Mage,
+        ClassChoice::Priest => StartClass::Priest,
+        ClassChoice::Engineer => StartClass::Engineer,
+        ClassChoice::Artist => StartClass::Artist,
+        ClassChoice::Mixed => ALL[index as usize % ALL.len()],
+    }
+}
+
 async fn session(
     args: &Args,
     index: u32,
     identity: Identity,
+    data: Option<Arc<GameData>>,
     stats: &Stats,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<(), ClientError> {
@@ -89,9 +118,10 @@ async fn session(
             let mut created = None;
             for attempt in 0..4 {
                 let name = character_name(index, attempt);
-                match s.create_character(&name, Gender::Male, race, StartClass::Warrior).await {
+                let class = start_class(args.class, index);
+                match s.create_character(&name, Gender::Male, race, class).await {
                     Ok(c) => {
-                        info!(%account, name, "created character");
+                        info!(%account, name, ?class, "created character");
                         created = Some(c);
                         break;
                     }
@@ -102,10 +132,11 @@ async fn session(
         }
     };
 
+    let skills = data.map(|d| SkillBook::new(d, character.race == Race::Asmodian, character.gender == 1, character.class_id));
     let (world_id, spawn) = s.enter_world(character.object_id, MAP_LOAD).await?;
-    stats.in_world.fetch_add(1, Relaxed);
-    let result = play(args, &mut s, World::new(character.object_id, world_id, spawn), stats, stop).await;
-    stats.in_world.fetch_sub(1, Relaxed);
+    let in_world = InWorld::new(stats);
+    let result = play(args, &mut s, World::new(character.object_id, world_id, spawn), skills, stats, stop).await;
+    drop(in_world);
     match result {
         Ok(()) => {
             info!(%account, "logging out");
@@ -115,6 +146,22 @@ async fn session(
             Stats::inc(&stats.disconnects);
             Err(e)
         }
+    }
+}
+
+/// Counts the bot as in the world until dropped (also on panic).
+struct InWorld<'a>(&'a Stats);
+
+impl<'a> InWorld<'a> {
+    fn new(stats: &'a Stats) -> Self {
+        stats.in_world.fetch_add(1, Relaxed);
+        Self(stats)
+    }
+}
+
+impl Drop for InWorld<'_> {
+    fn drop(&mut self) {
+        self.0.in_world.fetch_sub(1, Relaxed);
     }
 }
 
@@ -145,6 +192,10 @@ struct Bot<'a> {
     rejects: HashMap<u32, u32>,
     /// Cutscene being "watched" and when to send CM_PLAY_MOVIE_END.
     movie: Option<(PlayMovie, Instant)>,
+    skills: Option<SkillBook>,
+    /// Last skill refusal, handled on the next step.
+    refusal: Option<Refusal>,
+    attack_hit_ms: Option<u16>,
     stats: &'a Stats,
 }
 
@@ -152,6 +203,7 @@ async fn play(
     args: &Args,
     s: &mut Session,
     world: World,
+    skills: Option<SkillBook>,
     stats: &Stats,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<(), ClientError> {
@@ -164,6 +216,9 @@ async fn play(
         blacklist: HashMap::new(),
         rejects: HashMap::new(),
         movie: None,
+        skills,
+        refusal: None,
+        attack_hit_ms: args.attack_hit_ms,
         stats,
     };
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -174,6 +229,7 @@ async fn play(
                 Stats::inc(&stats.packets_in);
                 match p.decode() {
                     Ok(packet) => {
+                        bot.on_skill_packet(&packet);
                         if let Some(ev) = bot.world.apply(&packet) {
                             bot.on_event(s, ev)?;
                         }
@@ -206,6 +262,70 @@ impl Bot<'_> {
         } else {
             1.5
         }
+    }
+
+    /// Distance the bot fights from: just inside its best ranged skill, else melee.
+    fn engage_range(&self) -> f32 {
+        let melee = self.attack_range() * 0.7;
+        match self.skills.as_ref().and_then(|b| b.preferred_range()) {
+            // closer than the skill range: fewer casts lost to terrain blocking line of sight
+            Some(r) if self.world.stats.mp >= 20 => (r - 3.0).min(15.0).max(melee),
+            _ => melee,
+        }
+    }
+
+    fn on_skill_packet(&mut self, packet: &ServerPacket) {
+        let me = self.world.me;
+        let Some(book) = self.skills.as_mut() else { return };
+        match packet {
+            ServerPacket::SkillList { skills } => book.learn(skills),
+            ServerPacket::CastSpellResult { effector, skill_id, cooldown, chain_success, .. } if *effector == me => {
+                Stats::inc(&self.stats.skill_hits);
+                book.on_result(*skill_id, *cooldown, *chain_success);
+            }
+            ServerPacket::SkillCancel { effector, skill_id } if *effector == me => book.on_cancel(*skill_id),
+            ServerPacket::SkillCooldown { cooldowns } => book.on_cooldowns(cooldowns),
+            // ids: `SM_SYSTEM_MESSAGE` factories in the server (e.g. skill refusals right after a cast)
+            ServerPacket::SystemMessage { msg_id, .. } => {
+                debug!(msg_id, "system message");
+                if let Some(reason) = book.on_system_message(*msg_id) {
+                    self.refusal = Some(reason);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Picks and sends a skill for the current situation. Returns true if one was cast.
+    fn try_skill(&mut self, s: &Session, target: Option<(u32, f32)>) -> Result<bool, ClientError> {
+        let ctx = Context {
+            hp_percent: self.world.hp_percent(),
+            mp: self.world.stats.mp,
+            target_distance: target.map(|(_, d)| d),
+            attack_range: self.attack_range(),
+        };
+        let Some(book) = self.skills.as_mut() else { return Ok(false) };
+        let Some(choice) = book.choose(&ctx) else { return Ok(false) };
+        let target_id = match choice.target {
+            SkillTarget::Me => self.world.me,
+            SkillTarget::Enemy => target.map(|(id, _)| id).unwrap_or(self.world.me),
+        };
+        debug!(skill = choice.skill_id, name = choice.name, hit = choice.hit_time_ms, cast = choice.cast_ms, ?choice.target, "cast");
+        s.send(cm::cast_spell(choice.skill_id, choice.level, target_id, choice.hit_time_ms))?;
+        book.on_sent(&choice);
+        Stats::inc(&self.stats.casts);
+        Ok(true)
+    }
+
+    /// Turns in place to face `target` (CM_MOVE STOP with the new heading), as the retail client
+    /// does before swinging.
+    fn face(&mut self, s: &Session, target: &Position) -> Result<(), ClientError> {
+        let heading = self.world.position.heading_towards(target);
+        if heading != self.world.position.heading {
+            self.world.position.heading = heading;
+            s.send(cm::move_packet(&self.world.position, move_type::STOP, None))?;
+        }
+        Ok(())
     }
 
     fn blacklisted(&self, id: u32) -> bool {
@@ -336,7 +456,12 @@ impl Bot<'_> {
             }
             return Ok(());
         }
+        // time out unanswered casts in every state, not only while fighting
+        let refused = self.refusal.take();
+        let lost_cast = self.skills.as_mut().is_some_and(|b| b.tick().is_some())
+            || matches!(refused, Some(Refusal::Obstacle | Refusal::InvalidTarget));
         let range = self.attack_range();
+        let engage = self.engage_range();
         match &mut self.state {
             State::Dead { since, revive_sent } => {
                 if since.elapsed() > Duration::from_secs(5) && revive_sent.is_none_or(|t| t.elapsed() > REVIVE_RETRY) {
@@ -355,10 +480,10 @@ impl Bot<'_> {
                     let t = *t;
                     match self.world.npcs.get(&t) {
                         Some(npc) if !npc.dead => {
-                            if npc.position.distance_2d(&mover.destination()) > range + 2.0 {
+                            if npc.position.distance_2d(&mover.destination()) > engage + 2.0 {
                                 let here = mover.position();
                                 self.world.position = here;
-                                let to = approach_point(&here, &npc.position, range * 0.7);
+                                let to = approach_point(&here, &npc.position, engage);
                                 return self.move_to(s, to, Goal::Attack(t));
                             }
                         }
@@ -392,29 +517,61 @@ impl Bot<'_> {
                 }
             }
             State::Attacking { target, since, next_hit } => {
-                let target = *target;
+                let (target, since_t, next_hit_t) = (*target, *since, *next_hit);
+                if refused == Some(Refusal::TooFar) {
+                    if let Some(npc) = self.world.npcs.get(&target) {
+                        let to = approach_point(&self.world.position, &npc.position, range * 0.7);
+                        return self.move_to(s, to, Goal::Attack(target));
+                    }
+                }
+                if lost_cast {
+                    // the server ignored or refused the cast: no line of sight, or the target is gone
+                    self.blacklist.insert(target, now);
+                    self.state = State::Idle { until: now + Duration::from_millis(300) };
+                    return Ok(());
+                }
+                if let Some(book) = self.skills.as_ref() {
+                    if book.is_casting() {
+                        return Ok(()); // standing still until the cast finishes
+                    }
+                }
                 let Some(npc) = self.world.npcs.get(&target).cloned() else {
                     self.state = State::Idle { until: now };
                     return Ok(());
                 };
-                if npc.dead || since.elapsed() > TARGET_TIMEOUT {
+                if npc.dead || npc.hp_percent == 0 || since_t.elapsed() > TARGET_TIMEOUT {
                     if !npc.dead {
                         self.blacklist.insert(target, now);
                     }
                     self.state = State::Idle { until: now + Duration::from_millis(500) };
                     return Ok(());
                 }
-                if npc.position.distance(&self.world.position) > range + 1.5 {
-                    debug!(dist = npc.position.distance(&self.world.position), range, me = ?self.world.position, npc = ?npc.position, "re-approach");
-                    let to = approach_point(&self.world.position, &npc.position, range * 0.7);
+                let dist = npc.position.distance(&self.world.position);
+                let engage = self.engage_range();
+                if dist > engage.max(range) + 1.5 {
+                    debug!(dist, engage, me = ?self.world.position, npc = ?npc.position, "re-approach");
+                    let to = approach_point(&self.world.position, &npc.position, engage);
                     return self.move_to(s, to, Goal::Attack(target));
                 }
-                if now >= *next_hit {
+                self.face(s, &npc.position)?;
+                if self.try_skill(s, Some((target, dist)))? {
+                    return Ok(());
+                }
+                let busy = self.skills.as_ref().is_some_and(|b| b.busy());
+                if !busy && now >= next_hit_t {
+                    if dist > range + 1.0 {
+                        // ranged class out of usable skills: close in for auto-attack
+                        let to = approach_point(&self.world.position, &npc.position, range * 0.7);
+                        return self.move_to(s, to, Goal::Attack(target));
+                    }
                     let speed = self.world.stats.attack_speed.clamp(500, 5000);
+                    let hit = self.attack_hit_ms.unwrap_or_else(|| auto_attack_hit_ms(speed));
                     self.attack_no = self.attack_no.wrapping_add(1);
-                    s.send(cm::attack(target, self.attack_no, speed))?;
+                    s.send(cm::attack(target, self.attack_no, hit))?;
                     Stats::inc(&self.stats.attacks);
-                    *next_hit = now + Duration::from_millis(speed as u64 + 50);
+                    if let State::Attacking { next_hit, .. } = &mut self.state {
+                        *next_hit = now + Duration::from_millis(speed as u64 + 50);
+                    }
                 }
             }
             State::Looting { corpse, since } => {
@@ -438,6 +595,22 @@ impl Bot<'_> {
             return Ok(());
         }
         if self.behavior == Behavior::Hunt {
+            if self.skills.as_ref().is_some_and(|b| b.busy()) {
+                tracing::trace!("idle: skill busy");
+                self.state = State::Idle { until: Instant::now() + Duration::from_millis(300) };
+                return Ok(());
+            }
+            if self.try_skill(s, None)? {
+                // self buff / heal before pulling
+                self.state = State::Idle { until: Instant::now() + Duration::from_millis(300) };
+                return Ok(());
+            }
+            if self.world.hp_percent() < 50 {
+                tracing::trace!(hp = self.world.stats.hp, max = self.world.stats.max_hp, dead = self.world.dead, "idle: resting");
+                // rest: natural regeneration before the next fight
+                self.state = State::Idle { until: Instant::now() + Duration::from_secs(5) };
+                return Ok(());
+            }
             if let Some(corpse) = self.world.nearest_lootable(20.0).map(|n| (n.info.object_id, n.position)) {
                 let to = approach_point(&self.world.position, &corpse.1, 1.5);
                 return self.move_to(s, to, Goal::Loot(corpse.0));
@@ -448,7 +621,7 @@ impl Bot<'_> {
             if let Some((id, pos)) = target {
                 debug!(target = id, "hunting");
                 s.send(cm::target_select(id, false))?;
-                let to = approach_point(&self.world.position, &pos, self.attack_range() * 0.7);
+                let to = approach_point(&self.world.position, &pos, self.engage_range());
                 return self.move_to(s, to, Goal::Attack(id));
             }
         }

@@ -28,6 +28,8 @@ pub struct World {
     pub target: Option<u32>,
     /// Corpse whose drop list is open, with the item indices still to take.
     pub open_loot: Option<(u32, Vec<u8>)>,
+    /// Corpses whose drop list was already handled (most recent last).
+    pub loot_taken: Vec<u32>,
     /// Set when the server moved us (spawn/teleport); the bot must send CM_LEVEL_READY again
     /// for SM_PLAYER_SPAWN.
     pub respawned: bool,
@@ -92,12 +94,27 @@ impl World {
                 self.stats = stats.clone();
                 return Some(WorldEvent::HpChanged);
             }
+            ServerPacket::StatUpdateMp { mp, max_mp } => {
+                self.stats.mp = *mp;
+                self.stats.max_mp = *max_mp;
+            }
             ServerPacket::StatUpdateHp { hp, max_hp } => {
                 self.stats.hp = *hp;
                 self.stats.max_hp = *max_hp;
                 return Some(WorldEvent::HpChanged);
             }
             ServerPacket::AttackStatus { object_id, percent, kind, .. } => {
+                if *object_id == self.me {
+                    // own HP/MP changes (damage, regeneration, heals) arrive as percentages
+                    let max = if matches!(kind, 19..=23) { self.stats.max_mp } else { self.stats.max_hp };
+                    let value = (max as u64 * *percent as u64 / 100) as u32;
+                    if matches!(kind, 19..=23) {
+                        self.stats.mp = value;
+                    } else {
+                        self.stats.hp = value;
+                    }
+                    return Some(WorldEvent::HpChanged);
+                }
                 if let Some(npc) = self.npcs.get_mut(object_id) {
                     // HP-type statuses carry the HP percentage, MP ones (19..=23) the MP percentage
                     if !matches!(kind, 19..=23) {
@@ -153,6 +170,14 @@ impl World {
                 }
             }
             ServerPacket::LootItemList { corpse, items } => {
+                // the server re-sends the list after every CM_LOOT_ITEM; only the first one opens it
+                if self.loot_taken.contains(corpse) {
+                    return None;
+                }
+                self.loot_taken.push(*corpse);
+                if self.loot_taken.len() > 64 {
+                    self.loot_taken.remove(0);
+                }
                 let take = items.iter().filter(|i| !i.needs_confirmation).map(|i| i.index).collect();
                 self.open_loot = Some((*corpse, take));
                 return Some(WorldEvent::LootListOpened(*corpse));

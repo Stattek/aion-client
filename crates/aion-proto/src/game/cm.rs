@@ -158,6 +158,15 @@ pub fn attack(target: u32, attack_no: u8, delay_ms: u16) -> Vec<u8> {
     w.into_inner()
 }
 
+/// CM_CASTSPELL (`Build_CM_CASTSPELL` 0x101212c0): u16 skill, u8 level, u8 target type 0 + u32 target
+/// object, u16 hit time ms, u32 0. The server audit-logs hit times shorter than its own
+/// `Skill.updateHitTime` (motion delay + time until the first hit of the animation + ammo flight).
+pub fn cast_spell(skill_id: u16, level: u8, target: u32, hit_time_ms: u16) -> Vec<u8> {
+    let mut w = client_packet(cm::CASTSPELL);
+    w.u16(skill_id).u8(level).u8(0).u32(target).u16(hit_time_ms).u32(0);
+    w.into_inner()
+}
+
 /// CM_START_LOOT: u32 corpse id, u8 action (0 open, 1 close).
 pub fn start_loot(corpse: u32, close: bool) -> Vec<u8> {
     let mut w = client_packet(cm::START_LOOT);

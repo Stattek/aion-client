@@ -3,6 +3,7 @@
 //! The behavior mirrors the retail client as documented in the aion-client-re skill
 //! (`minimal-client.md`): packet order, timers and the values retail puts in each field.
 
+pub mod combat;
 pub mod error;
 pub mod frame;
 pub mod game;

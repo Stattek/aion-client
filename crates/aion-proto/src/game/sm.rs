@@ -87,6 +87,18 @@ pub enum ServerPacket {
     LootItemList { corpse: u32, items: Vec<LootItem> },
     /// Cutscene start. The server ignores CM_MOVE until the client answers CM_PLAY_MOVIE_END.
     PlayMovie(PlayMovie),
+    StatUpdateMp { mp: u32, max_mp: u32 },
+    /// Learned skills `(id, level)`; `append` is false for the full list sent on entering the world.
+    SkillList { skills: Vec<(u16, u16)> },
+    /// A cast with a cast time started (sent to everyone around the caster).
+    CastSpell { effector: u32, skill_id: u16, level: u8, target: Option<u32>, cast_ms: u16 },
+    /// A skill went off. `cooldown` is in 100 ms units; `chain_success` enables chain follow-ups.
+    CastSpellResult { effector: u32, target: Option<u32>, skill_id: u16, level: u8, cooldown: u32, hit_time: u16, chain_success: bool },
+    SkillCancel { effector: u32, skill_id: u16 },
+    /// `(skill id, remaining seconds)`.
+    SkillCooldown { cooldowns: Vec<(u16, u32)> },
+    /// System message by id (`SM_SYSTEM_MESSAGE` static factories in the server name them).
+    SystemMessage { chat_type: u8, sender: u32, msg_id: u32 },
     Other { index: u16 },
 }
 
@@ -245,9 +257,75 @@ impl ServerPacket {
                 unk: r.u8()?,
                 no_skip: r.u8()?,
             }),
+            sm::STATUPDATE_MP => ServerPacket::StatUpdateMp { mp: r.u32()?, max_mp: r.u32()? },
+            sm::SKILL_LIST => {
+                let n = r.u16()?;
+                r.skip(1)?;
+                let mut skills = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    let id = r.u16()?;
+                    let level = r.u16()?;
+                    r.skip(1 + 1 + 4 + 1)?;
+                    skills.push((id, level));
+                }
+                ServerPacket::SkillList { skills }
+            }
+            sm::CASTSPELL => {
+                let effector = r.u32()?;
+                let skill_id = r.u16()?;
+                let level = r.u8()?;
+                let target = cast_target(&mut r)?;
+                ServerPacket::CastSpell { effector, skill_id, level, target, cast_ms: r.u16()? }
+            }
+            sm::CASTSPELL_RESULT => {
+                let effector = r.u32()?;
+                let target = cast_target(&mut r)?;
+                let skill_id = r.u16()?;
+                let level = r.u8()?;
+                let cooldown = r.u32()?;
+                let hit_time = r.u16()?;
+                r.skip(1)?;
+                let chain_success = r.u8()? & 32 != 0;
+                ServerPacket::CastSpellResult { effector, target, skill_id, level, cooldown, hit_time, chain_success }
+            }
+            sm::SKILL_CANCEL => ServerPacket::SkillCancel { effector: r.u32()?, skill_id: r.u16()? },
+            sm::SKILL_COOLDOWN => {
+                let n = r.u16()?;
+                r.skip(1)?;
+                let mut cooldowns = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    let id = r.u16()?;
+                    let remaining = r.u32()?;
+                    r.skip(4)?;
+                    cooldowns.push((id, remaining));
+                }
+                ServerPacket::SkillCooldown { cooldowns }
+            }
+            sm::SYSTEM_MESSAGE => {
+                let chat_type = r.u8()?;
+                r.skip(1)?;
+                ServerPacket::SystemMessage { chat_type, sender: r.u32()?, msg_id: r.u32()? }
+            }
             index => ServerPacket::Other { index },
         })
     }
+}
+
+/// Target block of SM_CASTSPELL / SM_CASTSPELL_RESULT: u8 type, then an object id (0/3/4) or a
+/// point (1: 3 floats, 2: 11 floats).
+fn cast_target(r: &mut Reader) -> Result<Option<u32>> {
+    Ok(match r.u8()? {
+        0 | 3 | 4 => Some(r.u32()?),
+        1 => {
+            r.skip(12)?;
+            None
+        }
+        2 => {
+            r.skip(44)?;
+            None
+        }
+        _ => None,
+    })
 }
 
 fn version_check(r: &mut Reader) -> Result<VersionCheck> {

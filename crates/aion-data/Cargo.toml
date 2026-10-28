@@ -1,0 +1,10 @@
+[package]
+name = "aion-data"
+description = "Loads the Beyond Aion server's static data (skill templates, motion times) for client-side decisions"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+quick-xml.workspace = true
+thiserror.workspace = true

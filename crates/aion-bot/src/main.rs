@@ -30,6 +30,18 @@ pub enum RaceChoice {
     Mixed,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum ClassChoice {
+    Warrior,
+    Scout,
+    Mage,
+    Priest,
+    Engineer,
+    Artist,
+    /// Cycle through all six starting classes by bot index.
+    Mixed,
+}
+
 #[derive(Debug, Clone, Parser)]
 #[command(about = "Bots that play on a Beyond Aion 4.8 server")]
 pub struct Args {
@@ -54,6 +66,16 @@ pub struct Args {
     pub behavior: Behavior,
     #[arg(long, value_enum, default_value_t = RaceChoice::Mixed)]
     pub race: RaceChoice,
+    /// Class for newly created characters (existing characters keep theirs).
+    #[arg(long, value_enum, default_value_t = ClassChoice::Mixed)]
+    pub class: ClassChoice,
+    /// The server's `game-server/data/static_data` directory; enables skills. Without it the
+    /// bots only auto-attack.
+    #[arg(long, env = "AION_STATIC_DATA")]
+    pub data: Option<std::path::PathBuf>,
+    /// Override the hit delay sent in CM_ATTACK (ms); default: estimated from the attack speed.
+    #[arg(long)]
+    pub attack_hit_ms: Option<u16>,
     /// Delay between bot starts in ms.
     #[arg(long, default_value_t = 1500)]
     pub stagger_ms: u64,
@@ -76,14 +98,30 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let args = Arc::new(Args::parse());
     let stats = Arc::new(stats::Stats::default());
+    let data = match &args.data {
+        Some(dir) => {
+            let started = std::time::Instant::now();
+            let data = aion_data::GameData::load(dir)?;
+            info!(skills = data.skills.len(), motions = data.motions.len(), ms = started.elapsed().as_millis() as u64, "loaded server static data");
+            Some(Arc::new(data))
+        }
+        None => {
+            tracing::warn!("no --data / AION_STATIC_DATA: skills disabled, bots only auto-attack");
+            None
+        }
+    };
     let (stop_tx, stop_rx) = watch::channel(false);
 
     info!(count = args.count, login = %args.login, behavior = ?args.behavior, "starting bots");
     let mut handles = Vec::new();
     for i in 0..args.count {
-        let (bot_args, bot_stats, stop) = (args.clone(), stats.clone(), stop_rx.clone());
+        let (bot_args, bot_stats, stop, bot_data) = (args.clone(), stats.clone(), stop_rx.clone(), data.clone());
         let index = args.first + i;
-        handles.push(tokio::spawn(async move { bot::run(bot_args, index, bot_stats, stop).await }));
+        let span = tracing::info_span!("bot", n = index);
+        handles.push(tokio::spawn(tracing::Instrument::instrument(
+            async move { bot::run(bot_args, index, bot_data, bot_stats, stop).await },
+            span,
+        )));
         tokio::time::sleep(Duration::from_millis(args.stagger_ms)).await;
     }
 
@@ -112,7 +150,9 @@ async fn main() -> anyhow::Result<()> {
     }
     let _ = stop_tx.send(true);
     for h in handles {
-        let _ = tokio::time::timeout(Duration::from_secs(20), h).await;
+        if let Ok(Err(e)) = tokio::time::timeout(Duration::from_secs(20), h).await {
+            tracing::error!("bot task failed: {e}");
+        }
     }
     reporter.abort();
     info!("final: {}", stats.summary());

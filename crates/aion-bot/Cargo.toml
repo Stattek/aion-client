@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 aion-client.workspace = true
 aion-proto.workspace = true
+aion-data.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 rand.workspace = true

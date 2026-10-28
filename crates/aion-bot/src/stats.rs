@@ -12,6 +12,8 @@ pub struct Stats {
     pub deaths: AtomicU64,
     pub attacks: AtomicU64,
     pub attack_rejects: AtomicU64,
+    pub casts: AtomicU64,
+    pub skill_hits: AtomicU64,
     pub loots: AtomicU64,
     pub moves: AtomicU64,
     pub packets_in: AtomicU64,
@@ -24,7 +26,7 @@ impl Stats {
 
     pub fn summary(&self) -> String {
         format!(
-            "in_world={} logins={} login_failures={} disconnects={} kills={} deaths={} attacks={} attack_rejects={} loots={} moves={} packets_in={}",
+            "in_world={} logins={} login_failures={} disconnects={} kills={} deaths={} attacks={} attack_rejects={} casts={} skill_hits={} loots={} moves={} packets_in={}",
             self.in_world.load(Relaxed),
             self.logins.load(Relaxed),
             self.login_failures.load(Relaxed),
@@ -33,6 +35,8 @@ impl Stats {
             self.deaths.load(Relaxed),
             self.attacks.load(Relaxed),
             self.attack_rejects.load(Relaxed),
+            self.casts.load(Relaxed),
+            self.skill_hits.load(Relaxed),
             self.loots.load(Relaxed),
             self.moves.load(Relaxed),
             self.packets_in.load(Relaxed),
