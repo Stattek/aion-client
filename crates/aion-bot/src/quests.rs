@@ -179,7 +179,14 @@ struct Attempts {
     rings: bool,
     windstreams: Vec<u32>,
     skills: Vec<u32>,
+    /// Quest object instances used at this step: object id → (uses, position).
+    objects: HashMap<u32, (u32, Position)>,
 }
+
+/// Uses of one quest object instance at the same quest step before trying another instance:
+/// the same tombstone/sack used over and over without the quest moving on is probably the
+/// wrong one (or its spawn/drop goes elsewhere).
+const OBJECT_TRIES: u32 = 3;
 
 pub struct Brain {
     data: Arc<GameData>,
@@ -228,6 +235,11 @@ impl Brain {
     pub fn quest_monsters(&self, quest: u32) -> Vec<u32> {
         let Some(t) = self.data.quests.get(quest) else { return Vec::new() };
         t.kills.iter().flat_map(|k| k.npc_ids.iter().copied()).chain(t.drops.iter().map(|d| d.npc)).chain(t.script.kill_npcs.iter().copied()).collect()
+    }
+
+    /// We hold all the items the quest wants brought.
+    pub fn collect_done(&self, world: &World, quest: u32) -> bool {
+        self.data.quests.get(quest).is_some_and(|t| !t.collect.is_empty() && t.collect.iter().all(|&(item, n)| world.item_count(item) >= n as u64))
     }
 
     /// SETPRO buttons of `npc` the quest handler acts on, with the quest vars it acts at.
@@ -367,6 +379,48 @@ impl Brain {
             .spots(npc, world.world_id)
             .map(|s| Position { x: s.x, y: s.y, z: s.z, heading: 0 })
             .min_by(|a, b| a.distance(&world.position).total_cmp(&b.distance(&world.position)))
+    }
+
+    /// A use of quest object `object_id` (at `position`) for `quest`.
+    pub fn object_used(&mut self, world: &World, quest: u32, object_id: u32, position: Position) {
+        let a = self.attempts_of(world, quest);
+        let e = a.objects.entry(object_id).or_insert((0, position));
+        e.0 += 1;
+        if e.0 == OBJECT_TRIES {
+            debug!(quest, object_id, "object used {OBJECT_TRIES} times without progress: trying another one");
+        }
+    }
+
+    /// Object instances (id, position) the quest's current step has used up.
+    fn worn_objects(&self, world: &World, quest: u32) -> Vec<(u32, Position)> {
+        let Some(q) = world.quest(quest) else { return Vec::new() };
+        let key = (q.status as u32) << 24 | (q.vars & 0x00ff_ffff);
+        self.attempts
+            .get(&quest)
+            .filter(|a| a.key == key)
+            .map(|a| a.objects.iter().filter(|(_, (n, _))| *n >= OBJECT_TRIES).map(|(id, (_, p))| (*id, *p)).collect())
+            .unwrap_or_default()
+    }
+
+    /// `locate` for a quest: object instances used up at this step are skipped, along with spawn
+    /// spots where they stand.
+    pub fn locate_for(&self, world: &World, quest: u32, npc: u32) -> Option<Location> {
+        let worn = self.worn_objects(world, quest);
+        if worn.is_empty() {
+            return self.locate(world, npc);
+        }
+        let near_worn = |p: &Position| worn.iter().any(|(_, w)| w.distance(p) < 5.0);
+        if let Some(n) = world.nearest_with_template(&[npc], 150.0, &|n| !n.dead && !worn.iter().any(|(id, _)| *id == n.info.object_id)) {
+            return Some(Location::Visible { object_id: n.info.object_id, position: n.position });
+        }
+        let me = world.position;
+        self.data
+            .quests
+            .spots(npc, world.world_id)
+            .map(|s| Position { x: s.x, y: s.y, z: s.z, heading: 0 })
+            .filter(|p| !near_worn(p) && p.distance(&me) > 10.0)
+            .min_by(|a, b| a.distance(&me).total_cmp(&b.distance(&me)))
+            .map(Location::Spot)
     }
 
     /// The visible NPC (or gatherable), its nearest spawn spot on this map, or the way to its map.
@@ -519,7 +573,14 @@ impl Brain {
             });
         }
 
-        // NPCs the handler checks at this step
+        // NPCs the handler checks at this step; holding all the items to bring, the people come
+        // before quest objects (which would only produce the items again)
+        if self.collect_done(world, quest) {
+            let people: Vec<u32> = hinted.iter().copied().filter(|&n| data.quests.npc(n).is_none_or(|t| !t.is_object())).collect();
+            if let Some(npc) = self.nearest_npc(world, &[&people], &tried) {
+                return Some(Task::Talk { quest, npc, accept: false });
+            }
+        }
         if let Some(npc) = self.nearest_npc(world, &[&hinted], &tried) {
             return Some(Task::Talk { quest, npc, accept: false });
         }
@@ -739,6 +800,13 @@ pub struct TalkRun {
     last: Option<(u16, Instant)>,
     started: Instant,
     pub progressed: bool,
+    /// Inventory total when the talk started (set by the caller), to notice items handed over.
+    pub items: u64,
+    /// An item arrived during the talk; the quest page was reopened after it.
+    got_item: bool,
+    reopened: bool,
+    /// We hold everything the quest wants brought: press the item check first.
+    pub has_items: bool,
 }
 
 impl TalkRun {
@@ -757,6 +825,10 @@ impl TalkRun {
             last: None,
             started: Instant::now(),
             progressed: false,
+            items: 0,
+            got_item: false,
+            reopened: false,
+            has_items: false,
         };
         (run, cm::show_dialog(object_id))
     }
@@ -774,6 +846,10 @@ impl TalkRun {
             return TalkStep::Done;
         }
         let mut order = candidates(self.page, status);
+        if status == quest_status::START && self.has_items {
+            order.retain(|a| *a != act::CHECK_USER_HAS_QUEST_ITEM);
+            order.insert(0, act::CHECK_USER_HAS_QUEST_ITEM);
+        }
         if status == quest_status::START {
             // buttons the handler takes at this var first, those it takes only at other vars last
             let at = |a: &u16, now: bool| self.buttons.iter().any(|(b, v)| b == a && v.contains(&self.var) == now);
@@ -812,7 +888,13 @@ impl TalkRun {
             0 => TalkStep::Done,
             // quest list / greeting: pick our quest
             10 | 1011 if d.quest_id == 0 => {
-                if self.selected {
+                if self.selected && self.got_item && !self.reopened {
+                    // a button handed over an item and went back to the list (`giveQuestItem` +
+                    // `sendQuestSelectionDialog`): reopen the quest for the next button (item check)
+                    self.reopened = true;
+                    self.page = d.page;
+                    self.send(act::QUEST_SELECT, 0)
+                } else if self.selected {
                     TalkStep::Done
                 } else {
                     self.selected = true;
@@ -846,6 +928,12 @@ impl TalkRun {
                 self.next(st)
             }
         }
+    }
+
+    /// The inventory changed during the talk (an NPC handed over a quest item).
+    pub fn on_item(&mut self) {
+        self.got_item = true;
+        self.progressed = true;
     }
 
     /// SM_QUEST_ACTION for any quest.
@@ -936,6 +1024,27 @@ mod tests {
         let (mut run, _) = TalkRun::start(8, 730008, 1002, 0, vec![(act::SETPRO1 + 4, vec![3])], 14);
         let s = run.on_page(Dialog { object_id: 8, page: 2461, quest_id: 1002 }, &st);
         assert_ne!(action_of(&s), act::SETPRO1 + 4);
+    }
+
+    #[test]
+    fn item_handed_over_then_checked() {
+        // 2004, Derot at var 1: SETPRO2 gives the cube and shows the quest list; reopen the
+        // quest and go on to the item check
+        let st = |_| quest_status::START;
+        let (mut run, _) = TalkRun::start(3, 203539, 2004, 0, vec![], 1);
+        let s = run.on_page(Dialog { object_id: 3, page: 10, quest_id: 0 }, &st);
+        assert_eq!(action_of(&s), act::QUEST_SELECT);
+        let s = run.on_page(Dialog { object_id: 3, page: 1352, quest_id: 2004 }, &st);
+        assert_eq!(action_of(&s), act::SETPRO1 + 1);
+        run.on_item();
+        let s = run.on_page(Dialog { object_id: 3, page: 10, quest_id: 0 }, &st);
+        assert_eq!(action_of(&s), act::QUEST_SELECT);
+        let mut s = run.on_page(Dialog { object_id: 3, page: 1352, quest_id: 2004 }, &st);
+        // unhandled buttons come back as echoes until the item check
+        while action_of(&s) != act::CHECK_USER_HAS_QUEST_ITEM {
+            s = run.on_page(Dialog { object_id: 3, page: action_of(&s), quest_id: 2004 }, &st);
+        }
+        assert!(run.progressed);
     }
 
     #[test]

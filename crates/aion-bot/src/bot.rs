@@ -77,7 +77,7 @@ const THREAT_RADIUS: f32 = 10.0;
 const ATTACKED_FRESH: Duration = Duration::from_secs(3);
 /// Kills for a quest's kill task that change neither the quest nor the inventory before the
 /// quest is shelved (the handler doesn't count them at this step).
-const USELESS_KILLS: u32 = 15;
+const USELESS_KILLS: u32 = 8;
 /// Spawn spots of quest monsters already checked are skipped for this long.
 const SPOT_MEMORY: Duration = Duration::from_secs(300);
 
@@ -857,6 +857,7 @@ impl Bot<'_> {
             }
             WorldEvent::LootListOpened(corpse) => {
                 if let Some((c, items)) = self.world.open_loot.take() {
+                    debug!(corpse = c, items = items.len(), "looting");
                     for index in items {
                         s.send(cm::loot_item(c, index))?;
                         Stats::inc(&self.stats.loots);
@@ -1004,8 +1005,13 @@ impl Bot<'_> {
             }
             WorldEvent::Windstream { state, success } => self.on_windstream(s, state, success)?,
             WorldEvent::DialogPage(d) => {
+                let items = self.inventory_total();
                 let world = &self.world;
                 if let State::Talking(run) = &mut self.state {
+                    if items != run.items {
+                        run.items = items;
+                        run.on_item();
+                    }
                     let status = |q: u32| world.quest(q).map(|e| e.status).unwrap_or(quest_status::NONE);
                     let step = run.on_page(d, &status);
                     self.talk_step(s, step)?;
@@ -1036,6 +1042,9 @@ impl Bot<'_> {
                     (State::Talking(run), Some(ms)) if run.object_id == target => {
                         debug!(quest = run.quest, target, ms, "use bar");
                         let quest = run.quest;
+                        if let (Some(b), Some(n)) = (self.brain.as_mut(), self.world.npcs.get(&target)) {
+                            b.object_used(&self.world, quest, target, n.position);
+                        }
                         let items = self.inventory_total();
                         self.state = State::Using { quest, until: now + Duration::from_millis(ms as u64 + 1500), items };
                     }
@@ -1154,7 +1163,7 @@ impl Bot<'_> {
                 self.state = State::Idle { until: now + Duration::from_secs(2) };
             }
             Task::Talk { quest, npc, .. } => {
-                let started = match brain.locate(&self.world, npc) {
+                let started = match brain.locate_for(&self.world, quest, npc) {
                     Some(loc) => self.go(s, brain, quest, npc, loc, |object_id| (Goal::Talk { object_id, npc, quest }, 1.5))?,
                     None => false,
                 };
@@ -1483,13 +1492,18 @@ impl Bot<'_> {
                             let choices = self.brain.as_ref().map(|b| b.reward_choices(quest)).unwrap_or(0);
                             let buttons = self.brain.as_ref().map(|b| b.buttons(quest, npc)).unwrap_or_default();
                             let var = self.world.quest(quest).map(|q| q.var(0)).unwrap_or(0);
-                            let (run, packet) = TalkRun::start(object_id, npc, quest, choices, buttons, var);
+                            let (mut run, packet) = TalkRun::start(object_id, npc, quest, choices, buttons, var);
+                            run.items = self.inventory_total();
+                            run.has_items = self.brain.as_ref().is_some_and(|b| b.collect_done(&self.world, quest));
                             s.send(packet)?;
                             State::Talking(run)
                         }
                         Goal::Use { object_id, quest } => {
                             s.send(cm::show_dialog(object_id))?;
                             self.used.insert(object_id, now);
+                            if let (Some(b), Some(n)) = (self.brain.as_mut(), self.world.npcs.get(&object_id)) {
+                                b.object_used(&self.world, quest, object_id, n.position);
+                            }
                             State::Using { quest, until: now + USE_WAIT, items: self.inventory_total() }
                         }
                         Goal::Hop { object_id, hop, quest } => {
