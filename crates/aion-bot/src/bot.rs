@@ -68,6 +68,13 @@ const SAFE_DROP: f32 = 8.0;
 const FP_MARGIN: f32 = 8.0;
 /// Without SM_FLY_TIME yet: the server's base flight time (`gameserver.base.flytime`).
 const BASE_FLY_TIME: u32 = 60;
+/// Walking: how often to look for monsters on the way, how far ahead along the path, and how
+/// close to it an aggressive monster has to be to get pulled first.
+const THREAT_CHECK_EVERY: Duration = Duration::from_millis(500);
+const THREAT_LOOKAHEAD: [f32; 4] = [0.0, 5.0, 10.0, 15.0];
+const THREAT_RADIUS: f32 = 10.0;
+/// A hit from a monster counts as "it is attacking us" for this long.
+const ATTACKED_FRESH: Duration = Duration::from_secs(3);
 /// Kills for a quest's kill task that change neither the quest nor the inventory before the
 /// quest is shelved (the handler doesn't count them at this step).
 const USELESS_KILLS: u32 = 15;
@@ -277,6 +284,11 @@ enum AirRoute {
 }
 
 impl Goal {
+    /// Walking on the ground (not fighting, looting or flying), where monsters on the way matter.
+    fn on_foot(&self) -> bool {
+        !matches!(self, Goal::Attack(_) | Goal::Loot(_) | Goal::FlyTo { .. } | Goal::Rings { .. } | Goal::WindEntry { .. })
+    }
+
     /// The quest a walk is for, when flying may replace it (also teleporters/portals out of reach).
     fn fly_quest(&self) -> Option<u32> {
         match self {
@@ -391,6 +403,7 @@ struct Bot<'a> {
     stranded: Option<(Instant, bool)>,
     /// No take-off before this (server reuse time, or after a refusal).
     fly_ready_at: Instant,
+    last_threat_check: Instant,
     /// Group finder board, deaths, membership.
     group_plan: GroupPlan,
     /// Character class (for group applications).
@@ -434,6 +447,7 @@ async fn play(
         stranded: None,
         kill_watch: None,
         fly_ready_at: Instant::now(),
+        last_threat_check: Instant::now(),
         group_plan: GroupPlan::new(recruit_now),
         class_id: class_id as u8,
         stats,
@@ -1164,7 +1178,7 @@ impl Bot<'_> {
                 let max_level = self.my_level().saturating_add(2);
                 let target = self
                     .world
-                    .nearest_with_template(&npcs, 60.0, &|n| {
+                    .best_target(&npcs, 60.0, &|n| {
                         n.info.is_attackable() && !n.dead && n.hp_percent > 0 && n.info.level <= max_level && !self.blacklisted(n.info.object_id)
                     })
                     .map(|n| (n.info.object_id, n.position));
@@ -1415,6 +1429,19 @@ impl Bot<'_> {
                             self.state = State::Idle { until: now };
                             return Ok(());
                         }
+                    }
+                }
+                // monsters on the way: fight the one that hits us, or pull an aggressive one near
+                // the path, one at a time, instead of walking on and dragging a pack along
+                if goal.on_foot() && self.last_threat_check.elapsed() >= THREAT_CHECK_EVERY {
+                    self.last_threat_check = now;
+                    let ahead: Vec<Position> = THREAT_LOOKAHEAD.iter().map(|&d| mover.ahead(d)).collect();
+                    let max_level = self.world.stats.level.clamp(1, 255) as u8;
+                    if let Some((id, pos)) = path_threat(&self.world, &self.blacklist, max_level.saturating_add(2), &ahead) {
+                        debug!(target = id, ?goal, "monster on the way: fighting it first");
+                        self.world.position = mover.position();
+                        self.stop_moving(s)?;
+                        return self.engage(s, id, pos);
                     }
                 }
                 // keep up with a leader that moved on
@@ -1781,6 +1808,11 @@ impl Bot<'_> {
                 self.state = State::Idle { until: Instant::now() + Duration::from_millis(300) };
                 return Ok(());
             }
+            // something is hitting us: fight it before resting, looting or walking off
+            if let Some((id, pos)) = path_threat(&self.world, &self.blacklist, 0, &[]) {
+                debug!(target = id, "attacked: fighting back");
+                return self.engage(s, id, pos);
+            }
             if self.world.hp_percent() < 50 {
                 tracing::trace!(hp = self.world.stats.hp, max = self.world.stats.max_hp, dead = self.world.dead, "idle: resting");
                 // rest: natural regeneration before the next fight
@@ -1872,6 +1904,26 @@ impl Bot<'_> {
         };
         self.move_to(s, to, 0.0, Goal::Wander)
     }
+}
+
+/// A monster to deal with before walking on: one that hit us in the last seconds, else the
+/// nearest aggressive one (that we can take: level ≤ `max_level`) within `THREAT_RADIUS` of the
+/// path points `ahead`.
+fn path_threat(world: &World, blacklist: &HashMap<u32, Instant>, max_level: u8, ahead: &[Position]) -> Option<(u32, Position)> {
+    let usable = |n: &&aion_client::world::Npc| {
+        n.info.is_attackable() && !n.dead && n.hp_percent > 0 && blacklist.get(&n.info.object_id).is_none_or(|t| t.elapsed() >= BLACKLIST_FOR)
+    };
+    if let Some(n) = world.attacked_by.filter(|(_, t)| t.elapsed() < ATTACKED_FRESH).and_then(|(id, _)| world.npcs.get(&id)).filter(usable) {
+        return Some((n.info.object_id, n.position));
+    }
+    world
+        .npcs
+        .values()
+        .filter(usable)
+        .filter(|n| n.info.creature_type == 8 && n.info.level <= max_level)
+        .filter_map(|n| ahead.iter().map(|p| n.position.distance(p)).min_by(f32::total_cmp).filter(|d| *d <= THREAT_RADIUS).map(|_| n))
+        .min_by(|a, b| a.position.distance(&world.position).total_cmp(&b.position.distance(&world.position)))
+        .map(|n| (n.info.object_id, n.position))
 }
 
 /// A flight from `from` to `to` on `map` that stays inside the fly area all the way (take-off
@@ -1971,6 +2023,45 @@ mod tests {
         // the no-fly strip on map 2 blocks crossing it
         assert!(plan_air_route(&t, 2, p(50.0, 50.0, 10.0), p(150.0, 50.0, 10.0), 60, 60).is_none());
         assert!(matches!(plan_air_route(&t, 2, p(10.0, 50.0, 10.0), p(80.0, 50.0, 10.0), 60, 60), Some(AirRoute::Go(_))));
+    }
+
+    #[test]
+    fn monsters_on_the_way() {
+        use aion_client::world::Npc;
+        use aion_proto::game::sm::NpcInfo;
+        let p = |x: f32, y: f32| Position { x, y, z: 0.0, heading: 0 };
+        let npc = |id: u32, at: Position, creature_type: u8, level: u8| Npc {
+            info: NpcInfo { object_id: id, template_id: 1, creature_type, state: 0, position: at, hp_percent: 100, max_hp: 100, level },
+            position: at,
+            hp_percent: 100,
+            dead: false,
+            lootable: false,
+            seen: Instant::now(),
+        };
+        let mut w = World::new(1, 1, p(0.0, 0.0));
+        // aggressive 12 m off the start but 3 m off the path 15 m ahead; a passive one on the path;
+        // a strong aggressive one on the path
+        w.npcs.insert(10, npc(10, p(15.0, 3.0), 8, 5));
+        w.npcs.insert(11, npc(11, p(5.0, 0.0), 0, 5));
+        w.npcs.insert(12, npc(12, p(10.0, 1.0), 8, 20));
+        let ahead = [p(0.0, 0.0), p(5.0, 0.0), p(10.0, 0.0), p(15.0, 0.0)];
+        let none = HashMap::new();
+        assert_eq!(path_threat(&w, &none, 7, &ahead).map(|t| t.0), Some(10));
+        // blacklisted (unreachable): skipped
+        let bl = HashMap::from([(10, Instant::now())]);
+        assert_eq!(path_threat(&w, &bl, 7, &ahead), None);
+        // whatever hits us comes first, whatever its level
+        w.attacked_by = Some((12, Instant::now()));
+        assert_eq!(path_threat(&w, &none, 7, &ahead).map(|t| t.0), Some(12));
+        assert_eq!(path_threat(&w, &none, 0, &[]).map(|t| t.0), Some(12));
+
+        // targets: a lone one 20 m away beats one 10 m away next to two aggressive ones
+        let mut w = World::new(1, 1, p(0.0, 0.0));
+        w.npcs.insert(20, npc(20, p(10.0, 0.0), 0, 5));
+        w.npcs.insert(21, npc(21, p(12.0, 2.0), 8, 5));
+        w.npcs.insert(22, npc(22, p(12.0, -2.0), 8, 5));
+        w.npcs.insert(23, npc(23, p(-20.0, 0.0), 0, 5));
+        assert_eq!(w.nearest_attackable(30.0, 7, &|id| id == 21 || id == 22).map(|n| n.info.object_id), Some(23));
     }
 
     #[test]

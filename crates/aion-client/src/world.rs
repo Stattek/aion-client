@@ -9,6 +9,11 @@ use aion_proto::game::sm::{
 };
 use aion_proto::game::types::Position;
 
+/// An aggressive NPC this close to a target joins the fight; each one costs as much as this
+/// many meters of extra distance when choosing targets.
+const PACK_RADIUS: f32 = 8.0;
+const PACK_PENALTY: f32 = 15.0;
+
 /// How long damage taken counts for "who is tanking".
 const DAMAGE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -499,13 +504,37 @@ impl World {
     }
 
     /// Nearest living attackable NPC within `max_dist` meters and `max_level` level.
+    /// Live aggressive NPCs other than `except` within `radius` of `pos`: they join a fight there.
+    pub fn aggressive_near(&self, pos: &Position, radius: f32, except: u32) -> usize {
+        self.npcs
+            .values()
+            .filter(|n| n.info.object_id != except && n.info.creature_type == 8 && !n.dead && n.hp_percent > 0 && n.position.distance(pos) <= radius)
+            .count()
+    }
+
+    /// Distance to a target, plus a penalty for every aggressive NPC standing next to it, so
+    /// lone targets win over ones in a pack.
+    fn target_cost(&self, n: &Npc) -> f32 {
+        n.position.distance(&self.position) + PACK_PENALTY * self.aggressive_near(&n.position, PACK_RADIUS, n.info.object_id) as f32
+    }
+
+    /// The best attackable NPC within `max_dist`: near, and away from packs.
     pub fn nearest_attackable(&self, max_dist: f32, max_level: u8, skip: &dyn Fn(u32) -> bool) -> Option<&Npc> {
         self.npcs
             .values()
             .filter(|n| n.info.is_attackable() && !n.dead && n.hp_percent > 0 && n.info.level <= max_level)
-            .filter(|n| !skip(n.info.object_id))
-            .map(|n| (n, n.position.distance(&self.position)))
-            .filter(|(_, d)| *d <= max_dist)
+            .filter(|n| !skip(n.info.object_id) && n.position.distance(&self.position) <= max_dist)
+            .map(|n| (n, self.target_cost(n)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(n, _)| n)
+    }
+
+    /// Like `nearest_with_template`, for monsters to fight: near, and away from packs.
+    pub fn best_target(&self, templates: &[u32], max_dist: f32, accept: &dyn Fn(&Npc) -> bool) -> Option<&Npc> {
+        self.npcs
+            .values()
+            .filter(|n| templates.contains(&n.info.template_id) && accept(n) && n.position.distance_2d(&self.position) <= max_dist)
+            .map(|n| (n, self.target_cost(n)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(n, _)| n)
     }

@@ -112,6 +112,11 @@ impl Mover {
         self.position_at(self.travelled())
     }
 
+    /// Where the path will be `d` meters further on (the destination past its end).
+    pub fn ahead(&self, d: f32) -> Position {
+        self.position_at(self.travelled() + d)
+    }
+
     pub fn arrived(&self) -> bool {
         self.travelled() >= self.total()
     }
