@@ -1,0 +1,322 @@
+//! Ways between and around maps: teleporter NPCs (`npc_teleporter.xml` + `teleport_location.xml`),
+//! portals (`portals/portal_template2.xml` + `portal_loc.xml`), flight paths and windstreams
+//! (`flypath_template.xml`), flying rings (`fly_rings/fly_rings.xml`) and the map list
+//! (`world_maps.xml`).
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use quick_xml::events::Event;
+use quick_xml::Reader;
+
+use crate::motion::attr;
+use crate::{read, DataError, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Point {
+    pub map_id: u32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeleportKind {
+    /// Teleport with an animation (SM_TELEPORT_LOC → CM_TELEPORT_ANIMATION_DONE).
+    Regular,
+    /// Flight transport along a path (SM_EMOTION START_FLYTELEPORT → CM_MOVE_IN_AIR … → CM_EMOTION 7).
+    Flight,
+}
+
+/// One destination of a teleporter NPC.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TeleLocation {
+    pub loc_id: u32,
+    pub kind: TeleportKind,
+    /// Flight: the flight teleport id (template id × 1000 + n).
+    pub teleport_id: u32,
+    pub price: u32,
+    /// Quest that must be completed first.
+    pub required_quest: Option<u32>,
+}
+
+/// A portal NPC's destination.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PortalPath {
+    pub loc_id: u32,
+    /// `ELYOS`, `ASMODIANS` or none (both).
+    pub race: Option<String>,
+    /// `portal_dialog`: the dialog action that starts the teleport; `portal_use`: none (the use bar does).
+    pub dialog: Option<u16>,
+    pub min_level: u8,
+}
+
+/// A flight path or windstream.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlyPath {
+    pub start: Point,
+    pub end: Point,
+    pub seconds: f32,
+    /// Windstreams: one point per second of the flight, with the points where it may be entered
+    /// or left.
+    pub windstream: Vec<WindstreamPoint>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindstreamPoint {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub entry: bool,
+    pub exit: bool,
+}
+
+impl FlyPath {
+    pub fn is_windstream(&self) -> bool {
+        !self.windstream.is_empty()
+    }
+
+    /// Position after `ms` of flight: along the windstream points, or straight from start to end.
+    pub fn position_at(&self, ms: u32) -> (f32, f32, f32) {
+        if self.windstream.is_empty() {
+            let t = (ms as f32 / (self.seconds * 1000.0).max(1.0)).min(1.0);
+            let (s, e) = (self.start, self.end);
+            return (s.x + (e.x - s.x) * t, s.y + (e.y - s.y) * t, s.z + (e.z - s.z) * t);
+        }
+        let i = (ms / 1000) as usize;
+        let w = &self.windstream;
+        if i + 1 >= w.len() {
+            let p = w[w.len() - 1];
+            return (p.x, p.y, p.z);
+        }
+        let t = (ms % 1000) as f32 / 1000.0;
+        let (a, b) = (w[i], w[i + 1]);
+        (a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t)
+    }
+}
+
+/// A flying ring: passed by crossing its plane within `radius` of `center`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlyRing {
+    pub map_id: u32,
+    pub center: [f32; 3],
+    /// Unit normal of the ring's plane (from its two in-plane points).
+    pub normal: [f32; 3],
+    pub radius: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapInfo {
+    pub name: String,
+    pub instance: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct TravelData {
+    /// Teleporter NPC id → destinations.
+    pub teleporters: HashMap<u32, Vec<TeleLocation>>,
+    pub teleport_locations: HashMap<u32, Point>,
+    /// Portal NPC id → destinations.
+    pub portals: HashMap<u32, Vec<PortalPath>>,
+    pub portal_locations: HashMap<u32, Point>,
+    /// Flight path / windstream template id (= flight teleport id / 1000) → path.
+    pub flypaths: HashMap<u32, FlyPath>,
+    pub rings: HashMap<String, FlyRing>,
+    pub maps: HashMap<u32, MapInfo>,
+}
+
+fn xml_error(path: &Path, e: impl std::fmt::Display) -> DataError {
+    DataError::Xml { path: path.into(), message: e.to_string() }
+}
+
+fn parse<T: std::str::FromStr>(e: &quick_xml::events::BytesStart, key: &[u8]) -> Option<T> {
+    attr(e, key).and_then(|v| v.parse().ok())
+}
+
+/// Calls `f(tag, element, is_start)` for every element of an XML file (missing files are skipped).
+fn each_element(path: &Path, mut f: impl FnMut(&[u8], &quick_xml::events::BytesStart, bool)) -> Result<()> {
+    let Ok(text) = read(path) else { return Ok(()) };
+    let mut reader = Reader::from_str(&text);
+    loop {
+        match reader.read_event().map_err(|e| xml_error(path, e))? {
+            Event::Eof => return Ok(()),
+            Event::Start(e) => f(e.name().as_ref(), &e, true),
+            Event::Empty(e) => f(e.name().as_ref(), &e, false),
+            _ => {}
+        }
+    }
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+impl TravelData {
+    pub fn load(static_data: &Path) -> Result<Self> {
+        let mut d = TravelData::default();
+
+        let mut npcs: Vec<u32> = Vec::new();
+        each_element(&static_data.join("npc_teleporter.xml"), |tag, e, _| match tag {
+            b"teleporter_template" => npcs = attr(e, b"npc_ids").map(|v| v.split_whitespace().filter_map(|n| n.parse().ok()).collect()).unwrap_or_default(),
+            b"telelocation" => {
+                let loc = TeleLocation {
+                    loc_id: parse(e, b"loc_id").unwrap_or(0),
+                    kind: if attr(e, b"type").as_deref() == Some("FLIGHT") { TeleportKind::Flight } else { TeleportKind::Regular },
+                    teleport_id: parse(e, b"teleportid").unwrap_or(0),
+                    price: parse(e, b"price").unwrap_or(0),
+                    required_quest: parse(e, b"required_quest"),
+                };
+                for n in &npcs {
+                    d.teleporters.entry(*n).or_default().push(loc);
+                }
+            }
+            _ => {}
+        })?;
+        each_element(&static_data.join("teleport_location.xml"), |tag, e, _| {
+            if tag == b"teleloc_template" {
+                if let Some(id) = parse(e, b"loc_id") {
+                    let p = Point {
+                        map_id: parse(e, b"mapid").unwrap_or(0),
+                        x: parse(e, b"posX").unwrap_or(0.0),
+                        y: parse(e, b"posY").unwrap_or(0.0),
+                        z: parse(e, b"posZ").unwrap_or(0.0),
+                    };
+                    d.teleport_locations.insert(id, p);
+                }
+            }
+        })?;
+
+        let mut portal: Option<(u32, bool)> = None;
+        each_element(&static_data.join("portals/portal_template2.xml"), |tag, e, _| match tag {
+            b"portal_use" | b"portal_dialog" => portal = parse(e, b"npc_id").map(|n| (n, tag == b"portal_dialog")),
+            b"portal_path" => {
+                if let Some((npc, is_dialog)) = portal {
+                    d.portals.entry(npc).or_default().push(PortalPath {
+                        loc_id: parse(e, b"loc_id").unwrap_or(0),
+                        race: attr(e, b"race"),
+                        dialog: if is_dialog { parse(e, b"dialog") } else { None },
+                        min_level: parse(e, b"min_level").unwrap_or(0),
+                    });
+                }
+            }
+            _ => {}
+        })?;
+        each_element(&static_data.join("portals/portal_loc.xml"), |tag, e, _| {
+            if tag == b"portal_loc" {
+                if let Some(id) = parse(e, b"loc_id") {
+                    let p = Point {
+                        map_id: parse(e, b"world_id").unwrap_or(0),
+                        x: parse(e, b"x").unwrap_or(0.0),
+                        y: parse(e, b"y").unwrap_or(0.0),
+                        z: parse(e, b"z").unwrap_or(0.0),
+                    };
+                    d.portal_locations.insert(id, p);
+                }
+            }
+        })?;
+
+        let mut current: Option<u32> = None;
+        each_element(&static_data.join("flypath_template.xml"), |tag, e, _| match tag {
+            b"flypath_location" => {
+                current = parse(e, b"id");
+                if let Some(id) = current {
+                    let f = |k: &[u8]| parse::<f32>(e, k).unwrap_or(0.0);
+                    d.flypaths.insert(
+                        id,
+                        FlyPath {
+                            start: Point { map_id: parse(e, b"sworld").unwrap_or(0), x: f(b"sx"), y: f(b"sy"), z: f(b"sz") },
+                            end: Point { map_id: parse(e, b"eworld").unwrap_or(0), x: f(b"ex"), y: f(b"ey"), z: f(b"ez") },
+                            seconds: f(b"time"),
+                            windstream: Vec::new(),
+                        },
+                    );
+                }
+            }
+            b"windstream_point" => {
+                if let Some(p) = current.and_then(|id| d.flypaths.get_mut(&id)) {
+                    p.windstream.push(WindstreamPoint {
+                        x: parse(e, b"x").unwrap_or(0.0),
+                        y: parse(e, b"y").unwrap_or(0.0),
+                        z: parse(e, b"z").unwrap_or(0.0),
+                        // both default to true (`WindstreamPoint`)
+                        entry: attr(e, b"entry").as_deref() != Some("false"),
+                        exit: attr(e, b"exit").as_deref() != Some("false"),
+                    });
+                }
+            }
+            _ => {}
+        })?;
+
+        let mut ring: Option<(String, FlyRing, [f32; 3])> = None;
+        each_element(&static_data.join("fly_rings/fly_rings.xml"), |tag, e, _| {
+            let p = |e: &quick_xml::events::BytesStart| [parse(e, b"x").unwrap_or(0.0), parse(e, b"y").unwrap_or(0.0), parse(e, b"z").unwrap_or(0.0f32)];
+            match tag {
+                b"fly_ring" => {
+                    let r = FlyRing { map_id: parse(e, b"map").unwrap_or(0), center: [0.0; 3], normal: [0.0, 0.0, 1.0], radius: parse(e, b"radius").unwrap_or(5.0) };
+                    ring = Some((attr(e, b"name").unwrap_or_default(), r, [0.0; 3]));
+                }
+                b"center" => {
+                    if let Some((_, r, _)) = ring.as_mut() {
+                        r.center = p(e);
+                    }
+                }
+                b"p1" => {
+                    if let Some((_, _, p1)) = ring.as_mut() {
+                        *p1 = p(e);
+                    }
+                }
+                b"p2" => {
+                    if let Some((name, mut r, p1)) = ring.take() {
+                        let (a, b) = (sub(p1, r.center), sub(p(e), r.center));
+                        let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+                        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                        if len > 0.0 {
+                            r.normal = [n[0] / len, n[1] / len, n[2] / len];
+                        }
+                        d.rings.insert(name, r);
+                    }
+                }
+                _ => {}
+            }
+        })?;
+
+        each_element(&static_data.join("world_maps.xml"), |tag, e, _| {
+            if tag == b"map" {
+                if let Some(id) = parse(e, b"id") {
+                    let name = attr(e, b"name").or_else(|| attr(e, b"cName")).unwrap_or_default();
+                    d.maps.insert(id, MapInfo { name, instance: attr(e, b"instance").as_deref() == Some("true") });
+                }
+            }
+        })?;
+        Ok(d)
+    }
+
+    pub fn is_instance(&self, map_id: u32) -> bool {
+        self.maps.get(&map_id).is_some_and(|m| m.instance)
+    }
+
+    /// The flight path of a flight teleport id (`FlyPathEntry` = id / 1000).
+    pub fn flypath(&self, teleport_id: u32) -> Option<&FlyPath> {
+        self.flypaths.get(&(teleport_id / 1000))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windstream_positions() {
+        let p = |x| WindstreamPoint { x, y: 0.0, z: 0.0, entry: false, exit: false };
+        let path = FlyPath {
+            start: Point { map_id: 1, x: 0.0, y: 0.0, z: 0.0 },
+            end: Point { map_id: 1, x: 20.0, y: 0.0, z: 0.0 },
+            seconds: 2.0,
+            windstream: vec![p(0.0), p(10.0), p(20.0)],
+        };
+        assert_eq!(path.position_at(1500).0, 15.0);
+        assert_eq!(path.position_at(9000).0, 20.0);
+        let flight = FlyPath { windstream: vec![], ..path };
+        assert_eq!(flight.position_at(1000).0, 10.0);
+    }
+}

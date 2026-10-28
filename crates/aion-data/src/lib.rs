@@ -1,18 +1,23 @@
 //! Reads the Beyond Aion server's static data (`game-server/data/static_data`) so a client can
 //! make the same timing decisions the server checks: skill properties from
-//! `skills/skill_templates.xml` and animation hit times from `skills/motion_times.xml`.
+//! `skills/skill_templates.xml` and animation hit times from `skills/motion_times.xml`; and
+//! what quests ask for and where their NPCs are (`quests`).
 //!
 //! The retail client gets the same numbers from its own data files (skill tables and the
 //! animation files' hit events); the server data mirrors them.
 
 pub mod motion;
+pub mod quests;
 pub mod skills;
+pub mod travel;
 
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
 pub use motion::{weapon_key, BodyType, MotionData, Times};
+pub use quests::{NpcTemplate, QuestData, QuestDrop, QuestKill, QuestRace, QuestScript, QuestTemplate, Spot, ZoneCenter};
+pub use travel::{FlyPath, FlyRing, MapInfo, Point, PortalPath, TeleLocation, TeleportKind, TravelData, WindstreamPoint};
 pub use skills::{Activation, Chain, SkillData, SkillMotion, SkillTemplate};
 
 #[derive(Debug, Error)]
@@ -30,6 +35,8 @@ pub type Result<T> = std::result::Result<T, DataError>;
 pub struct GameData {
     pub skills: SkillData,
     pub motions: MotionData,
+    pub quests: QuestData,
+    pub travel: TravelData,
 }
 
 impl GameData {
@@ -37,6 +44,8 @@ impl GameData {
         Ok(Self {
             skills: SkillData::load(&static_data.join("skills/skill_templates.xml"))?,
             motions: MotionData::load(&static_data.join("skills/motion_times.xml"))?,
+            quests: QuestData::load(static_data)?,
+            travel: TravelData::load(static_data)?,
         })
     }
 

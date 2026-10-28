@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/aion-proto", "crates/aion-client", "crates/aion-bot", "crates/aion-data"]
+members = ["crates/aion-proto", "crates/aion-client", "crates/aion-bot", "crates/aion-data", "crates/aion-nav"]
 
 [workspace.package]
 edition = "2021"
@@ -11,6 +11,7 @@ license = "MIT"
 aion-proto = { path = "crates/aion-proto" }
 aion-client = { path = "crates/aion-client" }
 aion-data = { path = "crates/aion-data" }
+aion-nav = { path = "crates/aion-nav" }
 quick-xml = "0.36.2"
 anyhow = "1.0.86"
 blowfish = "0.9.1"

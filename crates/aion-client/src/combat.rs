@@ -47,6 +47,8 @@ pub enum Refusal {
     NotReady,
     /// 1300026, 1300066, 1300006
     CantCast,
+    /// 1300023 `STR_SKILL_CANCELED`: the cast was interrupted (a hit, a move).
+    Interrupted,
 }
 
 impl Refusal {
@@ -58,6 +60,7 @@ impl Refusal {
             1300015 => Refusal::NotEnoughMp,
             1300021 => Refusal::NotReady,
             1300026 | 1300066 | 1300006 => Refusal::CantCast,
+            1300023 => Refusal::Interrupted,
             _ => return None,
         })
     }
@@ -215,7 +218,9 @@ impl SkillBook {
         };
 
         if ctx.hp_percent < 50 {
-            if let Some(t) = candidates.iter().find(|t| t.is_self_heal()) {
+            // a heal with a cast time is cancelled by every hit taken: only out of a fight
+            let castable = |t: &&&SkillTemplate| t.cast_ms == 0 || ctx.target_distance.is_none();
+            if let Some(t) = candidates.iter().filter(|t| t.is_self_heal()).find(castable) {
                 return Some(make(t, SkillTarget::Me, 0.0));
             }
         }
@@ -269,19 +274,28 @@ impl SkillBook {
         let p = self.pending.take()?;
         debug!(skill = p.skill_id, ?reason, "cast refused");
         self.next_skill_at = Instant::now() + Duration::from_millis(300);
-        if matches!(reason, Refusal::NotEnoughMp | Refusal::NotReady) {
+        match reason {
             // our MP or cooldown view was off: back off this skill for a moment
-            self.disabled_until.insert(p.skill_id, Instant::now() + Duration::from_secs(5));
+            Refusal::NotEnoughMp | Refusal::NotReady => {
+                self.disabled_until.insert(p.skill_id, Instant::now() + Duration::from_secs(5));
+            }
+            // don't restart it under every blow
+            Refusal::Interrupted => {
+                self.disabled_until.insert(p.skill_id, Instant::now() + Duration::from_secs(8));
+            }
+            _ => {}
         }
         Some(reason)
     }
 
-    /// Own SM_SKILL_CANCEL.
+    /// Own SM_SKILL_CANCEL (interrupted cast, e.g. by a hit): that skill waits a while, so a
+    /// heal isn't restarted under every blow.
     pub fn on_cancel(&mut self, skill_id: u16) {
         if self.pending.as_ref().is_some_and(|p| p.skill_id == skill_id) {
             self.pending = None;
             self.next_skill_at = Instant::now() + Duration::from_millis(500);
         }
+        self.disabled_until.insert(skill_id, Instant::now() + Duration::from_secs(8));
     }
 
     /// SM_SKILL_COOLDOWN entries `(skill id, remaining seconds)`.

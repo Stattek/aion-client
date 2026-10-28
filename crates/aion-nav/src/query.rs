@@ -1,0 +1,207 @@
+//! Path and height queries. Tiles become landmass islands (all of a map's tiles when it is first
+//! used, or the ones near a query with [`NavMap::ensure_tiles`]); landmass links islands along their
+//! shared boundary edges. A whole map costs ~0.5 s and ~100 MB for a large zone, and long paths
+//! often leave the area between their two ends (around ridges, through valleys).
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+
+use landmass::{
+    Archipelago, ArchipelagoOptions, FromAgentRadius, Island, PathStep, PermittedAnimationLinks, PointSampleDistance3d,
+    Transform, Vec3, XYZ,
+};
+use tracing::{debug, info, warn};
+
+use crate::{NavFile, Result};
+
+/// How far off the mesh a destination may be and still snap onto it (NPCs stand inside
+/// bushes, server z is a bit above the ground, …).
+const SNAP: PointSampleDistance3d = PointSampleDistance3d {
+    horizontal_distance: 3.0,
+    distance_above: 8.0,
+    distance_below: 8.0,
+    vertical_preference_ratio: 2.0,
+    animation_link_max_vertical_distance: 0.5,
+};
+
+/// For ground heights of points already on a path.
+const GROUND: PointSampleDistance3d = PointSampleDistance3d {
+    horizontal_distance: 0.5,
+    distance_above: 4.0,
+    distance_below: 4.0,
+    vertical_preference_ratio: 1.0,
+    animation_link_max_vertical_distance: 0.5,
+};
+
+struct Loaded {
+    archipelago: Archipelago<XYZ>,
+    /// Tiles already looked at (also those with no mesh).
+    tiles: HashSet<(u32, u32)>,
+    all: bool,
+}
+
+/// The navmesh of one map.
+pub struct NavMap {
+    file: NavFile,
+    loaded: RwLock<Loaded>,
+}
+
+impl NavMap {
+    pub fn new(file: NavFile) -> Self {
+        let mut options = ArchipelagoOptions::<XYZ>::from_agent_radius(file.params.agent_radius);
+        options.point_sample_distance = SNAP;
+        Self { file, loaded: RwLock::new(Loaded { archipelago: Archipelago::new(options), tiles: HashSet::new(), all: false }) }
+    }
+
+    pub fn map_id(&self) -> u32 {
+        self.file.map_id
+    }
+
+    pub fn loaded_tiles(&self) -> usize {
+        self.loaded.read().unwrap().tiles.len()
+    }
+
+    /// Loads every tile of the map.
+    pub fn load_all(&self) {
+        let keys: Vec<(u32, u32)> = self.file.tiles.keys().copied().collect();
+        self.add_tiles(keys);
+        self.loaded.write().unwrap().all = true;
+    }
+
+    /// Makes sure the tiles overlapping the horizontal box (plus one tile around it) are islands.
+    pub fn ensure_tiles(&self, min: [f32; 2], max: [f32; 2]) {
+        if self.loaded.read().unwrap().all {
+            return;
+        }
+        let g = &self.file.grid;
+        let margin = g.tile_size;
+        let tile = |v: f32, o: f32, n: u32| (((v - o) / g.tile_size).floor().max(0.0) as u32).min(n.saturating_sub(1));
+        let (x0, x1) = (tile(min[0] - margin, g.origin[0], g.tiles_x), tile(max[0] + margin, g.origin[0], g.tiles_x));
+        let (y0, y1) = (tile(min[1] - margin, g.origin[1], g.tiles_y), tile(max[1] + margin, g.origin[1], g.tiles_y));
+        let wanted: Vec<(u32, u32)> = (x0..=x1).flat_map(|x| (y0..=y1).map(move |y| (x, y))).collect();
+        if wanted.iter().all(|k| self.loaded.read().unwrap().tiles.contains(k)) {
+            return;
+        }
+        self.add_tiles(wanted);
+    }
+
+    fn add_tiles(&self, wanted: Vec<(u32, u32)>) {
+        let mut loaded = self.loaded.write().unwrap();
+        let mut added = 0;
+        for key in wanted {
+            if !loaded.tiles.insert(key) {
+                continue;
+            }
+            let Some(tile) = self.file.tile(key) else { continue };
+            let mesh = match tile {
+                Ok(t) => t.to_landmass().validate(),
+                Err(e) => {
+                    warn!(map = self.file.map_id, "{e}");
+                    continue;
+                }
+            };
+            match mesh {
+                Ok(valid) => {
+                    let island = Island::new(Transform { translation: Vec3::ZERO, rotation: 0.0 }, Arc::new(valid));
+                    loaded.archipelago.add_island(island);
+                    added += 1;
+                }
+                Err(e) => warn!(map = self.file.map_id, ?key, "invalid tile: {e:?}"),
+            }
+        }
+        if added > 0 {
+            // links the new islands to their neighbours
+            loaded.archipelago.update(0.0);
+            debug!(map = self.file.map_id, added, total = loaded.tiles.len(), "navmesh tiles loaded");
+        }
+    }
+
+    /// Nearest point on the navmesh, within a few meters.
+    pub fn snap(&self, p: [f32; 3]) -> Option<[f32; 3]> {
+        self.ensure_tiles([p[0], p[1]], [p[0], p[1]]);
+        let loaded = self.loaded.read().unwrap();
+        loaded.archipelago.sample_point(Vec3::from(p), &SNAP).ok().map(|s| s.point().to_array())
+    }
+
+    /// Ground height under (x, y) closest to `near_z`.
+    pub fn ground_z(&self, x: f32, y: f32, near_z: f32) -> Option<f32> {
+        self.ensure_tiles([x, y], [x, y]);
+        let loaded = self.loaded.read().unwrap();
+        loaded.archipelago.sample_point(Vec3::new(x, y, near_z), &GROUND).ok().map(|s| s.point().z)
+    }
+
+    /// Walkable path from `from` to `to`: the corner points after `from`, ending at `to` snapped
+    /// to the mesh. `None` if either end is off the mesh or they are not connected.
+    pub fn find_path(&self, from: [f32; 3], to: [f32; 3]) -> Option<Vec<[f32; 3]>> {
+        self.ensure_tiles([from[0].min(to[0]), from[1].min(to[1])], [from[0].max(to[0]), from[1].max(to[1])]);
+        let loaded = self.loaded.read().unwrap();
+        let a = &loaded.archipelago;
+        let start = a.sample_point(Vec3::from(from), &SNAP).ok()?;
+        let end = a.sample_point(Vec3::from(to), &SNAP).ok()?;
+        let steps = a.find_path(&start, &end, &HashMap::new(), PermittedAnimationLinks::All).ok()?;
+        let mut corners: Vec<[f32; 3]> = steps
+            .into_iter()
+            .filter_map(|s| match s {
+                PathStep::Waypoint(p) => Some(p.to_array()),
+                PathStep::AnimationLink { .. } => None,
+            })
+            .collect();
+        let end = end.point().to_array();
+        if corners.last().is_none_or(|l| dist2(*l, end) > 0.01) {
+            corners.push(end);
+        }
+        Some(corners)
+    }
+}
+
+fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
+}
+
+/// Length of a path starting at `from`.
+pub fn path_len(from: [f32; 3], corners: &[[f32; 3]]) -> f32 {
+    let mut prev = from;
+    let mut len = 0.0;
+    for &c in corners {
+        len += dist2(prev, c).sqrt();
+        prev = c;
+    }
+    len
+}
+
+/// Navmeshes by map id, loaded from `<dir>/<mapId>.nav` on first use and shared by all bots.
+pub struct NavRegistry {
+    dir: PathBuf,
+    maps: Mutex<HashMap<u32, Option<Arc<NavMap>>>>,
+}
+
+impl NavRegistry {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir, maps: Mutex::new(HashMap::new()) }
+    }
+
+    /// The map's navmesh, or `None` if it has no (readable) `.nav` file.
+    pub fn get(&self, map_id: u32) -> Option<Arc<NavMap>> {
+        let mut maps = self.maps.lock().unwrap();
+        maps.entry(map_id)
+            .or_insert_with(|| match self.load(map_id) {
+                Ok(m) => Some(Arc::new(m)),
+                Err(e) => {
+                    warn!(map_id, "no navmesh, moving in straight lines: {e}");
+                    None
+                }
+            })
+            .clone()
+    }
+
+    fn load(&self, map_id: u32) -> Result<NavMap> {
+        let started = std::time::Instant::now();
+        let file = NavFile::read(&NavFile::path(&self.dir, map_id))?;
+        let tiles = file.tiles.len();
+        let map = NavMap::new(file);
+        map.load_all();
+        info!(map_id, tiles, ms = started.elapsed().as_millis() as u64, "navmesh loaded");
+        Ok(map)
+    }
+}

@@ -12,9 +12,25 @@ Ghidra project `aion_4_8.rep` (skill `aion-client-re`, references `minimal-clien
 | Crate | What it is |
 |---|---|
 | `aion-proto` | Sans-IO: packet reader/writer, login Blowfish/RSA crypto, game XOR stream, opcode encoding, packet builders (`game::cm`) and decoders (`game::sm`, `login`). `game/opcodes.rs` is generated from the server source by `gen_opcodes.py`. |
-| `aion-data` | Loads the server's `static_data`: `skills/skill_templates.xml` (cost, cooldown, cast time, range, chain, weapon, motion) and `skills/motion_times.xml`, and computes skill hit times exactly like the server's `Skill.updateHitTime`. |
-| `aion-client` | tokio client: `login()` (login server), `Session` (game server: connect, character list/create, enter world, quit), `GameConn` (reader/writer tasks, retail timers), `World` (state from server packets), `movement::Mover` (point-to-point CM_MOVE), `combat::SkillBook` (skill choice, cooldowns, chains, hit times, server refusals). |
+| `aion-data` | Loads the server's `static_data`: `skills/skill_templates.xml` (cost, cooldown, cast time, range, chain, weapon, motion) and `skills/motion_times.xml`, and computes skill hit times exactly like the server's `Skill.updateHitTime`. Quests (`quests`): templates (`quest_data.xml`), the NPCs/monsters/items/zones each quest's logic registers (`quest_script_data/*.xml` and the Java handlers in `data/handlers/quest`, plus which NPC a handler checks at which step), NPC spawn spots, NPC templates (with tribe, for which race an NPC serves), zone centers, gatherable materials, kinah shops and crafted items; which SETPRO button a handler takes at which quest var. Travel (`travel`): teleporters, portals, flight paths and windstreams, flying rings, the map list. |
+| `aion-nav` | Navmeshes from the server's geodata (`data/geo`: `models.mesh`, `<map>.geo`, heightmap PNGs) built with rerecast (Recast port) into 60 m tiles, and path/height queries with landmass. Binary `aion-nav-build` writes `<mapId>.nav`. |
+| `aion-client` | tokio client: `login()` (login server), `Session` (game server: connect, character list/create, enter world, quit), `GameConn` (reader/writer tasks, retail timers), `World` (state from server packets), `movement::Mover` (CM_MOVE along a path of corners, z following the ground), `combat::SkillBook` (skill choice, cooldowns, chains, hit times, server refusals). |
 | `aion-bot` | Runs N bots: auto-created accounts, a character per account, then hunt/wander/idle. |
+
+## Building navmeshes
+
+```sh
+# the start zones (Poeta, Ishalgen): ~20 s each, ~25-30 MB each
+cargo run --release -p aion-nav --bin aion-nav-build -- \
+  --geo aion-server/game-server/data/geo \
+  --out nav --map 210010000 --map 220010000
+# every map with geodata (155 maps, ~20 min on 4 cores, 1.3 GB): --all (add --skip-existing to resume);
+# --obj <dir> also writes OBJ files to look at
+```
+
+Tiles are built independently, then stitched: each tile's border edges get the neighbour's split points
+and both take the same heights, because landmass only links tiles whose edges match in 3D. Doors and other
+objects that can despawn are left out (treated as open). Rebuild after changing the geodata or `BuildParams`.
 
 ## Running bots
 
@@ -22,15 +38,17 @@ Ghidra project `aion_4_8.rep` (skill `aion-client-re`, references `minimal-clien
 cargo build --release -p aion-bot
 # 12 hunting bots (two of each starting class) for 10 minutes, accounts bot0400..bot0411 (auto-created)
 AION_STATIC_DATA=aion-server/game-server/data/static_data \
-  ./target/release/aion-bot --login 127.0.0.1:2106 --count 12 --first 400 --class mixed --duration 600
+  ./target/release/aion-bot --login 127.0.0.1:2106 --count 12 --first 400 --class mixed --duration 600 --nav nav
 # RUST_LOG=info,aion_bot=debug for per-bot decisions, aion_client=trace for every packet
 ```
 
-Options: `--behavior hunt|wander|idle`, `--race elyos|asmodian|mixed`,
+Options: `--behavior quest|hunt|wander|idle`, `--quests campaign|side|all` (with `quest`; default all,
+campaign first), `--race elyos|asmodian|mixed`,
 `--class warrior|scout|mage|priest|engineer|artist|mixed` (new characters only), `--data <static_data>` /
-`AION_STATIC_DATA` (enables skills; without it bots only auto-attack), `--attack-hit-ms`, `--prefix`, `--password`,
+`AION_STATIC_DATA` (enables skills; without it bots only auto-attack), `--nav <dir>` / `AION_NAV_DIR` (navmeshes;
+without them, or on a map without a `.nav`, bots move in straight lines), `--attack-hit-ms`, `--prefix`, `--password`,
 `--server <id>`, `--stagger-ms`, `--report-every <s>`. A status line with counters (in world, logins,
-disconnects, kills, deaths, attacks, rejected attacks, loots, moves, packets) is printed periodically.
+disconnects, kills, deaths, attacks, rejected attacks, loots, moves, moves without a path, packets) is printed periodically.
 
 Each bot gets its own MAC (`02-B0-…`) and disk serial, because the server allows only 2 clients per
 IP + MAC (`gameserver.security.multi_client.max_clients_per_computer`).
@@ -45,24 +63,59 @@ IP + MAC (`gameserver.security.multi_client.max_clients_per_computer`).
    schedule, disconnect after 300 s without server packets.
 4. Cutscenes: SM_PLAY_MOVIE is answered with CM_PLAY_MOVIE_END after a few seconds (the server drops
    CM_MOVE while a cutscene is playing).
-5. Hunt: nearest attackable NPC (level ≤ own + 2) within 30 m → CM_TARGET_SELECT → walk (CM_MOVE start,
-   1 s updates, stop) to melee range, or to ~15 m for classes with ranged skills → face the target → skills
+5. Hunt: nearest attackable NPC (level ≤ own + 2) within 30 m → CM_TARGET_SELECT → draw the weapon
+   (CM_EMOTION ATTACKMODE; put away again after 10 s without fighting) → walk along the navmesh path (CM_MOVE start
+   per corner, 1 s updates, stop; targets without a path, or only a long detour, are skipped) to melee range, or to ~15 m for classes with ranged skills → face the target → skills
    from SM_SKILL_LIST (self heal under 50 % HP, self buffs, chain follow-ups, then the offensive skill with
    the longest cooldown; CM_CASTSPELL with the server's own hit-time formula, standing still while casting,
    waiting out the animation before the next skill) → CM_ATTACK between skills (hit delay ≈ 35 % of the
    attack speed, the observers' clients animate the swing with it) → loot sparkles (CM_START_LOOT,
    CM_LOOT_ITEM) → repeat; rest under 50 % HP; wander around the spawn when there is nothing to fight;
    CM_REVIVE at the bind point after dying.
-6. Shutdown: CM_MAY_QUIT, wait 11 s, CM_QUIT.
+6. Quests (`--behavior quest`, needs `--data` and best with `--nav`): hand in finished quests, advance
+   started ones (campaign first), else pick up a quest from SM_NEARBY_QUESTS (the server's list of quests
+   startable on this map); hunt when nothing can be advanced.
+   - Objectives come from the server data: kill counters (`quest_kill`), items to collect (`quest_drop`:
+     kill and loot, or use objects such as grain sacks), talk NPCs (ordered by which step the handler checks
+     them at), quest zones. NPCs are found by their spawn spots and walked to along the navmesh.
+   - Dialogs go as in retail: CM_SHOW_DIALOG → SM_DIALOG_WINDOW → CM_DIALOG_SELECT (QUEST_SELECT on the NPC's
+     quest list, then a button per page) → CM_CLOSE_DIALOG. Retail takes the buttons from its HTML dialog
+     files, which aren't available, so the bot presses the likely ones (accept, SETPROn for page SELECTn,
+     reward, item check) and reads the answer: the server echoes an action no handler took as a page with the
+     same number. SET_SUCCEED (marks a collect quest done without checking the items) is never pressed.
+   - Finished `can_report` quests without a reward choice are handed in from the journal (action 108).
+   - Items no monster drops are gathered (CM_GATHER on ore/plants that yield them) or bought
+     (merchant dialog → BUY → SM_TRADELIST → CM_BUY_ITEM).
+   - Buttons the quest's Java handler takes at the current quest var are pressed first, those it
+     takes only at other vars last (e.g. 1002: Daminu's hand-in instead of re-entering Karamatis).
+   - A quest that makes no progress after a few tries is left alone for 10 minutes.
+8. Travel: NPCs, monsters, zones, flying rings and windstreams on other maps are reached through
+   teleporters (dialog AIRLINE_SERVICE → SM_TELEPORT_MAP → CM_TELEPORT_SELECT → teleport animation →
+   CM_TELEPORT_ANIMATION_DONE) and portals (use bar or a dialog button), routed breadth first over
+   the ones that serve the bot's race and whose required quest/level it has. Flight transports
+   (all of them start and end on the same map) are shortcuts: taken when the navmesh can't reach a
+   goal, or when walk + flight is under 70 % of the walk; the bot reports CM_MOVE_IN_AIR along the
+   path every second and lands with CM_EMOTION LAND_FLYTELEPORT at the path's end. Quest flights
+   (SM_EMOTION START_FLYTELEPORT from a handler) are flown the same way. Windstreams: fly to the
+   first point that allows entry, CM_WINDSTREAM ENTER → ENTERED, CM_MOVE_IN_AIR along it, LEAVE at
+   the last exit point → LEFT. In an instance with nothing to do: CM_INSTANCE_LEAVE after 30 s;
+   after 3 min, log out until the server destroys the empty instance (600 s), then log in at its exit.
+9. Shutdown: CM_MAY_QUIT, wait 11 s, CM_QUIT.
 
 ## Known limits
 
-- No geodata: moves are straight lines with interpolated z; targets behind obstacles get blacklisted
-  after the server rejects the attack.
+- Navmesh: doors are always treated as open; no jumping, gliding or flying. Recast
+  contours that can't be triangulated are dropped (a few small holes per map).
+- When retail draws and sheathes its weapon is not mapped yet (see `minimal-client.md` item 10).
 - The CM_ATTACK hit delay is an estimate (retail reads it from its animation files); confirm visually.
 - Skills with start conditions other than chain/weapon/HP/MP/DP (stealth, charge, …), toggles, and
   party/target heals are skipped. Starting weapons are assumed for the skill weapon checks.
 - No inventory management: bags eventually fill up with loot.
-- Quests, chat server, groups and trading are not implemented yet.
+- Quests: `aion-bot --audit-quests [--nav nav]` lists, per race, what every campaign and side
+  quest needs and which of that the bot does, and checks flight transports and teleport destinations
+  against the navmesh. Not done: PvP kill quests (13 per race: the server counts only player kills),
+  crafted items, and items that come from elsewhere (reward shops, other quests' rewards, world
+  drops); repeatable/event/crafting quests. The first reward is always taken.
+- Chat server, groups and trading are not implemented yet.
 - After a login whose game connection never happened, the login server answers ALREADY_LOGIN (7) for a
   while; the bot waits 60 s and retries.

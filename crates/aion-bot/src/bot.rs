@@ -10,13 +10,16 @@ use aion_client::movement::{approach_point, Mover, RUN_SPEED};
 use aion_client::{ClientError, Identity, Session, World, WorldEvent};
 use aion_proto::game::cm;
 use aion_data::GameData;
-use aion_proto::game::cm::move_type;
-use aion_proto::game::sm::{PlayMovie, ServerPacket};
+use aion_nav::{query::path_len, NavMap, NavRegistry};
+use aion_proto::game::cm::{dialog_action, emotion_type, move_type};
+use aion_proto::game::sm::{quest_status, PlayMovie, ServerPacket};
 use aion_proto::game::types::{Gender, Position, Race, StartClass};
 use rand::Rng;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
+use crate::quests::{Brain, Flight, Hop, Location, TalkRun, TalkStep, Task};
+use aion_data::FlyPath;
 use crate::stats::Stats;
 use crate::{Args, Behavior, ClassChoice, RaceChoice};
 
@@ -27,14 +30,48 @@ const TARGET_TIMEOUT: Duration = Duration::from_secs(60);
 const BLACKLIST_FOR: Duration = Duration::from_secs(120);
 /// Run time before a bot gives up waiting for the server to answer a revive.
 const REVIVE_RETRY: Duration = Duration::from_secs(30);
+/// Minimum time between re-paths while chasing a moving target.
+const REPATH_EVERY: Duration = Duration::from_secs(1);
+/// Time without attacking or casting before the bot sheathes its weapon.
+const SHEATHE_AFTER: Duration = Duration::from_secs(10);
+/// How long a quest object stays "used" (its use bar runs; the server answers when it ends).
+const USE_WAIT: Duration = Duration::from_secs(8);
+/// Walking pace when leading an escorted NPC (it is lost if the player gets too far ahead).
+const ESCORT_SPEED: f32 = 3.5;
+/// Walks shorter than this never look for a flight transport.
+const FLIGHT_MIN_WALK: f32 = 400.0;
+/// A flight is taken when walk + flight (as meters at running speed) + this is under
+/// `FLIGHT_GAIN` of the walk alone (dialog, take-off and landing time).
+const FLIGHT_OVERHEAD: f32 = 60.0;
+const FLIGHT_GAIN: f32 = 0.7;
+/// In an instance with no quest to advance for this long: CM_INSTANCE_LEAVE …
+const STRANDED_LEAVE: Duration = Duration::from_secs(30);
+/// … and if still there after this long, log out until the server has destroyed the empty
+/// instance (`gameserver.instance.destroy_delay_seconds`, 600 s), then log in at its exit.
+const STRANDED_RELOG: Duration = Duration::from_secs(180);
+const INSTANCE_DESTROY_WAIT: u64 = 620;
+const STRANDED: &str = "stranded in an instance";
+/// Kills for a quest's kill task that change neither the quest nor the inventory before the
+/// quest is shelved (the handler doesn't count them at this step).
+const USELESS_KILLS: u32 = 15;
+/// Spawn spots of quest monsters already checked are skipped for this long.
+const SPOT_MEMORY: Duration = Duration::from_secs(300);
 
-pub async fn run(args: Arc<Args>, index: u32, data: Option<Arc<GameData>>, stats: Arc<Stats>, mut stop: watch::Receiver<bool>) {
+pub async fn run(
+    args: Arc<Args>,
+    index: u32,
+    data: Option<Arc<GameData>>,
+    nav: Option<Arc<NavRegistry>>,
+    stats: Arc<Stats>,
+    mut stop: watch::Receiver<bool>,
+) {
     let identity = Identity::for_bot(&args.prefix, index, &args.password);
     loop {
         // each session runs in its own task so a panic only costs a reconnect
         let session_task = {
-            let (args, identity, data, stats, mut stop) = (args.clone(), identity.clone(), data.clone(), stats.clone(), stop.clone());
-            async move { session(&args, index, identity, data, &stats, &mut stop).await }
+            let (args, identity, data, nav, stats, mut stop) =
+                (args.clone(), identity.clone(), data.clone(), nav.clone(), stats.clone(), stop.clone());
+            async move { session(&args, index, identity, data, nav, &stats, &mut stop).await }
         };
         let result = match tokio::spawn(tracing::Instrument::in_current_span(session_task)).await {
             Ok(r) => r,
@@ -51,7 +88,11 @@ pub async fn run(args: Arc<Args>, index: u32, data: Option<Arc<GameData>>, stats
             return;
         }
         // the login server keeps a play key alive for a while after a dropped game connection
-        let wait = if matches!(result, Err(ClientError::LoginFailed(ref m)) if m.contains("reason 7")) { 60 } else { 10 };
+        let wait = match &result {
+            Err(ClientError::LoginFailed(m)) if m.contains("reason 7") => 60,
+            Err(ClientError::Unexpected(m)) if m == STRANDED => INSTANCE_DESTROY_WAIT,
+            _ => 10,
+        };
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
             _ = stop.changed() => return,
@@ -93,6 +134,7 @@ async fn session(
     index: u32,
     identity: Identity,
     data: Option<Arc<GameData>>,
+    nav: Option<Arc<NavRegistry>>,
     stats: &Stats,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<(), ClientError> {
@@ -132,15 +174,25 @@ async fn session(
         }
     };
 
+    let brain = match (&data, args.behavior) {
+        (Some(d), Behavior::Quest) => Some(Brain::new(d.clone(), args.quests, character.race, character.class_id)),
+        _ => None,
+    };
     let skills = data.map(|d| SkillBook::new(d, character.race == Race::Asmodian, character.gender == 1, character.class_id));
     let (world_id, spawn) = s.enter_world(character.object_id, MAP_LOAD).await?;
     let in_world = InWorld::new(stats);
-    let result = play(args, &mut s, World::new(character.object_id, world_id, spawn), skills, stats, stop).await;
+    let world = World::new(character.object_id, world_id, spawn);
+    let result = play(args, &mut s, world, skills, brain, nav, stats, stop).await;
     drop(in_world);
     match result {
         Ok(()) => {
             info!(%account, "logging out");
             s.quit(false).await
+        }
+        Err(ClientError::Unexpected(m)) if m == STRANDED => {
+            info!(%account, wait_s = INSTANCE_DESTROY_WAIT, "nothing to do in this instance: logging out until it is destroyed");
+            s.quit(false).await?;
+            Err(ClientError::Unexpected(m))
         }
         Err(e) => {
             Stats::inc(&stats.disconnects);
@@ -170,6 +222,36 @@ enum Goal {
     Attack(u32),
     Loot(u32),
     Wander,
+    /// Talk to an NPC about a quest.
+    Talk { object_id: u32, npc: u32, quest: u32 },
+    /// Use a quest object.
+    Use { object_id: u32, quest: u32 },
+    /// Walk to a quest NPC's spawn spot or a quest zone (`npc`: the NPC that should be there).
+    Reach { quest: u32, npc: Option<u32> },
+    /// Walk to a teleporter or portal NPC and use it.
+    Hop { object_id: u32, hop: Hop, quest: u32 },
+    /// Gather from a gatherable.
+    Gather { object_id: u32, quest: u32 },
+    /// Walk up to an NPC (at-distance quest event).
+    Approach { quest: u32, npc: u32 },
+    /// Fly through flying rings, then land.
+    Rings { quest: u32 },
+    /// Fly to a windstream's entry point, then enter it.
+    WindEntry { quest: u32, id: u32 },
+    /// Walk to a flight transport NPC, then take the flight (a shortcut on the way to a quest goal).
+    Flight { quest: u32, flight: Flight },
+    /// Walk to a merchant and buy a quest item.
+    Buy { object_id: u32, quest: u32, item: u32, count: u64 },
+}
+
+impl Goal {
+    /// The quest a walk is for, when a flight transport may shorten it.
+    fn detour_quest(&self) -> Option<u32> {
+        match self {
+            Goal::Talk { quest, .. } | Goal::Use { quest, .. } | Goal::Reach { quest, .. } | Goal::Gather { quest, .. } | Goal::Approach { quest, .. } => Some(*quest),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -179,6 +261,57 @@ enum State {
     Attacking { target: u32, since: Instant, next_hit: Instant },
     Looting { corpse: u32, since: Instant },
     Dead { since: Instant, revive_sent: Option<Instant> },
+    Talking(TalkRun),
+    /// Waiting for a quest object's use bar; done early when the quest or the inventory changes.
+    Using { quest: u32, until: Instant, items: u64 },
+    /// On a flight transport (SM_EMOTION START_FLYTELEPORT): CM_MOVE_IN_AIR along the path every
+    /// second, then the landing (CM_MOVE_IN_AIR at the end + CM_EMOTION LAND_FLYTELEPORT).
+    Flying { id: u32, started: Instant, last_update: Instant, path: Option<FlyPath> },
+    /// Using a teleporter or portal NPC.
+    Hopping { object_id: u32, hop: Hop, quest: u32, since: Instant, asked: bool },
+    /// Teleport animation playing (SM_TELEPORT_LOC); CM_TELEPORT_ANIMATION_DONE at `until`.
+    Teleporting { until: Instant },
+    /// Gathering (CM_GATHER) until SM_GATHER_UPDATE says done.
+    Gathering { quest: u32, since: Instant },
+    /// In a windstream (see `step`).
+    Windstream(WindstreamRun),
+    /// At a merchant: dialog → BUY (SM_TRADELIST) → CM_BUY_ITEM, until the item arrives.
+    Shopping { object_id: u32, quest: u32, item: u32, count: u64, had: u64, stage: ShopStage, since: Instant },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShopStage {
+    /// CM_SHOW_DIALOG sent, waiting for the merchant's page.
+    Dialog,
+    /// BUY pressed, waiting for SM_TRADELIST.
+    List,
+    /// CM_BUY_ITEM sent, waiting for the item.
+    Bought,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindStage {
+    /// CM_WINDSTREAM ENTER sent.
+    Entering,
+    /// Riding: CM_MOVE_IN_AIR along the path.
+    Riding,
+    /// CM_WINDSTREAM LEAVE sent.
+    Leaving,
+}
+
+/// A windstream ride (retail: ENTER → SM_WINDSTREAM → ENTERED, CM_MOVE_IN_AIR every second,
+/// LEAVE → SM_WINDSTREAM → LEFT; `FUN_1042e890`, `FUN_100324c0`, `SM_WINDSTREAM_Handler`).
+#[derive(Debug)]
+struct WindstreamRun {
+    quest: u32,
+    id: u32,
+    path: FlyPath,
+    stage: WindStage,
+    entry_ms: u32,
+    exit_ms: u32,
+    started: Instant,
+    last_update: Instant,
+    progress: u32,
 }
 
 struct Bot<'a> {
@@ -196,7 +329,26 @@ struct Bot<'a> {
     /// Last skill refusal, handled on the next step.
     refusal: Option<Refusal>,
     attack_hit_ms: Option<u16>,
+    /// Weapon drawn with CM_EMOTION ATTACKMODE; observers see the swings without it otherwise.
+    weapon_drawn: bool,
+    /// Last attack or cast, for sheathing the weapon after a fight.
+    last_fight: Instant,
+    /// Navmeshes; without them (or for a map without one) the bot walks in straight lines.
+    nav: Option<Arc<NavRegistry>>,
+    last_path: Instant,
+    /// Quest planner (behavior `quest`).
+    brain: Option<Brain>,
+    quest_task: Option<Task>,
+    /// Quest objects used recently.
+    used: HashMap<u32, Instant>,
+    /// Spawn spots of quest monsters already checked.
+    visited_spots: Vec<(Position, Instant)>,
     stats: &'a Stats,
+    /// Since when the bot has been in an instance with no quest to advance, and whether
+    /// CM_INSTANCE_LEAVE was sent.
+    stranded: Option<(Instant, bool)>,
+    /// Kill task watch: quest, its status/vars and the inventory total when last changed, kills since.
+    kill_watch: Option<(u32, (u8, u32), u64, u32)>,
 }
 
 async fn play(
@@ -204,6 +356,8 @@ async fn play(
     s: &mut Session,
     world: World,
     skills: Option<SkillBook>,
+    brain: Option<Brain>,
+    nav: Option<Arc<NavRegistry>>,
     stats: &Stats,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<(), ClientError> {
@@ -219,6 +373,16 @@ async fn play(
         skills,
         refusal: None,
         attack_hit_ms: args.attack_hit_ms,
+        weapon_drawn: false,
+        last_fight: Instant::now(),
+        nav,
+        last_path: Instant::now(),
+        brain,
+        quest_task: None,
+        used: HashMap::new(),
+        visited_spots: Vec::new(),
+        stranded: None,
+        kill_watch: None,
         stats,
     };
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -230,6 +394,8 @@ async fn play(
                 match p.decode() {
                     Ok(packet) => {
                         bot.on_skill_packet(&packet);
+                        bot.on_flight(&packet);
+                        bot.on_trade_list(s, &packet)?;
                         if let Some(ev) = bot.world.apply(&packet) {
                             bot.on_event(s, ev)?;
                         }
@@ -244,6 +410,9 @@ async fn play(
                     return Err(ClientError::Timeout("server packets (300 s silence)"));
                 }
                 bot.step(s).await?;
+                if bot.stranded.is_some_and(|(since, _)| since.elapsed() > STRANDED_RELOG) {
+                    return Err(ClientError::Unexpected(STRANDED.into()));
+                }
             }
             _ = stop.changed() => return Ok(()),
         }
@@ -272,6 +441,37 @@ impl Bot<'_> {
             Some(r) if self.world.stats.mp >= 20 => (r - 3.0).min(15.0).max(melee),
             _ => melee,
         }
+    }
+
+    /// Own flight teleport start: retail flies the path and reports the landing (CM_EMOTION 7);
+    /// the server checks the time and the landing spot (paths in `flypath_template.xml`).
+    fn on_flight(&mut self, packet: &ServerPacket) {
+        let ServerPacket::Emotion { sender, emotion: aion_proto::game::sm::emotion::START_FLYTELEPORT, target: Some(path) } = packet else {
+            return;
+        };
+        if *sender != self.world.me {
+            return;
+        }
+        let template = self.brain.as_ref().and_then(|b| b.data().travel.flypath(*path).cloned());
+        info!(id = path, secs = template.as_ref().map(|t| t.seconds), "flight transport");
+        let now = Instant::now();
+        self.state = State::Flying { id: *path, started: now, last_update: now, path: template };
+    }
+
+    /// SM_TRADELIST while shopping: buy what the quest needs.
+    fn on_trade_list(&mut self, s: &Session, packet: &ServerPacket) -> Result<(), ClientError> {
+        if !matches!(packet, ServerPacket::Other { index: aion_proto::game::opcodes::sm::TRADELIST }) {
+            return Ok(());
+        }
+        if let State::Shopping { object_id, item, count, stage, since, .. } = &mut self.state {
+            if *stage == ShopStage::List {
+                debug!(item = *item, count = *count, "buying");
+                s.send(cm::buy_item(*object_id, &[(*item, *count)]))?;
+                *stage = ShopStage::Bought;
+                *since = Instant::now();
+            }
+        }
+        Ok(())
     }
 
     fn on_skill_packet(&mut self, packet: &ServerPacket) {
@@ -313,8 +513,35 @@ impl Bot<'_> {
         debug!(skill = choice.skill_id, name = choice.name, hit = choice.hit_time_ms, cast = choice.cast_ms, ?choice.target, "cast");
         s.send(cm::cast_spell(choice.skill_id, choice.level, target_id, choice.hit_time_ms))?;
         book.on_sent(&choice);
+        if choice.target == SkillTarget::Enemy {
+            self.last_fight = Instant::now();
+        }
         Stats::inc(&self.stats.casts);
         Ok(true)
+    }
+
+    /// Draws the weapon (CM_EMOTION ATTACKMODE) unless it is out already. Skipped while a skill
+    /// is in progress: the server cancels the current skill on any of these emotions.
+    fn draw_weapon(&mut self, s: &Session, moving: bool) -> Result<(), ClientError> {
+        if self.weapon_drawn || self.skills.as_ref().is_some_and(|b| b.busy()) {
+            return Ok(());
+        }
+        let t = if moving { emotion_type::ATTACKMODE_IN_MOVE } else { emotion_type::ATTACKMODE_IN_STANDING };
+        s.send(cm::emotion(t))?;
+        self.weapon_drawn = true;
+        self.last_fight = Instant::now();
+        Ok(())
+    }
+
+    /// Puts the weapon away once the bot has not fought for a while.
+    fn maybe_sheathe(&mut self, s: &Session, moving: bool) -> Result<(), ClientError> {
+        if !self.weapon_drawn || self.last_fight.elapsed() < SHEATHE_AFTER || self.skills.as_ref().is_some_and(|b| b.busy()) {
+            return Ok(());
+        }
+        let t = if moving { emotion_type::NEUTRALMODE_IN_MOVE } else { emotion_type::NEUTRALMODE_IN_STANDING };
+        s.send(cm::emotion(t))?;
+        self.weapon_drawn = false;
+        Ok(())
     }
 
     /// Turns in place to face `target` (CM_MOVE STOP with the new heading), as the retail client
@@ -332,12 +559,115 @@ impl Bot<'_> {
         self.blacklist.get(&id).is_some_and(|t| t.elapsed() < BLACKLIST_FOR)
     }
 
-    fn move_to(&mut self, s: &Session, to: Position, goal: Goal) -> Result<(), ClientError> {
-        let (mover, packet) = Mover::start(self.world.position, to, RUN_SPEED);
+    fn nav_map(&self) -> Option<Arc<NavMap>> {
+        self.nav.as_ref()?.get(self.world.world_id)
+    }
+
+    /// Walks to `stop_short` meters before `to`: along the navmesh when the map has one, else
+    /// in a straight line. A goal that can't be reached (or only by a long detour) is given up:
+    /// targets are blacklisted, wandering picks another point next time.
+    fn move_to(&mut self, s: &Session, to: Position, stop_short: f32, goal: Goal) -> Result<(), ClientError> {
+        self.move_to_at(s, to, stop_short, goal, RUN_SPEED)
+    }
+
+    /// Straight through the air (flying), no navmesh and no ground heights.
+    fn fly_through(&mut self, s: &Session, corners: &[Position], goal: Goal) -> Result<(), ClientError> {
+        let (mover, packet) = Mover::start_path(self.world.position, corners, RUN_SPEED, |_, _, _| None);
         s.send(packet)?;
         Stats::inc(&self.stats.moves);
         self.state = State::Moving { mover, goal };
         Ok(())
+    }
+
+    fn move_to_at(&mut self, s: &Session, to: Position, stop_short: f32, goal: Goal, speed: f32) -> Result<(), ClientError> {
+        let from = self.world.position;
+        self.last_path = Instant::now();
+        let (mover, packet) = match self.nav_map() {
+            None => Mover::start(from, approach_point(&from, &to, stop_short), speed),
+            Some(nav) => {
+                let raw = nav.find_path([from.x, from.y, from.z], [to.x, to.y, to.z]);
+                if let Some(quest) = goal.detour_quest().filter(|_| speed == RUN_SPEED) {
+                    let walk = raw.as_ref().map(|c| path_len([from.x, from.y, from.z], c));
+                    if walk.is_none_or(|w| w > FLIGHT_MIN_WALK) {
+                        if let Some(flight) = self.flight_detour(&nav, from, to, walk) {
+                            info!(quest, npc = flight.npc, loc = flight.loc_id, ?walk, "taking a flight transport");
+                            let at = self.world.nearest_with_template(&[flight.npc], 150.0, &|_| true).map(|n| n.position).unwrap_or(flight.start);
+                            return self.move_to_at(s, at, 1.5, Goal::Flight { quest, flight }, speed);
+                        }
+                    }
+                }
+                let corners = raw
+                    .map(|c| trim_path(from, c.into_iter().map(|[x, y, z]| Position { x, y, z, heading: 0 }).collect(), stop_short))
+                    .filter(|c| !matches!(goal, Goal::Attack(_)) || path_len([from.x, from.y, from.z], &to_points(c)) <= 2.0 * from.distance(&to) + 10.0);
+                let Some(corners) = corners else {
+                    debug!(?goal, from = ?from, to = ?to, "no path");
+                    Stats::inc(&self.stats.no_path);
+                    match goal {
+                        Goal::Attack(t) | Goal::Loot(t) => {
+                            self.blacklist.insert(t, Instant::now());
+                        }
+                        Goal::Talk { npc, quest, .. } | Goal::Reach { quest, npc: Some(npc) } => {
+                            if let Some(b) = self.brain.as_mut() {
+                                b.npc_useless(&self.world, quest, npc);
+                            }
+                        }
+                        Goal::Use { quest, .. }
+                        | Goal::Reach { quest, npc: None }
+                        | Goal::Hop { quest, .. }
+                        | Goal::Gather { quest, .. }
+                        | Goal::Rings { quest }
+                        | Goal::WindEntry { quest, .. }
+                        | Goal::Flight { quest, .. }
+                        | Goal::Buy { quest, .. } => {
+                            if let Some(b) = self.brain.as_mut() {
+                                b.failed(quest, "unreachable");
+                            }
+                        }
+                        Goal::Approach { quest, npc } => {
+                            if let Some(b) = self.brain.as_mut() {
+                                b.npc_useless(&self.world, quest, npc);
+                            }
+                        }
+                        Goal::Wander => {}
+                    }
+                    self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
+                    return Ok(());
+                };
+                if corners.is_empty() {
+                    // already there
+                    Mover::start(from, from, speed)
+                } else {
+                    Mover::start_path(from, &corners, speed, |x, y, z| nav.ground_z(x, y, z))
+                }
+            }
+        };
+        s.send(packet)?;
+        Stats::inc(&self.stats.moves);
+        self.state = State::Moving { mover, goal };
+        Ok(())
+    }
+
+    /// A flight transport on this map that gets from `from` to `to` when walking can't (`walk`
+    /// None), or much faster: its NPC reachable on foot from here, `to` reachable from its landing.
+    fn flight_detour(&self, nav: &NavMap, from: Position, to: Position, walk: Option<f32>) -> Option<Flight> {
+        let brain = self.brain.as_ref()?;
+        let p = |q: Position| [q.x, q.y, q.z];
+        let walk_len = |a: Position, b: Position| nav.find_path(p(a), p(b)).map(|c| path_len(p(a), &c));
+        let cost = |a: f32, f: &Flight, b: f32| a + f.seconds * RUN_SPEED + FLIGHT_OVERHEAD + b;
+        let good = |c: f32| walk.is_none_or(|w| c < w * FLIGHT_GAIN);
+        // straight lines first: a lower bound of the cost, so the search can stop early
+        let mut flights: Vec<(f32, Flight)> = brain.flights(&self.world).map(|f| (cost(f.start.distance(&from), f, f.end.distance(&to)), *f)).collect();
+        flights.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (bound, f) in flights.into_iter().take(8) {
+            if !good(bound) {
+                break;
+            }
+            let (Some(a), Some(b)) = (walk_len(from, f.start), walk_len(f.end, to)) else { continue };
+            if good(cost(a, &f, b)) {
+                return Some(f);
+            }
+        }
+        None
     }
 
     fn stop_moving(&mut self, s: &Session) -> Result<(), ClientError> {
@@ -352,7 +682,11 @@ impl Bot<'_> {
     fn on_event(&mut self, s: &Session, ev: WorldEvent) -> Result<(), ClientError> {
         match ev {
             WorldEvent::IDied => {
+                if matches!(self.state, State::Dead { .. }) {
+                    return Ok(()); // SM_DIE after the death emotion
+                }
                 self.stop_moving(s)?;
+                self.weapon_drawn = false;
                 Stats::inc(&self.stats.deaths);
                 self.state = State::Dead { since: Instant::now(), revive_sent: None };
             }
@@ -361,6 +695,7 @@ impl Bot<'_> {
                     || matches!(self.state, State::Moving { goal: Goal::Attack(t), .. } if t == id)
                 {
                     Stats::inc(&self.stats.kills);
+                    self.watch_kill();
                     self.stop_moving(s)?;
                     self.state = State::Idle { until: Instant::now() + Duration::from_millis(800) };
                 }
@@ -369,6 +704,12 @@ impl Bot<'_> {
                 let current = match &self.state {
                     State::Attacking { target, .. } => Some(*target),
                     State::Moving { goal: Goal::Attack(t) | Goal::Loot(t), .. } => Some(*t),
+                    State::Moving {
+                        goal: Goal::Talk { object_id, .. } | Goal::Use { object_id, .. } | Goal::Gather { object_id, .. } | Goal::Buy { object_id, .. },
+                        ..
+                    } => {
+                        Some(*object_id)
+                    }
                     State::Looting { corpse, .. } => Some(*corpse),
                     _ => None,
                 };
@@ -388,6 +729,9 @@ impl Bot<'_> {
                 if let Some(npc) = self.world.npcs.get_mut(&corpse) {
                     npc.lootable = false;
                 }
+                // the server re-enables the sparkle when an item can't be taken (e.g. a lore item
+                // already owned): don't come back to it
+                self.blacklist.insert(corpse, Instant::now());
                 self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
             }
             WorldEvent::AttackRejected(message) => {
@@ -411,8 +755,8 @@ impl Bot<'_> {
                     7 if *rejects < 10 => {}
                     4 if *rejects < 3 => {
                         if let Some(npc) = self.world.npcs.get(&target) {
-                            let to = approach_point(&self.world.position, &npc.position, self.attack_range() * 0.5);
-                            self.move_to(s, to, Goal::Attack(target))?;
+                            let (to, short) = (npc.position, self.attack_range() * 0.5);
+                            self.move_to(s, to, short, Goal::Attack(target))?;
                         }
                     }
                     _ => {
@@ -423,6 +767,8 @@ impl Bot<'_> {
                 }
             }
             WorldEvent::Respawned => {
+                self.weapon_drawn = false;
+                self.home = self.world.position;
                 self.state = State::Idle { until: Instant::now() + MAP_LOAD };
             }
             WorldEvent::MovieStarted(movie) => {
@@ -433,7 +779,417 @@ impl Bot<'_> {
                 self.movie = Some((movie, Instant::now() + watch));
                 self.state = State::Idle { until: Instant::now() + watch + Duration::from_secs(1) };
             }
+            WorldEvent::DialogPage(d) if matches!(self.state, State::Shopping { stage: ShopStage::Dialog, .. }) => {
+                if let State::Shopping { object_id, stage, since, .. } = &mut self.state {
+                    if d.object_id == *object_id && d.page != 0 {
+                        s.send(cm::dialog_select(*object_id, dialog_action::BUY, 0, d.page, 0))?;
+                        *stage = ShopStage::List;
+                        *since = Instant::now();
+                    }
+                }
+            }
+            WorldEvent::DialogPage(d) if matches!(self.state, State::Hopping { .. }) => {
+                if let State::Hopping { object_id, hop, asked, .. } = &mut self.state {
+                    if d.object_id == *object_id && d.page != 0 && !*asked {
+                        // teleporter: "flight and teleport" opens its map; portal: its button
+                        let action = match hop {
+                            Hop::Teleporter { .. } => Some(dialog_action::AIRLINE_SERVICE),
+                            Hop::Portal { dialog } => *dialog,
+                        };
+                        if let Some(action) = action {
+                            s.send(cm::dialog_select(*object_id, action, 0, d.page, 0))?;
+                            *asked = true;
+                        }
+                    }
+                }
+            }
+            WorldEvent::TeleportMap { npc } => {
+                if let State::Hopping { object_id, hop: Hop::Teleporter { loc_id }, .. } = self.state {
+                    if object_id == npc {
+                        debug!(npc, loc_id, "teleport select");
+                        s.send(cm::teleport_select(npc, loc_id as u16))?;
+                    }
+                }
+            }
+            WorldEvent::TeleportStarted => {
+                // retail answers when the animation has played (`FUN_1014d100` case 1)
+                self.state = State::Teleporting { until: Instant::now() + Duration::from_millis(2500) };
+            }
+            WorldEvent::Gather(action) => {
+                if let State::Gathering { quest, .. } = self.state {
+                    match action {
+                        6 => self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) },
+                        5 | 7 | 8 => {
+                            if let Some(b) = self.brain.as_mut() {
+                                b.failed(quest, "gathering failed");
+                            }
+                            self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            WorldEvent::ItemUse { cast_ms, .. } => {
+                if let State::Using { until, .. } = &mut self.state {
+                    *until = Instant::now() + Duration::from_millis(cast_ms as u64 + 1500);
+                }
+            }
+            WorldEvent::Windstream { state, success } => self.on_windstream(s, state, success)?,
+            WorldEvent::DialogPage(d) => {
+                let world = &self.world;
+                if let State::Talking(run) = &mut self.state {
+                    let status = |q: u32| world.quest(q).map(|e| e.status).unwrap_or(quest_status::NONE);
+                    let step = run.on_page(d, &status);
+                    self.talk_step(s, step)?;
+                }
+            }
+            WorldEvent::QuestChanged(q) => {
+                let name = self.brain.as_ref().map(|b| b.name(q.quest_id).to_string()).unwrap_or_default();
+                info!(quest = q.quest_id, name, status = q.status, var0 = q.var(0), "quest update");
+                Stats::inc(&self.stats.quest_updates);
+                if q.status == quest_status::COMPLETE {
+                    Stats::inc(&self.stats.quests_done);
+                }
+                if let Some(b) = self.brain.as_mut() {
+                    b.progressed(&q);
+                }
+                match &mut self.state {
+                    State::Talking(run) => run.on_quest(&q),
+                    State::Using { quest, .. } if *quest == q.quest_id => {
+                        self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
+                    }
+                    _ => {}
+                }
+            }
+            WorldEvent::UseBar { target, time_ms } => {
+                let now = Instant::now();
+                match (&mut self.state, time_ms) {
+                    // talking to a quest object starts its use bar instead of a dialog: stand still
+                    (State::Talking(run), Some(ms)) if run.object_id == target => {
+                        debug!(quest = run.quest, target, ms, "use bar");
+                        let quest = run.quest;
+                        let items = self.inventory_total();
+                        self.state = State::Using { quest, until: now + Duration::from_millis(ms as u64 + 1500), items };
+                    }
+                    (State::Using { until, .. }, Some(ms)) => *until = now + Duration::from_millis(ms as u64 + 1500),
+                    // portal use bar: the teleport follows
+                    (State::Hopping { since, .. }, Some(ms)) => *since = now + Duration::from_millis(ms as u64),
+                    // bar over: the quest update follows right away, if any
+                    (State::Using { until, .. }, None) => *until = (*until).min(now + Duration::from_millis(1500)),
+                    _ => {}
+                }
+            }
             WorldEvent::LootAvailable(_) | WorldEvent::HpChanged => {}
+        }
+        Ok(())
+    }
+
+    /// Carries out a dialog step; when the conversation is over, closes the window and tells the
+    /// planner whether the NPC helped.
+    fn talk_step(&mut self, s: &Session, step: TalkStep) -> Result<(), ClientError> {
+        match step {
+            TalkStep::Send(p) => s.send(p)?,
+            TalkStep::Wait => {}
+            TalkStep::Done => {
+                let State::Talking(run) = std::mem::replace(&mut self.state, State::Idle { until: Instant::now() + Duration::from_millis(700) })
+                else {
+                    return Ok(());
+                };
+                if self.world.dialog.is_some_and(|d| d.object_id == run.object_id) {
+                    s.send(cm::close_dialog(run.object_id))?;
+                    self.world.dialog = None;
+                }
+                debug!(quest = run.quest, npc = run.npc, progressed = run.progressed, "talk over");
+                if !run.progressed {
+                    if let Some(b) = self.brain.as_mut() {
+                        b.npc_useless(&self.world, run.quest, run.npc);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Counts a kill made for a quest kill task; shelves the quest after `USELESS_KILLS` kills
+    /// that changed nothing.
+    fn watch_kill(&mut self) {
+        let Some(Task::Kill { quest, .. }) = self.quest_task else { return };
+        let state = self.world.quest(quest).map(|q| (q.status, q.vars)).unwrap_or_default();
+        let inv = self.inventory_total();
+        match &mut self.kill_watch {
+            Some((q, st, i, n)) if *q == quest && *st == state && *i == inv => {
+                *n += 1;
+                if *n >= USELESS_KILLS {
+                    if let Some(b) = self.brain.as_mut() {
+                        b.shelve(quest, "kills don't count");
+                    }
+                    self.kill_watch = None;
+                }
+            }
+            w => *w = Some((quest, state, inv, 0)),
+        }
+    }
+
+    fn inventory_total(&self) -> u64 {
+        self.world.inventory.values().map(|(_, n)| n).sum()
+    }
+
+    /// Targets a monster and walks into fighting range, drawing the weapon on the way.
+    fn engage(&mut self, s: &Session, id: u32, pos: Position) -> Result<(), ClientError> {
+        debug!(target = id, "hunting");
+        s.send(cm::target_select(id, false))?;
+        let engage = self.engage_range();
+        let moving = pos.distance_2d(&self.world.position) > engage + 0.1;
+        self.move_to(s, pos, engage, Goal::Attack(id))?;
+        if !matches!(self.state, State::Moving { goal: Goal::Attack(_), .. }) {
+            return Ok(()); // unreachable
+        }
+        // retail draws the weapon as soon as it engages, so it comes out while running in
+        self.draw_weapon(s, moving)
+    }
+
+    /// Goes towards whatever a location says: a visible object (`at_object` builds the goal), a
+    /// spawn spot, or the teleporter/portal on the way to another map. Returns false if no move
+    /// started.
+    fn go(&mut self, s: &Session, brain: &Brain, quest: u32, npc: u32, loc: Location, at_object: impl FnOnce(u32) -> (Goal, f32)) -> Result<bool, ClientError> {
+        match loc {
+            Location::Visible { object_id, position } => {
+                let (goal, short) = at_object(object_id);
+                let speed = if brain.is_escort_target(quest, npc) { ESCORT_SPEED } else { RUN_SPEED };
+                self.move_to_at(s, position, short, goal, speed)?;
+            }
+            Location::Spot(p) => self.move_to(s, p, 2.0, Goal::Reach { quest, npc: Some(npc) })?,
+            Location::Travel { npc: hop_npc, hop } => match brain.locate(&self.world, hop_npc) {
+                Some(Location::Visible { object_id, position }) => {
+                    debug!(quest, hop_npc, ?hop, "travelling");
+                    self.move_to(s, position, 1.5, Goal::Hop { object_id, hop, quest })?;
+                }
+                Some(Location::Spot(p)) => self.move_to(s, p, 2.0, Goal::Reach { quest, npc: None })?,
+                _ => return Ok(false),
+            },
+        }
+        Ok(matches!(self.state, State::Moving { .. }))
+    }
+
+    /// Starts on a quest task. Returns false if there was nothing to do for it right now.
+    fn do_task(&mut self, s: &Session, brain: &mut Brain, task: Task) -> Result<bool, ClientError> {
+        let now = Instant::now();
+        if self.quest_task.as_ref() != Some(&task) {
+            info!(quest = task.quest(), name = brain.name(task.quest()), ?task, "quest task");
+        }
+        self.quest_task = Some(task.clone());
+        match task {
+            Task::Report { quest } => {
+                // quest journal "report": no NPC needed
+                s.send(cm::dialog_select(self.world.me, dialog_action::SELECTED_QUEST_AUTO_REWARD, 0, 0, quest))?;
+                brain.reported(&self.world, quest);
+                self.state = State::Idle { until: now + Duration::from_secs(2) };
+            }
+            Task::Talk { quest, npc, .. } => {
+                let started = match brain.locate(&self.world, npc) {
+                    Some(loc) => self.go(s, brain, quest, npc, loc, |object_id| (Goal::Talk { object_id, npc, quest }, 1.5))?,
+                    None => false,
+                };
+                if !started {
+                    // not there and no way there
+                    brain.npc_useless(&self.world, quest, npc);
+                    return Ok(false);
+                }
+            }
+            Task::Approach { quest, npc } => {
+                let started = match brain.locate(&self.world, npc) {
+                    Some(loc) => self.go(s, brain, quest, npc, loc, |_| (Goal::Approach { quest, npc }, 2.0))?,
+                    None => false,
+                };
+                if !started {
+                    brain.npc_useless(&self.world, quest, npc);
+                    return Ok(false);
+                }
+            }
+            Task::Kill { quest, npcs } => {
+                let max_level = self.my_level().saturating_add(2);
+                let target = self
+                    .world
+                    .nearest_with_template(&npcs, 60.0, &|n| {
+                        n.info.is_attackable() && !n.dead && n.hp_percent > 0 && n.info.level <= max_level && !self.blacklisted(n.info.object_id)
+                    })
+                    .map(|n| (n.info.object_id, n.position));
+                if let Some((id, pos)) = target {
+                    self.engage(s, id, pos)?;
+                } else {
+                    return self.go_to_spawns(s, brain, quest, &npcs);
+                }
+            }
+            Task::Use { quest, npcs } => {
+                self.used.retain(|_, t| t.elapsed() < Duration::from_secs(60));
+                let used = &self.used;
+                let object = self
+                    .world
+                    .nearest_with_template(&npcs, 80.0, &|n| !n.dead && !used.contains_key(&n.info.object_id))
+                    .map(|n| (n.info.object_id, n.position));
+                if let Some((object_id, pos)) = object {
+                    self.move_to(s, pos, 1.0, Goal::Use { object_id, quest })?;
+                    if !matches!(self.state, State::Moving { .. }) {
+                        self.used.insert(object_id, now);
+                        return Ok(false);
+                    }
+                } else {
+                    return self.go_to_spawns(s, brain, quest, &npcs);
+                }
+            }
+            Task::Gather { quest, npcs } => {
+                self.used.retain(|_, t| t.elapsed() < Duration::from_secs(60));
+                let me = self.world.position;
+                let object = self
+                    .world
+                    .gatherables
+                    .iter()
+                    .filter(|(id, (t, _))| npcs.contains(t) && !self.used.contains_key(id))
+                    .map(|(id, (_, p))| (*id, *p))
+                    .min_by(|a, b| a.1.distance(&me).total_cmp(&b.1.distance(&me)));
+                if let Some((object_id, pos)) = object {
+                    self.move_to(s, pos, 1.0, Goal::Gather { object_id, quest })?;
+                    if !matches!(self.state, State::Moving { .. }) {
+                        self.used.insert(object_id, now);
+                        return Ok(false);
+                    }
+                } else {
+                    return self.go_to_spawns(s, brain, quest, &npcs);
+                }
+            }
+            Task::UseItem { quest, item } => {
+                brain.item_used(&self.world, quest, item);
+                let Some(object_id) = self.world.inventory.iter().find(|(_, (id, n))| *id == item && *n > 0).map(|(o, _)| *o) else {
+                    return Ok(false);
+                };
+                s.send(cm::use_item(object_id))?;
+                self.state = State::Using { quest, until: now + Duration::from_secs(6), items: self.inventory_total() };
+            }
+            Task::Buy { quest, item, count, npcs } => {
+                let Some(npc) = brain.nearest_npc(&self.world, &[&npcs], &[]) else { return Ok(false) };
+                let started = match brain.locate(&self.world, npc) {
+                    Some(loc) => self.go(s, brain, quest, npc, loc, |object_id| (Goal::Buy { object_id, quest, item, count }, 1.5))?,
+                    None => false,
+                };
+                if !started {
+                    brain.npc_useless(&self.world, quest, npc);
+                    return Ok(false);
+                }
+            }
+            Task::Travel { quest, npc, hop } => {
+                if !self.go(s, brain, quest, npc, Location::Travel { npc, hop }, |object_id| (Goal::Hop { object_id, hop, quest }, 1.5))? {
+                    return Ok(false);
+                }
+            }
+            Task::Visit { quest, zone, at } => {
+                brain.visited(&self.world, quest, &zone);
+                self.move_to(s, at, 0.0, Goal::Reach { quest, npc: None })?;
+                if !matches!(self.state, State::Moving { .. }) {
+                    return Ok(false);
+                }
+            }
+            Task::CastSkill { quest, skill, npcs } => {
+                brain.skill_cast(&self.world, quest, skill);
+                let target = self.world.nearest_with_template(&npcs, 25.0, &|n| !n.dead).map(|n| n.info.object_id).unwrap_or(self.world.me);
+                debug!(quest, skill, target, "quest skill");
+                s.send(cm::cast_spell(skill as u16, 1, target, 0))?;
+                self.state = State::Idle { until: now + Duration::from_secs(3) };
+            }
+            Task::Rings { quest, rings } => {
+                brain.rings_flown(&self.world, quest);
+                // take off, then straight through every ring along its axis
+                s.send(cm::emotion(emotion_type::FLY))?;
+                let corners: Vec<Position> = rings
+                    .iter()
+                    .flat_map(|(c, n)| {
+                        let p = |k: f32| Position { x: c[0] + n[0] * k, y: c[1] + n[1] * k, z: c[2] + n[2] * k, heading: 0 };
+                        [p(-8.0), p(8.0)]
+                    })
+                    .collect();
+                self.fly_through(s, &corners, Goal::Rings { quest })?;
+            }
+            Task::Windstream { quest, id } => {
+                brain.windstream_ridden(&self.world, quest, id);
+                let Some(path) = brain.data().travel.flypath(id) else { return Ok(false) };
+                let entry = path.windstream.iter().position(|p| p.entry).unwrap_or(0);
+                let p = path.windstream.get(entry).copied();
+                let Some(p) = p else { return Ok(false) };
+                s.send(cm::emotion(emotion_type::FLY))?;
+                self.fly_through(s, &[Position { x: p.x, y: p.y, z: p.z, heading: 0 }], Goal::WindEntry { quest, id })?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// No target in sight: walk to an unchecked spawn spot here, or travel to a map they spawn on.
+    fn go_to_spawns(&mut self, s: &Session, brain: &Brain, quest: u32, npcs: &[u32]) -> Result<bool, ClientError> {
+        let now = Instant::now();
+        if let Some(spot) = self.unvisited_spot(brain, npcs) {
+            self.move_to(s, spot, 3.0, Goal::Reach { quest, npc: None })?;
+            if !matches!(self.state, State::Moving { .. }) {
+                self.visited_spots.push((spot, now)); // unreachable: try another spot next time
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        let here = npcs.iter().any(|&n| brain.data().quests.spots(n, self.world.world_id).next().is_some());
+        if here {
+            // every spot checked: wait for respawns
+            self.visited_spots.clear();
+            return Ok(false);
+        }
+        let maps: Vec<u32> = npcs.iter().flat_map(|n| brain.data().quests.spawns.get(n).into_iter().flatten().map(|s| s.map_id)).collect();
+        match brain.route(&self.world, &maps) {
+            Some((npc, hop)) => self.go(s, brain, quest, npc, Location::Travel { npc, hop }, |object_id| (Goal::Hop { object_id, hop, quest }, 1.5)),
+            None => Ok(false),
+        }
+    }
+
+    /// Nearest spawn spot of any of `npcs` not checked recently.
+    fn unvisited_spot(&mut self, brain: &Brain, npcs: &[u32]) -> Option<Position> {
+        self.visited_spots.retain(|(_, t)| t.elapsed() < SPOT_MEMORY);
+        let me = self.world.position;
+        npcs.iter()
+            .flat_map(|&n| brain.data().quests.spots(n, self.world.world_id))
+            .map(|s| Position { x: s.x, y: s.y, z: s.z, heading: 0 })
+            .filter(|p| p.distance_2d(&me) > 10.0 && !self.visited_spots.iter().any(|(v, _)| v.distance_2d(p) < 15.0))
+            .min_by(|a, b| a.distance(&me).total_cmp(&b.distance(&me)))
+    }
+
+    /// SM_WINDSTREAM answers (see [`WindstreamRun`]).
+    fn on_windstream(&mut self, s: &Session, state: u32, success: bool) -> Result<(), ClientError> {
+        use aion_proto::game::cm::windstream_state as ws;
+        let State::Windstream(run) = &mut self.state else { return Ok(()) };
+        let now = Instant::now();
+        match (run.stage, state) {
+            (WindStage::Entering, ws::ENTER) if success => {
+                s.send(cm::windstream(run.id, run.entry_ms, ws::ENTERED))?;
+                run.stage = WindStage::Riding;
+                run.started = now;
+                run.last_update = now;
+                run.progress = run.entry_ms;
+            }
+            (WindStage::Leaving, ws::LEAVE) if success => {
+                s.send(cm::windstream(run.id, run.progress, ws::LEFT))?;
+                let (x, y, z) = run.path.position_at(run.progress);
+                let quest = run.quest;
+                // fall to the ground below the exit
+                let ground = self.nav_map().and_then(|n| n.ground_z(x, y, z - 5.0)).unwrap_or(z);
+                self.world.position = Position { x, y, z: ground, heading: self.world.position.heading };
+                s.send(cm::move_packet(&self.world.position, move_type::STOP, None))?;
+                info!(quest, "left windstream");
+                self.state = State::Idle { until: now + Duration::from_secs(1) };
+            }
+            (_, _) if !success => {
+                warn!(state, "windstream refused");
+                let quest = run.quest;
+                if let Some(b) = self.brain.as_mut() {
+                    b.failed(quest, "windstream refused");
+                }
+                s.send(cm::emotion(emotion_type::LAND))?;
+                self.state = State::Idle { until: now + Duration::from_secs(1) };
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -473,6 +1229,10 @@ impl Bot<'_> {
                 if now >= *until {
                     self.choose_next(s)?;
                 }
+                if matches!(self.state, State::Idle { .. } | State::Moving { goal: Goal::Wander, .. }) {
+                    let moving = matches!(self.state, State::Moving { .. });
+                    self.maybe_sheathe(s, moving)?;
+                }
             }
             State::Moving { mover, goal } => {
                 // follow a target that moved away from the point we are walking to
@@ -480,11 +1240,10 @@ impl Bot<'_> {
                     let t = *t;
                     match self.world.npcs.get(&t) {
                         Some(npc) if !npc.dead => {
-                            if npc.position.distance_2d(&mover.destination()) > engage + 2.0 {
-                                let here = mover.position();
-                                self.world.position = here;
-                                let to = approach_point(&here, &npc.position, engage);
-                                return self.move_to(s, to, Goal::Attack(t));
+                            if npc.position.distance_2d(&mover.destination()) > engage + 2.0 && self.last_path.elapsed() >= REPATH_EVERY {
+                                self.world.position = mover.position();
+                                let to = npc.position;
+                                return self.move_to(s, to, engage, Goal::Attack(t));
                             }
                         }
                         _ => {
@@ -506,13 +1265,106 @@ impl Bot<'_> {
                         Goal::Attack(target) => {
                             s.send(cm::target_select(target, false))?;
                             self.world.target = Some(target);
-                            State::Attacking { target, since: now, next_hit: now }
+                            self.state = State::Attacking { target, since: now, next_hit: now };
+                            return self.draw_weapon(s, false);
                         }
                         Goal::Loot(corpse) => {
                             s.send(cm::start_loot(corpse, false))?;
                             State::Looting { corpse, since: now }
                         }
                         Goal::Wander => State::Idle { until: now + Duration::from_millis(rand::thread_rng().gen_range(1000..4000)) },
+                        Goal::Talk { object_id, npc, quest } => {
+                            if let Some(n) = self.world.npcs.get(&object_id) {
+                                let p = n.position;
+                                self.face(s, &p)?;
+                            }
+                            let choices = self.brain.as_ref().map(|b| b.reward_choices(quest)).unwrap_or(0);
+                            let buttons = self.brain.as_ref().map(|b| b.buttons(quest, npc)).unwrap_or_default();
+                            let var = self.world.quest(quest).map(|q| q.var(0)).unwrap_or(0);
+                            let (run, packet) = TalkRun::start(object_id, npc, quest, choices, buttons, var);
+                            s.send(packet)?;
+                            State::Talking(run)
+                        }
+                        Goal::Use { object_id, quest } => {
+                            s.send(cm::show_dialog(object_id))?;
+                            self.used.insert(object_id, now);
+                            State::Using { quest, until: now + USE_WAIT, items: self.inventory_total() }
+                        }
+                        Goal::Hop { object_id, hop, quest } => {
+                            s.send(cm::show_dialog(object_id))?;
+                            State::Hopping { object_id, hop, quest, since: now, asked: false }
+                        }
+                        Goal::Buy { object_id, quest, item, count } => {
+                            s.send(cm::show_dialog(object_id))?;
+                            let had = self.world.item_count(item);
+                            State::Shopping { object_id, quest, item, count, had, stage: ShopStage::Dialog, since: now }
+                        }
+                        Goal::Flight { quest, flight } => match self.world.nearest_with_template(&[flight.npc], 12.0, &|_| true) {
+                            // the same dialog as a teleporter hop; the server starts the flight (START_FLYTELEPORT)
+                            Some(n) => {
+                                let object_id = n.info.object_id;
+                                s.send(cm::show_dialog(object_id))?;
+                                State::Hopping { object_id, hop: Hop::Teleporter { loc_id: flight.loc_id }, quest, since: now, asked: false }
+                            }
+                            None => {
+                                warn!(quest, npc = flight.npc, "flight transport NPC not here");
+                                if let Some(b) = self.brain.as_mut() {
+                                    b.failed(quest, "flight NPC missing");
+                                }
+                                State::Idle { until: now + Duration::from_secs(1) }
+                            }
+                        },
+                        Goal::Gather { object_id, quest } => {
+                            self.used.insert(object_id, now);
+                            s.send(cm::target_select(object_id, false))?;
+                            s.send(cm::gather(true))?;
+                            State::Gathering { quest, since: now }
+                        }
+                        Goal::Approach { quest, npc } => {
+                            // the at-distance event fires on arrival, if this is the step for it
+                            if let Some(b) = self.brain.as_mut() {
+                                b.npc_useless(&self.world, quest, npc);
+                            }
+                            State::Idle { until: now + Duration::from_secs(2) }
+                        }
+                        Goal::Rings { .. } => {
+                            s.send(cm::emotion(emotion_type::LAND))?;
+                            State::Idle { until: now + Duration::from_secs(2) }
+                        }
+                        Goal::WindEntry { quest, id } => {
+                            match self.brain.as_ref().and_then(|b| b.data().travel.flypath(id).cloned()) {
+                                Some(path) => {
+                                    let entry = path.windstream.iter().position(|p| p.entry).unwrap_or(0) as u32;
+                                    let exit = path.windstream.iter().rposition(|p| p.exit).unwrap_or(path.windstream.len().saturating_sub(1)) as u32;
+                                    let entry_ms = entry * 1000;
+                                    s.send(cm::windstream(id, entry_ms, aion_proto::game::cm::windstream_state::ENTER))?;
+                                    State::Windstream(WindstreamRun {
+                                        quest,
+                                        id,
+                                        path,
+                                        stage: WindStage::Entering,
+                                        entry_ms,
+                                        exit_ms: exit.max(entry + 1) * 1000,
+                                        started: now,
+                                        last_update: now,
+                                        progress: entry_ms,
+                                    })
+                                }
+                                None => State::Idle { until: now },
+                            }
+                        }
+                        Goal::Reach { quest, npc } => {
+                            self.visited_spots.push((self.world.position, now));
+                            if let Some(npc) = npc {
+                                let visible = self.world.nearest_with_template(&[npc], 150.0, &|n| !n.dead).is_some();
+                                if !visible {
+                                    if let Some(b) = self.brain.as_mut() {
+                                        b.npc_useless(&self.world, quest, npc);
+                                    }
+                                }
+                            }
+                            State::Idle { until: now + Duration::from_millis(300) }
+                        }
                     };
                 }
             }
@@ -520,8 +1372,8 @@ impl Bot<'_> {
                 let (target, since_t, next_hit_t) = (*target, *since, *next_hit);
                 if refused == Some(Refusal::TooFar) {
                     if let Some(npc) = self.world.npcs.get(&target) {
-                        let to = approach_point(&self.world.position, &npc.position, range * 0.7);
-                        return self.move_to(s, to, Goal::Attack(target));
+                        let to = npc.position;
+                        return self.move_to(s, to, range * 0.7, Goal::Attack(target));
                     }
                 }
                 if lost_cast {
@@ -550,10 +1402,11 @@ impl Bot<'_> {
                 let engage = self.engage_range();
                 if dist > engage.max(range) + 1.5 {
                     debug!(dist, engage, me = ?self.world.position, npc = ?npc.position, "re-approach");
-                    let to = approach_point(&self.world.position, &npc.position, engage);
-                    return self.move_to(s, to, Goal::Attack(target));
+                    return self.move_to(s, npc.position, engage, Goal::Attack(target));
                 }
                 self.face(s, &npc.position)?;
+                // safety net (e.g. the draw was skipped while a buff was casting)
+                self.draw_weapon(s, false)?;
                 if self.try_skill(s, Some((target, dist)))? {
                     return Ok(());
                 }
@@ -561,16 +1414,139 @@ impl Bot<'_> {
                 if !busy && now >= next_hit_t {
                     if dist > range + 1.0 {
                         // ranged class out of usable skills: close in for auto-attack
-                        let to = approach_point(&self.world.position, &npc.position, range * 0.7);
-                        return self.move_to(s, to, Goal::Attack(target));
+                        let to = npc.position;
+                        return self.move_to(s, to, range * 0.7, Goal::Attack(target));
                     }
                     let speed = self.world.stats.attack_speed.clamp(500, 5000);
                     let hit = self.attack_hit_ms.unwrap_or_else(|| auto_attack_hit_ms(speed));
                     self.attack_no = self.attack_no.wrapping_add(1);
                     s.send(cm::attack(target, self.attack_no, hit))?;
+                    self.last_fight = now;
                     Stats::inc(&self.stats.attacks);
                     if let State::Attacking { next_hit, .. } = &mut self.state {
                         *next_hit = now + Duration::from_millis(speed as u64 + 50);
+                    }
+                }
+            }
+            State::Talking(run) => {
+                let status = self.world.quest(run.quest).map(|e| e.status).unwrap_or(quest_status::NONE);
+                let step = run.tick(status);
+                self.talk_step(s, step)?;
+            }
+            State::Using { quest, until, items } => {
+                let (quest, until, items) = (*quest, *until, *items);
+                if self.inventory_total() != items {
+                    self.state = State::Idle { until: now + Duration::from_millis(500) };
+                } else if now >= until {
+                    if let Some(b) = self.brain.as_mut() {
+                        b.failed(quest, "object use without effect");
+                    }
+                    self.state = State::Idle { until: now };
+                }
+            }
+            State::Flying { id, started, last_update, path } => {
+                let elapsed = started.elapsed().as_millis() as u32;
+                let world = self.world.client_world_id;
+                match path {
+                    Some(p) => {
+                        let total = (p.seconds * 1000.0) as u32;
+                        if elapsed >= total + 300 {
+                            // retail: CM_MOVE_IN_AIR at the end, then the landing (`FUN_104056e0`)
+                            let e = p.end;
+                            let end = Position { x: e.x, y: e.y, z: e.z, heading: self.world.position.heading };
+                            s.send(cm::move_in_air(world, &end, total))?;
+                            self.world.position = end;
+                            debug!(id = *id, "landing");
+                            s.send(cm::emotion(emotion_type::LAND_FLYTELEPORT))?;
+                            self.state = State::Idle { until: now + Duration::from_secs(2) };
+                        } else if last_update.elapsed() >= Duration::from_secs(1) {
+                            *last_update = now;
+                            let (x, y, z) = p.position_at(elapsed);
+                            let here = Position { x, y, z, heading: 0 };
+                            let (nx, ny, nz) = p.position_at(elapsed + 1000);
+                            let pos = Position { heading: here.heading_towards(&Position { x: nx, y: ny, z: nz, heading: 0 }), ..here };
+                            self.world.position = pos;
+                            s.send(cm::move_in_air(world, &pos, elapsed))?;
+                        }
+                    }
+                    // no path data: the server can't check the landing either
+                    None if elapsed >= 10_000 => {
+                        s.send(cm::emotion(emotion_type::LAND_FLYTELEPORT))?;
+                        self.state = State::Idle { until: now + Duration::from_secs(2) };
+                    }
+                    None => {}
+                }
+            }
+            State::Shopping { object_id, quest, item, had, stage, since, .. } => {
+                let (object_id, quest) = (*object_id, *quest);
+                let got = self.world.item_count(*item) > *had;
+                if got || since.elapsed() > Duration::from_secs(6) {
+                    if !got {
+                        warn!(quest, item = *item, ?stage, "purchase failed");
+                        if let Some(b) = self.brain.as_mut() {
+                            b.failed(quest, "purchase failed");
+                        }
+                    }
+                    s.send(cm::close_dialog(object_id))?;
+                    self.state = State::Idle { until: now + Duration::from_millis(700) };
+                }
+            }
+            State::Hopping { quest, since, .. } => {
+                if now > *since && now.duration_since(*since) > Duration::from_secs(20) {
+                    let quest = *quest;
+                    warn!(quest, "teleporter/portal did nothing");
+                    if let Some(b) = self.brain.as_mut() {
+                        b.failed(quest, "travel failed");
+                    }
+                    self.state = State::Idle { until: now };
+                }
+            }
+            State::Teleporting { until } => {
+                if now >= *until {
+                    s.send(cm::teleport_animation_done())?;
+                    // the spawn (SM_PLAYER_SPAWN / SM_PLAYER_INFO) follows
+                    self.state = State::Idle { until: now + Duration::from_secs(5) };
+                }
+            }
+            State::Gathering { since, .. } => {
+                if since.elapsed() > Duration::from_secs(30) {
+                    s.send(cm::gather(false))?;
+                    self.state = State::Idle { until: now };
+                }
+            }
+            State::Windstream(run) => {
+                use aion_proto::game::cm::windstream_state as ws;
+                match run.stage {
+                    WindStage::Riding => {
+                        // never ahead of real time (`FlightPath.isProgressReachable`)
+                        run.progress = run.entry_ms + run.started.elapsed().as_millis() as u32;
+                        let world = self.world.client_world_id;
+                        if run.progress >= run.exit_ms {
+                            run.progress = run.exit_ms;
+                            let (x, y, z) = run.path.position_at(run.progress);
+                            let pos = Position { x, y, z, heading: self.world.position.heading };
+                            s.send(cm::move_in_air(world, &pos, run.progress))?;
+                            s.send(cm::windstream(run.id, run.progress, ws::LEAVE))?;
+                            self.world.position = pos;
+                            run.stage = WindStage::Leaving;
+                            run.last_update = now;
+                        } else if run.last_update.elapsed() >= Duration::from_secs(1) {
+                            run.last_update = now;
+                            let (x, y, z) = run.path.position_at(run.progress);
+                            let pos = Position { x, y, z, heading: self.world.position.heading };
+                            self.world.position = pos;
+                            s.send(cm::move_in_air(world, &pos, run.progress))?;
+                        }
+                    }
+                    WindStage::Entering | WindStage::Leaving => {
+                        if run.last_update.elapsed() > Duration::from_secs(10) {
+                            let quest = run.quest;
+                            warn!(quest, stage = ?run.stage, "no windstream answer");
+                            if let Some(b) = self.brain.as_mut() {
+                                b.failed(quest, "windstream timeout");
+                            }
+                            self.state = State::Idle { until: now };
+                        }
                     }
                 }
             }
@@ -581,6 +1557,7 @@ impl Bot<'_> {
                     if let Some(npc) = self.world.npcs.get_mut(&corpse) {
                         npc.lootable = false;
                     }
+                    self.blacklist.insert(corpse, now);
                     self.state = State::Idle { until: now };
                 }
             }
@@ -594,7 +1571,7 @@ impl Bot<'_> {
             self.state = State::Idle { until: Instant::now() + Duration::from_secs(10) };
             return Ok(());
         }
-        if self.behavior == Behavior::Hunt {
+        if matches!(self.behavior, Behavior::Hunt | Behavior::Quest) {
             if self.skills.as_ref().is_some_and(|b| b.busy()) {
                 tracing::trace!("idle: skill busy");
                 self.state = State::Idle { until: Instant::now() + Duration::from_millis(300) };
@@ -611,18 +1588,61 @@ impl Bot<'_> {
                 self.state = State::Idle { until: Instant::now() + Duration::from_secs(5) };
                 return Ok(());
             }
-            if let Some(corpse) = self.world.nearest_lootable(20.0).map(|n| (n.info.object_id, n.position)) {
-                let to = approach_point(&self.world.position, &corpse.1, 1.5);
-                return self.move_to(s, to, Goal::Loot(corpse.0));
+            let me = self.world.position;
+            let corpse = self
+                .world
+                .npcs
+                .values()
+                .filter(|n| n.lootable && !self.blacklisted(n.info.object_id) && n.position.distance(&me) <= 20.0)
+                .min_by(|a, b| a.position.distance(&me).total_cmp(&b.position.distance(&me)))
+                .map(|n| (n.info.object_id, n.position));
+            if let Some(corpse) = corpse {
+                return self.move_to(s, corpse.1, 1.5, Goal::Loot(corpse.0));
+            }
+            if let Some(mut brain) = self.brain.take() {
+                // quests first; grind when none can be advanced right now
+                let mut started = false;
+                for _ in 0..3 {
+                    let Some(task) = brain.next_task(&self.world) else { break };
+                    let quest = task.quest();
+                    let r = self.do_task(s, &mut brain, task);
+                    match r {
+                        Ok(true) => {
+                            started = true;
+                            break;
+                        }
+                        Ok(false) => brain.failed(quest, "no target"),
+                        Err(e) => {
+                            self.brain = Some(brain);
+                            return Err(e);
+                        }
+                    }
+                }
+                let in_instance = brain.data().travel.is_instance(self.world.world_id);
+                self.brain = Some(brain);
+                if started || !in_instance {
+                    self.stranded = None;
+                }
+                if started {
+                    return Ok(());
+                }
+                if self.quest_task.take().is_some() {
+                    info!("no quest to advance here: hunting");
+                }
+                if in_instance {
+                    let (since, left) = self.stranded.get_or_insert((Instant::now(), false));
+                    if !*left && since.elapsed() > STRANDED_LEAVE {
+                        info!(map = self.world.world_id, "no quest to advance in this instance: leaving");
+                        s.send(cm::instance_leave())?;
+                        *left = true;
+                    }
+                }
             }
             let max_level = self.my_level().saturating_add(2);
             let skip = |id: u32| self.blacklisted(id);
             let target = self.world.nearest_attackable(HUNT_RADIUS, max_level, &skip).map(|n| (n.info.object_id, n.position));
             if let Some((id, pos)) = target {
-                debug!(target = id, "hunting");
-                s.send(cm::target_select(id, false))?;
-                let to = approach_point(&self.world.position, &pos, self.engage_range());
-                return self.move_to(s, to, Goal::Attack(id));
+                return self.engage(s, id, pos);
             }
         }
         let angle = rng.gen_range(0.0..std::f32::consts::TAU);
@@ -633,13 +1653,52 @@ impl Bot<'_> {
             z: self.home.z,
             heading: 0,
         };
-        self.move_to(s, to, Goal::Wander)
+        self.move_to(s, to, 0.0, Goal::Wander)
     }
+}
+
+fn to_points(path: &[Position]) -> Vec<[f32; 3]> {
+    path.iter().map(|p| [p.x, p.y, p.z]).collect()
+}
+
+/// Cuts the last `short` meters off a path (stopping in weapon range of a target), and drops
+/// corners on top of the start.
+fn trim_path(from: Position, mut corners: Vec<Position>, short: f32) -> Vec<Position> {
+    let mut left = short;
+    while left > 0.0 && !corners.is_empty() {
+        let end = corners[corners.len() - 1];
+        let prev = if corners.len() >= 2 { corners[corners.len() - 2] } else { from };
+        let seg = prev.distance(&end);
+        if seg > left {
+            let k = (seg - left) / seg;
+            let last = corners.len() - 1;
+            corners[last] = Position {
+                x: prev.x + (end.x - prev.x) * k,
+                y: prev.y + (end.y - prev.y) * k,
+                z: prev.z + (end.z - prev.z) * k,
+                heading: 0,
+            };
+            break;
+        }
+        left -= seg;
+        corners.pop();
+    }
+    corners.retain(|c| c.distance_2d(&from) > 0.3);
+    corners
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trim_path_stops_short() {
+        let p = |x: f32, y: f32| Position { x, y, z: 0.0, heading: 0 };
+        let path = trim_path(p(0.0, 0.0), vec![p(0.0, 0.0), p(10.0, 0.0), p(10.0, 1.0)], 2.0);
+        assert_eq!(path.len(), 1);
+        assert!((path[0].x - 9.0).abs() < 1e-4 && path[0].y == 0.0, "{path:?}");
+        assert!(trim_path(p(0.0, 0.0), vec![p(1.0, 0.0)], 5.0).is_empty());
+    }
 
     #[test]
     fn names_are_letters_only() {

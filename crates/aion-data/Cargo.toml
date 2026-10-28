@@ -7,4 +7,5 @@ license.workspace = true
 
 [dependencies]
 quick-xml.workspace = true
+regex = "1.10.6"
 thiserror.workspace = true

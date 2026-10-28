@@ -16,6 +16,11 @@ pub struct Stats {
     pub skill_hits: AtomicU64,
     pub loots: AtomicU64,
     pub moves: AtomicU64,
+    /// Moves given up because the navmesh had no (short enough) path.
+    pub no_path: AtomicU64,
+    /// SM_QUEST_ACTION add/update/complete for the bot's quests.
+    pub quest_updates: AtomicU64,
+    pub quests_done: AtomicU64,
     pub packets_in: AtomicU64,
 }
 
@@ -26,7 +31,7 @@ impl Stats {
 
     pub fn summary(&self) -> String {
         format!(
-            "in_world={} logins={} login_failures={} disconnects={} kills={} deaths={} attacks={} attack_rejects={} casts={} skill_hits={} loots={} moves={} packets_in={}",
+            "in_world={} logins={} login_failures={} disconnects={} kills={} deaths={} attacks={} attack_rejects={} casts={} skill_hits={} loots={} moves={} no_path={} quest_updates={} quests_done={} packets_in={}",
             self.in_world.load(Relaxed),
             self.logins.load(Relaxed),
             self.login_failures.load(Relaxed),
@@ -39,6 +44,9 @@ impl Stats {
             self.skill_hits.load(Relaxed),
             self.loots.load(Relaxed),
             self.moves.load(Relaxed),
+            self.no_path.load(Relaxed),
+            self.quest_updates.load(Relaxed),
+            self.quests_done.load(Relaxed),
             self.packets_in.load(Relaxed),
         )
     }

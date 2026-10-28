@@ -1,0 +1,21 @@
+[package]
+name = "aion-nav"
+description = "Navmeshes for Aion maps, built from the Beyond Aion server's geodata, and path queries on them"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bincode = "1.3.3"
+clap.workspace = true
+# rerecast's own glam version (landmass re-exports its older one as `landmass::Vec3`)
+glam = "0.33"
+landmass = "0.9.3"
+png = "0.17.16"
+rayon = "1.10.0"
+rerecast = "0.5.0"
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

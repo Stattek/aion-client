@@ -1,0 +1,950 @@
+//! Quest play: which quest to work on and what to do for it ([`Brain`]), and how to click
+//! through an NPC's quest dialog ([`TalkRun`]).
+//!
+//! The server runs all quest logic; the client only talks to NPCs, kills, loots, uses objects
+//! and presses dialog buttons. Retail knows which buttons a page has from its HTML dialog files
+//! (`data/dialogs`, not available here), so [`TalkRun`] presses the likely ones in order and
+//! reads the server's answer: an action no quest handler takes comes back as a dialog page with
+//! the same number (`DialogService.handleQuestDialogueOrSendNextPage`), a taken one changes the
+//! quest (SM_QUEST_ACTION) or shows another page.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use aion_client::world::Dialog;
+use aion_client::World;
+use aion_data::{GameData, QuestRace, QuestTemplate};
+use aion_proto::game::cm::{self, dialog_action as act};
+use aion_proto::game::sm::{quest_status, QuestEntry};
+use aion_proto::game::types::{Position, Race};
+use tracing::debug;
+
+/// Which quests the bot does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum QuestFocus {
+    /// Campaign (mission) quests only.
+    Campaign,
+    /// Side quests only.
+    Side,
+    /// Both, campaign first.
+    All,
+}
+
+/// How long a quest the bot can't make progress on is left alone.
+const SHELVE_FOR: Duration = Duration::from_secs(600);
+/// Failed attempts (talks that changed nothing, uses without effect) before shelving.
+const MAX_FAILURES: u32 = 6;
+
+/// One thing to do next.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Task {
+    /// Talk to an NPC (template id) about a quest; `accept` = the quest isn't started yet.
+    Talk { quest: u32, npc: u32, accept: bool },
+    /// Kill NPCs with these template ids.
+    Kill { quest: u32, npcs: Vec<u32> },
+    /// Use objects with these template ids (quest items lying around).
+    Use { quest: u32, npcs: Vec<u32> },
+    /// Gather from gatherables with these template ids (ore, plants).
+    Gather { quest: u32, npcs: Vec<u32> },
+    /// Walk close to an NPC (at-distance event).
+    Approach { quest: u32, npc: u32 },
+    /// Use a quest item from the inventory.
+    UseItem { quest: u32, item: u32 },
+    /// Walk into a quest zone.
+    Visit { quest: u32, zone: String, at: Position },
+    /// Fly through flying rings: `(center, plane normal)` each.
+    Rings { quest: u32, rings: Vec<([f32; 3], [f32; 3])> },
+    /// Ride a windstream (template id = windstream id / 1000).
+    Windstream { quest: u32, id: u32 },
+    /// Cast a quest skill (`registerQuestSkill`) on a quest NPC in sight, or on ourselves.
+    CastSkill { quest: u32, skill: u32, npcs: Vec<u32> },
+    /// Hand in from the quest journal (`can_report` quests without a reward choice).
+    Report { quest: u32 },
+    /// Go one map closer to a quest zone, flying rings or windstream: use `npc` with `hop`.
+    Travel { quest: u32, npc: u32, hop: Hop },
+    /// Buy `count` of `item` from one of the merchants `npcs`.
+    Buy { quest: u32, item: u32, count: u64, npcs: Vec<u32> },
+}
+
+impl Task {
+    pub fn quest(&self) -> u32 {
+        match self {
+            Task::Talk { quest, .. }
+            | Task::Kill { quest, .. }
+            | Task::Use { quest, .. }
+            | Task::Gather { quest, .. }
+            | Task::Approach { quest, .. }
+            | Task::UseItem { quest, .. }
+            | Task::Visit { quest, .. }
+            | Task::Rings { quest, .. }
+            | Task::Windstream { quest, .. }
+            | Task::CastSkill { quest, .. }
+            | Task::Travel { quest, .. }
+            | Task::Buy { quest, .. }
+            | Task::Report { quest } => *quest,
+        }
+    }
+}
+
+/// Class name as quest templates list it (`PlayerClass` order).
+pub fn class_name(class_id: u32) -> &'static str {
+    const NAMES: [&str; 17] = [
+        "WARRIOR", "GLADIATOR", "TEMPLAR", "SCOUT", "ASSASSIN", "RANGER", "MAGE", "SORCERER", "SPIRIT_MASTER", "PRIEST", "CLERIC",
+        "CHANTER", "ENGINEER", "RIDER", "GUNNER", "ARTIST", "BARD",
+    ];
+    NAMES.get(class_id as usize).copied().unwrap_or("WARRIOR")
+}
+
+/// Tag of the class-specific reward lists (`<fighter_selectable_reward>`, …); starting classes have none.
+pub fn class_reward_group(class_id: u32) -> &'static str {
+    match class_id {
+        1 => "fighter",
+        2 => "knight",
+        4 => "assassin",
+        5 => "ranger",
+        7 => "wizard",
+        8 => "elementalist",
+        10 => "priest",
+        11 => "chanter",
+        13 => "rider",
+        14 => "gunner",
+        16 => "bard",
+        _ => "",
+    }
+}
+
+/// How to get from one map to another through an NPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hop {
+    /// Teleporter: AIRLINE_SERVICE dialog → map (SM_TELEPORT_MAP) → CM_TELEPORT_SELECT.
+    Teleporter { loc_id: u32 },
+    /// Portal: talk (use bar), or press `dialog` on its page.
+    Portal { dialog: Option<u16> },
+}
+
+/// One way out of a map.
+#[derive(Debug, Clone, Copy)]
+struct Edge {
+    npc: u32,
+    hop: Hop,
+    to_map: u32,
+    required_quest: Option<u32>,
+    min_level: u8,
+}
+
+/// A flight transport within a map: talk to `npc` (standing at `start`), fly `seconds`, land at
+/// `end`. All flight routes in the data start and end on the same map, so they are shortcuts
+/// (across gaps the navmesh can't cross, or much shorter than walking), not map changes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Flight {
+    pub npc: u32,
+    pub loc_id: u32,
+    pub start: Position,
+    pub end: Position,
+    pub seconds: f32,
+    pub price: u32,
+    required_quest: Option<u32>,
+}
+
+/// Where to find an NPC: an object in sight, its nearest spawn spot on this map, or the first
+/// hop of the way to a map it spawns on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Location {
+    Visible { object_id: u32, position: Position },
+    Spot(Position),
+    /// Use `npc` (on this map) with `hop` to get one map closer.
+    Travel { npc: u32, hop: Hop },
+}
+
+impl Location {
+    /// Distance used to rank candidates; anything on another map comes after everything here.
+    pub fn cost(&self, from: &Position) -> f32 {
+        match self {
+            Location::Visible { position, .. } | Location::Spot(position) => position.distance(from),
+            Location::Travel { .. } => 100_000.0,
+        }
+    }
+}
+
+/// Per-quest memory of what didn't work in the current quest state.
+#[derive(Debug, Default)]
+struct Attempts {
+    /// `status << 24 | vars` the entries are for; reset when the quest moves on.
+    key: u32,
+    tried_npcs: Vec<u32>,
+    reported: bool,
+    visited: Vec<String>,
+    used_items: Vec<u32>,
+    rings: bool,
+    windstreams: Vec<u32>,
+    skills: Vec<u32>,
+}
+
+pub struct Brain {
+    data: Arc<GameData>,
+    focus: QuestFocus,
+    race: QuestRace,
+    class_name: &'static str,
+    reward_group: &'static str,
+    shelved: HashMap<u32, Instant>,
+    failures: HashMap<u32, u32>,
+    attempts: HashMap<u32, Attempts>,
+    /// Map → ways out of it.
+    edges: HashMap<u32, Vec<Edge>>,
+    /// Map → flight transports on it.
+    flights: HashMap<u32, Vec<Flight>>,
+}
+
+impl Brain {
+    pub fn new(data: Arc<GameData>, focus: QuestFocus, race: Race, class_id: u32) -> Self {
+        let race = if race == Race::Asmodian { QuestRace::Asmodians } else { QuestRace::Elyos };
+        let edges = travel_edges(&data, race);
+        let flights = flights(&data, race);
+        Self {
+            data,
+            focus,
+            race,
+            class_name: class_name(class_id),
+            reward_group: class_reward_group(class_id),
+            shelved: HashMap::new(),
+            failures: HashMap::new(),
+            attempts: HashMap::new(),
+            edges,
+            flights,
+        }
+    }
+
+    pub fn data(&self) -> &GameData {
+        &self.data
+    }
+
+    pub fn name(&self, quest: u32) -> &str {
+        self.data.quests.get(quest).map(|t| t.name.as_str()).unwrap_or("?")
+    }
+
+    /// Rewards to choose from for this character.
+    /// SETPRO buttons of `npc` the quest handler acts on, with the quest vars it acts at.
+    pub fn buttons(&self, quest: u32, npc: u32) -> Vec<(u16, Vec<u8>)> {
+        let Some(t) = self.data.quests.get(quest) else { return Vec::new() };
+        t.script.button_vars.iter().filter(|(n, _, _)| *n == npc).map(|(_, b, v)| (*b, v.clone())).collect()
+    }
+
+    pub fn reward_choices(&self, quest: u32) -> u8 {
+        self.data.quests.get(quest).map(|t| t.reward_choices(self.reward_group)).unwrap_or(0)
+    }
+
+    /// Whether `npc` is an escort target of the quest (walk there at the escorted NPC's pace).
+    pub fn is_escort_target(&self, quest: u32, npc: u32) -> bool {
+        self.data.quests.get(quest).is_some_and(|t| t.script.escort_targets.contains(&npc))
+    }
+
+    fn wanted(&self, t: &QuestTemplate) -> bool {
+        let race_ok = t.race == QuestRace::All || t.race == self.race;
+        let class_ok = t.classes.is_empty() || t.classes.iter().any(|c| c == self.class_name);
+        let kind_ok = match self.focus {
+            QuestFocus::Campaign => t.is_campaign(),
+            QuestFocus::Side => t.is_side(),
+            QuestFocus::All => t.is_campaign() || t.is_side(),
+        };
+        race_ok && class_ok && kind_ok && !t.is_repeatable()
+    }
+
+    fn shelved(&self, quest: u32) -> bool {
+        self.shelved.get(&quest).is_some_and(|until| Instant::now() < *until)
+    }
+
+    pub fn shelve(&mut self, quest: u32, why: &str) {
+        debug!(quest, name = self.name(quest), why, "shelving quest");
+        self.shelved.insert(quest, Instant::now() + SHELVE_FOR);
+        self.failures.remove(&quest);
+    }
+
+    /// A step went nowhere; shelves the quest after a few.
+    pub fn failed(&mut self, quest: u32, why: &str) {
+        let n = self.failures.entry(quest).or_insert(0);
+        *n += 1;
+        if *n >= MAX_FAILURES {
+            self.shelve(quest, why);
+        }
+    }
+
+    pub fn progressed(&mut self, q: &QuestEntry) {
+        self.failures.remove(&q.quest_id);
+        self.shelved.remove(&q.quest_id);
+    }
+
+    fn attempts(&mut self, q: &QuestEntry) -> &mut Attempts {
+        let key = (q.status as u32) << 24 | (q.vars & 0x00ff_ffff);
+        let a = self.attempts.entry(q.quest_id).or_default();
+        if a.key != key {
+            *a = Attempts { key, ..Default::default() };
+        }
+        a
+    }
+
+    fn attempts_of(&mut self, world: &World, quest: u32) -> &mut Attempts {
+        let q = world.quest(quest).copied().unwrap_or(QuestEntry { quest_id: quest, status: quest_status::NONE, vars: 0 });
+        self.attempts(&q)
+    }
+
+    /// The NPC didn't help with the quest in its current state.
+    pub fn npc_useless(&mut self, world: &World, quest: u32, npc: u32) {
+        self.attempts_of(world, quest).tried_npcs.push(npc);
+        self.failed(quest, "talks lead nowhere");
+    }
+
+    pub fn reported(&mut self, world: &World, quest: u32) {
+        self.attempts_of(world, quest).reported = true;
+    }
+
+    pub fn visited(&mut self, world: &World, quest: u32, zone: &str) {
+        self.attempts_of(world, quest).visited.push(zone.to_string());
+    }
+
+    pub fn item_used(&mut self, world: &World, quest: u32, item: u32) {
+        self.attempts_of(world, quest).used_items.push(item);
+    }
+
+    pub fn rings_flown(&mut self, world: &World, quest: u32) {
+        self.attempts_of(world, quest).rings = true;
+    }
+
+    pub fn skill_cast(&mut self, world: &World, quest: u32, skill: u32) {
+        self.attempts_of(world, quest).skills.push(skill);
+    }
+
+    pub fn windstream_ridden(&mut self, world: &World, quest: u32, id: u32) {
+        self.attempts_of(world, quest).windstreams.push(id);
+    }
+
+    /// First hop towards any of `maps` (breadth first over teleporters and portals).
+    pub fn route(&self, world: &World, maps: &[u32]) -> Option<(u32, Hop)> {
+        let from = world.world_id;
+        if maps.contains(&from) {
+            return None;
+        }
+        let level = world.stats.level.min(255) as u8;
+        let usable = |e: &&Edge| e.required_quest.is_none_or(|q| world.is_completed(q)) && level >= e.min_level;
+        let mut first: HashMap<u32, (u32, Hop)> = HashMap::new();
+        let mut queue = std::collections::VecDeque::from([from]);
+        let mut seen = std::collections::HashSet::from([from]);
+        while let Some(map) = queue.pop_front() {
+            for e in self.edges.get(&map).into_iter().flatten().filter(usable) {
+                if !seen.insert(e.to_map) {
+                    continue;
+                }
+                let hop = if map == from { (e.npc, e.hop) } else { first[&map] };
+                if maps.contains(&e.to_map) {
+                    return Some(hop);
+                }
+                first.insert(e.to_map, hop);
+                queue.push_back(e.to_map);
+            }
+        }
+        None
+    }
+
+    /// Flight transports on the current map this character may take (quest done, kinah).
+    pub fn flights<'a>(&'a self, world: &'a World) -> impl Iterator<Item = &'a Flight> {
+        let kinah = world.item_count(KINAH);
+        self.flights
+            .get(&world.world_id)
+            .into_iter()
+            .flatten()
+            .filter(move |f| f.required_quest.is_none_or(|q| world.is_completed(q)) && kinah >= f.price as u64)
+    }
+
+    fn spot_on_map(&self, world: &World, npc: u32) -> Option<Position> {
+        self.data
+            .quests
+            .spots(npc, world.world_id)
+            .map(|s| Position { x: s.x, y: s.y, z: s.z, heading: 0 })
+            .min_by(|a, b| a.distance(&world.position).total_cmp(&b.distance(&world.position)))
+    }
+
+    /// The visible NPC (or gatherable), its nearest spawn spot on this map, or the way to its map.
+    pub fn locate(&self, world: &World, npc: u32) -> Option<Location> {
+        if let Some(n) = world.nearest_with_template(&[npc], 150.0, &|n| !n.dead) {
+            return Some(Location::Visible { object_id: n.info.object_id, position: n.position });
+        }
+        if let Some((&object_id, &(_, position))) =
+            world.gatherables.iter().filter(|(_, (t, _))| *t == npc).min_by(|a, b| a.1 .1.distance(&world.position).total_cmp(&b.1 .1.distance(&world.position)))
+        {
+            return Some(Location::Visible { object_id, position });
+        }
+        if let Some(p) = self.spot_on_map(world, npc) {
+            return Some(Location::Spot(p));
+        }
+        let maps: Vec<u32> = self.data.quests.spawns.get(&npc).into_iter().flatten().map(|s| s.map_id).collect();
+        self.route(world, &maps).map(|(npc, hop)| Location::Travel { npc, hop })
+    }
+
+    fn located(&self, world: &World, npcs: &[u32]) -> bool {
+        npcs.iter().any(|&n| self.locate(world, n).is_some())
+    }
+
+    /// Nearest located NPC from the groups, in order of preference; NPCs on other maps only when
+    /// none of the group is on this one.
+    pub fn nearest_npc(&self, world: &World, groups: &[&[u32]], skip: &[u32]) -> Option<u32> {
+        for group in groups {
+            let best = group
+                .iter()
+                .filter(|n| !skip.contains(n))
+                .filter_map(|&n| self.locate(world, n).map(|l| (n, l.cost(&world.position))))
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((n, _)) = best {
+                return Some(n);
+            }
+        }
+        None
+    }
+
+    /// Picks the next thing to do: hand in finished quests, advance started ones (campaign
+    /// first when both are wanted), else pick up an available quest on this map.
+    pub fn next_task(&mut self, world: &World) -> Option<Task> {
+        let now = Instant::now();
+        self.shelved.retain(|_, until| *until > now);
+        let mut active: Vec<(QuestEntry, bool)> = world
+            .quests
+            .values()
+            .filter(|q| matches!(q.status, quest_status::START | quest_status::REWARD))
+            .filter(|q| !self.shelved(q.quest_id))
+            .filter_map(|q| self.data.quests.get(q.quest_id).filter(|t| self.wanted(t)).map(|t| (*q, t.is_campaign())))
+            .collect();
+        active.sort_by_key(|(q, campaign)| (q.status != quest_status::REWARD, !campaign, q.quest_id));
+        for (q, _) in active {
+            match self.active_task(world, &q) {
+                Some(task) => return Some(task),
+                None => self.shelve(q.quest_id, "nothing left to try"),
+            }
+        }
+
+        // pick up a new one: the server's list of quests startable on this map
+        let mut offers: Vec<(bool, f32, u32, u32)> = Vec::new();
+        for &(id, available) in &world.nearby_quests {
+            if !available || self.shelved(id) || world.is_completed(id) {
+                continue;
+            }
+            if world.quest(id).is_some_and(|q| q.status != quest_status::NONE && q.status != quest_status::LOCKED) {
+                continue;
+            }
+            let Some(t) = self.data.quests.get(id).filter(|t| self.wanted(t)) else { continue };
+            let s = &t.script;
+            let starters = if !s.start_npcs.is_empty() {
+                s.start_npcs.clone()
+            } else {
+                let hinted: Vec<u32> = s.npc_vars.iter().filter(|(_, v)| v.contains(&0)).map(|(n, _)| *n).collect();
+                if hinted.is_empty() { s.talk_npcs.clone() } else { hinted }
+            };
+            let tried = self.attempts.get(&id).map(|a| a.tried_npcs.clone()).unwrap_or_default();
+            if let Some(npc) = self.nearest_npc(world, &[&starters], &tried) {
+                let d = self.locate(world, npc).map(|l| l.cost(&world.position)).unwrap_or(f32::MAX);
+                offers.push((!t.is_campaign(), d, id, npc));
+            }
+        }
+        offers.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        offers.first().map(|&(_, _, quest, npc)| Task::Talk { quest, npc, accept: true })
+    }
+
+    fn active_task(&mut self, world: &World, q: &QuestEntry) -> Option<Task> {
+        let data = self.data.clone();
+        let t = data.quests.get(q.quest_id)?;
+        let s = &t.script;
+        let (tried, reported, visited, used_items, rings_done, ridden, cast) = {
+            let a = self.attempts(q);
+            (a.tried_npcs.clone(), a.reported, a.visited.clone(), a.used_items.clone(), a.rings, a.windstreams.clone(), a.skills.clone())
+        };
+        let var0 = q.var(0);
+        let hinted: Vec<u32> = s.npc_vars.iter().filter(|(_, v)| v.contains(&var0)).map(|(n, _)| *n).collect();
+        let quest = q.quest_id;
+
+        if q.status == quest_status::REWARD {
+            if t.can_report && t.reward_choices(self.reward_group) == 0 && !reported {
+                return Some(Task::Report { quest });
+            }
+            let groups: [&[u32]; 4] = [&s.end_npcs, &hinted, &s.talk_npcs, &s.start_npcs];
+            return self.nearest_npc(world, &groups, &tried).map(|npc| Task::Talk { quest, npc, accept: false });
+        }
+
+        // kill counters (quest_kill) and items to collect, while the quest is at their step
+        for k in &t.kills {
+            if q.var(k.var) < k.count && self.located(world, &k.npc_ids) {
+                return Some(Task::Kill { quest, npcs: k.npc_ids.clone() });
+            }
+        }
+        let mut objectives_done = true;
+        for &(item, count) in &t.collect {
+            if world.item_count(item) >= count as u64 {
+                continue;
+            }
+            let mut droppers: Vec<u32> =
+                t.drops.iter().filter(|d| d.item == item && d.step.is_none_or(|st| st == var0)).map(|d| d.npc).collect();
+            if t.drops.iter().all(|d| d.item != item) {
+                // not a quest drop: gathered (ore, plants) when something yields it, else bought
+                droppers = data.quests.gather_sources.get(&item).cloned().unwrap_or_default();
+                if droppers.is_empty() {
+                    let sellers: Vec<u32> = data.quests.sold_by.get(&item).into_iter().flatten().copied().filter(|n| serves(&data, *n, self.race)).collect();
+                    if sellers.is_empty() {
+                        continue; // handed out by the quest itself, or a reward of another quest
+                    }
+                    objectives_done = false;
+                    let count = count as u64 - world.item_count(item);
+                    if self.nearest_npc(world, &[&sellers], &tried).is_some() {
+                        return Some(Task::Buy { quest, item, count, npcs: sellers });
+                    }
+                    continue;
+                }
+            }
+            if droppers.is_empty() {
+                continue; // not this step's items
+            }
+            objectives_done = false;
+            if !self.located(world, &droppers) {
+                continue;
+            }
+            let q = &data.quests;
+            return Some(if droppers.iter().all(|n| q.gatherables.contains(n)) {
+                Task::Gather { quest, npcs: droppers }
+            } else if droppers.iter().all(|&n| q.npc(n).is_some_and(|n| n.is_object())) {
+                Task::Use { quest, npcs: droppers }
+            } else {
+                Task::Kill { quest, npcs: droppers }
+            });
+        }
+
+        // NPCs the handler checks at this step
+        if let Some(npc) = self.nearest_npc(world, &[&hinted], &tried) {
+            return Some(Task::Talk { quest, npc, accept: false });
+        }
+        // NPCs to walk up to
+        if let Some(npc) = self.nearest_npc(world, &[&s.approach_npcs], &tried) {
+            return Some(Task::Approach { quest, npc });
+        }
+        if objectives_done {
+            if let Some(npc) = self.nearest_npc(world, &[&s.end_npcs], &tried) {
+                return Some(Task::Talk { quest, npc, accept: false });
+            }
+        }
+        // quest items to use (in their zone, if the handler has one)
+        let usable: Vec<u32> = s.use_items.iter().chain(&t.work_items).copied().filter(|i| world.item_count(*i) > 0 && !used_items.contains(i)).collect();
+        if let Some(&item) = usable.first() {
+            if let Some(task) = self.zone_task(world, quest, s, &visited) {
+                return Some(task);
+            }
+            return Some(Task::UseItem { quest, item });
+        }
+        // kill events only count in their var range, when the handler says
+        let kill_now = s.kill_vars.is_empty() || s.kill_vars.iter().any(|&(from, to)| (from..to).contains(&var0));
+        let kill_npcs: &[u32] = if kill_now { &s.kill_npcs } else { &[] };
+        // (a monster in sight comes first: kill_spawned spawners would only spawn another one)
+        let kill_first = (!s.npc_vars.is_empty() && hinted.is_empty() && self.located(world, kill_npcs))
+            || world.nearest_with_template(kill_npcs, 60.0, &|n| !n.dead).is_some();
+        if !kill_first {
+            if let Some(npc) = self.nearest_npc(world, &[&s.talk_npcs], &tried) {
+                return Some(Task::Talk { quest, npc, accept: false });
+            }
+        }
+        if self.located(world, kill_npcs) {
+            return Some(Task::Kill { quest, npcs: kill_npcs.to_vec() });
+        }
+        if let Some(npc) = self.nearest_npc(world, &[&s.talk_npcs], &tried) {
+            return Some(Task::Talk { quest, npc, accept: false });
+        }
+        if let Some(task) = self.zone_task(world, quest, s, &visited) {
+            return Some(task);
+        }
+        if !s.rings.is_empty() && !rings_done {
+            let rings: Vec<([f32; 3], [f32; 3])> = s
+                .rings
+                .iter()
+                .filter_map(|name| data.travel.rings.get(name))
+                .filter(|r| r.map_id == world.world_id)
+                .map(|r| (r.center, r.normal))
+                .collect();
+            if !rings.is_empty() {
+                return Some(Task::Rings { quest, rings });
+            }
+        }
+        if let Some(&skill) = s.skills.iter().find(|sk| !cast.contains(sk)) {
+            let npcs: Vec<u32> = s.kill_npcs.iter().chain(&s.talk_npcs).copied().collect();
+            return Some(Task::CastSkill { quest, skill, npcs });
+        }
+        if let Some(&id) = s.windstreams.iter().find(|id| !ridden.contains(id) && data.travel.flypath(**id).is_some_and(|p| p.start.map_id == world.world_id)) {
+            return Some(Task::Windstream { quest, id });
+        }
+        // zones, rings and windstreams on other maps: travel there
+        let mut maps: Vec<u32> = s.zones.iter().filter(|z| !visited.contains(z)).filter_map(|z| data.quests.zones.get(z)).map(|z| z.map_id).collect();
+        if !rings_done {
+            maps.extend(s.rings.iter().filter_map(|r| data.travel.rings.get(r)).map(|r| r.map_id));
+        }
+        maps.extend(s.windstreams.iter().filter(|id| !ridden.contains(id)).filter_map(|id| data.travel.flypath(*id)).map(|p| p.start.map_id));
+        if !maps.contains(&world.world_id) {
+            if let Some((npc, hop)) = self.route(world, &maps) {
+                return Some(Task::Travel { quest, npc, hop });
+            }
+        }
+        None
+    }
+
+    fn zone_task(&self, world: &World, quest: u32, s: &aion_data::QuestScript, visited: &[String]) -> Option<Task> {
+        s.zones.iter().filter(|z| !visited.contains(z)).find_map(|zone| {
+            let z = self.data.quests.zones.get(zone).filter(|z| z.map_id == world.world_id)?;
+            Some(Task::Visit { quest, zone: zone.clone(), at: Position { x: z.x, y: z.y, z: z.z, heading: 0 } })
+        })
+    }
+}
+
+const KINAH: u32 = 182_400_001;
+
+/// Whether `npc` is a teleporter that serves `race` (the other race's ones are hostile).
+fn serves(data: &GameData, npc: u32, race: QuestRace) -> bool {
+    data.quests.npc(npc).is_none_or(|t| t.serves(race))
+}
+
+/// Flight transports by map, starting at each spawn of their teleporter.
+pub fn flights(data: &GameData, race: QuestRace) -> HashMap<u32, Vec<Flight>> {
+    let mut flights: HashMap<u32, Vec<Flight>> = HashMap::new();
+    for (&npc, locs) in data.travel.teleporters.iter().filter(|(n, _)| serves(data, **n, race)) {
+        for l in locs.iter().filter(|l| l.kind == aion_data::TeleportKind::Flight) {
+            let Some(path) = data.travel.flypath(l.teleport_id) else { continue };
+            for spot in data.quests.spots(npc, path.start.map_id) {
+                let e = path.end;
+                flights.entry(path.start.map_id).or_default().push(Flight {
+                    npc,
+                    loc_id: l.loc_id,
+                    start: Position { x: spot.x, y: spot.y, z: spot.z, heading: 0 },
+                    end: Position { x: e.x, y: e.y, z: e.z, heading: 0 },
+                    seconds: path.seconds,
+                    price: l.price,
+                    required_quest: l.required_quest,
+                });
+            }
+        }
+    }
+    flights
+}
+
+/// Teleporter and portal NPCs by the map they stand on, with where they lead.
+fn travel_edges(data: &GameData, race: QuestRace) -> HashMap<u32, Vec<Edge>> {
+    let mut edges: HashMap<u32, Vec<Edge>> = HashMap::new();
+    let maps_of = |npc: u32| -> Vec<u32> {
+        let mut m: Vec<u32> = data.quests.spawns.get(&npc).into_iter().flatten().map(|s| s.map_id).collect();
+        m.sort_unstable();
+        m.dedup();
+        m
+    };
+    for (&npc, locs) in data.travel.teleporters.iter().filter(|(n, _)| serves(data, **n, race)) {
+        for map in maps_of(npc) {
+            for l in locs {
+                if let Some(to) = data.travel.teleport_locations.get(&l.loc_id).filter(|p| p.map_id != map) {
+                    let hop = Hop::Teleporter { loc_id: l.loc_id };
+                    edges.entry(map).or_default().push(Edge { npc, hop, to_map: to.map_id, required_quest: l.required_quest, min_level: 0 });
+                }
+            }
+        }
+    }
+    let race_name = if race == QuestRace::Asmodians { "ASMODIANS" } else { "ELYOS" };
+    for (&npc, paths) in &data.travel.portals {
+        for map in maps_of(npc) {
+            for p in paths.iter().filter(|p| p.race.as_deref().is_none_or(|r| r == race_name)) {
+                if let Some(to) = data.travel.portal_locations.get(&p.loc_id).filter(|l| l.map_id != map) {
+                    let hop = Hop::Portal { dialog: p.dialog };
+                    edges.entry(map).or_default().push(Edge { npc, hop, to_map: to.map_id, required_quest: None, min_level: p.min_level });
+                }
+            }
+        }
+    }
+    edges
+}
+
+/// What to do after a dialog event.
+#[derive(Debug, PartialEq)]
+pub enum TalkStep {
+    Send(Vec<u8>),
+    Wait,
+    /// Conversation over (the window may still be open: close it).
+    Done,
+}
+
+/// No answer to a button within this time: the handler took it without a reply (or ignored it).
+const ANSWER_TIMEOUT: Duration = Duration::from_millis(2500);
+const TALK_TIMEOUT: Duration = Duration::from_secs(30);
+/// Buttons tried per conversation.
+const MAX_ACTIONS: usize = 14;
+
+/// Reward selection windows (`DialogPage.SELECT_QUEST_REWARD_WINDOW1..10`).
+fn is_reward_page(page: u16) -> bool {
+    matches!(page, 5..=8 | 45..=50)
+}
+
+/// Step n of a `SELECTn` page family (SELECT1 = 1011, SELECT1_1 = 1012, …, SELECT10 = 4080).
+fn step_of(page: u16) -> Option<u16> {
+    (act::SELECT1..act::SELECT1 + 10 * act::SELECT_STEP).contains(&page).then(|| (page - act::SELECT1) / act::SELECT_STEP + 1)
+}
+
+/// Buttons to try on a quest page, most likely first.
+fn candidates(page: u16, status: u8) -> Vec<u16> {
+    let mut v = Vec::new();
+    if matches!(status, quest_status::NONE | quest_status::LOCKED) || status == quest_status::COMPLETE {
+        // start page: the "accept" button (`QuestOfferWnd`), or a SETPRO1 that starts it
+        v.extend([act::QUEST_ACCEPT_1, act::SETPRO1, act::QUEST_ACCEPT_SIMPLE, act::QUEST_ACCEPT]);
+        return v;
+    }
+    let step = step_of(page);
+    if let Some(k) = step {
+        v.push(act::SETPRO1 + k - 1);
+    }
+    v.extend([act::SELECT_QUEST_REWARD, act::CHECK_USER_HAS_QUEST_ITEM, act::CHECK_USER_HAS_QUEST_ITEM_SIMPLE]);
+    if let Some(k) = step {
+        v.push(act::SETPRO1 + k);
+        if k > 1 {
+            v.push(act::SETPRO1 + k - 2);
+        }
+    }
+    v.extend((0..8).map(|i| act::SETPRO1 + i));
+    if step.is_some() {
+        v.push(page + 1); // read on (SELECTn_1)
+    }
+    let mut seen = Vec::new();
+    v.retain(|a| {
+        let new = !seen.contains(a);
+        seen.push(*a);
+        new
+    });
+    v
+}
+
+/// One conversation with an NPC about a quest.
+#[derive(Debug)]
+pub struct TalkRun {
+    pub object_id: u32,
+    pub npc: u32,
+    pub quest: u32,
+    reward_choices: u8,
+    /// SETPRO buttons the handler acts on for this NPC, with the vars it acts at.
+    buttons: Vec<(u16, Vec<u8>)>,
+    /// Quest var 0 now.
+    var: u8,
+    /// Last real page (not an echo of a button).
+    page: u16,
+    selected: bool,
+    sent: Vec<u16>,
+    last: Option<(u16, Instant)>,
+    started: Instant,
+    pub progressed: bool,
+}
+
+impl TalkRun {
+    /// Starts talking (CM_SHOW_DIALOG).
+    pub fn start(object_id: u32, npc: u32, quest: u32, reward_choices: u8, buttons: Vec<(u16, Vec<u8>)>, var: u8) -> (Self, Vec<u8>) {
+        let run = Self {
+            object_id,
+            npc,
+            quest,
+            reward_choices,
+            buttons,
+            var,
+            page: 0,
+            selected: false,
+            sent: Vec::new(),
+            last: None,
+            started: Instant::now(),
+            progressed: false,
+        };
+        (run, cm::show_dialog(object_id))
+    }
+
+    fn send(&mut self, action: u16, ext: u16) -> TalkStep {
+        self.sent.push(action);
+        self.last = Some((action, Instant::now()));
+        debug!(quest = self.quest, page = self.page, action, "dialog button");
+        TalkStep::Send(cm::dialog_select(self.object_id, action, ext, self.page, self.quest))
+    }
+
+    /// Presses the next untried button on the current page.
+    fn next(&mut self, status: u8) -> TalkStep {
+        if self.sent.len() >= MAX_ACTIONS {
+            return TalkStep::Done;
+        }
+        let mut order = candidates(self.page, status);
+        if status == quest_status::START {
+            // buttons the handler takes at this var first, those it takes only at other vars last
+            let at = |a: &u16, now: bool| self.buttons.iter().any(|(b, v)| b == a && v.contains(&self.var) == now);
+            let (mut first, rest): (Vec<u16>, Vec<u16>) = order.into_iter().partition(|a| at(a, true));
+            let (mut last, rest): (Vec<u16>, Vec<u16>) = rest.into_iter().partition(|a| at(a, false));
+            for (b, v) in &self.buttons {
+                if v.contains(&self.var) && !first.contains(b) {
+                    first.push(*b);
+                }
+            }
+            first.extend(rest);
+            first.append(&mut last);
+            order = first;
+        }
+        match order.into_iter().find(|a| !self.sent.contains(a)) {
+            Some(a) => self.send(a, 0),
+            None => TalkStep::Done,
+        }
+    }
+
+    /// SM_DIALOG_WINDOW. `status` is the quest's current status for the quest the page is about.
+    pub fn on_page(&mut self, d: Dialog, status: &dyn Fn(u32) -> u8) -> TalkStep {
+        if d.object_id != self.object_id {
+            return TalkStep::Wait;
+        }
+        if d.quest_id != 0 && d.quest_id != self.quest {
+            // the NPC shows another of our quests first (e.g. its reward): handle that one
+            debug!(from = self.quest, to = d.quest_id, "dialog switched quest");
+            self.quest = d.quest_id;
+            self.sent.clear();
+        }
+        let echo = self.last.is_some_and(|(a, _)| a == d.page);
+        self.last = None;
+        let st = status(self.quest);
+        match d.page {
+            0 => TalkStep::Done,
+            // quest list / greeting: pick our quest
+            10 | 1011 if d.quest_id == 0 => {
+                if self.selected {
+                    TalkStep::Done
+                } else {
+                    self.selected = true;
+                    self.page = d.page;
+                    self.send(act::QUEST_SELECT, 0)
+                }
+            }
+            // ask-to-accept window
+            4 => {
+                self.page = 4;
+                self.selected = true;
+                self.send(act::QUEST_ACCEPT_1, 1)
+            }
+            p if is_reward_page(p) => {
+                self.page = p;
+                self.selected = true;
+                let action = if self.reward_choices > 0 { act::SELECTED_QUEST_REWARD1 } else { act::SELECTED_QUEST_NOREWARD };
+                if self.sent.contains(&action) {
+                    return TalkStep::Done;
+                }
+                self.send(action, 1)
+            }
+            // accept/refuse acknowledgements
+            1003 | 1004 => TalkStep::Done,
+            // QUEST_SELECT echoed: this NPC has nothing for the quest
+            p if echo && (p == act::QUEST_SELECT || self.page == 10) => TalkStep::Done,
+            _ if echo => self.next(st),
+            p => {
+                self.page = p;
+                self.selected = true;
+                self.next(st)
+            }
+        }
+    }
+
+    /// SM_QUEST_ACTION for any quest.
+    pub fn on_quest(&mut self, q: &QuestEntry) {
+        if q.quest_id == self.quest {
+            self.progressed = true;
+            self.var = q.var(0);
+        }
+    }
+
+    /// Timeouts: a button the server took silently counts as not taken; the whole talk is bounded.
+    pub fn tick(&mut self, status: u8) -> TalkStep {
+        if self.started.elapsed() > TALK_TIMEOUT {
+            return TalkStep::Done;
+        }
+        match self.last {
+            Some((_, at)) if at.elapsed() > ANSWER_TIMEOUT => {
+                self.last = None;
+                if self.progressed { TalkStep::Done } else { self.next(status) }
+            }
+            None if self.page == 0 && self.started.elapsed() > ANSWER_TIMEOUT => TalkStep::Done,
+            _ => TalkStep::Wait,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aion_proto::codec::Reader;
+
+    fn action_of(step: &TalkStep) -> u16 {
+        let TalkStep::Send(p) = step else { panic!("{step:?}") };
+        let mut r = Reader::new(&p[5..]);
+        r.u32().unwrap();
+        r.u16().unwrap()
+    }
+
+    #[test]
+    fn steps_of_pages() {
+        assert_eq!(step_of(1011), Some(1));
+        assert_eq!(step_of(1012), Some(1));
+        assert_eq!(step_of(1352), Some(2));
+        assert_eq!(step_of(1693), Some(3));
+        assert_eq!(step_of(4080), Some(10));
+        assert_eq!(step_of(10), None);
+        assert_eq!(candidates(1693, quest_status::START)[0], act::SETPRO1 + 2);
+        assert_eq!(candidates(1011, quest_status::NONE)[0], act::QUEST_ACCEPT_1);
+    }
+
+    #[test]
+    fn accept_flow() {
+        let st = |_| quest_status::NONE;
+        let (mut run, _) = TalkRun::start(77, 203057, 1102, 0, vec![], 0);
+        // NPC quest list → select the quest
+        let s = run.on_page(Dialog { object_id: 77, page: 10, quest_id: 0 }, &st);
+        assert_eq!(action_of(&s), act::QUEST_SELECT);
+        // start page → accept
+        let s = run.on_page(Dialog { object_id: 77, page: 4762, quest_id: 1102 }, &st);
+        assert_eq!(action_of(&s), act::QUEST_ACCEPT_1);
+        run.on_quest(&QuestEntry { quest_id: 1102, status: quest_status::START, vars: 0 });
+        assert!(run.progressed);
+        assert_eq!(run.on_page(Dialog { object_id: 77, page: 1003, quest_id: 1102 }, &st), TalkStep::Done);
+    }
+
+    #[test]
+    fn unhandled_button_echo_tries_the_next() {
+        let st = |_| quest_status::START;
+        let (mut run, _) = TalkRun::start(5, 203071, 1001, 3, vec![], 0);
+        let s = run.on_page(Dialog { object_id: 5, page: 1693, quest_id: 1001 }, &st);
+        assert_eq!(action_of(&s), act::SETPRO1 + 2);
+        // server: no handler took SETPRO3 → page 10002 echoed
+        let s = run.on_page(Dialog { object_id: 5, page: act::SETPRO1 + 2, quest_id: 1001 }, &st);
+        assert_eq!(action_of(&s), act::SELECT_QUEST_REWARD);
+        // reward window → pick the first reward
+        let s = run.on_page(Dialog { object_id: 5, page: 5, quest_id: 1001 }, &st);
+        assert_eq!(action_of(&s), act::SELECTED_QUEST_REWARD1);
+    }
+
+    #[test]
+    fn button_for_the_current_var_first() {
+        // 1002, Daminu at var 14: SETPRO6 (hand in, var 14) before SETPRO5 (step guess from the page)
+        let st = |_| quest_status::START;
+        let (mut run, _) = TalkRun::start(8, 730008, 1002, 0, vec![(act::SETPRO1 + 5, vec![14]), (act::SETPRO1 + 2, vec![3])], 14);
+        let s = run.on_page(Dialog { object_id: 8, page: 2461, quest_id: 1002 }, &st);
+        assert_eq!(action_of(&s), act::SETPRO1 + 5);
+        // without a match: the page's guess, and buttons of other vars after everything else
+        let (mut run, _) = TalkRun::start(8, 730008, 1002, 0, vec![(act::SETPRO1 + 4, vec![3])], 14);
+        let s = run.on_page(Dialog { object_id: 8, page: 2461, quest_id: 1002 }, &st);
+        assert_ne!(action_of(&s), act::SETPRO1 + 4);
+    }
+
+    #[test]
+    fn npc_without_the_quest() {
+        let st = |_| quest_status::REWARD;
+        let (mut run, _) = TalkRun::start(9, 203088, 1205, 0, vec![], 0);
+        let s = run.on_page(Dialog { object_id: 9, page: 10, quest_id: 0 }, &st);
+        assert_eq!(action_of(&s), act::QUEST_SELECT);
+        assert_eq!(run.on_page(Dialog { object_id: 9, page: act::QUEST_SELECT, quest_id: 1205 }, &st), TalkStep::Done);
+    }
+
+    #[test]
+    fn class_tables() {
+        assert_eq!(class_name(8), "SPIRIT_MASTER");
+        assert_eq!(class_reward_group(1), "fighter");
+        assert_eq!(class_reward_group(0), "");
+    }
+}

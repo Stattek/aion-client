@@ -1,6 +1,7 @@
-//! Point-to-point movement the way a mouse-click move looks to the server: CM_MOVE
-//! START_TO_POINT with the destination, position updates while running, CM_MOVE STOP on arrival.
-//! Straight lines with linearly interpolated z (no geodata yet).
+//! Movement the way mouse-click moves look to the server: CM_MOVE START_TO_POINT with the
+//! destination, position updates while running, CM_MOVE STOP on arrival. A path with corners
+//! (from a navmesh) is walked as one click per corner. Without ground heights the z between
+//! corners is interpolated linearly.
 
 use std::time::{Duration, Instant};
 
@@ -11,58 +12,123 @@ use aion_proto::game::types::Position;
 pub const RUN_SPEED: f32 = 6.0;
 /// Minimum gap between CM_MOVE updates (`Player_UpdateMovement` coalesces to 150 ms).
 pub const UPDATE_INTERVAL: Duration = Duration::from_millis(1000);
+/// Spacing of the ground-height samples between corners.
+const SAMPLE_STEP: f32 = 2.0;
 
 #[derive(Debug, Clone)]
 pub struct Mover {
-    from: Position,
-    to: Position,
+    /// The path from the start, with ground samples between the corners.
+    points: Vec<Position>,
+    /// Distance along `points` up to each point.
+    along: Vec<f32>,
+    /// Indices into `points` of the corners (the last one is the destination).
+    corners: Vec<usize>,
+    /// Corner currently walked towards.
+    leg: usize,
+    speed: f32,
     started: Instant,
-    duration: Duration,
     last_update: Instant,
 }
 
 impl Mover {
-    /// Starts a move from `from` to `to`. Returns the mover and the START packet.
-    pub fn start(from: Position, mut to: Position, speed: f32) -> (Self, Vec<u8>) {
-        let heading = from.heading_towards(&to);
-        to.heading = heading;
-        let mut start = from;
-        start.heading = heading;
-        let dist = from.distance(&to);
-        let duration = Duration::from_secs_f32(dist / speed.max(0.5));
+    /// Starts a straight move from `from` to `to`. Returns the mover and the START packet.
+    pub fn start(from: Position, to: Position, speed: f32) -> (Self, Vec<u8>) {
+        Self::start_path(from, &[to], speed, |_, _, _| None)
+    }
+
+    /// Starts walking through `corners` (the last is the destination). `ground(x, y, z)` gives
+    /// the ground height near `z`, used every couple of meters so reported positions follow
+    /// the terrain.
+    pub fn start_path(from: Position, corners: &[Position], speed: f32, ground: impl Fn(f32, f32, f32) -> Option<f32>) -> (Self, Vec<u8>) {
+        let mut points = vec![from];
+        let mut along = vec![0.0];
+        let mut corner_idx = Vec::with_capacity(corners.len());
+        let mut prev = from;
+        for &c in corners {
+            let d = prev.distance_2d(&c);
+            let n = (d / SAMPLE_STEP).ceil() as usize;
+            for k in 1..n {
+                let t = k as f32 / n as f32;
+                let (x, y, z) = (prev.x + (c.x - prev.x) * t, prev.y + (c.y - prev.y) * t, prev.z + (c.z - prev.z) * t);
+                points.push(Position { x, y, z: ground(x, y, z).unwrap_or(z), heading: 0 });
+            }
+            points.push(c);
+            corner_idx.push(points.len() - 1);
+            prev = c;
+        }
+        for i in 1..points.len() {
+            along.push(along[i - 1] + points[i - 1].distance(&points[i]));
+        }
         let now = Instant::now();
-        let packet = cm::move_packet(&start, move_type::START_TO_POINT, Some((to.x, to.y, to.z)));
-        (Self { from: start, to, started: now, duration, last_update: now }, packet)
+        let mut mover = Self { points, along, corners: corner_idx, leg: 0, speed: speed.max(0.5), started: now, last_update: now };
+        let packet = mover.leg_packet(from);
+        (mover, packet)
+    }
+
+    /// START_TO_POINT from `here` towards the current corner.
+    fn leg_packet(&mut self, mut here: Position) -> Vec<u8> {
+        let to = self.points[self.corners[self.leg]];
+        here.heading = here.heading_towards(&to);
+        cm::move_packet(&here, move_type::START_TO_POINT, Some((to.x, to.y, to.z)))
     }
 
     pub fn destination(&self) -> Position {
-        self.to
+        let mut d = *self.points.last().unwrap();
+        let prev = self.points[self.points.len().saturating_sub(2)];
+        if self.points.len() > 1 {
+            d.heading = prev.heading_towards(&d);
+        }
+        d
+    }
+
+    fn total(&self) -> f32 {
+        *self.along.last().unwrap()
+    }
+
+    fn travelled(&self) -> f32 {
+        (self.started.elapsed().as_secs_f32() * self.speed).min(self.total())
+    }
+
+    /// Position after walking `d` meters along the path.
+    fn position_at(&self, d: f32) -> Position {
+        if self.points.len() == 1 || d >= self.total() {
+            return self.destination();
+        }
+        let i = self.along.partition_point(|&a| a <= d).clamp(1, self.points.len() - 1);
+        let (a, b) = (self.points[i - 1], self.points[i]);
+        let seg = self.along[i] - self.along[i - 1];
+        let t = if seg > 0.0 { (d - self.along[i - 1]) / seg } else { 1.0 };
+        let corner = self.points[self.corners[self.corners.partition_point(|&c| c < i).min(self.corners.len() - 1)]];
+        Position {
+            x: a.x + (b.x - a.x) * t,
+            y: a.y + (b.y - a.y) * t,
+            z: a.z + (b.z - a.z) * t,
+            heading: a.heading_towards(&corner),
+        }
     }
 
     /// Interpolated current position.
     pub fn position(&self) -> Position {
-        let t = if self.duration.is_zero() {
-            1.0
-        } else {
-            (self.started.elapsed().as_secs_f32() / self.duration.as_secs_f32()).min(1.0)
-        };
-        Position {
-            x: self.from.x + (self.to.x - self.from.x) * t,
-            y: self.from.y + (self.to.y - self.from.y) * t,
-            z: self.from.z + (self.to.z - self.from.z) * t,
-            heading: self.to.heading,
-        }
+        self.position_at(self.travelled())
     }
 
     pub fn arrived(&self) -> bool {
-        self.started.elapsed() >= self.duration
+        self.travelled() >= self.total()
     }
 
-    /// Packet to send now, if any: the STOP on arrival, else a periodic position update.
-    /// Returns `(packet, finished)`.
+    /// Packet to send now, if any: the STOP on arrival, a new START when a corner is passed,
+    /// else a periodic position update. Returns `(packet, finished)`.
     pub fn tick(&mut self) -> (Option<Vec<u8>>, bool) {
         if self.arrived() {
-            return (Some(cm::move_packet(&self.to, move_type::STOP, None)), true);
+            return (Some(cm::move_packet(&self.destination(), move_type::STOP, None)), true);
+        }
+        let d = self.travelled();
+        let leg = self.corners.iter().position(|&c| self.along[c] > d).unwrap_or(self.corners.len() - 1);
+        if leg != self.leg {
+            self.leg = leg;
+            self.last_update = Instant::now();
+            let here = self.position_at(d);
+            return (Some(self.leg_packet(here)), false);
         }
         if self.last_update.elapsed() >= UPDATE_INTERVAL {
             self.last_update = Instant::now();
@@ -106,5 +172,30 @@ mod tests {
         assert_eq!(a.heading_towards(&b), 0);
         let c = Position { x: 0.0, y: 10.0, z: 0.0, heading: 0 };
         assert_eq!(a.heading_towards(&c), 30);
+    }
+
+    #[test]
+    fn path_follows_corners_and_ground() {
+        // ground rises 1 m per meter of x
+        let p = |x: f32, y: f32| Position { x, y, z: x, heading: 0 };
+        let (m, _) = Mover::start_path(p(0.0, 0.0), &[p(10.0, 0.0), p(10.0, 10.0)], 6.0, |x, _, _| Some(x));
+        assert_eq!(m.corners.len(), 2);
+        assert!((m.total() - (10f32.hypot(10.0) + 10.0)).abs() < 0.5, "{}", m.total());
+        let mid = m.position_at(m.along[m.corners[0]] / 2.0);
+        assert!((mid.x - 5.0).abs() < 0.01 && (mid.z - 5.0).abs() < 0.01, "{mid:?}");
+        assert_eq!(mid.heading, 0, "facing the first corner");
+        let second = m.position_at(m.along[m.corners[0]] + 5.0);
+        assert!((second.y - 5.0).abs() < 0.01 && second.heading == 30, "{second:?}");
+        assert_eq!(m.position_at(1e9).y, 10.0);
+    }
+
+    #[test]
+    fn straight_move_is_one_leg() {
+        let from = Position { x: 0.0, y: 0.0, z: 0.0, heading: 0 };
+        let to = Position { x: 3.0, y: 4.0, z: 2.0, heading: 0 };
+        let (m, _) = Mover::start(from, to, 6.0);
+        assert_eq!(m.corners.len(), 1);
+        let half = m.position_at(m.total() / 2.0);
+        assert!((half.z - 1.0).abs() < 0.01);
     }
 }

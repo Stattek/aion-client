@@ -58,6 +58,39 @@ pub struct LootItem {
     pub needs_confirmation: bool,
 }
 
+/// Quest state as SM_QUEST_LIST / SM_QUEST_ACTION carry it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuestEntry {
+    pub quest_id: u32,
+    /// `QuestStatus`: see [`quest_status`].
+    pub status: u8,
+    /// Six 6-bit vars (var n = `vars >> (6 * n) & 0x3f`), flags in the top byte.
+    pub vars: u32,
+}
+
+impl QuestEntry {
+    pub fn var(&self, n: u8) -> u8 {
+        ((self.vars & 0x00ff_ffff) >> (6 * n as u32) & 0x3f) as u8
+    }
+}
+
+/// `QuestStatus` values.
+pub mod quest_status {
+    pub const NONE: u8 = 0;
+    pub const START: u8 = 3;
+    pub const REWARD: u8 = 4;
+    pub const COMPLETE: u8 = 5;
+    pub const LOCKED: u8 = 6;
+}
+
+/// An inventory entry: object id, item template id and stack size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InventoryItem {
+    pub object_id: u32,
+    pub item_id: u32,
+    pub count: u64,
+}
+
 #[derive(Debug, Clone)]
 pub enum ServerPacket {
     Key { value: u32 },
@@ -82,6 +115,7 @@ pub enum ServerPacket {
     TargetSelected { object_id: u32, level: u16, max_hp: u32, hp: u32 },
     /// Own death: revive options.
     Die { revive_by_skill: bool, revive_by_item: bool },
+    /// `target`: the target object for DIE/START_LOOT/END_LOOT, the flight path id for START_FLYTELEPORT.
     Emotion { sender: u32, emotion: u8, target: Option<u32> },
     LootStatus { object_id: u32, status: u8 },
     LootItemList { corpse: u32, items: Vec<LootItem> },
@@ -99,6 +133,39 @@ pub enum ServerPacket {
     SkillCooldown { cooldowns: Vec<(u16, u32)> },
     /// System message by id (`SM_SYSTEM_MESSAGE` static factories in the server name them).
     SystemMessage { chat_type: u8, sender: u32, msg_id: u32 },
+    /// NPC dialog page to show (0 closes the window, 10 is the NPC's quest/function list).
+    DialogWindow { object_id: u32, page: u16, quest_id: u32 },
+    /// All quests in progress (sent on entering the world).
+    QuestList { quests: Vec<QuestEntry> },
+    /// Completed quests `(id, completion count)`; `replace` = the list is complete, else additions.
+    QuestCompletedList { replace: bool, quests: Vec<(u32, u8)> },
+    /// SM_QUEST_ACTION: 1 ADD / 2 UPDATE carry the state, 3 ABANDON removes the quest.
+    QuestAction { kind: u8, quest: QuestEntry },
+    /// Quests that can be started on this map `(id, available now)`; not available = level too low
+    /// (grey marker).
+    NearbyQuests { quests: Vec<(u32, bool)> },
+    /// SM_INVENTORY_INFO (`replace` on the first packet) and SM_INVENTORY_ADD_ITEM.
+    InventoryItems { replace: bool, items: Vec<InventoryItem> },
+    /// Stack size change of an item; `None` when the packet doesn't carry it (equipment).
+    InventoryUpdate { object_id: u32, count: Option<u64> },
+    DeleteItem { object_id: u32 },
+    /// Use bar of an object (quest objects, chests): `action` 1 = started (runs `time_ms`), 2 = ended or cancelled.
+    UseObject { player: u32, target: u32, time_ms: u32, action: u8 },
+    /// A player in sight, or ourselves after a move on the same map (revive at a bind point here,
+    /// same-map teleports: `TeleportService.spawnOnSameMap`, which sends no SM_PLAYER_SPAWN).
+    PlayerInfo { object_id: u32, position: Position },
+    /// Teleport with an animation; answered with CM_TELEPORT_ANIMATION_DONE when it has played.
+    TeleportLoc { animation: u8, map_id: u32, position: Position },
+    /// A teleporter's destination map opened (`teleport_id`: the teleporter template).
+    TeleportMap { npc: u32, teleport_id: u16 },
+    /// Answer to CM_WINDSTREAM.
+    Windstream { state: u32, success: bool },
+    /// Gatherable (ore, plant) or static object in sight.
+    GatherableInfo { object_id: u32, template_id: u32, position: Position },
+    /// Gathering progress: action 0 start, 1-3 progress, 5 cancelled, 6 success, 7 failure, 8 taken by someone else.
+    GatherUpdate { action: u8, item_id: u32 },
+    /// An item use cast (`cast_ms` 0 = done).
+    ItemUsageAnimation { player: u32, item_id: u32, cast_ms: u32 },
     Other { index: u16 },
 }
 
@@ -115,6 +182,9 @@ pub struct PlayMovie {
 
 /// `EmotionType` ids the bot cares about.
 pub mod emotion {
+    /// Quest/teleporter flight along a path (value: flight path id); the client flies it and
+    /// answers CM_EMOTION LAND_FLYTELEPORT (7) at the end.
+    pub const START_FLYTELEPORT: u8 = 6;
     pub const DIE: u8 = 18;
     pub const START_LOOT: u8 = 40;
     pub const END_LOOT: u8 = 41;
@@ -227,7 +297,7 @@ impl ServerPacket {
                 let sender = r.u32()?;
                 let emotion = r.u8()?;
                 r.skip(2 + 4)?;
-                let target = if matches!(emotion, emotion::DIE | emotion::START_LOOT | emotion::END_LOOT) && r.remaining() >= 4 {
+                let target = if matches!(emotion, emotion::DIE | emotion::START_LOOT | emotion::END_LOOT | emotion::START_FLYTELEPORT) && r.remaining() >= 4 {
                     Some(r.u32()?)
                 } else {
                     None
@@ -306,8 +376,127 @@ impl ServerPacket {
                 r.skip(1)?;
                 ServerPacket::SystemMessage { chat_type, sender: r.u32()?, msg_id: r.u32()? }
             }
+            sm::DIALOG_WINDOW => ServerPacket::DialogWindow { object_id: r.u32()?, page: r.u16()?, quest_id: r.u32()? },
+            sm::QUEST_LIST => {
+                r.skip(2)?;
+                let n = r.i16()?.unsigned_abs();
+                let mut quests = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    let quest_id = r.u32()?;
+                    let status = r.u8()?;
+                    let vars = r.u32()?;
+                    r.skip(1)?; // completion count
+                    quests.push(QuestEntry { quest_id, status, vars });
+                }
+                ServerPacket::QuestList { quests }
+            }
+            sm::QUEST_COMPLETED_LIST => {
+                r.skip(1)?;
+                let replace = r.u8()? == 0;
+                let n = r.i16()?.unsigned_abs();
+                let mut quests = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    let id = r.u32()?;
+                    let count = r.u8()?;
+                    r.skip(1)?;
+                    quests.push((id, count));
+                }
+                ServerPacket::QuestCompletedList { replace, quests }
+            }
+            sm::QUEST_ACTION => {
+                let kind = r.u8()?;
+                let quest_id = r.u32()?;
+                let quest = match kind {
+                    1 | 2 => {
+                        let status = r.u8()?;
+                        r.skip(1)?;
+                        QuestEntry { quest_id, status, vars: r.u32()? }
+                    }
+                    _ => QuestEntry { quest_id, status: quest_status::NONE, vars: 0 },
+                };
+                ServerPacket::QuestAction { kind, quest }
+            }
+            sm::NEARBY_QUESTS => {
+                r.skip(1)?;
+                let n = r.i16()?.unsigned_abs();
+                let mut quests = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    let raw = r.u32()?;
+                    quests.push((raw & !(1 << 17), raw & (1 << 17) == 0));
+                }
+                ServerPacket::NearbyQuests { quests }
+            }
+            sm::INVENTORY_INFO | sm::INVENTORY_ADD_ITEM => {
+                let replace = if index == sm::INVENTORY_INFO {
+                    let first = r.u8()? == 1;
+                    r.skip(3)?;
+                    first
+                } else {
+                    r.skip(2)?;
+                    false
+                };
+                let n = r.u16()?;
+                let mut items = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    let object_id = r.u32()?;
+                    let item_id = r.u32()?;
+                    r.str_z()?;
+                    let count = item_blob_count(&mut r)?.unwrap_or(1);
+                    r.skip(2 + 1)?; // slot, cloth flag
+                    items.push(InventoryItem { object_id, item_id, count });
+                }
+                ServerPacket::InventoryItems { replace, items }
+            }
+            sm::INVENTORY_UPDATE_ITEM => {
+                let object_id = r.u32()?;
+                r.str_z()?;
+                ServerPacket::InventoryUpdate { object_id, count: item_blob_count(&mut r)? }
+            }
+            sm::DELETE_ITEM => ServerPacket::DeleteItem { object_id: r.u32()? },
+            sm::PLAYER_INFO => {
+                let (x, y, z) = (r.f32()?, r.f32()?, r.f32()?);
+                ServerPacket::PlayerInfo { object_id: r.u32()?, position: Position { x, y, z, heading: 0 } }
+            }
+            sm::TELEPORT_LOC => {
+                let animation = r.u8()?;
+                let map_id = r.u32()?;
+                r.skip(4)?;
+                let (x, y, z) = (r.f32()?, r.f32()?, r.f32()?);
+                ServerPacket::TeleportLoc { animation, map_id, position: Position { x, y, z, heading: r.u8()? } }
+            }
+            sm::TELEPORT_MAP => ServerPacket::TeleportMap { npc: r.u32()?, teleport_id: r.u16()? },
+            sm::WINDSTREAM => ServerPacket::Windstream { state: r.u32()?, success: r.u8()? != 0 },
+            sm::GATHERABLE_INFO => {
+                let (x, y, z) = (r.f32()?, r.f32()?, r.f32()?);
+                let object_id = r.u32()?;
+                r.skip(4)?;
+                ServerPacket::GatherableInfo { object_id, template_id: r.u32()?, position: Position { x, y, z, heading: 0 } }
+            }
+            sm::GATHER_UPDATE => {
+                r.skip(2)?;
+                ServerPacket::GatherUpdate { action: r.u8()?, item_id: r.u32()? }
+            }
+            sm::ITEM_USAGE_ANIMATION => {
+                let player = r.u32()?;
+                r.skip(4 + 4)?;
+                ServerPacket::ItemUsageAnimation { player, item_id: r.u32()?, cast_ms: r.u32()? }
+            }
+            sm::USE_OBJECT => ServerPacket::UseObject { player: r.u32()?, target: r.u32()?, time_ms: r.u32()?, action: r.u8()? },
             index => ServerPacket::Other { index },
         })
+    }
+}
+
+/// Skips an `ItemInfoBlob` (u16 size, then `{u8 type, body}` entries) and returns the stack size
+/// when the blob starts with GENERAL_INFO (type 0: u16 mask, u64 count, …), as it does for every
+/// item that can't be equipped (quest items, consumables, materials).
+fn item_blob_count(r: &mut Reader) -> Result<Option<u64>> {
+    let size = r.u16()? as usize;
+    let blob = r.bytes(size)?;
+    if size >= 1 + 2 + 8 && blob[0] == 0 {
+        Ok(Some(u64::from_le_bytes(blob[3..11].try_into().unwrap())))
+    } else {
+        Ok(None)
     }
 }
 
@@ -382,4 +571,49 @@ fn character_info(r: &mut Reader) -> Result<CharacterInfo> {
         legion_id,
         deletion_time,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::Writer;
+
+    #[test]
+    fn quest_action_update_vars() {
+        let mut w = Writer::new();
+        w.u8(2).u32(1001).u8(quest_status::START).u8(0).u32(7 | 3 << 6).u16(0);
+        let ServerPacket::QuestAction { kind, quest } = ServerPacket::decode(sm::QUEST_ACTION, &w.into_inner()).unwrap() else {
+            panic!()
+        };
+        assert_eq!((kind, quest.quest_id, quest.status), (2, 1001, quest_status::START));
+        assert_eq!((quest.var(0), quest.var(1)), (7, 3));
+    }
+
+    #[test]
+    fn inventory_counts_from_general_blob() {
+        let mut w = Writer::new();
+        w.u16(0).u16(2);
+        // quest item: blob = GENERAL_INFO only
+        w.u32(10).u32(182200001).str_z("item");
+        let mut general = Writer::new();
+        general.u8(0).u16(0).u64(3).str_z("").u8(0).u32(0).u32(0).u32(0).u16(0).u32(0).u16(18);
+        let general = general.into_inner();
+        w.u16(general.len() as u16).bytes(&general).u16(0xffff).u8(0);
+        // equipment: blob starting with another entry
+        w.u32(11).u32(100000001).str_z("sword").u16(3).bytes(&[1, 0, 0]).u16(0).u8(0);
+        let ServerPacket::InventoryItems { replace, items } = ServerPacket::decode(sm::INVENTORY_ADD_ITEM, &w.into_inner()).unwrap() else {
+            panic!()
+        };
+        assert!(!replace);
+        assert_eq!(items[0], InventoryItem { object_id: 10, item_id: 182200001, count: 3 });
+        assert_eq!(items[1].count, 1);
+    }
+
+    #[test]
+    fn nearby_quests_grey_bit() {
+        let mut w = Writer::new();
+        w.u8(0).i16(-2).u32(1102).u32(1103 | 1 << 17);
+        let ServerPacket::NearbyQuests { quests } = ServerPacket::decode(sm::NEARBY_QUESTS, &w.into_inner()).unwrap() else { panic!() };
+        assert_eq!(quests, vec![(1102, true), (1103, false)]);
+    }
 }

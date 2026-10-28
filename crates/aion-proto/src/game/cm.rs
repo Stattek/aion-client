@@ -105,6 +105,11 @@ pub fn quit(stay_connected: bool) -> Vec<u8> {
     w.into_inner()
 }
 
+/// CM_INSTANCE_LEAVE: empty (the "leave instance" button; only some instance handlers act on it).
+pub fn instance_leave() -> Vec<u8> {
+    client_packet(cm::INSTANCE_LEAVE).into_inner()
+}
+
 /// CM_DISCONNECT: u8 (retail sends 0).
 pub fn disconnect() -> Vec<u8> {
     let mut w = client_packet(cm::DISCONNECT);
@@ -189,6 +194,149 @@ pub fn play_movie_end(m: &crate::game::sm::PlayMovie) -> Vec<u8> {
     w.into_inner()
 }
 
+/// CM_EMOTION types the bot sends (server `EmotionType`); none of them carry a payload.
+pub mod emotion_type {
+    /// Draw the weapon while running (ACT_EVENT_GOTO_COMBAT_MODE).
+    pub const ATTACKMODE_IN_MOVE: u8 = 24;
+    /// Sheathe the weapon while running (ACT_EVENT_GOTO_PEACE_MODE).
+    pub const NEUTRALMODE_IN_MOVE: u8 = 25;
+    /// Draw the weapon standing (ACT_EVENT_DRAW_WEAPON).
+    pub const ATTACKMODE_IN_STANDING: u8 = 38;
+    /// Sheathe the weapon standing (ACT_EVENT_PUTIN_WEAPON).
+    pub const NEUTRALMODE_IN_STANDING: u8 = 39;
+    /// End of a flight teleport (ACT_EVENT_PATH_FLY_LAND).
+    pub const LAND_FLYTELEPORT: u8 = 7;
+    /// Take off (fly zones, Daevas only).
+    pub const FLY: u8 = 13;
+    /// Land.
+    pub const LAND: u8 = 14;
+}
+
+/// CM_EMOTION with a payload-less type. The server sets or clears WEAPON_EQUIPPED for the
+/// attack/neutral modes, cancels the current skill first, and echoes SM_EMOTION to everyone in sight.
+pub fn emotion(emotion_type: u8) -> Vec<u8> {
+    let mut w = client_packet(cm::EMOTION);
+    w.u8(emotion_type);
+    w.into_inner()
+}
+
+/// CM_SHOW_DIALOG (`Send_CM_SHOW_DIALOG` 0x1033a480): u32 object id. Talking to an NPC (or using a
+/// quest object); the server answers SM_DIALOG_WINDOW.
+pub fn show_dialog(object_id: u32) -> Vec<u8> {
+    let mut w = client_packet(cm::SHOW_DIALOG);
+    w.u32(object_id);
+    w.into_inner()
+}
+
+/// CM_CLOSE_DIALOG: u32 object id of the NPC whose window is closed.
+pub fn close_dialog(object_id: u32) -> Vec<u8> {
+    let mut w = client_packet(cm::CLOSE_DIALOG);
+    w.u32(object_id);
+    w.into_inner()
+}
+
+/// `DialogAction` ids (server `model/DialogAction.java`) the quest logic sends.
+pub mod dialog_action {
+    /// + index (0..14) for the selectable reward picked.
+    pub const SELECTED_QUEST_REWARD1: u16 = 8;
+    pub const SELECTED_QUEST_NOREWARD: u16 = 23;
+    pub const QUEST_ACCEPT: u16 = 29;
+    pub const QUEST_SELECT: u16 = 31;
+    pub const CHECK_USER_HAS_QUEST_ITEM: u16 = 39;
+    /// Merchant "buy": the server answers with SM_TRADELIST.
+    pub const BUY: u16 = 2;
+    /// Teleporter "flight and teleport": the server answers with SM_TELEPORT_MAP.
+    pub const AIRLINE_SERVICE: u16 = 44;
+    /// Remote report of a finished `can_report` quest (quest journal, target = self).
+    pub const SELECTED_QUEST_AUTO_REWARD: u16 = 108;
+    pub const QUEST_ACCEPT_1: u16 = 1002;
+    pub const ASK_QUEST_ACCEPT: u16 = 1007;
+    /// Closing a quest page (`NpcDialogWnd_Close_SendFinish`).
+    pub const FINISH_DIALOG: u16 = 1008;
+    pub const SELECT_QUEST_REWARD: u16 = 1009;
+    /// Page of step 1; step n is `SELECT1 + (n - 1) * SELECT_STEP` (SELECT2 = 1352, …, SELECT10 = 4080).
+    pub const SELECT1: u16 = 1011;
+    pub const SELECT_STEP: u16 = 341;
+    /// SETPRO1..SETPRO255 = 10000..10254: advance the quest to step n.
+    pub const SETPRO1: u16 = 10000;
+    pub const QUEST_ACCEPT_SIMPLE: u16 = 20000;
+    pub const CHECK_USER_HAS_QUEST_ITEM_SIMPLE: u16 = 20002;
+}
+
+/// CM_DIALOG_SELECT (`Send_CM_DIALOG_SELECT` 0x1033a7e0): u32 target, u16 action, u16 extended
+/// reward index, u16 last page, u32 quest id, then the page text echoed back as a NUL-terminated
+/// UTF-16 string (always empty; the server reads those 2 bytes as an "unk" u16).
+pub fn dialog_select(target: u32, action: u16, ext_reward: u16, last_page: u16, quest_id: u32) -> Vec<u8> {
+    let mut w = client_packet(cm::DIALOG_SELECT);
+    w.u32(target).u16(action).u16(ext_reward).u16(last_page).u32(quest_id).str_z("");
+    w.into_inner()
+}
+
+/// CM_TELEPORT_ANIMATION_DONE: empty. Sent when the teleport animation of SM_TELEPORT_LOC has
+/// played; the server then spawns the player at the destination.
+pub fn teleport_animation_done() -> Vec<u8> {
+    client_packet(cm::TELEPORT_ANIMATION_DONE).into_inner()
+}
+
+/// CM_TELEPORT_SELECT (`Send_CM_TELEPORT_SELECT` 0x10336b20): u32 teleporter NPC, u16 location id,
+/// u32 0 (the server reads two u32 + u16, the same bytes for ids below 65536).
+pub fn teleport_select(npc: u32, loc_id: u16) -> Vec<u8> {
+    let mut w = client_packet(cm::TELEPORT_SELECT);
+    w.u32(npc).u16(loc_id).u32(0);
+    w.into_inner()
+}
+
+/// CM_BUY_ITEM from an NPC shop: u32 seller, u8 action (13 = shop buy), u8 0, u16 entries, then
+/// per entry u32 item id and u64 count (server `CM_BUY_ITEM.readImpl`).
+pub fn buy_item(seller: u32, items: &[(u32, u64)]) -> Vec<u8> {
+    let mut w = client_packet(cm::BUY_ITEM);
+    w.u32(seller).u8(13).u8(0).u16(items.len() as u16);
+    for &(item, count) in items {
+        w.u32(item).u64(count);
+    }
+    w.into_inner()
+}
+
+/// CM_MOVE_IN_AIR: u32 client world id, f x, f y, f z, u8 heading, u32 progress (ms into the
+/// path). Position on a flight transport or windstream (`Send_CM_MOVE_IN_AIR` 0x103363f0).
+pub fn move_in_air(world_id: u32, pos: &Position, progress_ms: u32) -> Vec<u8> {
+    let mut w = client_packet(cm::MOVE_IN_AIR);
+    w.u32(world_id).f32(pos.x).f32(pos.y).f32(pos.z).u8(pos.heading).u32(progress_ms);
+    w.into_inner()
+}
+
+/// `WindstreamState` for CM_WINDSTREAM / SM_WINDSTREAM.
+pub mod windstream_state {
+    pub const ENTER: u32 = 0;
+    pub const ENTERED: u32 = 1;
+    pub const LEAVE_GLIDING: u32 = 2;
+    pub const LEAVE: u32 = 3;
+    pub const LEFT: u32 = 4;
+    pub const RESET: u32 = 5;
+}
+
+/// CM_WINDSTREAM (`Send_CM_WINDSTREAM` 0x103365d0): u32 windstream id (path × 1000 + n), u32
+/// progress ms, u32 state.
+pub fn windstream(id: u32, progress_ms: u32, state: u32) -> Vec<u8> {
+    let mut w = client_packet(cm::WINDSTREAM);
+    w.u32(id).u32(progress_ms).u32(state);
+    w.into_inner()
+}
+
+/// CM_USE_ITEM type 0: u32 item object id, u8 0 (`Send_CM_USE_ITEM` 0x1001ea80).
+pub fn use_item(item_object_id: u32) -> Vec<u8> {
+    let mut w = client_packet(cm::USE_ITEM);
+    w.u32(item_object_id).u8(0);
+    w.into_inner()
+}
+
+/// CM_GATHER: i32 action (0 start gathering the target, -1 stop).
+pub fn gather(start: bool) -> Vec<u8> {
+    let mut w = client_packet(cm::GATHER);
+    w.i32(if start { 0 } else { -1 });
+    w.into_inner()
+}
+
 /// Revive types (server `ReviveType`).
 pub mod revive_type {
     pub const BIND_POINT: u8 = 0;
@@ -212,6 +360,26 @@ mod tests {
         let body = create_character(1, "bot0000", "Botty", Gender::Male, Race::Elyos, StartClass::Warrior);
         // header 5 + id 4 + "bot0000\0" 16 + name 52 + 12 + appearance 76 + type 1
         assert_eq!(body.len(), 5 + 4 + 16 + 52 + 12 + 76 + 1);
+    }
+
+    #[test]
+    fn dialog_select_layout() {
+        let body = dialog_select(0x1234, dialog_action::QUEST_SELECT, 0, 10, 1001);
+        let mut r = Reader::new(&body[5..]);
+        assert_eq!(r.u32().unwrap(), 0x1234);
+        assert_eq!(r.u16().unwrap(), 31);
+        assert_eq!(r.u16().unwrap(), 0);
+        assert_eq!(r.u16().unwrap(), 10);
+        assert_eq!(r.u32().unwrap(), 1001);
+        assert_eq!(r.u16().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn emotion_layout() {
+        let body = emotion(emotion_type::ATTACKMODE_IN_STANDING);
+        assert_eq!(body.len(), 5 + 1);
+        assert_eq!(body[5], 38);
     }
 
     #[test]

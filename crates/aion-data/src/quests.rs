@@ -1,0 +1,872 @@
+//! Quests: templates from `quest_data/quest_data.xml`, plus the NPCs, monsters, items and zones
+//! each quest involves, gathered from the server's quest logic: the XML-scripted quests
+//! (`quest_script_data/*.xml`) and the Java handlers (`data/handlers/quest/**/*.java`).
+//!
+//! The retail client shows the same information from its own quest data (objective text and
+//! navigation markers); the bot uses it to decide where to go and whom to talk to. Which dialog
+//! button advances a quest is not in this data: the bot finds that out from the server's answers.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+use std::sync::LazyLock;
+
+use quick_xml::events::Event;
+use quick_xml::Reader;
+use regex::Regex;
+
+use crate::motion::attr;
+use crate::{read, DataError, Result};
+
+/// `quest_kill`: kill `count` of `npc_ids`; progress is quest var `var`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestKill {
+    pub var: u8,
+    pub count: u8,
+    pub npc_ids: Vec<u32>,
+}
+
+/// `quest_drop`: `npc` drops `item` (only while quest var 0 equals `step`, if set).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuestDrop {
+    pub npc: u32,
+    pub item: u32,
+    pub step: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuestRace {
+    Elyos,
+    Asmodians,
+    All,
+}
+
+/// What the quest logic (XML script or Java handler) registers for a quest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuestScript {
+    /// `report_to`, `monster_hunt`, `item_collecting`, … or `java`; empty when no logic was found.
+    pub kind: String,
+    pub start_npcs: Vec<u32>,
+    pub end_npcs: Vec<u32>,
+    /// Every NPC (or object) with a talk event for the quest.
+    pub talk_npcs: Vec<u32>,
+    /// NPCs whose death advances the quest.
+    pub kill_npcs: Vec<u32>,
+    /// Items with a use event (`registerQuestItem`).
+    pub use_items: Vec<u32>,
+    /// Zones with an enter event.
+    pub zones: Vec<String>,
+    /// Talk NPC → quest var values the handler checks near that NPC (a hint of which NPC
+    /// handles which step; Java handlers only).
+    pub npc_vars: Vec<(u32, Vec<u8>)>,
+    /// `(npc, SETPROn action, quest var values)`: the var(s) at which the handler acts on that
+    /// button of that NPC (`defaultCloseDialog(env, var, …)`, `var == n`; Java handlers only).
+    pub button_vars: Vec<(u32, u16, Vec<u8>)>,
+    /// Quest var 0 ranges `[from, to)` at which the handler counts kills of `kill_npcs`
+    /// (`defaultOnKillEvent(env, npcs, from, to)`, `(env, npcs, var, reward)` = `[var, var + 1)`);
+    /// empty = unknown (any var).
+    pub kill_vars: Vec<(u8, u8)>,
+    /// NPCs with an at-distance event (walking close to them advances the quest).
+    pub approach_npcs: Vec<u32>,
+    /// Escort targets (`defaultStartFollowEvent`): an NPC follows the player to one of these and
+    /// is lost if the player gets too far ahead.
+    pub escort_targets: Vec<u32>,
+    /// Skills with a use event (`registerQuestSkill`).
+    pub skills: Vec<u32>,
+    /// Items with a get event (`registerOnGetItem`).
+    pub get_items: Vec<u32>,
+    /// Flying rings to pass (`registerOnPassFlyingRings`).
+    pub rings: Vec<String>,
+    /// Windstream ids (path × 1000 + n) whose entry the handler checks (`onEnterWindStreamEvent`).
+    pub windstreams: Vec<u32>,
+    /// Every other event the handler registers (`OnEnterWindStream`, `OnKillRanked`, `OnQuestTimerEnd`, …).
+    pub events: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuestTemplate {
+    pub id: u32,
+    pub name: String,
+    /// `MISSION` (campaign), `QUEST`, `IMPORTANT`, `EVENT`, `TASK`, …
+    pub category: String,
+    pub race: QuestRace,
+    pub min_level: u8,
+    /// 0 = no limit.
+    pub max_level: u8,
+    /// Permitted classes (`WARRIOR`, `GLADIATOR`, …); empty = all.
+    pub classes: Vec<String>,
+    pub max_repeat: u32,
+    /// Can be handed in from the quest journal (`SELECTED_QUEST_AUTO_REWARD`).
+    pub can_report: bool,
+    /// Crafting quest.
+    pub crafting: bool,
+    pub kills: Vec<QuestKill>,
+    /// `(item id, count)` to bring.
+    pub collect: Vec<(u32, u32)>,
+    /// Who drops the collected items.
+    pub drops: Vec<QuestDrop>,
+    /// Items given at the start to be used somewhere.
+    pub work_items: Vec<u32>,
+    /// Selectable rewards for everyone, and per class group (`fighter`, `knight`, `wizard`, …).
+    pub selectable_rewards: u8,
+    pub class_rewards: Vec<(String, u8)>,
+    pub script: QuestScript,
+}
+
+impl QuestTemplate {
+    fn new(id: u32) -> Self {
+        Self {
+            id,
+            name: String::new(),
+            category: String::new(),
+            race: QuestRace::All,
+            min_level: 1,
+            max_level: 0,
+            classes: Vec::new(),
+            max_repeat: 1,
+            can_report: false,
+            crafting: false,
+            kills: Vec::new(),
+            collect: Vec::new(),
+            drops: Vec::new(),
+            work_items: Vec::new(),
+            selectable_rewards: 0,
+            class_rewards: Vec::new(),
+            script: QuestScript::default(),
+        }
+    }
+
+    pub fn is_campaign(&self) -> bool {
+        self.category == "MISSION"
+    }
+
+    /// Story and side quests a player normally does while levelling (no events, crafting work
+    /// orders, faction dailies, coin or challenge tasks).
+    pub fn is_side(&self) -> bool {
+        matches!(self.category.as_str(), "QUEST" | "IMPORTANT" | "SIGNIFICANT" | "PRIMARY" | "NON_COUNT" | "SEEN_MARKER") && !self.crafting
+    }
+
+    pub fn is_repeatable(&self) -> bool {
+        self.max_repeat != 1
+    }
+
+    /// Number of rewards to choose from for a class (`player_class_group`: the server's reward
+    /// tag, e.g. `fighter` for gladiators).
+    pub fn reward_choices(&self, class_group: &str) -> u8 {
+        self.selectable_rewards + self.class_rewards.iter().find(|(c, _)| c == class_group).map(|(_, n)| *n).unwrap_or(0)
+    }
+}
+
+/// Where an NPC spawns.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Spot {
+    pub map_id: u32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NpcTemplate {
+    pub name: String,
+    /// AI name: `aggressive`, `general`, `quest_use_item` (objects used for quests), `useitem`, …
+    pub ai: String,
+    pub level: u8,
+    /// `GENERAL`/`GUARD` (Elyos side), `GENERAL_DARK`/`GUARD_DARK` (Asmodian side), monsters, …
+    pub tribe: String,
+}
+
+impl NpcTemplate {
+    /// Objects that are used (with a short cast) rather than talked to or fought.
+    pub fn is_object(&self) -> bool {
+        matches!(self.ai.as_str(), "quest_use_item" | "useitem" | "chest" | "action_item")
+    }
+
+    /// Whether players of `race` can use this NPC's services (the server wants FRIEND or SUPPORT):
+    /// `*_DARK` tribes serve Asmodians, `GENERAL`/`GUARD` serve Elyos, anything else both.
+    pub fn serves(&self, race: QuestRace) -> bool {
+        let dark = self.tribe.ends_with("_DARK");
+        let light = matches!(self.tribe.as_str(), "GENERAL" | "GUARD");
+        match race {
+            QuestRace::Elyos => !dark,
+            QuestRace::Asmodians => !light,
+            QuestRace::All => true,
+        }
+    }
+}
+
+/// A zone's center (`zones/*.xml`: polygon centroid, sphere or cylinder center).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZoneCenter {
+    pub map_id: u32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+#[derive(Debug, Default)]
+pub struct QuestData {
+    pub quests: HashMap<u32, QuestTemplate>,
+    pub spawns: HashMap<u32, Vec<Spot>>,
+    /// Gatherable templates (ore, plants: `spawns/Gather`), gathered with CM_GATHER instead of looted.
+    pub gatherables: std::collections::HashSet<u32>,
+    /// Item → gatherable templates it comes from (`gatherables/gatherable_templates.xml`).
+    pub gather_sources: HashMap<u32, Vec<u32>>,
+    /// Item → NPCs that sell it for kinah (`npc_trade_list.xml` lists without an `npc_type`,
+    /// contents in `goodslists/goodslists.xml`).
+    pub sold_by: HashMap<u32, Vec<u32>>,
+    /// Items made by crafting (`recipe/recipe_templates.xml` products).
+    pub crafted: std::collections::HashSet<u32>,
+    pub npcs: HashMap<u32, NpcTemplate>,
+    pub zones: HashMap<String, ZoneCenter>,
+}
+
+impl QuestData {
+    /// `static_data` is `game-server/data/static_data`; the handlers are read from the sibling
+    /// `handlers/quest` directory.
+    pub fn load(static_data: &Path) -> Result<Self> {
+        let mut quests = load_templates(&static_data.join("quest_data/quest_data.xml"))?;
+        load_scripts(&static_data.join("quest_script_data"), &mut quests)?;
+        if let Some(handlers) = static_data.parent().map(|p| p.join("handlers/quest")) {
+            if handlers.is_dir() {
+                load_handlers(&handlers, &mut quests)?;
+            }
+        }
+        let mut spawns = load_spawns(&[static_data.join("spawns/Npcs"), static_data.join("spawns/Instances")])?;
+        let gather = load_spawns(&[static_data.join("spawns/Gather")])?;
+        let gatherables = gather.keys().copied().collect();
+        for (id, spots) in gather {
+            spawns.entry(id).or_default().extend(spots);
+        }
+        Ok(Self {
+            quests,
+            spawns,
+            gatherables,
+            gather_sources: load_gather_sources(&static_data.join("gatherables/gatherable_templates.xml"))?,
+            sold_by: load_shops(static_data)?,
+            crafted: load_crafted(&static_data.join("recipe/recipe_templates.xml"))?,
+            npcs: load_npcs(&static_data.join("npcs/npc_templates.xml"))?,
+            zones: load_zones(&static_data.join("zones"))?,
+        })
+    }
+
+    pub fn get(&self, id: u32) -> Option<&QuestTemplate> {
+        self.quests.get(&id)
+    }
+
+    pub fn spots(&self, npc_id: u32, map_id: u32) -> impl Iterator<Item = &Spot> {
+        self.spawns.get(&npc_id).into_iter().flatten().filter(move |s| s.map_id == map_id)
+    }
+
+    pub fn npc(&self, npc_id: u32) -> Option<&NpcTemplate> {
+        self.npcs.get(&npc_id)
+    }
+}
+
+fn xml_error(path: &Path, e: impl std::fmt::Display) -> DataError {
+    DataError::Xml { path: path.into(), message: e.to_string() }
+}
+
+fn ids(v: &str) -> Vec<u32> {
+    v.split_whitespace().filter_map(|s| s.parse().ok()).collect()
+}
+
+fn load_templates(path: &Path) -> Result<HashMap<u32, QuestTemplate>> {
+    let text = read(path)?;
+    let mut reader = Reader::from_str(&text);
+    let mut quests = HashMap::new();
+    let mut cur: Option<QuestTemplate> = None;
+    let mut in_class_permitted = false;
+    let mut in_start_conditions = false;
+    loop {
+        match reader.read_event().map_err(|e| xml_error(path, e))? {
+            Event::Eof => break,
+            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"quest" => {
+                let id = attr(&e, b"id").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let mut q = QuestTemplate::new(id);
+                q.name = attr(&e, b"name").unwrap_or_default();
+                q.category = attr(&e, b"category").unwrap_or_else(|| "QUEST".into());
+                q.race = match attr(&e, b"race_permitted").as_deref() {
+                    Some("ELYOS") => QuestRace::Elyos,
+                    Some("ASMODIANS") => QuestRace::Asmodians,
+                    _ => QuestRace::All,
+                };
+                q.min_level = attr(&e, b"minlevel_permitted").and_then(|v| v.parse().ok()).unwrap_or(1);
+                q.max_level = attr(&e, b"maxlevel_permitted").and_then(|v| v.parse().ok()).unwrap_or(0);
+                q.max_repeat = attr(&e, b"max_repeat_count").and_then(|v| v.parse().ok()).unwrap_or(1);
+                q.can_report = attr(&e, b"can_report").as_deref() == Some("true");
+                q.crafting = attr(&e, b"combineskill").is_some();
+                if let Some(old) = cur.replace(q) {
+                    quests.insert(old.id, old);
+                }
+            }
+            Event::End(e) if e.name().as_ref() == b"quest" => {
+                if let Some(q) = cur.take() {
+                    quests.insert(q.id, q);
+                }
+            }
+            Event::Start(e) | Event::Empty(e) => {
+                let Some(q) = cur.as_mut() else { continue };
+                let tag = e.name().as_ref().to_vec();
+                match tag.as_slice() {
+                    b"class_permitted" => in_class_permitted = true,
+                    b"start_conditions" => in_start_conditions = true,
+                    b"quest_kill" => q.kills.push(QuestKill {
+                        var: attr(&e, b"var").and_then(|v| v.parse().ok()).unwrap_or(0),
+                        count: attr(&e, b"count").and_then(|v| v.parse().ok()).unwrap_or(1),
+                        npc_ids: attr(&e, b"npc_ids").map(|v| ids(&v)).unwrap_or_default(),
+                    }),
+                    b"collect_item" if !in_start_conditions => {
+                        if let Some(item) = attr(&e, b"item_id").and_then(|v| v.parse().ok()) {
+                            q.collect.push((item, attr(&e, b"count").and_then(|v| v.parse().ok()).unwrap_or(1)));
+                        }
+                    }
+                    b"quest_drop" => {
+                        if let (Some(npc), Some(item)) =
+                            (attr(&e, b"npc_id").and_then(|v| v.parse().ok()), attr(&e, b"item_id").and_then(|v| v.parse().ok()))
+                        {
+                            let step = attr(&e, b"collecting_step").and_then(|v| v.parse().ok());
+                            q.drops.push(QuestDrop { npc, item, step });
+                        }
+                    }
+                    b"quest_work_item" => q.work_items.extend(attr(&e, b"item_id").and_then(|v| v.parse::<u32>().ok())),
+                    b"selectable_reward_item" => q.selectable_rewards += 1,
+                    t if t.ends_with(b"_selectable_reward") => {
+                        let group = String::from_utf8_lossy(&t[..t.len() - b"_selectable_reward".len()]).into_owned();
+                        match q.class_rewards.iter_mut().find(|(g, _)| *g == group) {
+                            Some((_, n)) => *n += 1,
+                            None => q.class_rewards.push((group, 1)),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Text(t) if in_class_permitted => {
+                if let Some(q) = cur.as_mut() {
+                    let text = t.unescape().map_err(|e| xml_error(path, e))?;
+                    q.classes = text.split_whitespace().map(String::from).collect();
+                }
+            }
+            Event::End(e) => match e.name().as_ref() {
+                b"class_permitted" => in_class_permitted = false,
+                b"start_conditions" => in_start_conditions = false,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    Ok(quests)
+}
+
+fn push_unique(v: &mut Vec<u32>, ids: impl IntoIterator<Item = u32>) {
+    for id in ids {
+        if !v.contains(&id) {
+            v.push(id);
+        }
+    }
+}
+
+/// `quest_script_data/*.xml`: one element per quest (`report_to`, `monster_hunt`, …) with start/end
+/// NPC attributes; nested `npc_infos`/`on_talk_event`/`monster` elements add talk and kill NPCs.
+fn load_scripts(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result<()> {
+    let entries = std::fs::read_dir(dir).map_err(|source| DataError::Io { path: dir.into(), source })?;
+    let mut files: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "xml")).collect();
+    files.sort();
+    for path in files {
+        let text = read(&path)?;
+        let mut reader = Reader::from_str(&text);
+        let mut depth = 0;
+        let mut cur: Option<u32> = None;
+        loop {
+            let ev = reader.read_event().map_err(|e| xml_error(&path, e))?;
+            let (e, is_start) = match ev {
+                Event::Eof => break,
+                Event::Start(e) => (e, true),
+                Event::Empty(e) => (e, false),
+                Event::End(_) => {
+                    depth -= 1;
+                    if depth == 1 {
+                        cur = None;
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            if depth == 1 {
+                // a quest script element
+                let id = attr(&e, b"id").and_then(|v| v.parse().ok());
+                if let Some(q) = id.and_then(|id| quests.get_mut(&id)) {
+                    let s = &mut q.script;
+                    s.kind = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                    for key in [&b"start_npc_ids"[..], b"start_npc_id"] {
+                        push_unique(&mut s.start_npcs, attr(&e, key).map(|v| ids(&v)).unwrap_or_default());
+                    }
+                    for key in [&b"end_npc_ids"[..], b"end_npc_id"] {
+                        push_unique(&mut s.end_npcs, attr(&e, key).map(|v| ids(&v)).unwrap_or_default());
+                    }
+                    if s.end_npcs.is_empty() {
+                        // item_collecting & co. end at the start NPC unless told otherwise
+                        s.end_npcs = s.start_npcs.clone();
+                    }
+                    let talk: Vec<u32> = s.start_npcs.iter().chain(&s.end_npcs).copied().collect();
+                    push_unique(&mut s.talk_npcs, talk);
+                    push_unique(&mut s.talk_npcs, attr(&e, b"next_npc_id").map(|v| ids(&v)).unwrap_or_default());
+                    cur = id;
+                }
+            } else if depth > 1 {
+                if let Some(q) = cur.and_then(|id| quests.get_mut(&id)) {
+                    let s = &mut q.script;
+                    match e.name().as_ref() {
+                        b"monster" => {
+                            push_unique(&mut s.kill_npcs, attr(&e, b"npc_ids").map(|v| ids(&v)).unwrap_or_default());
+                            // kill_spawned: using this object spawns the monster
+                            push_unique(&mut s.talk_npcs, attr(&e, b"spawner_object_id").map(|v| ids(&v)).unwrap_or_default());
+                        }
+                        b"npc_infos" => push_unique(&mut s.talk_npcs, attr(&e, b"npc_ids").map(|v| ids(&v)).unwrap_or_default()),
+                        b"on_talk_event" => push_unique(&mut s.talk_npcs, attr(&e, b"ids").map(|v| ids(&v)).unwrap_or_default()),
+                        _ => {}
+                    }
+                }
+            }
+            if is_start {
+                depth += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+static RE_SUPER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"super\(\s*(\w+)\s*\)").unwrap());
+static RE_CONST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bint\s+(\w+)\s*=\s*(\d+)\s*;").unwrap());
+static RE_ARRAY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bint\s*(?:\[\])?\s*(\w+)\s*(?:\[\])?\s*=\s*(?:new\s+int\s*\[\]\s*)?\{([^}]*)\}").unwrap());
+static RE_FOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"for\s*\(\s*(?:final\s+)?(?:int|Integer|String)\s+(\w+)\s*:\s*(\w+)\s*\)").unwrap());
+static RE_NPC_EVENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"registerQuestNpc\(\s*([\w.]+)\s*\)\s*\.\s*addOn(\w+?)(?:Event)?\(").unwrap());
+static RE_ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"registerQuestItem\(\s*([\w.]+)\s*,").unwrap());
+static RE_REGISTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"qe\.register(\w+)\(([^;]*)\)\s*;").unwrap());
+static RE_STR_ARRAY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"String\s*\[\]\s*(\w+)\s*=\s*\{([^}]*)\}").unwrap());
+static RE_FOLLOW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"defaultStartFollowEvent\([^,]+,[^,]+,\s*(\w+)").unwrap());
+static RE_ZONE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"registerOnEnterZone\(\s*(?:ZoneName\.get\(\s*)?"([^"]+)""#).unwrap());
+/// In `onDialogEvent`: an NPC being checked, or a quest var being compared.
+static RE_KILL_VARS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"defaultOnKillEvent\(env,\s*(?:new\s+int\[\]\s*)?(?:\{[^}]*\}|\w+),\s*(\d+),\s*(\d+|true|false)(?:,\s*(\d+))?\s*\)").unwrap()
+});
+
+static RE_BUTTON_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:case\s+SETPRO(\d+)\s*:|case\s+(\w+)\s*:|(?:targetId|npcId|getNpcId\(\))\s*==\s*(\w+)|\bvar\w*\s*==\s*(\d+)|(?:defaultCloseDialog|checkQuestItems|changeQuestStep|checkItemExistence)\(env,\s*(\d+))",
+    )
+    .unwrap()
+});
+
+static RE_STEP_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:case\s+(\w+)\s*:|(?:targetId|npcId|getNpcId\(\))\s*==\s*(\w+)|\bvar\w*\s*(?:==|>=|>)\s*(\d+)|(?:defaultCloseDialog|checkQuestItems|changeQuestStep|checkItemExistence|useQuestObject)\(env,\s*(\d+))").unwrap()
+});
+
+/// Values an identifier or literal stands for in a handler: a number, an `int` constant, an
+/// `int[]` or the loop variable over one.
+fn resolve(token: &str, consts: &HashMap<String, u32>, arrays: &HashMap<String, Vec<u32>>, loops: &HashMap<String, String>) -> Vec<u32> {
+    let token = token.rsplit('.').next().unwrap_or(token);
+    if let Ok(n) = token.parse() {
+        return vec![n];
+    }
+    if let Some(n) = consts.get(token) {
+        return vec![*n];
+    }
+    if let Some(a) = arrays.get(token) {
+        return a.clone();
+    }
+    if let Some(a) = loops.get(token).and_then(|arr| arrays.get(arr)) {
+        return a.clone();
+    }
+    Vec::new()
+}
+
+fn java_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            java_files(&p, out);
+        } else if p.extension().is_some_and(|e| e == "java") {
+            out.push(p);
+        }
+    }
+}
+
+/// Java quest handlers: the NPC/item/zone events `register()` sets up, and (as a hint) which
+/// quest var values `onDialogEvent` checks near each talk NPC.
+fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result<()> {
+    let mut files = Vec::new();
+    java_files(dir, &mut files);
+    files.sort();
+    for path in files {
+        let text = read(&path)?;
+        let consts: HashMap<String, u32> = RE_CONST.captures_iter(&text).map(|c| (c[1].to_string(), c[2].parse().unwrap_or(0))).collect();
+        let arrays: HashMap<String, Vec<u32>> = RE_ARRAY
+            .captures_iter(&text)
+            .map(|c| (c[1].to_string(), c[2].split(',').filter_map(|v| v.trim().parse().ok()).collect()))
+            .collect();
+        let loops: HashMap<String, String> = RE_FOR.captures_iter(&text).map(|c| (c[1].to_string(), c[2].to_string())).collect();
+        let str_arrays: HashMap<String, Vec<String>> = RE_STR_ARRAY
+            .captures_iter(&text)
+            .map(|c| (c[1].to_string(), c[2].split(',').map(|v| v.trim().trim_matches('"').to_string()).filter(|v| !v.is_empty()).collect()))
+            .collect();
+        let Some(quest_id) = RE_SUPER.captures(&text).and_then(|c| resolve(&c[1], &consts, &arrays, &loops).first().copied()) else {
+            continue;
+        };
+        let Some(q) = quests.get_mut(&quest_id) else { continue };
+        let s = &mut q.script;
+        if s.kind.is_empty() {
+            s.kind = "java".into();
+        }
+        for c in RE_NPC_EVENT.captures_iter(&text) {
+            let npcs = resolve(&c[1], &consts, &arrays, &loops);
+            match &c[2] {
+                "Talk" => push_unique(&mut s.talk_npcs, npcs),
+                "Kill" | "KillRanked" => push_unique(&mut s.kill_npcs, npcs),
+                "QuestStart" => push_unique(&mut s.start_npcs, npcs),
+                "AtDistance" => push_unique(&mut s.approach_npcs, npcs),
+                "Attack" => push_unique(&mut s.kill_npcs, npcs),
+                _ => {}
+            }
+        }
+        for c in RE_REGISTER.captures_iter(&text) {
+            let first = c[2].split(',').next().unwrap_or("").trim().to_string();
+            match &c[1] {
+                "QuestNpc" | "QuestItem" | "OnEnterZone" => {}
+                "AddOnReachTargetEvent" | "AddOnLostTargetEvent" => {
+                    if !s.events.iter().any(|e| e == "Escort") {
+                        s.events.push("Escort".into());
+                    }
+                }
+                "QuestSkill" => push_unique(&mut s.skills, resolve(&first, &consts, &arrays, &loops)),
+                "OnGetItem" => push_unique(&mut s.get_items, resolve(&first, &consts, &arrays, &loops)),
+                "OnPassFlyingRings" => {
+                    let names: Vec<String> = if first.starts_with('"') {
+                        vec![first.trim_matches('"').to_string()]
+                    } else {
+                        // `for (String ring : rings)`
+                        let arr = loops.get(&first).cloned().unwrap_or(first.clone());
+                        str_arrays.get(&arr).cloned().unwrap_or_default()
+                    };
+                    for ring in names {
+                        if !s.rings.contains(&ring) {
+                            s.rings.push(ring);
+                        }
+                    }
+                }
+                other => {
+                    let ev = other.to_string();
+                    if !s.events.contains(&ev) {
+                        s.events.push(ev);
+                    }
+                }
+            }
+        }
+        for c in RE_KILL_VARS.captures_iter(&text) {
+            if c.get(4).is_some_and(|n| n.as_str() != "0") {
+                continue; // counts another var
+            }
+            let Ok(from) = c[1].parse::<u8>() else { continue };
+            let to = c[2].parse::<u8>().unwrap_or(from.saturating_add(1)); // `true`/`false`: one step
+            if !s.kill_vars.contains(&(from, to)) {
+                s.kill_vars.push((from, to));
+            }
+        }
+        if let Some(start) = text.find("onEnterWindStreamEvent") {
+            static RE_WS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"teleportId\s*==\s*(\d+)").unwrap());
+            push_unique(&mut s.windstreams, RE_WS.captures_iter(&text[start..]).filter_map(|c| c[1].parse().ok()));
+        }
+        for c in RE_FOLLOW.captures_iter(&text) {
+            push_unique(&mut s.escort_targets, resolve(&c[1], &consts, &arrays, &loops));
+        }
+        for c in RE_ITEM.captures_iter(&text) {
+            push_unique(&mut s.use_items, resolve(&c[1], &consts, &arrays, &loops));
+        }
+        for c in RE_ZONE.captures_iter(&text) {
+            if !s.zones.contains(&c[1].to_string()) {
+                s.zones.push(c[1].to_string());
+            }
+        }
+        if let Some(start) = text.find("onDialogEvent") {
+            let talk: BTreeSet<u32> = s.talk_npcs.iter().copied().collect();
+            let mut current: Vec<u32> = Vec::new();
+            let mut hints: HashMap<u32, BTreeSet<u8>> = HashMap::new();
+            for c in RE_STEP_TOKEN.captures_iter(&text[start..]) {
+                if let Some(t) = c.get(1).or(c.get(2)) {
+                    let npcs: Vec<u32> = resolve(t.as_str(), &consts, &arrays, &loops).into_iter().filter(|n| talk.contains(n)).collect();
+                    if !npcs.is_empty() {
+                        current = npcs;
+                    }
+                } else if let Some(v) = c.get(3).or(c.get(4)).and_then(|v| v.as_str().parse::<u8>().ok()) {
+                    for npc in &current {
+                        hints.entry(*npc).or_default().insert(v);
+                    }
+                }
+            }
+            let mut hints: Vec<(u32, Vec<u8>)> = hints.into_iter().map(|(n, v)| (n, v.into_iter().collect())).collect();
+            hints.sort();
+            s.npc_vars = hints;
+
+            // which var each SETPRO button of each NPC is for
+            let mut buttons: std::collections::BTreeMap<(u32, u16), BTreeSet<u8>> = Default::default();
+            let mut npcs: Vec<u32> = Vec::new();
+            let mut button: Option<u16> = None;
+            for c in RE_BUTTON_TOKEN.captures_iter(&text[start..]) {
+                if let Some(n) = c.get(1).and_then(|n| n.as_str().parse::<u16>().ok()) {
+                    button = Some(10000 + n - 1);
+                } else if let Some(t) = c.get(2).or(c.get(3)) {
+                    let found: Vec<u32> = resolve(t.as_str(), &consts, &arrays, &loops).into_iter().filter(|n| talk.contains(n)).collect();
+                    if !found.is_empty() {
+                        npcs = found;
+                    }
+                    button = None;
+                } else if let Some(v) = c.get(4).or(c.get(5)).and_then(|v| v.as_str().parse::<u8>().ok()) {
+                    if let Some(b) = button {
+                        for npc in &npcs {
+                            buttons.entry((*npc, b)).or_default().insert(v);
+                        }
+                    }
+                }
+            }
+            s.button_vars = buttons.into_iter().map(|((n, b), v)| (n, b, v.into_iter().collect())).collect();
+        }
+    }
+    Ok(())
+}
+
+/// `spawns/{Npcs,Instances,Gather}/<mapId>_<Name>.xml`: `<spawn_map map_id><spawn npc_id><spot x y z/>`.
+fn load_spawns(dirs: &[std::path::PathBuf]) -> Result<HashMap<u32, Vec<Spot>>> {
+    let mut spawns: HashMap<u32, Vec<Spot>> = HashMap::new();
+    let mut files: Vec<_> = dirs
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flat_map(|entries| entries.flatten().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "xml"))
+        .collect();
+    files.sort();
+    for path in files {
+        let text = read(&path)?;
+        let mut reader = Reader::from_str(&text);
+        let (mut map_id, mut npc_id) = (0u32, 0u32);
+        loop {
+            match reader.read_event().map_err(|e| xml_error(&path, e))? {
+                Event::Eof => break,
+                Event::Start(e) | Event::Empty(e) => match e.name().as_ref() {
+                    b"spawn_map" => map_id = attr(&e, b"map_id").and_then(|v| v.parse().ok()).unwrap_or(0),
+                    b"spawn" => npc_id = attr(&e, b"npc_id").and_then(|v| v.parse().ok()).unwrap_or(0),
+                    b"spot" => {
+                        let f = |k: &[u8]| attr(&e, k).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                        spawns.entry(npc_id).or_default().push(Spot { map_id, x: f(b"x"), y: f(b"y"), z: f(b"z") });
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    Ok(spawns)
+}
+
+fn load_crafted(path: &Path) -> Result<std::collections::HashSet<u32>> {
+    let text = read(path)?;
+    let mut reader = Reader::from_str(&text);
+    let mut crafted = std::collections::HashSet::new();
+    loop {
+        match reader.read_event().map_err(|e| xml_error(path, e))? {
+            Event::Eof => break,
+            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"recipe_template" => {
+                crafted.extend(attr(&e, b"productid").and_then(|v| v.parse::<u32>().ok()));
+            }
+            _ => {}
+        }
+    }
+    Ok(crafted)
+}
+
+fn load_shops(static_data: &Path) -> Result<HashMap<u32, Vec<u32>>> {
+    let path = static_data.join("goodslists/goodslists.xml");
+    let text = read(&path)?;
+    let mut reader = Reader::from_str(&text);
+    let mut lists: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut current = None;
+    loop {
+        match reader.read_event().map_err(|e| xml_error(&path, e))? {
+            Event::Eof => break,
+            Event::Start(e) | Event::Empty(e) => match e.name().as_ref() {
+                b"list" => current = attr(&e, b"id").and_then(|v| v.parse::<u32>().ok()),
+                b"item" => {
+                    if let (Some(l), Some(item)) = (current, attr(&e, b"id").and_then(|v| v.parse().ok())) {
+                        lists.entry(l).or_default().push(item);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    let path = static_data.join("npc_trade_list.xml");
+    let text = read(&path)?;
+    let mut reader = Reader::from_str(&text);
+    let mut sold_by: HashMap<u32, Vec<u32>> = HashMap::new();
+    // only kinah shops: ABYSS / REWARD lists cost abyss points or medals
+    let mut npc = None;
+    loop {
+        match reader.read_event().map_err(|e| xml_error(&path, e))? {
+            Event::Eof => break,
+            Event::Start(e) | Event::Empty(e) => match e.name().as_ref() {
+                b"tradelist_template" => npc = attr(&e, b"npc_id").and_then(|v| v.parse::<u32>().ok()).filter(|_| attr(&e, b"npc_type").is_none()),
+                b"purchase_template" => npc = None,
+                b"tradelist" => {
+                    if let Some(items) = npc.and_then(|_| attr(&e, b"id")).and_then(|v| v.parse().ok()).and_then(|l: u32| lists.get(&l)) {
+                        for &item in items {
+                            push_unique(sold_by.entry(item).or_default(), npc);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    Ok(sold_by)
+}
+
+fn load_gather_sources(path: &Path) -> Result<HashMap<u32, Vec<u32>>> {
+    let text = read(path)?;
+    let mut reader = Reader::from_str(&text);
+    let mut sources: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut current = None;
+    loop {
+        match reader.read_event().map_err(|e| xml_error(path, e))? {
+            Event::Eof => break,
+            Event::Start(e) | Event::Empty(e) => match e.name().as_ref() {
+                b"gatherable_template" => current = attr(&e, b"id").and_then(|v| v.parse::<u32>().ok()),
+                b"material" => {
+                    if let (Some(g), Some(item)) = (current, attr(&e, b"itemid").and_then(|v| v.parse().ok())) {
+                        push_unique(sources.entry(item).or_default(), [g]);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    Ok(sources)
+}
+
+fn load_npcs(path: &Path) -> Result<HashMap<u32, NpcTemplate>> {
+    let text = read(path)?;
+    let mut reader = Reader::from_str(&text);
+    let mut npcs = HashMap::new();
+    loop {
+        match reader.read_event().map_err(|e| xml_error(path, e))? {
+            Event::Eof => break,
+            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"npc_template" => {
+                if let Some(id) = attr(&e, b"npc_id").and_then(|v| v.parse().ok()) {
+                    npcs.insert(
+                        id,
+                        NpcTemplate {
+                            name: attr(&e, b"name").unwrap_or_default(),
+                            ai: attr(&e, b"ai").unwrap_or_default(),
+                            level: attr(&e, b"level").and_then(|v| v.parse().ok()).unwrap_or(1),
+                            tribe: attr(&e, b"tribe").unwrap_or_default(),
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(npcs)
+}
+
+/// `zones/*.xml`: name → center of its polygon (vertex average), sphere or cylinder.
+fn load_zones(dir: &Path) -> Result<HashMap<String, ZoneCenter>> {
+    let mut zones = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else { return Ok(zones) };
+    let mut files: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "xml")).collect();
+    files.sort();
+    for path in files {
+        let text = read(&path)?;
+        let mut reader = Reader::from_str(&text);
+        let mut cur: Option<(String, u32)> = None;
+        let (mut sx, mut sy, mut n, mut z) = (0.0f32, 0.0f32, 0u32, 0.0f32);
+        loop {
+            let f = |e: &quick_xml::events::BytesStart, k: &[u8]| attr(e, k).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+            match reader.read_event().map_err(|e| xml_error(&path, e))? {
+                Event::Eof => break,
+                Event::Start(e) | Event::Empty(e) => match e.name().as_ref() {
+                    b"zone" => {
+                        cur = Some((attr(&e, b"name").unwrap_or_default(), attr(&e, b"mapid").and_then(|v| v.parse().ok()).unwrap_or(0)));
+                        (sx, sy, n, z) = (0.0, 0.0, 0, 0.0);
+                    }
+                    b"points" => z = (f(&e, b"bottom") + f(&e, b"top")) / 2.0,
+                    b"point" => {
+                        sx += f(&e, b"x");
+                        sy += f(&e, b"y");
+                        n += 1;
+                    }
+                    b"sphere" => (sx, sy, z, n) = (f(&e, b"x"), f(&e, b"y"), f(&e, b"z"), 1),
+                    b"cylinder" => (sx, sy, z, n) = (f(&e, b"x"), f(&e, b"y"), (f(&e, b"bottom") + f(&e, b"top")) / 2.0, 1),
+                    _ => {}
+                },
+                Event::End(e) if e.name().as_ref() == b"zone" => {
+                    if let Some((name, map_id)) = cur.take() {
+                        if n > 0 {
+                            zones.insert(name, ZoneCenter { map_id, x: sx / n as f32, y: sy / n as f32, z });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(zones)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handler_extraction() {
+        let java = r#"
+public class _1002RequestoftheElim extends AbstractQuestHandler {
+	private final static int questId = 1002;
+	private static final int MOB = 210677;
+	public _1002RequestoftheElim() { super(questId); }
+	public void register() {
+		int[] npcs = { 203076, 730007 };
+		qe.registerQuestNpc(MOB).addOnKillEvent(questId);
+		qe.registerQuestItem(182200003, questId);
+		qe.registerOnEnterZone(ZoneName.get("QUEST_1002_210010000"), questId);
+		for (int npc : npcs) {
+			qe.registerQuestNpc(npc).addOnTalkEvent(questId);
+		}
+	}
+	public boolean onDialogEvent(final QuestEnv env) {
+		if (targetId == 203076) {
+			if (var == 0) return true;
+		} else if (targetId == 730007) {
+			if (var == 1 || var == 2) return true;
+		}
+	}
+}"#;
+        let dir = std::env::temp_dir().join(format!("aion-data-handlers-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("poeta")).unwrap();
+        std::fs::write(dir.join("poeta/_1002.java"), java).unwrap();
+        let mut quests = HashMap::from([(1002, QuestTemplate::new(1002))]);
+        load_handlers(&dir, &mut quests).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let s = &quests[&1002].script;
+        assert_eq!(s.kind, "java");
+        assert_eq!(s.talk_npcs, vec![203076, 730007]);
+        assert_eq!(s.kill_npcs, vec![210677]);
+        assert_eq!(s.use_items, vec![182200003]);
+        assert_eq!(s.zones, vec!["QUEST_1002_210010000".to_string()]);
+        assert_eq!(s.npc_vars, vec![(203076, vec![0]), (730007, vec![1, 2])]);
+    }
+}

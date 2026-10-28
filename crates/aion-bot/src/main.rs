@@ -2,7 +2,9 @@
 //!
 //! `cargo run --release -p aion-bot -- --login 127.0.0.1:2106 --count 10 --duration 600`
 
+mod audit;
 mod bot;
+mod quests;
 mod stats;
 
 use std::sync::Arc;
@@ -20,6 +22,8 @@ pub enum Behavior {
     Wander,
     /// Hunt nearby monsters, loot them, wander when there is nothing to fight.
     Hunt,
+    /// Progress through the game: do quests (see `--quests`), hunt when none can be advanced.
+    Quest,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
@@ -64,6 +68,9 @@ pub struct Args {
     pub server: Option<u8>,
     #[arg(long, value_enum, default_value_t = Behavior::Hunt)]
     pub behavior: Behavior,
+    /// Quests to do with `--behavior quest`.
+    #[arg(long, value_enum, default_value_t = quests::QuestFocus::All)]
+    pub quests: quests::QuestFocus,
     #[arg(long, value_enum, default_value_t = RaceChoice::Mixed)]
     pub race: RaceChoice,
     /// Class for newly created characters (existing characters keep theirs).
@@ -73,6 +80,10 @@ pub struct Args {
     /// bots only auto-attack.
     #[arg(long, env = "AION_STATIC_DATA")]
     pub data: Option<std::path::PathBuf>,
+    /// Directory with `<mapId>.nav` navmeshes (from `aion-nav-build`); bots walk around
+    /// obstacles and follow the ground. Without it they move in straight lines.
+    #[arg(long, env = "AION_NAV_DIR")]
+    pub nav: Option<std::path::PathBuf>,
     /// Override the hit delay sent in CM_ATTACK (ms); default: estimated from the attack speed.
     #[arg(long)]
     pub attack_hit_ms: Option<u16>,
@@ -85,6 +96,9 @@ pub struct Args {
     /// Reconnect after a disconnect instead of stopping the bot.
     #[arg(long, default_value_t = true)]
     pub reconnect: bool,
+    /// Print what each race's campaign and side quests need and which needs the bot handles, then exit.
+    #[arg(long)]
+    pub audit_quests: bool,
     /// Seconds between status lines.
     #[arg(long, default_value_t = 30)]
     pub report_every: u64,
@@ -110,16 +124,31 @@ async fn main() -> anyhow::Result<()> {
             None
         }
     };
+    let nav = match &args.nav {
+        Some(dir) => Some(Arc::new(aion_nav::NavRegistry::new(dir.clone()))),
+        None => {
+            tracing::warn!("no --nav / AION_NAV_DIR: bots move in straight lines (through walls)");
+            None
+        }
+    };
+    if args.audit_quests {
+        let data = data.as_ref().ok_or_else(|| anyhow::anyhow!("--audit-quests needs --data / AION_STATIC_DATA"))?;
+        print!("{}", audit::report(data, nav.as_deref()));
+        return Ok(());
+    }
+    if args.behavior == Behavior::Quest && data.is_none() {
+        anyhow::bail!("--behavior quest needs the server data (--data / AION_STATIC_DATA)");
+    }
     let (stop_tx, stop_rx) = watch::channel(false);
 
     info!(count = args.count, login = %args.login, behavior = ?args.behavior, "starting bots");
     let mut handles = Vec::new();
     for i in 0..args.count {
-        let (bot_args, bot_stats, stop, bot_data) = (args.clone(), stats.clone(), stop_rx.clone(), data.clone());
+        let (bot_args, bot_stats, stop, bot_data, bot_nav) = (args.clone(), stats.clone(), stop_rx.clone(), data.clone(), nav.clone());
         let index = args.first + i;
         let span = tracing::info_span!("bot", n = index);
         handles.push(tokio::spawn(tracing::Instrument::instrument(
-            async move { bot::run(bot_args, index, bot_data, bot_stats, stop).await },
+            async move { bot::run(bot_args, index, bot_data, bot_nav, bot_stats, stop).await },
             span,
         )));
         tokio::time::sleep(Duration::from_millis(args.stagger_ms)).await;
