@@ -5,9 +5,12 @@
 
 pub mod error;
 pub mod frame;
+pub mod game;
 pub mod identity;
 pub mod login;
+pub mod session;
 
 pub use error::{ClientError, Result};
 pub use identity::Identity;
 pub use login::{login, LoginResult};
+pub use session::{Session, Stage};
