@@ -451,6 +451,7 @@ struct Bot<'a> {
     advanced_class: Option<&'static str>,
     /// The class last seen (to notice Ascension).
     class_seen: u8,
+    class_logged: bool,
     /// Putting on better gear.
     gear: GearPlan,
     /// In a group: the member we follow now (the quest driver, or a player leading); none when we
@@ -507,6 +508,7 @@ async fn play(
         retarget: None,
         advanced_class,
         class_seen: class_id as u8,
+        class_logged: false,
         gear: GearPlan::default(),
         guide: None,
         stats,
@@ -809,6 +811,10 @@ impl Bot<'_> {
 
     /// Notices a class change (Ascension) and lets the planner follow it.
     fn check_class(&mut self) {
+        if !self.class_logged && self.world.stats.class_id.is_some() {
+            self.class_logged = true;
+            debug!(decoded = ?self.world.stats.class_id, character = self.class_id, "class from SM_STATS_INFO");
+        }
         let now = self.class_now();
         if now as u8 != self.class_seen {
             info!(from = self.class_seen, to = now, "class changed");
