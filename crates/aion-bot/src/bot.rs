@@ -81,6 +81,8 @@ const THREAT_RADIUS: f32 = 10.0;
 /// times as long as the direct path.
 const PACK_RADIUS: f32 = 8.0;
 const DETOUR_MAX: f32 = 1.6;
+/// A goal the navmesh can't reach is walked to straight from a reachable point this close.
+const LAST_STRETCH: f32 = 30.0;
 /// A hit from a monster counts as "it is attacking us" for this long.
 const ATTACKED_FRESH: Duration = Duration::from_secs(3);
 /// Kills for a quest's kill task that change neither the quest nor the inventory before the
@@ -759,6 +761,14 @@ impl Bot<'_> {
                                 return Ok(());
                             }
                             None => {}
+                        }
+                    }
+                    // the goal stands on a bit of navmesh cut off from the rest (stairs or a ramp
+                    // the builder missed): walk to the nearest reachable point, then straight on
+                    if goal.detour_quest().is_some() {
+                        if let Some(route) = last_stretch(&nav, from, to) {
+                            debug!(?goal, ?to, "no path: walking the last stretch straight");
+                            raw = Some(route);
                         }
                     }
                 }
@@ -2012,6 +2022,29 @@ fn path_threat(world: &World, blacklist: &HashMap<u32, Instant>, max_level: u8, 
         .filter_map(|n| ahead.iter().map(|p| n.position.distance(p)).min_by(f32::total_cmp).filter(|d| *d <= THREAT_RADIUS).map(|_| n))
         .min_by(|a, b| a.position.distance(&world.position).total_cmp(&b.position.distance(&world.position)))
         .map(|n| (n.info.object_id, n.position))
+}
+
+/// For a goal the navmesh can't reach: a path to the reachable point nearest to it (within
+/// `LAST_STRETCH` m, rings of 8 points around it), then straight to it. The server doesn't
+/// check walking against the terrain, like a player taking stairs the navmesh misses.
+fn last_stretch(nav: &NavMap, from: Position, to: Position) -> Option<Vec<[f32; 3]>> {
+    let start = [from.x, from.y, from.z];
+    for r in [4.0f32, 8.0, 12.0, 18.0, 24.0, LAST_STRETCH] {
+        for i in 0..8 {
+            let a = i as f32 * std::f32::consts::FRAC_PI_4;
+            let (x, y) = (to.x + r * a.cos(), to.y + r * a.sin());
+            let Some(p) = [0.0f32, -6.0, 6.0, -12.0].iter().find_map(|dz| nav.snap([x, y, to.z + dz])) else { continue };
+            // the step up or down at the end has to be something one could climb
+            if (p[2] - to.z).abs() > r.max(6.0) {
+                continue;
+            }
+            if let Some(mut path) = nav.find_path(start, p) {
+                path.push([to.x, to.y, to.z]);
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 /// Points every `step` meters along a path from `from` through `corners`.
