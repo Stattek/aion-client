@@ -13,6 +13,24 @@ use aion_data::{weapon_key, Activation, BodyType, GameData, SkillTemplate};
 use tracing::debug;
 
 /// Starting weapon group per class (`player_initial_data.xml`); specializations inherit it.
+/// The static name of a weapon item group.
+pub fn static_weapon_group(group: &str) -> Option<&'static str> {
+    const GROUPS: [&str; 13] = ["SWORD", "GREATSWORD", "DAGGER", "MACE", "ORB", "SPELLBOOK", "POLEARM", "STAFF", "BOW", "HARP", "GUN", "CANNON", "KEYBLADE"];
+    GROUPS.iter().copied().find(|g| *g == group)
+}
+
+/// The starting class of a class id (advanced classes are their starting class + 1 or + 2).
+pub fn starting_class_of(class_id: u32) -> u32 {
+    match class_id {
+        0..=2 => 0,
+        3..=5 => 3,
+        6..=8 => 6,
+        9..=11 => 9,
+        12..=14 => 12,
+        _ => 15,
+    }
+}
+
 pub fn starting_weapon_group(class_id: u32) -> &'static str {
     match class_id {
         0..=2 => "SWORD",
@@ -110,7 +128,9 @@ pub struct SkillBook {
     body: BodyType,
     weapon_group: &'static str,
     weapon_key: &'static str,
-    /// Usable active skills (id, level), best rank per skill group kept as the server sends it.
+    /// Every skill learned (id, level), as SM_SKILL_LIST gives them.
+    learned: Vec<(u16, u8)>,
+    /// The usable active ones with the current weapon.
     known: Vec<(u16, u8)>,
     cooldown_until: HashMap<u32, Instant>,
     disabled_until: HashMap<u16, Instant>,
@@ -130,6 +150,7 @@ impl SkillBook {
             body: BodyType::new(asmodian, female),
             weapon_group,
             weapon_key: weapon_key(weapon_group),
+            learned: Vec::new(),
             known: Vec::new(),
             cooldown_until: HashMap::new(),
             disabled_until: HashMap::new(),
@@ -142,24 +163,59 @@ impl SkillBook {
     }
 
     fn usable(&self, t: &SkillTemplate) -> bool {
+        self.usable_with(t, self.weapon_group)
+    }
+
+    fn usable_with(&self, t: &SkillTemplate, weapon_group: &str) -> bool {
         t.activation == Activation::Active
             && t.unsupported_condition.is_none()
-            && t.weapons.as_ref().is_none_or(|w| w.iter().any(|g| g == self.weapon_group))
+            && t.weapons.as_ref().is_none_or(|w| w.iter().any(|g| g == weapon_group))
             && (t.is_offensive() || t.is_self_heal() || t.is_self_buff() || t.is_friend_heal())
+    }
+
+    /// The weapon group skills are checked against (`SWORD`, `GREATSWORD`, …).
+    pub fn weapon_group(&self) -> &'static str {
+        self.weapon_group
+    }
+
+    /// How many learned skills work with a weapon of this group.
+    pub fn skills_for_weapon(&self, group: &str) -> usize {
+        self.learned.iter().filter_map(|&(id, _)| self.data.skills.get(id)).filter(|t| self.usable_with(t, group)).count()
+    }
+
+    /// The equipped weapon changed group: skills and hit times follow it.
+    pub fn set_weapon(&mut self, group: &str) {
+        let Some(g) = static_weapon_group(group) else { return };
+        if g == self.weapon_group {
+            return;
+        }
+        debug!(from = self.weapon_group, to = g, "weapon group");
+        self.weapon_group = g;
+        self.weapon_key = weapon_key(g);
+        self.refresh_known();
+    }
+
+    fn refresh_known(&mut self) {
+        let learned = std::mem::take(&mut self.learned);
+        self.known = learned.iter().copied().filter(|&(id, _)| self.data.skills.get(id).is_some_and(|t| self.usable(t))).collect();
+        self.learned = learned;
     }
 
     /// Applies SM_SKILL_LIST (full list or additions).
     pub fn learn(&mut self, skills: &[(u16, u16)]) {
         for &(id, level) in skills {
-            let Some(t) = self.data.skills.get(id) else { continue };
-            if !self.usable(t) {
-                continue;
+            let level = level.min(255) as u8;
+            match self.learned.iter_mut().find(|(k, _)| *k == id) {
+                // a skill the server raised (same id, higher level)
+                Some(entry) => entry.1 = entry.1.max(level),
+                None => self.learned.push((id, level)),
             }
-            if !self.known.iter().any(|&(k, _)| k == id) {
+            let Some(t) = self.data.skills.get(id) else { continue };
+            if self.usable(t) && !self.known.iter().any(|&(k, _)| k == id) {
                 debug!(id, name = t.name, "usable skill");
-                self.known.push((id, level.min(255) as u8));
             }
         }
+        self.refresh_known();
     }
 
     pub fn known(&self) -> impl Iterator<Item = &SkillTemplate> {

@@ -231,6 +231,8 @@ pub struct Brain {
     focus: QuestFocus,
     race: QuestRace,
     class_name: &'static str,
+    /// The starting class's name: quests open to it stay open after Ascension.
+    starting_class_name: &'static str,
     reward_group: &'static str,
     shelved: HashMap<u32, Instant>,
     failures: HashMap<u32, u32>,
@@ -259,6 +261,7 @@ impl Brain {
             focus,
             race,
             class_name: class_name(class_id),
+            starting_class_name: class_name(aion_client::combat::starting_class_of(class_id)),
             reward_group: class_reward_group(class_id),
             shelved: HashMap::new(),
             failures: HashMap::new(),
@@ -268,6 +271,13 @@ impl Brain {
             campaign_prereqs,
             bad_spots: Vec::new(),
         }
+    }
+
+    /// The character's class changed (Ascension): class-only quests and reward groups follow.
+    pub fn set_class(&mut self, class_id: u32) {
+        self.class_name = class_name(class_id);
+        self.starting_class_name = class_name(aion_client::combat::starting_class_of(class_id));
+        self.reward_group = class_reward_group(class_id);
     }
 
     pub fn data(&self) -> &GameData {
@@ -312,7 +322,7 @@ impl Brain {
 
     fn wanted(&self, t: &QuestTemplate) -> bool {
         let race_ok = t.race == QuestRace::All || t.race == self.race;
-        let class_ok = t.classes.is_empty() || t.classes.iter().any(|c| c == self.class_name);
+        let class_ok = t.classes.is_empty() || t.classes.iter().any(|c| c == self.class_name || c == self.starting_class_name);
         let kind_ok = match self.focus {
             QuestFocus::Campaign => t.is_campaign(),
             QuestFocus::Side => t.is_side(),

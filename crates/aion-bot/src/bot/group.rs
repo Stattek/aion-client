@@ -331,7 +331,7 @@ impl Bot<'_> {
             return Ok(());
         }
         let (me, level, map) = (self.world.me, self.world.stats.level as i32, self.world.world_id);
-        let class = self.class_id;
+        let class = self.class_now() as u8;
         let p = &mut self.group_plan;
         p.tried.retain(|_, t| t.elapsed() < RETRY_RECRUITMENT_AFTER);
         let fits = |r: &&Recruitment| recruitment_fits(r, me, &p.name, level, map) && !p.tried.contains_key(&r.id);

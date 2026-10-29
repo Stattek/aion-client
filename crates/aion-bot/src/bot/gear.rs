@@ -102,14 +102,23 @@ impl Bot<'_> {
 
     /// Whether we may wear `t`, and in which slot mask.
     fn wear_slots(&self, t: &ItemTemplate) -> Option<u64> {
-        let class = self.class_id as u32;
+        // the current class (the server's `getRequiredLevel` uses it; `isClassSpecific` falls
+        // back to the starting class, which `restrict` lists always cover too)
+        let class = self.class_now();
         let level = self.world.stats.level.clamp(1, 255) as u8;
         if !t.wearable_by(class, level, self.race == Race::Asmodian) {
             return None;
         }
         let (mask, gear) = t.gear()?;
         let ok = match gear {
-            Gear::Weapon { .. } => t.group == starting_weapon_group(class),
+            // the skill book's weapon, or another group we have mastery for that keeps most skills
+            Gear::Weapon { .. } => {
+                let current = self.skills.as_ref().map_or(starting_weapon_group(class), |b| b.weapon_group());
+                t.group == current
+                    || t.group == starting_weapon_group(class)
+                    || (self.knows_mastery(&Mastery::Weapon(t.group.clone()))
+                        && self.skills.as_ref().is_some_and(|b| b.skills_for_weapon(&t.group) * 5 >= b.skills_for_weapon(current) * 4))
+            }
             Gear::Shield => {
                 self.knows_mastery(&Mastery::Shield) && self.worn(slot::MAIN_HAND).and_then(|w| w.gear()).is_none_or(|(_, g)| g != Gear::Weapon { two_hand: true })
             }
@@ -122,7 +131,7 @@ impl Bot<'_> {
     /// For an item we could wear: the slot to put it in, and (its score, the score of what it
     /// replaces).
     pub(super) fn gear_gain(&self, t: &ItemTemplate) -> Option<(u64, f32, Option<f32>)> {
-        let magical = is_magical_class(self.class_id as u32);
+        let magical = is_magical_class(self.class_now());
         let slots = self.wear_slots(t)?;
         let (bit, current) = pick_slot(slots, |b| self.worn(b).map(|w| w.score(magical)));
         Some((bit, t.score(magical), current))
@@ -131,6 +140,12 @@ impl Bot<'_> {
     /// Every `CHECK_EVERY` out of a fight: put on the owned item that improves its slot most.
     pub(super) fn gear_tick(&mut self, s: &Session) -> Result<(), ClientError> {
         let now = Instant::now();
+        // skills follow the weapon in hand
+        if let Some(group) = self.worn(slot::MAIN_HAND).map(|t| t.group.clone()) {
+            if let Some(book) = self.skills.as_mut() {
+                book.set_weapon(&group);
+            }
+        }
         if let Some((obj, bit, since)) = self.gear.identifying {
             if self.world.attacked_by.is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(2)) {
                 // being hit cancels it anyway: fight, try again later

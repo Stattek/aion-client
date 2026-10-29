@@ -48,6 +48,8 @@ pub struct StatsInfo {
     pub attack_range: f32,
     /// Auto-attack interval in ms.
     pub attack_speed: u16,
+    /// Current class (`PlayerClass` id; changes at Ascension), when the packet carries it.
+    pub class_id: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -344,7 +346,9 @@ impl ServerPacket {
                 r.skip(2 + 2 + 4 + 4 + 1 + 1 + 2 + 2 + 2 + 4 + 2 + 2 + 4 + 2 + 2)?;
                 let attack_range = r.f32()?;
                 let attack_speed = r.u16()?;
-                ServerPacket::StatsInfo(StatsInfo { object_id, level, max_hp, hp, max_mp, mp, attack_range, attack_speed })
+                // 11 × u16, f32, 10 × u16, 4 × u32, then the class id (`SM_STATS_INFO.writeImpl`)
+                let class_id = r.skip(11 * 2 + 4 + 10 * 2 + 4 * 4).and_then(|_| r.u32()).ok().filter(|c| *c <= 16);
+                ServerPacket::StatsInfo(StatsInfo { object_id, level, max_hp, hp, max_mp, mp, attack_range, attack_speed, class_id })
             }
             sm::FLY_TIME => ServerPacket::FlyTime { current: r.u32()?, max: r.u32()? },
             sm::BIND_POINT_INFO => {

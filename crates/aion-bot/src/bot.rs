@@ -445,6 +445,8 @@ struct Bot<'a> {
     retarget: Option<u32>,
     /// The advanced class to pick at Ascension (`--advanced-class`).
     advanced_class: Option<&'static str>,
+    /// The class last seen (to notice Ascension).
+    class_seen: u8,
     /// Putting on better gear.
     gear: GearPlan,
     /// In a group: the member we follow now (the quest driver, or a player leading); none when we
@@ -500,6 +502,7 @@ async fn play(
         bind: BindPlan::new(bind_now),
         retarget: None,
         advanced_class,
+        class_seen: class_id as u8,
         gear: GearPlan::default(),
         guide: None,
         stats,
@@ -793,6 +796,23 @@ impl Bot<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The class now (SM_STATS_INFO; the starting class until it says otherwise).
+    pub(super) fn class_now(&self) -> u32 {
+        self.world.stats.class_id.unwrap_or(self.class_id as u32)
+    }
+
+    /// Notices a class change (Ascension) and lets the planner follow it.
+    fn check_class(&mut self) {
+        let now = self.class_now();
+        if now as u8 != self.class_seen {
+            info!(from = self.class_seen, to = now, "class changed");
+            self.class_seen = now as u8;
+            if let Some(b) = self.brain.as_mut() {
+                b.set_class(now);
+            }
+        }
     }
 
     /// A Daeva (the server lets only them fly or glide).
@@ -1593,6 +1613,7 @@ impl Bot<'_> {
         let range = self.attack_range();
         let engage = self.engage_range();
         if !matches!(self.state, State::Dead { .. }) {
+            self.check_class();
             self.group_tick(s)?;
             self.gear_tick(s)?;
         }

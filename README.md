@@ -189,8 +189,10 @@ What is planned next is in [TODO.md](TODO.md).
 - Skills with start conditions other than chain/weapon/HP/MP/DP (stealth, charge, …), toggles, and
   party/target heals are skipped. Starting weapons are assumed for the skill weapon checks.
 - No inventory management: bags eventually fill up with loot.
-- Gear: no dual wielding, weapons only of the starting group (until the skill book follows the
-  equipped weapon), no wings, plumes, stigmas, manastones or enchanting; bags still fill up.
+- Gear: no dual wielding, no wings, plumes, stigmas, manastones or enchanting; bags still fill up.
+  The class is the current one (SM_STATS_INFO; quests and gear allowed for the starting class stay
+  allowed, as on the server); skills follow the weapon in hand, and another weapon group the bot has
+  mastery for is only taken if at least 80 % as many of its skills work with it.
 - Quests: `aion-bot --audit-quests [--nav nav]` lists, per race, what every campaign and side
   quest needs and which of that the bot does, and checks flight transports and teleport destinations
   against the navmesh. Not done: PvP kill quests (13 per race: the server counts only player kills),
