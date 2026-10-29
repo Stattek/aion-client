@@ -27,8 +27,13 @@ pub enum QuestFocus {
     Campaign,
     /// Side quests only.
     Side,
-    /// Both, campaign first.
+    /// Both; active campaign quests before active side quests, new ones only when nothing
+    /// active can move.
     All,
+    /// Campaign quests whenever one can move (active or available to pick up, ahead of open
+    /// side quests); side quests only when the campaign is blocked (level, a prerequisite), those
+    /// that unlock a campaign quest first.
+    CampaignFirst,
 }
 
 /// How long a quest the bot can't make progress on is left alone.
@@ -201,13 +206,21 @@ pub struct Brain {
     edges: HashMap<u32, Vec<Edge>>,
     /// Map → flight transports on it.
     flights: HashMap<u32, Vec<Flight>>,
+    /// Side quests a campaign quest of our race needs finished first (two levels deep).
+    campaign_prereqs: std::collections::HashSet<u32>,
+    /// Spawn spots without a path from where we tried: (map, spot, when).
+    bad_spots: Vec<(u32, Position, Instant)>,
 }
+
+/// An unreachable spawn spot is skipped for this long (another spot of the NPC is tried).
+const BAD_SPOT_FOR: Duration = Duration::from_secs(20 * 60);
 
 impl Brain {
     pub fn new(data: Arc<GameData>, focus: QuestFocus, race: Race, class_id: u32) -> Self {
         let race = if race == Race::Asmodian { QuestRace::Asmodians } else { QuestRace::Elyos };
         let edges = travel_edges(&data, race);
         let flights = flights(&data, race);
+        let campaign_prereqs = campaign_prereqs(&data, race);
         Self {
             data,
             focus,
@@ -219,6 +232,8 @@ impl Brain {
             attempts: HashMap::new(),
             edges,
             flights,
+            campaign_prereqs,
+            bad_spots: Vec::new(),
         }
     }
 
@@ -263,7 +278,7 @@ impl Brain {
         let kind_ok = match self.focus {
             QuestFocus::Campaign => t.is_campaign(),
             QuestFocus::Side => t.is_side(),
-            QuestFocus::All => t.is_campaign() || t.is_side(),
+            QuestFocus::All | QuestFocus::CampaignFirst => t.is_campaign() || t.is_side(),
         };
         race_ok && class_ok && kind_ok && !t.is_repeatable()
     }
@@ -373,11 +388,22 @@ impl Brain {
             .filter(move |f| f.required_quest.is_none_or(|q| world.is_completed(q)) && kinah >= f.price as u64)
     }
 
+    /// No path to this spot: skip it for a while. Returns whether the NPC has another spot on
+    /// this map to try (if not, the NPC itself is out of reach).
+    pub fn spot_unreachable(&mut self, world: &World, npc: u32, at: Position) -> bool {
+        self.bad_spots.retain(|(_, _, t)| t.elapsed() < BAD_SPOT_FOR);
+        self.bad_spots.push((world.world_id, at, Instant::now()));
+        self.spot_on_map(world, npc).is_some()
+    }
+
     fn spot_on_map(&self, world: &World, npc: u32) -> Option<Position> {
+        let map = world.world_id;
+        let bad = |p: &Position| self.bad_spots.iter().any(|(m, b, t)| *m == map && b.distance(p) < 5.0 && t.elapsed() < BAD_SPOT_FOR);
         self.data
             .quests
             .spots(npc, world.world_id)
             .map(|s| Position { x: s.x, y: s.y, z: s.z, heading: 0 })
+            .filter(|p| !bad(p))
             .min_by(|a, b| a.distance(&world.position).total_cmp(&b.distance(&world.position)))
     }
 
@@ -465,6 +491,9 @@ impl Brain {
     pub fn next_task(&mut self, world: &World) -> Option<Task> {
         let now = Instant::now();
         self.shelved.retain(|_, until| *until > now);
+        if self.focus == QuestFocus::CampaignFirst {
+            return self.campaign_first_task(world);
+        }
         let mut active: Vec<(QuestEntry, bool)> = world
             .quests
             .values()
@@ -480,7 +509,45 @@ impl Brain {
             }
         }
 
-        // pick up a new one: the server's list of quests startable on this map
+        self.offer(world, |t| !t.is_campaign(), |_| true)
+    }
+
+    /// `--quests campaign-first`: active campaign quests, then picking up a campaign quest, then
+    /// active side quests (those unlocking a campaign quest first), then picking up a side quest
+    /// (the same order).
+    fn campaign_first_task(&mut self, world: &World) -> Option<Task> {
+        let unlocks = |id: u32| self.campaign_prereqs.contains(&id);
+        let mut active: Vec<(QuestEntry, bool, bool)> = world
+            .quests
+            .values()
+            .filter(|q| matches!(q.status, quest_status::START | quest_status::REWARD))
+            .filter(|q| !self.shelved(q.quest_id))
+            .filter_map(|q| self.data.quests.get(q.quest_id).filter(|t| self.wanted(t)).map(|t| (*q, t.is_campaign(), unlocks(q.quest_id))))
+            .collect();
+        active.sort_by_key(|(q, campaign, unlocking)| (!campaign, !unlocking, q.status != quest_status::REWARD, q.quest_id));
+        let (campaign, side): (Vec<_>, Vec<_>) = active.into_iter().partition(|(_, c, _)| *c);
+        for (q, _, _) in campaign {
+            match self.active_task(world, &q) {
+                Some(task) => return Some(task),
+                None => self.shelve(q.quest_id, "nothing left to try"),
+            }
+        }
+        if let Some(task) = self.offer(world, |t| !t.is_campaign(), |t| t.is_campaign()) {
+            return Some(task);
+        }
+        for (q, _, _) in side {
+            match self.active_task(world, &q) {
+                Some(task) => return Some(task),
+                None => self.shelve(q.quest_id, "nothing left to try"),
+            }
+        }
+        let prereqs = self.campaign_prereqs.clone();
+        self.offer(world, move |t| !prereqs.contains(&t.id), |_| true)
+    }
+
+    /// Picks up a quest from the server's list of quests startable on this map: among those
+    /// `allowed`, the ones `later` says false for first, then the nearest.
+    fn offer(&self, world: &World, later: impl Fn(&QuestTemplate) -> bool, allowed: impl Fn(&QuestTemplate) -> bool) -> Option<Task> {
         let mut offers: Vec<(bool, f32, u32, u32)> = Vec::new();
         for &(id, available) in &world.nearby_quests {
             if !available || self.shelved(id) || world.is_completed(id) {
@@ -489,7 +556,7 @@ impl Brain {
             if world.quest(id).is_some_and(|q| q.status != quest_status::NONE && q.status != quest_status::LOCKED) {
                 continue;
             }
-            let Some(t) = self.data.quests.get(id).filter(|t| self.wanted(t)) else { continue };
+            let Some(t) = self.data.quests.get(id).filter(|t| self.wanted(t) && allowed(t)) else { continue };
             let s = &t.script;
             let starters = if !s.start_npcs.is_empty() {
                 s.start_npcs.clone()
@@ -500,7 +567,7 @@ impl Brain {
             let tried = self.attempts.get(&id).map(|a| a.tried_npcs.clone()).unwrap_or_default();
             if let Some(npc) = self.nearest_npc(world, &[&starters], &tried) {
                 let d = self.locate(world, npc).map(|l| l.cost(&world.position)).unwrap_or(f32::MAX);
-                offers.push((!t.is_campaign(), d, id, npc));
+                offers.push((later(t), d, id, npc));
             }
         }
         offers.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
@@ -523,7 +590,8 @@ impl Brain {
             if t.can_report && t.reward_choices(self.reward_group) == 0 && !reported {
                 return Some(Task::Report { quest });
             }
-            let groups: [&[u32]; 4] = [&s.end_npcs, &hinted, &s.talk_npcs, &s.start_npcs];
+            // the hand-in NPC the handler's REWARD branch names first, then the likely ones
+            let groups: [&[u32]; 5] = [&s.reward_npcs, &s.end_npcs, &hinted, &s.talk_npcs, &s.start_npcs];
             return self.nearest_npc(world, &groups, &tried).map(|npc| Task::Talk { quest, npc, accept: false });
         }
 
@@ -663,6 +731,25 @@ impl Brain {
 }
 
 const KINAH: u32 = 182_400_001;
+
+/// Non-campaign quests that campaign quests of `race` require (and what those require in turn).
+fn campaign_prereqs(data: &GameData, race: QuestRace) -> std::collections::HashSet<u32> {
+    let ours = |t: &&QuestTemplate| t.race == QuestRace::All || t.race == race;
+    let mut needed: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut frontier: Vec<u32> = data.quests.quests.values().filter(ours).filter(|t| t.is_campaign()).flat_map(|t| t.requires.iter().copied()).collect();
+    for _ in 0..2 {
+        let mut next = Vec::new();
+        for id in frontier.drain(..) {
+            let Some(t) = data.quests.get(id) else { continue };
+            if t.is_campaign() || !needed.insert(id) {
+                continue;
+            }
+            next.extend(t.requires.iter().copied());
+        }
+        frontier = next;
+    }
+    needed
+}
 
 /// Whether `npc` is a teleporter that serves `race` (the other race's ones are hostile).
 fn serves(data: &GameData, npc: u32, race: QuestRace) -> bool {

@@ -4,6 +4,7 @@
 
 mod audit;
 mod bot;
+mod coord;
 mod quests;
 mod stats;
 

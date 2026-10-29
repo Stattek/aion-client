@@ -19,7 +19,8 @@ use rand::Rng;
 use tracing::{debug, info};
 
 use super::{Bot, Goal, State};
-use crate::quests::Location;
+use crate::coord::{Want, COORD};
+use crate::quests::{Brain, Location, Task};
 use crate::Behavior;
 
 /// This many deaths within `STRUGGLE_WINDOW` while solo: recruit at once instead of looking
@@ -54,6 +55,19 @@ const FIGHT_FRESH: Duration = Duration::from_secs(8);
 /// Leave a group whose leader has been offline this long.
 const LEADER_GONE: Duration = Duration::from_secs(180);
 
+/// A member's own goal this close to it is done while the group stands nearby.
+const OWN_GOAL_NEARBY: f32 = 25.0;
+
+/// What a bot in a group does this turn.
+pub(super) enum GroupTurn {
+    /// Moving, fighting or waiting: nothing more this turn.
+    Busy,
+    /// Do our own quest tasks (we drive, or our goal is close by).
+    Drive,
+    /// Not coordinated right now (no group, the guide can't be reached): play on our own.
+    Free,
+}
+
 /// What a member did on its turn.
 pub(super) enum FollowerTurn {
     /// Fighting, or on the way to the leader.
@@ -83,6 +97,9 @@ pub(super) struct GroupPlan {
     waiting_since: Option<Instant>,
     /// Our character name (our own entries on the board carry it).
     name: String,
+    /// The group we are in (to leave the coordinator when it ends).
+    group_id: Option<u32>,
+    next_touch: Instant,
 }
 
 impl GroupPlan {
@@ -103,6 +120,8 @@ impl GroupPlan {
             next_repost: now + REPOST_EVERY,
             leader_offline_since: None,
             waiting_since: None,
+            group_id: None,
+            next_touch: now,
             name,
         }
     }
@@ -149,9 +168,89 @@ impl Bot<'_> {
         matches!(self.behavior, Behavior::Quest | Behavior::Hunt)
     }
 
-    /// A member, not the leader.
-    pub(super) fn is_follower(&self) -> bool {
-        self.world.group.as_ref().is_some_and(|g| g.leader != self.world.me)
+    /// The member we follow now: the group's quest driver, or a player leading the group.
+    fn guide_id(&self) -> Option<u32> {
+        let g = self.world.group.as_ref()?;
+        self.guide.filter(|d| *d != self.world.me && g.members.contains_key(d))
+    }
+
+    /// Our next quest goal, for the group's coordination.
+    fn my_want(&mut self) -> Option<Want> {
+        let mut brain = self.brain.take()?;
+        let task = brain.next_task(&self.world);
+        let at = task.as_ref().and_then(|t| self.task_position(&brain, t));
+        self.brain = Some(brain);
+        let (task, at) = (task?, at?);
+        let quest = task.quest();
+        let progress = self.world.quest(quest).map_or(0, |q| (q.status as u64) << 32 | q.vars as u64);
+        let quests = self.world.quests.keys().copied().collect();
+        Some(Want { quest, map: self.world.world_id, at, progress, quests })
+    }
+
+    /// Where a task takes us on this map (our own position for tasks done on the spot).
+    fn task_position(&self, brain: &Brain, task: &Task) -> Option<Position> {
+        let npcs: Vec<u32> = match task {
+            Task::Talk { npc, .. } | Task::Approach { npc, .. } | Task::Travel { npc, .. } => vec![*npc],
+            Task::Kill { npcs, .. } | Task::Use { npcs, .. } | Task::Gather { npcs, .. } | Task::Buy { npcs, .. } => npcs.clone(),
+            Task::Visit { at, .. } => return Some(*at),
+            _ => return Some(self.world.position),
+        };
+        let here = self.world.position;
+        npcs.iter()
+            .filter_map(|&n| match brain.locate(&self.world, n)? {
+                Location::Visible { position, .. } | Location::Spot(position) => Some(position),
+                Location::Travel { npc, .. } => match brain.locate(&self.world, npc)? {
+                    Location::Visible { position, .. } | Location::Spot(position) => Some(position),
+                    Location::Travel { .. } => None,
+                },
+            })
+            .min_by(|a, b| a.distance(&here).total_cmp(&b.distance(&here)))
+    }
+
+    /// In a group: who drives our quests now, and what we do this turn.
+    pub(super) fn group_turn(&mut self, s: &Session) -> Result<GroupTurn, ClientError> {
+        let Some((gid, leader, mut members)) = self.world.group.as_ref().map(|g| (g.id, g.leader, g.members.keys().copied().collect::<Vec<u32>>())) else {
+            self.guide = None;
+            return Ok(GroupTurn::Free);
+        };
+        let me = self.world.me;
+        members.push(me);
+        let want = if self.behavior == Behavior::Quest { self.my_want() } else { None };
+        let (want_quest, want_near) = (
+            want.as_ref().map(|w| w.quest),
+            want.as_ref().is_some_and(|w| w.map == self.world.world_id && w.at.distance(&self.world.position) <= OWN_GOAL_NEARBY),
+        );
+        COORD.post(gid, me, want);
+        // a group led by a player follows the player; among bots, the coordinator decides
+        let driver = if leader == me || COORD.is_bot(gid, leader) { COORD.driver(gid, &members).or(Some(leader)) } else { Some(leader) };
+        if driver == Some(me) {
+            if self.guide.is_some() {
+                info!(quest = want_quest, "driving the group's quests");
+            }
+            self.guide = None;
+            if self.wait_for_group() {
+                self.state = State::Idle { until: Instant::now() + Duration::from_secs(1) };
+                return Ok(GroupTurn::Busy);
+            }
+            return Ok(GroupTurn::Drive);
+        }
+        if self.guide != driver {
+            debug!(driver = ?driver, "following the group's driver");
+        }
+        self.guide = driver;
+        Ok(match self.follower_step(s)? {
+            FollowerTurn::Busy => GroupTurn::Busy,
+            FollowerTurn::WithLeader => {
+                // the group is here: do our own goal if it is close (a hand-in, an object nearby)
+                if want_near {
+                    GroupTurn::Drive
+                } else {
+                    self.state = State::Idle { until: Instant::now() + Duration::from_millis(800) };
+                    GroupTurn::Busy
+                }
+            }
+            FollowerTurn::LeaderOutOfReach => GroupTurn::Free,
+        })
     }
 
     fn group_size(&self) -> usize {
@@ -174,6 +273,7 @@ impl Bot<'_> {
                 match &self.world.group {
                     Some(g) => {
                         p.applied = None;
+                        p.group_id = Some(g.id);
                         // a member stops recruiting; a leader keeps filling up to six, posting
                         // again right away (forming the group took the solo recruitment down)
                         if !leader || size >= GROUP_SIZE {
@@ -186,6 +286,11 @@ impl Bot<'_> {
                     }
                     None => {
                         info!("left the group");
+                        if let Some(id) = p.group_id.take() {
+                            COORD.leave(id, self.world.me);
+                        }
+                        self.guide = None;
+                        let p = &mut self.group_plan;
                         p.leader_offline_since = None;
                         p.recruiting = None;
                         if matches!(self.state, State::Moving { goal: Goal::Follow, .. }) {
@@ -268,6 +373,11 @@ impl Bot<'_> {
         let map = self.world.world_id;
         let size = self.group_size();
         if let Some(g) = &self.world.group {
+            // our quest goal stays posted while we are busy (it is recomputed between tasks)
+            if now >= self.group_plan.next_touch {
+                COORD.touch(g.id, me);
+                self.group_plan.next_touch = now + Duration::from_secs(10);
+            }
             // a group whose leader stays offline is no use
             let leader_online = g.leader == me || g.members.get(&g.leader).is_some_and(|m| m.online);
             let leader = g.leader == me;
@@ -339,9 +449,9 @@ impl Bot<'_> {
         Ok(())
     }
 
-    /// The leader waits for members that fell behind on its map (at most `WAIT_FOR_GROUP`).
+    /// The driver waits for members that fell behind on its map (at most `WAIT_FOR_GROUP`).
     pub(super) fn wait_for_group(&mut self) -> bool {
-        let Some(g) = self.world.group.as_ref().filter(|g| g.leader == self.world.me) else {
+        let Some(g) = self.world.group.as_ref().filter(|_| self.guide.is_none()) else {
             self.group_plan.waiting_since = None;
             return false;
         };
@@ -427,8 +537,8 @@ impl Bot<'_> {
         let g = self.world.group.as_ref()?;
         let fresh = |t: &Option<(u32, Instant)>| t.filter(|(_, at)| at.elapsed() < FIGHT_FRESH).map(|(id, _)| id);
         let mut candidates: Vec<u32> = Vec::new();
-        if let Some(leader) = g.members.get(&g.leader) {
-            candidates.extend(fresh(&leader.target));
+        if let Some(guide) = self.guide_id().or(Some(g.leader)).and_then(|d| g.members.get(&d)) {
+            candidates.extend(fresh(&guide.target));
         }
         candidates.extend(g.members.values().filter_map(|m| fresh(&m.attacked_by)));
         candidates.extend(g.members.values().filter_map(|m| fresh(&m.target)));
@@ -448,7 +558,8 @@ impl Bot<'_> {
             self.engage(s, id, pos)?;
             return Ok(FollowerTurn::Busy);
         }
-        let Some(leader) = self.world.group.as_ref().and_then(|g| g.members.get(&g.leader)).filter(|m| m.online).map(|m| m.info.clone()) else {
+        let guide = self.guide_id();
+        let Some(leader) = guide.and_then(|d| self.world.group.as_ref()?.members.get(&d)).filter(|m| m.online).map(|m| m.info.clone()) else {
             return Ok(FollowerTurn::LeaderOutOfReach);
         };
         if leader.map_id != self.world.world_id {

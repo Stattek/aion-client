@@ -61,6 +61,9 @@ pub struct QuestScript {
     /// `(npc, SETPROn action, quest var values)`: the var(s) at which the handler acts on that
     /// button of that NPC (`defaultCloseDialog(env, var, …)`, `var == n`; Java handlers only).
     pub button_vars: Vec<(u32, u16, Vec<u8>)>,
+    /// NPCs the handler acts on once the quest is finished (its `QuestStatus.REWARD` branch):
+    /// where to hand it in (Java handlers only).
+    pub reward_npcs: Vec<u32>,
     /// Quest var 0 ranges `[from, to)` at which the handler counts kills of `kill_npcs`
     /// (`defaultOnKillEvent(env, npcs, from, to)`, `(env, npcs, var, reward)` = `[var, var + 1)`);
     /// empty = unknown (any var).
@@ -109,6 +112,8 @@ pub struct QuestTemplate {
     /// Selectable rewards for everyone, and per class group (`fighter`, `knight`, `wizard`, …).
     pub selectable_rewards: u8,
     pub class_rewards: Vec<(String, u8)>,
+    /// Quests that must be finished before this one can start (`<start_conditions><finished>`).
+    pub requires: Vec<u32>,
     /// Selectable reward items per `<rewards>` block (the server picks the block, usually the
     /// first; the reward index is a position in its list).
     pub reward_items: Vec<Vec<u32>>,
@@ -135,6 +140,7 @@ impl QuestTemplate {
             selectable_rewards: 0,
             class_rewards: Vec::new(),
             reward_items: Vec::new(),
+            requires: Vec::new(),
             script: QuestScript::default(),
         }
     }
@@ -315,6 +321,7 @@ fn load_templates(path: &Path) -> Result<HashMap<u32, QuestTemplate>> {
                 match tag.as_slice() {
                     b"class_permitted" => in_class_permitted = true,
                     b"start_conditions" => in_start_conditions = true,
+                    b"finished" if in_start_conditions => q.requires.extend(attr(&e, b"quest_id").and_then(|v| v.parse::<u32>().ok())),
                     b"quest_kill" => q.kills.push(QuestKill {
                         var: attr(&e, b"var").and_then(|v| v.parse().ok()).unwrap_or(0),
                         count: attr(&e, b"count").and_then(|v| v.parse().ok()).unwrap_or(1),
@@ -460,6 +467,9 @@ static RE_FOLLOW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"defaultStartFo
 static RE_ZONE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"registerOnEnterZone\(\s*(?:ZoneName\.get\(\s*)?"([^"]+)""#).unwrap());
 /// In `onDialogEvent`: an NPC being checked, or a quest var being compared.
+static RE_REWARD_CHECK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"==\s*QuestStatus\.REWARD").unwrap());
+static RE_STATUS_CHECK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"==\s*QuestStatus\.|getStatus\(\)\s*!=|public boolean on").unwrap());
+
 static RE_KILL_VARS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"defaultOnKillEvent\(env,\s*(?:new\s+int\[\]\s*)?(?:\{[^}]*\}|\w+),\s*(\d+),\s*(\d+|true|false)(?:,\s*(\d+))?\s*\)").unwrap()
 });
@@ -643,6 +653,20 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
                 }
             }
             s.button_vars = buttons.into_iter().map(|((n, b), v)| (n, b, v.into_iter().collect())).collect();
+
+            // hand-in NPCs: the ones the REWARD branch names (from `== QuestStatus.REWARD` up to
+            // the next status check; `setStatus(QuestStatus.REWARD)` in other branches isn't one)
+            let dialog = &text[start..];
+            for m in RE_REWARD_CHECK.find_iter(dialog) {
+                let branch = &dialog[m.end()..];
+                let end = RE_STATUS_CHECK.find(branch).map_or(branch.len(), |e| e.start()).min(1500);
+                for c in RE_STEP_TOKEN.captures_iter(&branch[..end]) {
+                    if let Some(t) = c.get(1).or(c.get(2)) {
+                        let npcs: Vec<u32> = resolve(t.as_str(), &consts, &arrays, &loops).into_iter().filter(|n| talk.contains(n)).collect();
+                        push_unique(&mut s.reward_npcs, npcs);
+                    }
+                }
+            }
         }
     }
     Ok(())

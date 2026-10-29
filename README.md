@@ -42,8 +42,11 @@ AION_STATIC_DATA=aion-server/game-server/data/static_data \
 # RUST_LOG=info,aion_bot=debug for per-bot decisions, aion_client=trace for every packet
 ```
 
-Options: `--behavior quest|hunt|wander|idle`, `--quests campaign|side|all` (with `quest`; default all,
-campaign first), `--race elyos|asmodian|mixed`,
+Options: `--behavior quest|hunt|wander|idle`, `--quests campaign|side|all|campaign-first` (with
+`quest`; default all: active campaign quests before active side quests, new quests only when nothing
+active can move; campaign-first: a campaign quest whenever one can move, including picking up an
+available one ahead of open side quests, and side quests only while the campaign is blocked by level
+or a prerequisite, those a campaign quest requires first), `--race elyos|asmodian|mixed`,
 `--class warrior|scout|mage|priest|engineer|artist|mixed` (new characters only), `--data <static_data>` /
 `AION_STATIC_DATA` (enables skills; without it bots only auto-attack), `--nav <dir>` / `AION_NAV_DIR` (navmeshes;
 without them, or on a map without a `.nav`, bots move in straight lines), `--attack-hit-ms`, `--prefix`, `--password`,
@@ -123,11 +126,17 @@ IP + MAC (`gameserver.security.multi_client.max_clients_per_computer`).
    every 2 minutes (joining takes the solo recruitment down). Dying 3 times in 20 minutes makes a
    solo bot recruit at once. Entries without a map (players) are matched by level only. Every bot
    accepts group invites, from bots or players (SM_QUESTION_WINDOW 60000 → CM_QUESTION_RESPONSE).
-   Members follow the leader (SM_GROUP_MEMBER_INFO positions, every 2 s while it moves; travelling
-   to its map when it changes maps), fight what the leader fights (its SM_ATTACK /
-   SM_CASTSPELL_RESULT targets) and what hits a member, leave pulling to the leader, and do no quests
-   of their own while they can reach it. The leader keeps questing, helps members that are hit,
-   and waits up to 30 s for members more than 30 m behind. Bots with heals that can target others
+   Quests in a group: the bots of one group (in one process) post their next quest goal to a shared
+   coordinator, and one member at a time drives: it does its quest tasks and waits up to 30 s for
+   members more than 30 m behind, while the others follow it (SM_GROUP_MEMBER_INFO positions, every
+   2 s while it moves; travelling to its map when needed), fight what it fights (its SM_ATTACK /
+   SM_CASTSPELL_RESULT targets) and what hits a member, and leave pulling to it. Kills count for
+   every member with the quest within range (`PlayerTeamDistributionService`), so shared kill and
+   drop quests move together; a member whose own goal is within 25 m (a hand-in, an object) does it
+   while the group stands there. A driver keeps its turn while its quest moves (up to 10 minutes,
+   else 4), and gives it up when it has nothing to do; the next is the member whose goal quest the
+   most others have, then the nearest, then whoever drove least recently. A group led by a player
+   follows the player. Bots with heals that can target others
    heal the member who lost the most HP in the last 10 s (the tank), or the lowest one under 35 %,
    ourselves included: CM_TARGET_SELECT on the member first (the server casts at the selected
    target, not the id in CM_CASTSPELL), the enemy again afterwards. A member leaves a group whose

@@ -21,7 +21,7 @@ use tracing::{debug, info, warn};
 use crate::quests::{Brain, Flight, Hop, Location, TalkRun, TalkStep, Task};
 use bind::BindPlan;
 use gear::GearPlan;
-use group::{FollowerTurn, GroupPlan};
+use group::{GroupPlan, GroupTurn};
 
 mod bind;
 mod gear;
@@ -428,6 +428,9 @@ struct Bot<'a> {
     retarget: Option<u32>,
     /// Putting on better gear.
     gear: GearPlan,
+    /// In a group: the member we follow now (the quest driver, or a player leading); none when we
+    /// drive or play alone.
+    guide: Option<u32>,
     /// Kill task watch: quest, its status/vars and the inventory total when last changed, kills since.
     kill_watch: Option<(u32, (u8, u32), u64, u32)>,
 }
@@ -477,6 +480,7 @@ async fn play(
         bind: BindPlan::new(bind_now),
         retarget: None,
         gear: GearPlan::default(),
+        guide: None,
         stats,
     };
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -779,8 +783,11 @@ impl Bot<'_> {
                             self.blacklist.insert(t, Instant::now());
                         }
                         Goal::Talk { npc, quest, .. } | Goal::Reach { quest, npc: Some(npc) } => {
+                            // that spot is out of reach: another spot of the NPC, else give it up
                             if let Some(b) = self.brain.as_mut() {
-                                b.npc_useless(&self.world, quest, npc);
+                                if !b.spot_unreachable(&self.world, npc, to) {
+                                    b.npc_useless(&self.world, quest, npc);
+                                }
                             }
                         }
                         Goal::Use { quest, .. }
@@ -1501,7 +1508,7 @@ impl Bot<'_> {
                 if goal.on_foot() && self.last_threat_check.elapsed() >= THREAT_CHECK_EVERY {
                     self.last_threat_check = now;
                     // group members leave pulling to the leader (they assist it), but fight what hits them
-                    let follower = self.world.group.as_ref().is_some_and(|g| g.leader != self.world.me);
+                    let follower = self.guide.is_some() && self.world.group.is_some();
                     let ahead: Vec<Position> =
                         if follower { Vec::new() } else { THREAT_LOOKAHEAD.iter().map(|&d| mover.ahead(d)).collect() };
                     let max_level = self.world.stats.level.clamp(1, 255) as u8;
@@ -1515,7 +1522,8 @@ impl Bot<'_> {
                 // keep up with a leader that moved on
                 if matches!(goal, Goal::Follow) && self.last_path.elapsed() >= Duration::from_secs(2) {
                     let map = self.world.world_id;
-                    let leader = self.world.group.as_ref().and_then(|g| g.members.get(&g.leader)).filter(|m| m.info.map_id == map).map(|m| m.info.position);
+                    let guide = self.guide;
+                    let leader = self.world.group.as_ref().and_then(|g| g.members.get(&guide?)).filter(|m| m.info.map_id == map).map(|m| m.info.position);
                     if let Some(to) = leader {
                         if to.distance_2d(&mover.destination()) > 6.0 {
                             self.world.position = mover.position();
@@ -1916,28 +1924,15 @@ impl Bot<'_> {
             if self.bind_step(s)? {
                 return Ok(());
             }
-            // group member: fight with the group and follow the leader; own quests only while
-            // the leader can't be reached (another map without a way there, an instance)
-            if self.is_follower() {
-                match self.follower_step(s)? {
-                    FollowerTurn::Busy => return Ok(()),
-                    FollowerTurn::WithLeader => {
-                        self.state = State::Idle { until: Instant::now() + Duration::from_millis(800) };
-                        return Ok(());
-                    }
-                    FollowerTurn::LeaderOutOfReach => {}
-                }
-            }
-            // leader: help members that are being hit first
+            // in a group: help members that are being hit first, then either drive the group's
+            // quests (ours), follow the member who drives, or do a goal of ours close by
             if self.world.group.is_some() {
                 if let Some((id, pos)) = self.group_enemy() {
                     return self.engage(s, id, pos);
                 }
-            }
-            // leader: let members that fell behind catch up before the next task
-            if self.wait_for_group() {
-                self.state = State::Idle { until: Instant::now() + Duration::from_secs(1) };
-                return Ok(());
+                if let GroupTurn::Busy = self.group_turn(s)? {
+                    return Ok(());
+                }
             }
             if let Some(mut brain) = self.brain.take() {
                 // quests first; grind when none can be advanced right now

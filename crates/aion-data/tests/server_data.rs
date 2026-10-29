@@ -65,6 +65,9 @@ fn poeta_quests() {
     let rae = &q.get(2002).unwrap().script;
     assert_eq!(rae.kill_vars, vec![(3, 10)]);
     assert!(rae.npc_vars.iter().any(|(n, v)| *n == 203538 && v.contains(&14)), "{:?}", rae.npc_vars);
+    // hand-ins named in the REWARD branch: 2006 at Ulgorn, 1004 at Kalio
+    assert_eq!(q.get(2006).unwrap().script.reward_npcs, vec![203516]);
+    assert_eq!(q.get(1004).unwrap().script.reward_npcs, vec![203067]);
     // shops, gathering and crafting
     assert!(!q.sold_by.is_empty() && !q.gather_sources.is_empty() && !q.crafted.is_empty());
 
@@ -118,4 +121,16 @@ fn equipment() {
     let q = aion_data::QuestData::load(&dir).unwrap();
     let rewards = &q.get(1001).unwrap().reward_items;
     assert!(rewards.iter().any(|r| r.contains(&114100806)), "{rewards:?}");
+}
+
+#[test]
+fn quest_prerequisites() {
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        eprintln!("AION_STATIC_DATA not set, skipping");
+        return;
+    };
+    let q = aion_data::QuestData::load(&dir).unwrap();
+    // quests after Ascension need it finished
+    assert!(q.quests.values().any(|t| t.requires.contains(&1006)));
+    assert!(q.get(1001).unwrap().requires.is_empty() || !q.get(1001).unwrap().requires.contains(&1001));
 }
