@@ -217,6 +217,12 @@ pub mod move_type {
     pub const START_DIRECTION: u8 = POSITION | MANUAL;
     /// Position update while moving towards the point set by `START_TO_POINT`.
     pub const UPDATE_TO_POINT: u8 = POSITION | ABSOLUTE;
+    /// In the air after jumping or walking off an edge (the server's `updateFalling`; a move
+    /// without it ends the fall, `stopFalling`, with fall damage above 10 m). Also ends a glide.
+    pub const FALL_UPDATE: u8 = POSITION | ABSOLUTE | FALL;
+    /// Gliding (Daevas; `switchToGliding`) towards a point; a glide byte follows.
+    pub const START_GLIDE: u8 = POSITION | MANUAL | ABSOLUTE | GLIDE;
+    pub const GLIDE_UPDATE: u8 = POSITION | ABSOLUTE | GLIDE;
 }
 
 /// CM_MOVE: f x, f y, f z, u8 heading, u8 type; with POSITION|MANUAL set, the target xyz
@@ -228,6 +234,10 @@ pub fn move_packet(pos: &Position, move_type: u8, extra: Option<(f32, f32, f32)>
     if move_type & (POSITION | MANUAL) == POSITION | MANUAL {
         let (a, b, c) = extra.unwrap_or((pos.x, pos.y, pos.z));
         w.f32(a).f32(b).f32(c);
+    }
+    if move_type & GLIDE != 0 {
+        // glide flag: 0 = plain glide (upwinds/geysers set higher bits)
+        w.u8(0);
     }
     w.into_inner()
 }

@@ -34,8 +34,8 @@ const GROUND: PointSampleDistance3d = PointSampleDistance3d {
     animation_link_max_vertical_distance: 0.5,
 };
 
-struct Loaded {
-    archipelago: Archipelago<XYZ>,
+pub(crate) struct Loaded {
+    pub(crate) archipelago: Archipelago<XYZ>,
     /// Tiles already looked at (also those with no mesh).
     tiles: HashSet<(u32, u32)>,
     all: bool,
@@ -43,15 +43,21 @@ struct Loaded {
 
 /// The navmesh of one map.
 pub struct NavMap {
-    file: NavFile,
-    loaded: RwLock<Loaded>,
+    pub(crate) file: NavFile,
+    pub(crate) loaded: RwLock<Loaded>,
+    /// Open edges per tile, for jump/drop links (`links`).
+    pub(crate) edges: Mutex<HashMap<(u32, u32), Arc<Vec<crate::links::OpenEdge>>>>,
 }
 
 impl NavMap {
     pub fn new(file: NavFile) -> Self {
         let mut options = ArchipelagoOptions::<XYZ>::from_agent_radius(file.params.agent_radius);
         options.point_sample_distance = SNAP;
-        Self { file, loaded: RwLock::new(Loaded { archipelago: Archipelago::new(options), tiles: HashSet::new(), all: false }) }
+        Self {
+            file,
+            loaded: RwLock::new(Loaded { archipelago: Archipelago::new(options), tiles: HashSet::new(), all: false }),
+            edges: Mutex::new(HashMap::new()),
+        }
     }
 
     pub fn map_id(&self) -> u32 {

@@ -10,7 +10,7 @@ use aion_client::movement::{approach_point, Mover, RUN_SPEED};
 use aion_client::{ClientError, Identity, Session, World, WorldEvent};
 use aion_proto::game::cm;
 use aion_data::GameData;
-use aion_nav::{query::path_len, NavMap, NavRegistry};
+use aion_nav::{query::path_len, Leap, LeapKind, LeapLimits, NavMap, NavRegistry};
 use aion_proto::game::cm::{dialog_action, emotion_type, move_type};
 use aion_proto::game::sm::{quest_status, PlayMovie, ServerPacket};
 use aion_proto::game::types::{Gender, Position, Race, StartClass};
@@ -72,6 +72,10 @@ const SAFE_DROP: f32 = 8.0;
 const FP_MARGIN: f32 = 8.0;
 /// Without SM_FLY_TIME yet: the server's base flight time (`gameserver.base.flytime`).
 const BASE_FLY_TIME: u32 = 60;
+/// Gliding (Daevas): highest drop and widest gap.
+const GLIDE_LIMITS: (f32, f32) = (45.0, 16.0);
+const GRAVITY: f32 = 9.8;
+
 /// Walking: how often to look for monsters on the way, how far ahead along the path, and how
 /// close to it an aggressive monster has to be to get pulled first.
 const THREAT_CHECK_EVERY: Duration = Duration::from_millis(500);
@@ -280,6 +284,8 @@ enum Goal {
     Flight { quest: u32, flight: Flight },
     /// Walk to a merchant and buy a quest item.
     Buy { object_id: u32, quest: u32, item: u32, count: u64 },
+    /// Walk to where a jump, drop or glide starts (on the way to a quest goal), then do it.
+    Leap { leap: Leap, quest: Option<u32> },
     /// Fly to a point the navmesh can't reach, then land.
     FlyTo { quest: u32 },
     /// Keep up with the group leader.
@@ -297,6 +303,11 @@ enum AirRoute {
 }
 
 impl Goal {
+    /// Goals worth a jump, drop or glide when walking can't get there.
+    fn leaps(&self) -> bool {
+        self.on_foot() && !matches!(self, Goal::Wander | Goal::Leap { .. })
+    }
+
     /// Walking on the ground (not fighting, looting or flying), where monsters on the way matter.
     fn on_foot(&self) -> bool {
         !matches!(self, Goal::Attack(_) | Goal::Loot(_) | Goal::FlyTo { .. } | Goal::Rings { .. } | Goal::WindEntry { .. })
@@ -306,6 +317,7 @@ impl Goal {
     fn fly_quest(&self) -> Option<u32> {
         match self {
             Goal::Hop { quest, .. } | Goal::FlyTo { quest } | Goal::Rings { quest } | Goal::WindEntry { quest, .. } => Some(*quest),
+            Goal::Leap { quest, .. } => *quest,
             _ => self.detour_quest(),
         }
     }
@@ -342,6 +354,8 @@ enum State {
     Windstream(WindstreamRun),
     /// Talking to an obelisk: answer its bind question, wait for SM_BIND_POINT_INFO.
     Binding { since: Instant },
+    /// In the air between pieces of navmesh: jumping, dropping or gliding (see `step_leap`).
+    Leaping { leap: Leap, started: Instant, updates: u32 },
     /// CM_EMOTION FLY sent: fly along `corners` once the server confirms (own SM_EMOTION FLY).
     TakingOff { corners: Vec<Position>, goal: Goal, since: Instant },
     /// At a merchant: dialog → BUY (SM_TRADELIST) → CM_BUY_ITEM, until the item arrives.
@@ -677,6 +691,105 @@ impl Bot<'_> {
         self.move_to_at(s, to, stop_short, goal, RUN_SPEED)
     }
 
+    /// Walks `path` (from `from`) to where `leap` starts; the leap itself follows on arrival.
+    fn walk_then_leap(&mut self, s: &Session, nav: &NavMap, from: Position, path: Vec<[f32; 3]>, leap: Leap, quest: Option<u32>) -> Result<(), ClientError> {
+        let goal = Goal::Leap { leap, quest };
+        if path.is_empty() || path_len([from.x, from.y, from.z], &path) < 0.5 {
+            let next = self.start_leap(s, leap)?;
+            self.state = next;
+            return Ok(());
+        }
+        let corners: Vec<Position> = path.into_iter().map(|[x, y, z]| Position { x, y, z, heading: 0 }).collect();
+        let (mover, packet) = Mover::start_path(from, &corners, RUN_SPEED, |x, y, z| nav.ground_z(x, y, z));
+        s.send(packet)?;
+        Stats::inc(&self.stats.moves);
+        self.state = State::Moving { mover, goal };
+        Ok(())
+    }
+
+    /// Starts a jump, drop or glide at `leap.from`:
+    /// - drop: CM_MOVE towards the landing (walking off the edge);
+    /// - jump: CM_MOVE with a rising direction vector (the server's `jumping`: not flying,
+    ///   POSITION|MANUAL without ABSOLUTE, the end higher than the start);
+    /// - glide (Daevas): CM_MOVE GLIDE towards the landing (`switchToGliding`).
+    fn start_leap(&mut self, s: &Session, leap: Leap) -> Result<State, ClientError> {
+        let [fx, fy, fz] = leap.from;
+        let [tx, ty, tz] = leap.to;
+        let mut at = Position { x: fx, y: fy, z: fz, heading: 0 };
+        at.heading = at.heading_towards(&Position { x: tx, y: ty, z: tz, heading: 0 });
+        self.world.position = at;
+        match leap.kind {
+            LeapKind::Drop => s.send(cm::move_packet(&at, move_type::START_TO_POINT, Some((tx, ty, tz))))?,
+            LeapKind::Jump => {
+                let (dx, dy) = (tx - fx, ty - fy);
+                let len = (dx * dx + dy * dy).sqrt().max(0.01);
+                s.send(cm::move_packet(&at, move_type::START_DIRECTION, Some((dx / len * RUN_SPEED, dy / len * RUN_SPEED, 2.5))))?;
+            }
+            LeapKind::Glide => {
+                s.send(cm::move_packet(&at, move_type::START_GLIDE, Some((tx, ty, tz))))?;
+                self.fly_ready_at = Instant::now() + FLY_REUSE;
+            }
+        }
+        debug!(kind = ?leap.kind, ?leap.from, ?leap.to, "leap");
+        Stats::inc(&self.stats.moves);
+        Ok(State::Leaping { leap, started: Instant::now(), updates: 0 })
+    }
+
+    /// How long a leap takes: across at running speed, plus the fall (a glide sinks slowly).
+    fn leap_time(leap: &Leap) -> Duration {
+        let [fx, fy, fz] = leap.from;
+        let [tx, ty, tz] = leap.to;
+        let across = ((tx - fx).powi(2) + (ty - fy).powi(2)).sqrt();
+        let down = (fz - tz).max(0.0);
+        let secs = match leap.kind {
+            LeapKind::Glide => across.max(down * 1.5) / RUN_SPEED,
+            LeapKind::Jump => across / RUN_SPEED + (2.0 * (down + 1.0) / GRAVITY).sqrt(),
+            LeapKind::Drop => across / RUN_SPEED + (2.0 * down / GRAVITY).sqrt(),
+        };
+        Duration::from_secs_f32(secs.max(0.4))
+    }
+
+    /// In the air: position updates (FALL, or GLIDE every second), then the landing — FALL at
+    /// the landing ends a glide; a move without FALL (STOP) ends the fall (fall damage only above
+    /// 10 m, none after gliding).
+    fn step_leap(&mut self, s: &Session, leap: Leap, started: Instant, updates: u32) -> Result<(), ClientError> {
+        let total = Self::leap_time(&leap);
+        let t = started.elapsed();
+        let [tx, ty, tz] = leap.to;
+        let heading = self.world.position.heading;
+        if t >= total {
+            let land = Position { x: tx, y: ty, z: tz, heading };
+            if leap.kind == LeapKind::Glide {
+                s.send(cm::move_packet(&land, move_type::FALL_UPDATE, None))?;
+            }
+            s.send(cm::move_packet(&land, move_type::STOP, None))?;
+            self.world.position = land;
+            self.home = land;
+            debug!(kind = ?leap.kind, "landed");
+            self.state = State::Idle { until: Instant::now() + Duration::from_millis(400) };
+            return Ok(());
+        }
+        // one update per second (at least one mid-air)
+        let want = (t.as_secs_f32().floor() as u32 + 1).min(total.as_secs_f32().ceil().max(1.0) as u32);
+        if updates < want && t.as_secs_f32() >= 0.3 {
+            let k = (t.as_secs_f32() / total.as_secs_f32()).min(1.0);
+            let [fx, fy, fz] = leap.from;
+            // jumps rise a little first; falls drop faster towards the end
+            let z = match leap.kind {
+                LeapKind::Glide => fz + (tz - fz) * k,
+                _ => fz + (tz - fz) * k * k + if leap.kind == LeapKind::Jump { 1.0 * (1.0 - (2.0 * k - 1.0).powi(2)) } else { 0.0 },
+            };
+            let p = Position { x: fx + (tx - fx) * k, y: fy + (ty - fy) * k, z, heading };
+            let kind = if leap.kind == LeapKind::Glide { move_type::GLIDE_UPDATE } else { move_type::FALL_UPDATE };
+            s.send(cm::move_packet(&p, kind, None))?;
+            self.world.position = p;
+            if let State::Leaping { updates, .. } = &mut self.state {
+                *updates += 1;
+            }
+        }
+        Ok(())
+    }
+
     /// A Daeva (the server lets only them fly or glide).
     fn is_daeva(&self) -> bool {
         ASCENSION_QUESTS.iter().any(|q| self.world.is_completed(*q))
@@ -763,6 +876,15 @@ impl Bot<'_> {
                             None => {}
                         }
                     }
+                    // a jump, drop or glide (Daevas) between pieces of navmesh walking doesn't join
+                    if goal.leaps() {
+                        let glide = (self.is_daeva() && Instant::now() >= self.fly_ready_at).then_some(GLIDE_LIMITS);
+                        if let Some((path, leap)) = nav.find_leap([from.x, from.y, from.z], [to.x, to.y, to.z], &LeapLimits { glide, ..Default::default() }) {
+                            info!(kind = ?leap.kind, from = ?leap.from, to = ?leap.to, ?goal, "no path: leaping");
+                            let quest = goal.fly_quest();
+                            return self.walk_then_leap(s, &nav, from, path, leap, quest);
+                        }
+                    }
                     // the goal stands on a bit of navmesh cut off from the rest (stairs or a ramp
                     // the builder missed): walk to the nearest reachable point, then straight on
                     if goal.detour_quest().is_some() {
@@ -819,6 +941,11 @@ impl Bot<'_> {
                             }
                         }
                         Goal::Follow | Goal::Bind { .. } => {}
+                        Goal::Leap { quest, .. } => {
+                            if let (Some(b), Some(q)) = (self.brain.as_mut(), quest) {
+                                b.failed(q, "leap out of reach");
+                            }
+                        }
                         Goal::Wander => {
                             // home itself is out of reach (moved by a teleport or flight): wander here
                             self.home = from;
@@ -1630,6 +1757,7 @@ impl Bot<'_> {
                         }
                         Goal::Follow => State::Idle { until: now + Duration::from_millis(500) },
                         Goal::Bind { object_id } => self.arrive_at_obelisk(s, object_id)?,
+                        Goal::Leap { leap, .. } => self.start_leap(s, leap)?,
                         Goal::FlyTo { quest } => {
                             debug!(quest, "landing");
                             self.land(s)?;
@@ -1798,6 +1926,10 @@ impl Bot<'_> {
                     self.fly_ready_at = now + Duration::from_secs(60);
                     self.state = State::Idle { until: now };
                 }
+            }
+            State::Leaping { leap, started, updates } => {
+                let (leap, started, updates) = (*leap, *started, *updates);
+                self.step_leap(s, leap, started, updates)?;
             }
             State::Binding { since } => {
                 let since = *since;

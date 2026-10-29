@@ -18,7 +18,16 @@ fn main() -> anyhow::Result<()> {
     println!("snap from {:?} to {:?}", nav.snap(from), nav.snap(to));
     match nav.find_path(from, to) {
         Some(p) => println!("{} corners, {:.0} m: {p:?}", p.len(), path_len(from, &p)),
-        None => println!("no path ({} tiles loaded)", nav.loaded_tiles()),
+        None => {
+            println!("no path ({} tiles loaded)", nav.loaded_tiles());
+            // a jump, drop or glide (GLIDE=1: as a Daeva) that gets there
+            let glide = std::env::var_os("GLIDE").is_some().then_some((45.0, 16.0));
+            let t = std::time::Instant::now();
+            match nav.find_leap(from, to, &aion_nav::LeapLimits { glide, ..Default::default() }) {
+                Some((p, leap)) => println!("leap {:?} after {} corners, {:.0} m, found in {:?}", leap, p.len(), path_len(from, &p), t.elapsed()),
+                None => println!("no leap either ({:?})", t.elapsed()),
+            }
+        }
     }
     Ok(())
 }

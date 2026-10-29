@@ -92,6 +92,17 @@ IP + MAC (`gameserver.security.multi_client.max_clients_per_computer`).
    - Buttons the quest's Java handler takes at the current quest var are pressed first, those it
      takes only at other vars last (e.g. 1002: Daminu's hand-in instead of re-entering Karamatis).
    - A quest that makes no progress after a few tries is left alone for 10 minutes.
+   - Jumps, drops and glides: when walking can't reach a goal (`aion_nav::links`), the bot looks
+     at the open edges (not tile seams) of the goal's piece of navmesh, within 40 m, for a point
+     just beyond the edge that it can walk to and leap from: a drop of up to 9.5 m (fall damage
+     starts above 10 m), a jump up to 1.5 m or across up to 3.5 m, or (Daevas, flight not on
+     cooldown) a glide down up to 45 m and across up to 16 m, sinking at least a third of the
+     distance; then the same out of its own piece. It walks to that point and sends CM_MOVE:
+     towards the landing (drop), with a rising direction vector (jump: the server's `jumping`), or
+     GLIDE (`switchToGliding`), FALL (or GLIDE) updates in the air, FALL at the landing to end a
+     glide, then STOP (`stopFalling`). As a last resort a goal within 30 m of reachable navmesh is
+     walked to in a straight line. The server doesn't check jumps or walking against the terrain;
+     the leaps don't check for walls either.
    - Walking: a path that passes a pack (aggressive monsters within 8 m of each other, within
      10 m of the path) is replaced by one through a point 25–40 m to the side of it, if that is at
      most 1.6× as long and passes fewer of them. Lone aggressive monsters near the path are pulled
@@ -166,7 +177,8 @@ What is planned next is in [TODO.md](TODO.md).
 
 ## Known limits
 
-- Navmesh: doors are always treated as open; no jumping or gliding (flying is separate, see above). Recast
+- Navmesh: doors are always treated as open; jumps, drops and glides are found only near the two
+  ends of a failed path (not along the way), and don't check for walls. Recast
   contours that can't be triangulated are dropped (a few small holes per map).
 - When retail draws and sheathes its weapon is not mapped yet (see `minimal-client.md` item 10).
 - The CM_ATTACK hit delay is an estimate (retail reads it from its animation files); confirm visually.

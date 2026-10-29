@@ -1,0 +1,281 @@
+//! Jumps, drops and glides between parts of the navmesh that walking doesn't connect.
+//!
+//! The navmesh only has walkable ground: a ledge to jump onto, a drop to walk off or a gap to
+//! jump over leaves two pieces with no path between them. [`NavMap::find_leap`] looks for one
+//! such move near the two ends of a failed path query: at the open edges of the goal's piece
+//! (or ours), a point just beyond the edge on the other piece, within the jump/drop/glide limits.
+//! Tile edges aren't open (the stitch pass joins the tiles there).
+//!
+//! The server (`PlayerMoveController`) takes fall damage only beyond 10 m (lethal from 50 m) and
+//! none while gliding; it doesn't check jumps against the terrain.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use landmass::{PointSampleDistance3d, Vec3};
+
+use crate::query::{path_len, NavMap};
+use crate::TileMesh;
+
+/// An open edge of the navmesh (no polygon on its outer side within the tile), with the unit
+/// outward normal in the horizontal plane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OpenEdge {
+    pub a: [f32; 3],
+    pub b: [f32; 3],
+    pub out: [f32; 2],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeapKind {
+    /// Walk off an edge onto lower ground (no jump needed).
+    Drop,
+    /// Jump: up onto a ledge, or across a gap.
+    Jump,
+    /// Glide down (Daevas): long drops and wide gaps.
+    Glide,
+}
+
+/// A move off the navmesh from `from` (on one piece) to `to` (on another).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Leap {
+    pub from: [f32; 3],
+    pub to: [f32; 3],
+    pub kind: LeapKind,
+}
+
+/// What the character can do.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeapLimits {
+    /// Highest drop on foot (fall damage starts above 10 m).
+    pub drop: f32,
+    /// Highest ledge a jump reaches.
+    pub jump_up: f32,
+    /// Widest gap a jump crosses.
+    pub gap: f32,
+    /// Gliding (Daevas only): highest drop and widest gap.
+    pub glide: Option<(f32, f32)>,
+}
+
+impl Default for LeapLimits {
+    fn default() -> Self {
+        Self { drop: 9.5, jump_up: 1.5, gap: 3.5, glide: None }
+    }
+}
+
+/// Edges to look at around each end, and path queries to spend.
+const SEARCH_RADIUS: f32 = 40.0;
+const MAX_EDGES: usize = 60;
+const MAX_QUERIES: usize = 40;
+const JUMP_DISTANCES: [f32; 4] = [0.8, 1.6, 2.6, 3.5];
+const GLIDE_DISTANCES: [f32; 4] = [5.0, 8.0, 12.0, 16.0];
+
+/// Edges of a tile that border no other polygon of the tile and don't lie on the tile's own
+/// boundary (those are joined to the neighbouring tile).
+pub fn open_edges(tile: &TileMesh, bounds: ([f32; 2], [f32; 2])) -> Vec<OpenEdge> {
+    let mut count: HashMap<(u16, u16), (u32, (u16, u16))> = HashMap::new();
+    for poly in &tile.polygons {
+        for i in 0..poly.len() {
+            let (p, q) = (poly[i], poly[(i + 1) % poly.len()]);
+            count.entry((p.min(q), p.max(q))).or_insert((0, (p, q))).0 += 1;
+        }
+    }
+    let on_bound = |v: [f32; 3]| {
+        let e = 0.05;
+        (v[0] - bounds.0[0]).abs() < e || (v[0] - bounds.1[0]).abs() < e || (v[1] - bounds.0[1]).abs() < e || (v[1] - bounds.1[1]).abs() < e
+    };
+    let mut out = Vec::new();
+    for (_, (n, (p, q))) in count {
+        if n != 1 {
+            continue;
+        }
+        let (a, b) = (tile.vertices[p as usize], tile.vertices[q as usize]);
+        // both ends on the same tile side: a seam, not an open edge
+        let seam = on_bound(a) && on_bound(b) && ((a[0] - b[0]).abs() < 0.05 || (a[1] - b[1]).abs() < 0.05);
+        if seam {
+            continue;
+        }
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 0.5 {
+            continue;
+        }
+        // counter-clockwise polygons: the outside is on the right of a → b
+        out.push(OpenEdge { a, b, out: [dy / len, -dx / len] });
+    }
+    out
+}
+
+/// Classifies a move from `from` to `to` (`d`: horizontal distance) against the limits.
+pub fn leap_kind(from: [f32; 3], to: [f32; 3], d: f32, l: &LeapLimits) -> Option<LeapKind> {
+    let rise = to[2] - from[2];
+    if d <= l.gap && rise <= l.jump_up && -rise <= l.drop {
+        // a drop of more than a step with no gap to clear is just walking off the edge
+        return Some(if rise < -0.6 && d <= 1.8 { LeapKind::Drop } else { LeapKind::Jump });
+    }
+    let (glide_drop, glide_gap) = l.glide?;
+    // a glide loses height: at least a third of the distance flown, and some to start with
+    (rise <= -2.0 && -rise <= glide_drop && d <= glide_gap && -rise >= d / 3.0).then_some(LeapKind::Glide)
+}
+
+fn edge_points(e: &OpenEdge) -> Vec<[f32; 3]> {
+    let len = ((e.b[0] - e.a[0]).powi(2) + (e.b[1] - e.a[1]).powi(2)).sqrt();
+    let n = if len > 6.0 { 3 } else if len > 2.5 { 2 } else { 1 };
+    (0..n)
+        .map(|i| {
+            let k = (i as f32 + 0.5) / n as f32;
+            [e.a[0] + (e.b[0] - e.a[0]) * k, e.a[1] + (e.b[1] - e.a[1]) * k, e.a[2] + (e.b[2] - e.a[2]) * k]
+        })
+        .collect()
+}
+
+impl NavMap {
+    /// Open edges of the tiles within `radius` of `center` (cached per tile).
+    pub fn open_edges_near(&self, center: [f32; 3], radius: f32) -> Vec<OpenEdge> {
+        let g = &self.file.grid;
+        let tile = |v: f32, o: f32, n: u32| (((v - o) / g.tile_size).floor().max(0.0) as u32).min(n.saturating_sub(1));
+        let (x0, x1) = (tile(center[0] - radius, g.origin[0], g.tiles_x), tile(center[0] + radius, g.origin[0], g.tiles_x));
+        let (y0, y1) = (tile(center[1] - radius, g.origin[1], g.tiles_y), tile(center[1] + radius, g.origin[1], g.tiles_y));
+        let mut edges = Vec::new();
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                let cached = self.edges.lock().unwrap().get(&(x, y)).cloned();
+                let list = match cached {
+                    Some(l) => l,
+                    None => {
+                        let min = [g.origin[0] + x as f32 * g.tile_size, g.origin[1] + y as f32 * g.tile_size];
+                        let max = [min[0] + g.tile_size, min[1] + g.tile_size];
+                        let l = Arc::new(match self.file.tile((x, y)) {
+                            Some(Ok(t)) => open_edges(&t, (min, max)),
+                            _ => Vec::new(),
+                        });
+                        self.edges.lock().unwrap().insert((x, y), l.clone());
+                        l
+                    }
+                };
+                edges.extend(list.iter().filter(|e| {
+                    let m = [(e.a[0] + e.b[0]) / 2.0, (e.a[1] + e.b[1]) / 2.0];
+                    (m[0] - center[0]).powi(2) + (m[1] - center[1]).powi(2) <= radius * radius
+                }));
+            }
+        }
+        edges
+    }
+
+    /// A navmesh point near `(x, y)` whose height is within `[z_min, z_max]`.
+    fn sample_between(&self, x: f32, y: f32, z_min: f32, z_max: f32) -> Option<[f32; 3]> {
+        let mid = (z_min + z_max) / 2.0;
+        let half = (z_max - z_min) / 2.0;
+        let dist = PointSampleDistance3d {
+            horizontal_distance: 0.5,
+            distance_above: half,
+            distance_below: half,
+            vertical_preference_ratio: 1.0,
+            animation_link_max_vertical_distance: 0.5,
+        };
+        self.ensure_tiles([x, y], [x, y]);
+        let loaded = self.loaded.read().unwrap();
+        let p = loaded.archipelago.sample_point(Vec3::new(x, y, mid), &dist).ok()?.point().to_array();
+        (p[2] >= z_min - 0.01 && p[2] <= z_max + 0.01).then_some(p)
+    }
+
+    /// When `from` can't walk to `to`: a path from `from` to the start of a jump, drop or glide
+    /// that lands where `to` can be walked to (or from where it can), or `None`.
+    pub fn find_leap(&self, from: [f32; 3], to: [f32; 3], limits: &LeapLimits) -> Option<(Vec<[f32; 3]>, Leap)> {
+        let distances: Vec<f32> = JUMP_DISTANCES.iter().chain(if limits.glide.is_some() { &GLIDE_DISTANCES[..] } else { &[] }).copied().collect();
+        let drop = limits.glide.map_or(limits.drop, |(g, _)| g.max(limits.drop));
+        let mut queries = 0;
+        // 1. into the goal's piece: from a reachable point beyond one of its open edges
+        let mut edges = self.open_edges_near(to, SEARCH_RADIUS);
+        edges.sort_by(|a, b| dist2(mid(a), to).total_cmp(&dist2(mid(b), to)));
+        for e in edges.iter().take(MAX_EDGES) {
+            for land in edge_points(e) {
+                for &d in &distances {
+                    let (x, y) = (land[0] + e.out[0] * d, land[1] + e.out[1] * d);
+                    // we leap from up to `drop` above the landing to `jump_up` below it
+                    let Some(start) = self.sample_between(x, y, land[2] - limits.jump_up, land[2] + drop) else { continue };
+                    let Some(kind) = leap_kind(start, land, d, limits) else { continue };
+                    if queries >= MAX_QUERIES {
+                        return None;
+                    }
+                    queries += 1;
+                    if let Some(path) = self.find_path(from, start) {
+                        return Some((path, Leap { from: start, to: land, kind }));
+                    }
+                }
+            }
+        }
+        // 2. out of our piece: from one of its open edges to a point that can walk to the goal
+        let mut edges = self.open_edges_near(from, SEARCH_RADIUS);
+        edges.sort_by(|a, b| dist2(mid(a), from).total_cmp(&dist2(mid(b), from)));
+        queries = 0;
+        for e in edges.iter().take(MAX_EDGES) {
+            for start in edge_points(e) {
+                for &d in &distances {
+                    let (x, y) = (start[0] + e.out[0] * d, start[1] + e.out[1] * d);
+                    let Some(land) = self.sample_between(x, y, start[2] - drop, start[2] + limits.jump_up) else { continue };
+                    let Some(kind) = leap_kind(start, land, d, limits) else { continue };
+                    if queries >= MAX_QUERIES {
+                        return None;
+                    }
+                    queries += 2;
+                    if self.find_path(land, to).is_some() {
+                        if let Some(path) = self.find_path(from, start) {
+                            return Some((path, Leap { from: start, to: land, kind }));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+fn mid(e: &OpenEdge) -> [f32; 3] {
+    [(e.a[0] + e.b[0]) / 2.0, (e.a[1] + e.b[1]) / 2.0, (e.a[2] + e.b[2]) / 2.0]
+}
+
+fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
+}
+
+/// Length of a path to a leap plus the leap itself, for comparing with walking.
+pub fn leap_route_len(from: [f32; 3], path: &[[f32; 3]], leap: &Leap) -> f32 {
+    path_len(from, path) + dist2(leap.from, leap.to).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_edges_of_two_squares() {
+        // two squares side by side (0..2 and 2..4 in x), counter-clockwise; tile bounds 0..10
+        let tile = TileMesh {
+            vertices: vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 2.0, 0.0], [0.0, 2.0, 0.0], [4.0, 0.0, 0.0], [4.0, 2.0, 0.0]],
+            polygons: vec![vec![0, 1, 2, 3], vec![1, 4, 5, 2]],
+            ..Default::default()
+        };
+        let edges = open_edges(&tile, ([0.0, -10.0], [10.0, 10.0]));
+        // the shared edge 1-2 isn't open; the left edge (x = 0) lies on the tile bound
+        assert_eq!(edges.len(), 5);
+        let right = edges.iter().find(|e| e.a[0] == 4.0 && e.b[0] == 4.0).unwrap();
+        assert_eq!(right.out, [1.0, 0.0]);
+        let bottom = edges.iter().find(|e| e.a[1] == 0.0 && e.b[1] == 0.0 && e.a[0] == 0.0).unwrap();
+        assert_eq!(bottom.out, [0.0, -1.0]);
+    }
+
+    #[test]
+    fn leap_kinds() {
+        let l = LeapLimits::default();
+        let g = LeapLimits { glide: Some((45.0, 16.0)), ..l };
+        assert_eq!(leap_kind([0.0, 0.0, 10.0], [1.0, 0.0, 4.0], 1.0, &l), Some(LeapKind::Drop));
+        assert_eq!(leap_kind([0.0, 0.0, 0.0], [1.0, 0.0, 1.2], 1.0, &l), Some(LeapKind::Jump));
+        assert_eq!(leap_kind([0.0, 0.0, 0.0], [3.0, 0.0, 0.0], 3.0, &l), Some(LeapKind::Jump));
+        assert_eq!(leap_kind([0.0, 0.0, 0.0], [1.0, 0.0, 2.5], 1.0, &l), None);
+        assert_eq!(leap_kind([0.0, 0.0, 30.0], [1.0, 0.0, 0.0], 1.0, &l), None);
+        assert_eq!(leap_kind([0.0, 0.0, 30.0], [1.0, 0.0, 0.0], 1.0, &g), Some(LeapKind::Glide));
+        assert_eq!(leap_kind([0.0, 0.0, 3.0], [12.0, 0.0, 0.0], 12.0, &g), None);
+        assert_eq!(leap_kind([0.0, 0.0, 8.0], [12.0, 0.0, 0.0], 12.0, &g), Some(LeapKind::Glide));
+    }
+}
