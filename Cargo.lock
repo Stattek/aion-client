@@ -874,8 +874,6 @@ dependencies = [
 [[package]]
 name = "landmass"
 version = "0.9.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd2fd988b81194c6f02c293a28b510b44f1d8581c80b1bfe498e85e9c3f57b93"
 dependencies = [
  "disjoint",
  "dodgy_2d",

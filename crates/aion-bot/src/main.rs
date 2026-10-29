@@ -109,9 +109,32 @@ pub struct Args {
     /// Testing obelisks: the first bot of the run binds at the nearest other obelisk right away.
     #[arg(long)]
     pub bind_first: bool,
+    /// Stop the whole run when the process uses more memory than this (MB), instead of letting a
+    /// runaway allocation freeze the machine.
+    #[arg(long, default_value_t = 4096)]
+    pub max_rss_mb: u64,
     /// Seconds between status lines.
     #[arg(long, default_value_t = 30)]
     pub report_every: u64,
+}
+
+/// Resident memory of this process in MB (Linux `/proc/self/statm`; 0 elsewhere).
+fn rss_mb() -> u64 {
+    std::fs::read_to_string("/proc/self/statm").ok().and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok()).unwrap_or(0) * 4096 / (1024 * 1024)
+}
+
+/// Checks the process's memory every second on its own thread (the async runtime may be the
+/// thing that is stuck) and exits once it passes `max_mb`.
+fn spawn_memory_watchdog(max_mb: u64) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let mb = rss_mb();
+        if mb > max_mb {
+            tracing::error!(mb, max_mb, "memory use over --max-rss-mb: stopping the run");
+            eprintln!("aion-bot: using {mb} MB (over --max-rss-mb {max_mb}), exiting");
+            std::process::exit(3);
+        }
+    });
 }
 
 /// Bot indices from `--bots`.
@@ -171,6 +194,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let (stop_tx, stop_rx) = watch::channel(false);
 
+    spawn_memory_watchdog(args.max_rss_mb);
     let indices: Vec<u32> = args.bots.clone().map(|b| b.0).unwrap_or_else(|| (args.first..args.first + args.count).collect());
     info!(count = indices.len(), login = %args.login, behavior = ?args.behavior, "starting bots");
     let mut handles = Vec::new();

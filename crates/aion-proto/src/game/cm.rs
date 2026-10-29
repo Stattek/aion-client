@@ -144,6 +144,13 @@ pub mod find_group {
         w.into_inner()
     }
 
+    /// 1: take our recruitment down (solo: our object id; the server id byte is only echoed).
+    pub fn remove_recruitment(id: u32) -> Vec<u8> {
+        let mut w = client_packet(cm::FIND_GROUP);
+        w.u8(1).u32(id).u8(1).u8(0).u8(0).u8(16);
+        w.into_inner()
+    }
+
     /// 4: list the players looking for a group (SM_FIND_GROUP 4).
     pub fn list_applications() -> Vec<u8> {
         let mut w = client_packet(cm::FIND_GROUP);

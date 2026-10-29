@@ -75,6 +75,10 @@ const BASE_FLY_TIME: u32 = 60;
 const THREAT_CHECK_EVERY: Duration = Duration::from_millis(500);
 const THREAT_LOOKAHEAD: [f32; 4] = [0.0, 5.0, 10.0, 15.0];
 const THREAT_RADIUS: f32 = 10.0;
+/// Aggressive monsters this close together are a pack; a detour around one may be this many
+/// times as long as the direct path.
+const PACK_RADIUS: f32 = 8.0;
+const DETOUR_MAX: f32 = 1.6;
 /// A hit from a monster counts as "it is attacking us" for this long.
 const ATTACKED_FRESH: Duration = Duration::from_secs(3);
 /// Kills for a quest's kill task that change neither the quest nor the inventory before the
@@ -212,7 +216,7 @@ async fn session(
     let first = args.bots.as_ref().and_then(|b| b.0.first().copied()).unwrap_or(args.first);
     let recruit_now = args.recruit_first && index == first;
     let bind_now = args.bind_first && index == first;
-    let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, character.race, recruit_now, bind_now).await;
+    let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, character.race, recruit_now, bind_now, character.name.clone()).await;
     drop(in_world);
     match result {
         Ok(()) => {
@@ -437,6 +441,7 @@ async fn play(
     race: Race,
     recruit_now: bool,
     bind_now: bool,
+    name: String,
 ) -> Result<(), ClientError> {
     let mut bot = Bot {
         behavior: args.behavior,
@@ -462,7 +467,7 @@ async fn play(
         kill_watch: None,
         fly_ready_at: Instant::now(),
         last_threat_check: Instant::now(),
-        group_plan: GroupPlan::new(recruit_now),
+        group_plan: GroupPlan::new(recruit_now, name),
         class_id: class_id as u8,
         race,
         bind: BindPlan::new(bind_now),
@@ -719,7 +724,15 @@ impl Bot<'_> {
         let (mover, packet) = match self.nav_map() {
             None => Mover::start(from, approach_point(&from, &to, stop_short), speed),
             Some(nav) => {
-                let raw = nav.find_path([from.x, from.y, from.z], [to.x, to.y, to.z]);
+                let mut raw = nav.find_path([from.x, from.y, from.z], [to.x, to.y, to.z]);
+                // around packs of aggressive monsters rather than through them
+                if goal.on_foot() {
+                    if let Some(direct) = raw.as_ref() {
+                        if let Some(detour) = pack_detour(&self.world, &nav, from, to, direct) {
+                            raw = Some(detour);
+                        }
+                    }
+                }
                 // can't walk there: fly (Daevas, in fly areas) before looking for a flight transport
                 if raw.is_none() {
                     if let Some(quest) = goal.fly_quest().filter(|_| speed == RUN_SPEED) {
@@ -1474,7 +1487,10 @@ impl Bot<'_> {
                 // the path, one at a time, instead of walking on and dragging a pack along
                 if goal.on_foot() && self.last_threat_check.elapsed() >= THREAT_CHECK_EVERY {
                     self.last_threat_check = now;
-                    let ahead: Vec<Position> = THREAT_LOOKAHEAD.iter().map(|&d| mover.ahead(d)).collect();
+                    // group members leave pulling to the leader (they assist it), but fight what hits them
+                    let follower = self.world.group.as_ref().is_some_and(|g| g.leader != self.world.me);
+                    let ahead: Vec<Position> =
+                        if follower { Vec::new() } else { THREAT_LOOKAHEAD.iter().map(|&d| mover.ahead(d)).collect() };
                     let max_level = self.world.stats.level.clamp(1, 255) as u8;
                     if let Some((id, pos)) = path_threat(&self.world, &self.blacklist, max_level.saturating_add(2), &ahead) {
                         debug!(target = id, ?goal, "monster on the way: fighting it first");
@@ -1901,6 +1917,11 @@ impl Bot<'_> {
                     return self.engage(s, id, pos);
                 }
             }
+            // leader: let members that fell behind catch up before the next task
+            if self.wait_for_group() {
+                self.state = State::Idle { until: Instant::now() + Duration::from_secs(1) };
+                return Ok(());
+            }
             if let Some(mut brain) = self.brain.take() {
                 // quests first; grind when none can be advanced right now
                 let mut started = false;
@@ -1969,14 +1990,79 @@ fn path_threat(world: &World, blacklist: &HashMap<u32, Instant>, max_level: u8, 
     if let Some(n) = world.attacked_by.filter(|(_, t)| t.elapsed() < ATTACKED_FRESH).and_then(|(id, _)| world.npcs.get(&id)).filter(usable) {
         return Some((n.info.object_id, n.position));
     }
+    // only lone ones: pulling one out of a pack brings the pack (walking goes around those)
     world
         .npcs
         .values()
         .filter(usable)
         .filter(|n| n.info.creature_type == 8 && n.info.level <= max_level)
+        .filter(|n| world.aggressive_near(&n.position, PACK_RADIUS, n.info.object_id) == 0)
         .filter_map(|n| ahead.iter().map(|p| n.position.distance(p)).min_by(f32::total_cmp).filter(|d| *d <= THREAT_RADIUS).map(|_| n))
         .min_by(|a, b| a.position.distance(&world.position).total_cmp(&b.position.distance(&world.position)))
         .map(|n| (n.info.object_id, n.position))
+}
+
+/// Points every `step` meters along a path from `from` through `corners`.
+fn sample_path(from: [f32; 3], corners: &[[f32; 3]], step: f32) -> Vec<[f32; 3]> {
+    let mut out = vec![from];
+    let mut prev = from;
+    for &c in corners {
+        let d = ((c[0] - prev[0]).powi(2) + (c[1] - prev[1]).powi(2) + (c[2] - prev[2]).powi(2)).sqrt();
+        let n = (d / step).ceil().max(1.0) as usize;
+        out.extend((1..=n).map(|i| {
+            let k = i as f32 / n as f32;
+            [prev[0] + (c[0] - prev[0]) * k, prev[1] + (c[1] - prev[1]) * k, prev[2] + (c[2] - prev[2]) * k]
+        }));
+        prev = c;
+    }
+    out
+}
+
+/// Aggressive monsters in packs (another aggressive one within `PACK_RADIUS`) that come within
+/// `THREAT_RADIUS` of the path: walking past wakes them together.
+fn pack_exposure(world: &World, points: &[[f32; 3]]) -> Vec<u32> {
+    world
+        .npcs
+        .values()
+        .filter(|n| n.info.creature_type == 8 && !n.dead && n.hp_percent > 0)
+        .filter(|n| world.aggressive_near(&n.position, PACK_RADIUS, n.info.object_id) > 0)
+        .filter(|n| points.iter().any(|p| n.position.distance(&Position { x: p[0], y: p[1], z: p[2], heading: 0 }) <= THREAT_RADIUS))
+        .map(|n| n.info.object_id)
+        .collect()
+}
+
+/// A way around the packs `direct` passes: through a point 25 or 40 m to either side of their
+/// centre, across the line of travel; the one passing the fewest pack monsters, at most
+/// `DETOUR_MAX` × as long. `None` if the direct path passes no pack, or no detour is better.
+fn pack_detour(world: &World, nav: &NavMap, from: Position, to: Position, direct: &[[f32; 3]]) -> Option<Vec<[f32; 3]>> {
+    let start = [from.x, from.y, from.z];
+    let exposed = pack_exposure(world, &sample_path(start, direct, 4.0));
+    if exposed.len() < 2 {
+        return None;
+    }
+    let n = exposed.len() as f32;
+    let (cx, cy, cz) = exposed.iter().filter_map(|id| world.npcs.get(id)).fold((0.0, 0.0, 0.0), |a, m| (a.0 + m.position.x / n, a.1 + m.position.y / n, a.2 + m.position.z / n));
+    let (dx, dy) = (to.x - from.x, to.y - from.y);
+    let len = (dx * dx + dy * dy).sqrt().max(0.1);
+    let (px, py) = (-dy / len, dx / len);
+    let max_len = path_len(start, direct) * DETOUR_MAX;
+    let mut best: Option<(usize, Vec<[f32; 3]>)> = None;
+    for off in [25.0, -25.0, 40.0, -40.0] {
+        let Some(w) = nav.snap([cx + px * off, cy + py * off, cz]) else { continue };
+        let (Some(a), Some(b)) = (nav.find_path(start, w), nav.find_path(w, [to.x, to.y, to.z])) else { continue };
+        let route: Vec<[f32; 3]> = a.into_iter().chain(b).collect();
+        if path_len(start, &route) > max_len {
+            continue;
+        }
+        let e = pack_exposure(world, &sample_path(start, &route, 4.0)).len();
+        if e < exposed.len() && best.as_ref().is_none_or(|(be, _)| e < *be) {
+            best = Some((e, route));
+        }
+    }
+    if let Some((e, _)) = &best {
+        debug!(direct = exposed.len(), detour = e, "walking around a pack");
+    }
+    best.map(|(_, r)| r)
 }
 
 /// A flight from `from` to `to` on `map` that stays inside the fly area all the way (take-off
@@ -2096,7 +2182,7 @@ mod tests {
         // a strong aggressive one on the path
         w.npcs.insert(10, npc(10, p(15.0, 3.0), 8, 5));
         w.npcs.insert(11, npc(11, p(5.0, 0.0), 0, 5));
-        w.npcs.insert(12, npc(12, p(10.0, 1.0), 8, 20));
+        w.npcs.insert(12, npc(12, p(5.0, -2.0), 8, 20));
         let ahead = [p(0.0, 0.0), p(5.0, 0.0), p(10.0, 0.0), p(15.0, 0.0)];
         let none = HashMap::new();
         assert_eq!(path_threat(&w, &none, 7, &ahead).map(|t| t.0), Some(10));
@@ -2107,6 +2193,18 @@ mod tests {
         w.attacked_by = Some((12, Instant::now()));
         assert_eq!(path_threat(&w, &none, 7, &ahead).map(|t| t.0), Some(12));
         assert_eq!(path_threat(&w, &none, 0, &[]).map(|t| t.0), Some(12));
+
+        // a pack (two aggressive ones 4 m apart) next to the path: not pulled, but counted as exposure
+        let mut w = World::new(1, 1, p(0.0, 0.0));
+        w.npcs.insert(30, npc(30, p(10.0, 3.0), 8, 5));
+        w.npcs.insert(31, npc(31, p(12.0, 6.0), 8, 5));
+        w.npcs.insert(32, npc(32, p(40.0, 30.0), 8, 5));
+        assert_eq!(path_threat(&w, &none, 7, &ahead), None);
+        let route = sample_path([0.0, 0.0, 0.0], &[[20.0, 0.0, 0.0]], 4.0);
+        let mut exposed = pack_exposure(&w, &route);
+        exposed.sort();
+        assert_eq!(exposed, vec![30, 31]);
+        assert!(pack_exposure(&w, &sample_path([0.0, -30.0, 0.0], &[[20.0, -30.0, 0.0]], 4.0)).is_empty());
 
         // targets: a lone one 20 m away beats one 10 m away next to two aggressive ones
         let mut w = World::new(1, 1, p(0.0, 0.0));

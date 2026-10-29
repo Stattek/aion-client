@@ -15,29 +15,37 @@ use aion_client::{ClientError, Session, WorldEvent};
 use aion_proto::game::cm::{self, find_group};
 use aion_proto::game::sm::{Application, Recruitment};
 use aion_proto::game::types::Position;
+use rand::Rng;
 use tracing::{debug, info};
 
 use super::{Bot, Goal, State};
 use crate::quests::Location;
 use crate::Behavior;
 
-/// This many deaths within `STRUGGLE_WINDOW` while solo: ask for a group.
+/// This many deaths within `STRUGGLE_WINDOW` while solo: recruit at once instead of looking
+/// at the board first.
 const STRUGGLE_DEATHS: usize = 3;
 const STRUGGLE_WINDOW: Duration = Duration::from_secs(20 * 60);
-/// Group size a recruiter fills up to (itself included).
-const GROUP_SIZE: usize = 3;
+/// The server's group size (itself included).
+const GROUP_SIZE: usize = 6;
 /// Applicants and recruitments within this many levels.
-const LEVEL_SPREAD: i32 = 5;
-/// A recruitment nobody answered is dropped after this long.
+const LEVEL_SPREAD: i32 = 3;
+/// A solo recruitment nobody answered is dropped after this long.
 const RECRUIT_FOR: Duration = Duration::from_secs(15 * 60);
 const APPLICATIONS_EVERY: Duration = Duration::from_secs(20);
-/// Solo bots look at the board this often.
+/// Solo bots look at the board this often (recruiters too, for the tie-break).
 const BOARD_EVERY: Duration = Duration::from_secs(60);
+/// A leader of a group that isn't full posts its recruitment again this often (joining a
+/// group takes the solo recruitment down).
+const REPOST_EVERY: Duration = Duration::from_secs(120);
 /// An application without an invite is withdrawn after this long.
 const APPLY_FOR: Duration = Duration::from_secs(3 * 60);
 const RETRY_RECRUITMENT_AFTER: Duration = Duration::from_secs(10 * 60);
 /// A member keeps within this distance of the leader.
 const FOLLOW_DIST: f32 = 6.0;
+/// The leader waits (at most `WAIT_FOR_GROUP`) for members on its map farther than this.
+const GROUP_SPREAD: f32 = 30.0;
+const WAIT_FOR_GROUP: Duration = Duration::from_secs(30);
 /// Members under this HP % get healed; under `HEAL_URGENT` the lowest goes first.
 const HEAL_BELOW: u32 = 75;
 const HEAL_URGENT: u32 = 35;
@@ -59,7 +67,7 @@ pub(super) enum FollowerTurn {
 #[derive(Debug)]
 pub(super) struct GroupPlan {
     deaths: Vec<Instant>,
-    /// Our recruitment is up since.
+    /// Our recruitment is up since (solo), or we keep one up as leader.
     recruiting: Option<Instant>,
     /// Applied to this recruitment, since.
     applied: Option<(u32, Instant)>,
@@ -68,13 +76,21 @@ pub(super) struct GroupPlan {
     /// Applicants already invited.
     invited: HashMap<String, Instant>,
     next_board: Instant,
+    next_applications: Instant,
+    next_repost: Instant,
     leader_offline_since: Option<Instant>,
+    /// The leader has been waiting for its members since.
+    waiting_since: Option<Instant>,
+    /// Our character name (our own entries on the board carry it).
+    name: String,
 }
 
 impl GroupPlan {
     /// `recruit_now`: post a recruitment right away (testing).
-    pub(super) fn new(recruit_now: bool) -> Self {
+    pub(super) fn new(recruit_now: bool, name: String) -> Self {
         let now = Instant::now();
+        // spread the first board look so bots that log in together don't all recruit at once
+        let first = if recruit_now { 5 } else { rand::thread_rng().gen_range(5..30) };
         Self {
             // as if it had died enough already
             deaths: if recruit_now { vec![now; STRUGGLE_DEATHS] } else { Vec::new() },
@@ -82,8 +98,12 @@ impl GroupPlan {
             applied: None,
             tried: HashMap::new(),
             invited: HashMap::new(),
-            next_board: now + Duration::from_secs(if recruit_now { 5 } else { 30 }),
+            next_board: now + Duration::from_secs(first),
+            next_applications: now,
+            next_repost: now + REPOST_EVERY,
             leader_offline_since: None,
+            waiting_since: None,
+            name,
         }
     }
 
@@ -97,6 +117,33 @@ fn level_fits(a: i32, b: i32) -> bool {
     (a - b).abs() <= LEVEL_SPREAD
 }
 
+/// The map a bot's board text names (`… @<mapId>`); players' texts usually name none.
+fn map_of(message: &str) -> Option<u32> {
+    let (_, rest) = message.rsplit_once('@')?;
+    rest.trim().parse().ok()
+}
+
+/// A recruitment we could join: not ours, room left, its levels near ours, and our map (when
+/// it names one).
+fn recruitment_fits(r: &Recruitment, me: u32, my_name: &str, level: i32, map: u32) -> bool {
+    r.id != me
+        && r.name != my_name
+        && (r.size as usize) < GROUP_SIZE
+        && level_fits(r.min_level as i32, level)
+        && level_fits(r.max_level as i32, level)
+        && map_of(&r.message).is_none_or(|m| m == map)
+}
+
+/// The recruitment to join: groups before solo recruiters, bigger ones first, then the lowest id.
+fn best<'a>(rs: impl Iterator<Item = &'a Recruitment>) -> Option<&'a Recruitment> {
+    rs.max_by_key(|r| (!r.solo, r.size, std::cmp::Reverse(r.id)))
+}
+
+/// An applicant to invite: near our level, and on our map (when the text names one).
+fn applicant_fits(a: &Application, me: u32, level: i32, map: u32) -> bool {
+    a.player != me && level_fits(a.level as i32, level) && map_of(&a.message).is_none_or(|m| m == map)
+}
+
 impl Bot<'_> {
     fn grouping_allowed(&self) -> bool {
         matches!(self.behavior, Behavior::Quest | Behavior::Hunt)
@@ -105,6 +152,10 @@ impl Bot<'_> {
     /// A member, not the leader.
     pub(super) fn is_follower(&self) -> bool {
         self.world.group.as_ref().is_some_and(|g| g.leader != self.world.me)
+    }
+
+    fn group_size(&self) -> usize {
+        self.world.group.as_ref().map_or(1, |g| g.members.len() + 1)
     }
 
     /// Group events from the world.
@@ -117,19 +168,26 @@ impl Bot<'_> {
                 s.send(cm::question_response(code, yes, sender_id))?;
             }
             WorldEvent::GroupChanged => {
+                let size = self.group_size();
+                let leader = self.world.is_leader();
                 let p = &mut self.group_plan;
                 match &self.world.group {
                     Some(g) => {
                         p.applied = None;
-                        if g.members.len() + 1 >= GROUP_SIZE {
+                        // a member stops recruiting; a leader keeps filling up to six, posting
+                        // again right away (forming the group took the solo recruitment down)
+                        if !leader || size >= GROUP_SIZE {
                             p.recruiting = None;
+                        } else if p.recruiting.is_some() && p.next_repost > Instant::now() + Duration::from_secs(2) {
+                            p.next_repost = Instant::now() + Duration::from_secs(2);
                         }
                         let names: Vec<String> = g.members.values().filter_map(|m| m.info.name.clone()).collect();
-                        info!(leader = g.leader == self.world.me, members = ?names, "group");
+                        info!(leader, members = ?names, "group");
                     }
                     None => {
                         info!("left the group");
                         p.leader_offline_since = None;
+                        p.recruiting = None;
                         if matches!(self.state, State::Moving { goal: Goal::Follow, .. }) {
                             self.state = State::Idle { until: Instant::now() };
                         }
@@ -147,12 +205,11 @@ impl Bot<'_> {
         if self.group_plan.recruiting.is_none() {
             return Ok(());
         }
-        let size = self.world.group.as_ref().map_or(1, |g| g.members.len() + 1);
-        let level = self.world.stats.level as i32;
+        let size = self.group_size();
+        let (me, level, map) = (self.world.me, self.world.stats.level as i32, self.world.world_id);
         let p = &mut self.group_plan;
         p.invited.retain(|_, t| t.elapsed() < Duration::from_secs(120));
-        let fresh: Vec<&Application> =
-            list.iter().filter(|a| a.player != self.world.me && level_fits(a.level as i32, level) && !p.invited.contains_key(&a.name)).collect();
+        let fresh: Vec<&Application> = list.iter().filter(|a| applicant_fits(a, me, level, map) && !p.invited.contains_key(&a.name)).collect();
         for a in fresh.into_iter().take(GROUP_SIZE.saturating_sub(size)) {
             info!(name = %a.name, level = a.level, "inviting applicant");
             s.send(cm::invite_to_group(&a.name))?;
@@ -161,25 +218,42 @@ impl Bot<'_> {
         Ok(())
     }
 
+    /// Solo: join a fitting recruitment, or recruit ourselves when there is none. A solo
+    /// recruiter that sees another fitting recruitment from a bot with a lower object id joins that
+    /// one instead, so two small groups don't form side by side.
     fn answer_recruitments(&mut self, s: &Session, list: &[Recruitment]) -> Result<(), ClientError> {
-        let p = &mut self.group_plan;
-        if self.world.group.is_some() || p.recruiting.is_some() || p.applied.is_some() {
+        if self.world.group.is_some() || self.group_plan.applied.is_some() {
             return Ok(());
         }
+        let (me, level, map) = (self.world.me, self.world.stats.level as i32, self.world.world_id);
+        let class = self.class_id;
+        let p = &mut self.group_plan;
         p.tried.retain(|_, t| t.elapsed() < RETRY_RECRUITMENT_AFTER);
-        let level = self.world.stats.level as i32;
-        let fits = |r: &&Recruitment| {
-            r.id != self.world.me
-                && (r.size as usize) < 6
-                && level_fits(r.min_level as i32, level)
-                && level_fits(r.max_level as i32, level)
-                && !p.tried.contains_key(&r.id)
+        let fits = |r: &&Recruitment| recruitment_fits(r, me, &p.name, level, map) && !p.tried.contains_key(&r.id);
+        // groups first (largest), then other solo recruiters
+        let pick = match p.recruiting {
+            // already recruiting: defer to an existing group, or a solo recruiter with a lower id
+            Some(_) => best(list.iter().filter(fits).filter(|r| !r.solo || r.id < me)),
+            None => best(list.iter().filter(fits)),
         };
-        if let Some(r) = list.iter().find(fits) {
-            info!(recruiter = %r.name, message = %r.message, "applying to a recruitment");
-            s.send(find_group::apply(self.world.me, "Can help", self.class_id, self.world.stats.level.min(255) as u8))?;
-            p.applied = Some((r.id, Instant::now()));
-            p.tried.insert(r.id, Instant::now());
+        match pick {
+            Some(r) => {
+                if p.recruiting.take().is_some() {
+                    debug!(other = %r.name, "joining another recruitment instead of ours");
+                    s.send(find_group::remove_recruitment(me))?;
+                }
+                info!(recruiter = %r.name, message = %r.message, "applying to a recruitment");
+                s.send(find_group::apply(me, &format!("Can help @{map}"), class, level.clamp(1, 255) as u8))?;
+                p.applied = Some((r.id, Instant::now()));
+                p.tried.insert(r.id, Instant::now());
+            }
+            None if p.recruiting.is_none() => {
+                info!("no group to join: recruiting");
+                s.send(find_group::recruit(me, &format!("Group up @{map}")))?;
+                p.recruiting = Some(Instant::now());
+                p.next_applications = Instant::now() + Duration::from_secs(10);
+            }
+            None => {}
         }
         Ok(())
     }
@@ -191,9 +265,12 @@ impl Bot<'_> {
         }
         let now = Instant::now();
         let me = self.world.me;
+        let map = self.world.world_id;
+        let size = self.group_size();
         if let Some(g) = &self.world.group {
             // a group whose leader stays offline is no use
             let leader_online = g.leader == me || g.members.get(&g.leader).is_some_and(|m| m.online);
+            let leader = g.leader == me;
             let p = &mut self.group_plan;
             match (leader_online, p.leader_offline_since) {
                 (true, _) => p.leader_offline_since = None,
@@ -205,52 +282,86 @@ impl Bot<'_> {
                 }
                 _ => {}
             }
-            if g.leader != me || g.members.len() + 1 >= GROUP_SIZE {
-                return Ok(());
+            // a leader fills the group up to six: the recruitment again (as the group), applications
+            if leader && size < GROUP_SIZE {
+                if now >= p.next_repost {
+                    s.send(find_group::recruit(me, &format!("Group up @{map}")))?;
+                    p.recruiting = Some(now);
+                    p.next_repost = now + REPOST_EVERY;
+                }
+                if p.recruiting.is_some() && now >= p.next_applications {
+                    s.send(find_group::list_applications())?;
+                    p.next_applications = now + APPLICATIONS_EVERY;
+                }
             }
+            return Ok(());
         }
         let p = &mut self.group_plan;
         p.deaths.retain(|t| t.elapsed() < STRUGGLE_WINDOW);
-        match p.recruiting {
-            Some(since) if since.elapsed() > RECRUIT_FOR => {
+        if let Some(since) = p.recruiting {
+            if since.elapsed() > RECRUIT_FOR {
                 info!("nobody answered the recruitment");
+                s.send(find_group::remove_recruitment(me))?;
                 p.recruiting = None;
-                p.deaths.clear();
+                p.next_board = now + BOARD_EVERY;
+                return Ok(());
             }
-            Some(_) if now >= p.next_board => {
+            if now >= p.next_applications {
                 s.send(find_group::list_applications())?;
-                p.next_board = now + APPLICATIONS_EVERY;
+                p.next_applications = now + APPLICATIONS_EVERY;
             }
-            Some(_) => {}
-            None if self.world.group.is_none() && p.deaths.len() >= STRUGGLE_DEATHS && self.behavior == Behavior::Quest => {
-                let what = self.quest_task.as_ref().and_then(|t| self.brain.as_ref().map(|b| b.name(t.quest()).to_string()));
-                let message = match what {
-                    Some(q) => format!("Need help with {q}"),
-                    None => "Need a group".to_string(),
-                };
-                info!(deaths = p.deaths.len(), %message, "dying too often: recruiting");
-                if let Some((_, _)) = p.applied.take() {
-                    s.send(find_group::withdraw(me))?;
-                }
-                s.send(find_group::recruit(me, &message))?;
-                p.recruiting = Some(now);
-                p.next_board = now + Duration::from_secs(10);
+        } else if let Some((_, since)) = p.applied {
+            if since.elapsed() > APPLY_FOR {
+                debug!("no invite: withdrawing the application");
+                s.send(find_group::withdraw(me))?;
+                p.applied = None;
             }
-            None if self.world.group.is_none() => {
-                if let Some((_, since)) = p.applied {
-                    if since.elapsed() > APPLY_FOR {
-                        debug!("no invite: withdrawing the application");
-                        s.send(find_group::withdraw(me))?;
-                        p.applied = None;
-                    }
-                } else if now >= p.next_board {
-                    s.send(find_group::list_recruitments())?;
-                    p.next_board = now + BOARD_EVERY;
-                }
-            }
-            None => {}
+            return Ok(());
+        } else if p.deaths.len() >= STRUGGLE_DEATHS {
+            // dying a lot: recruit right away
+            let what = self.quest_task.as_ref().and_then(|t| self.brain.as_ref().map(|b| b.name(t.quest()).to_string()));
+            let message = match what {
+                Some(q) => format!("Need help with {q} @{map}"),
+                None => format!("Need a group @{map}"),
+            };
+            info!(deaths = p.deaths.len(), %message, "dying too often: recruiting");
+            s.send(find_group::recruit(me, &message))?;
+            p.recruiting = Some(now);
+            p.next_applications = now + Duration::from_secs(10);
+            return Ok(());
+        }
+        // solo (recruiting or not): look at the board
+        let p = &mut self.group_plan;
+        if now >= p.next_board {
+            s.send(find_group::list_recruitments())?;
+            p.next_board = now + BOARD_EVERY;
         }
         Ok(())
+    }
+
+    /// The leader waits for members that fell behind on its map (at most `WAIT_FOR_GROUP`).
+    pub(super) fn wait_for_group(&mut self) -> bool {
+        let Some(g) = self.world.group.as_ref().filter(|g| g.leader == self.world.me) else {
+            self.group_plan.waiting_since = None;
+            return false;
+        };
+        let here = self.world.position;
+        let behind = g.members.values().any(|m| m.online && m.info.hp > 0 && m.info.map_id == self.world.world_id && m.info.position.distance(&here) > GROUP_SPREAD);
+        let p = &mut self.group_plan;
+        match (behind, p.waiting_since) {
+            (false, _) => {
+                p.waiting_since = None;
+                false
+            }
+            (true, None) => {
+                debug!("waiting for the group");
+                p.waiting_since = Some(Instant::now());
+                true
+            }
+            (true, Some(t)) if t.elapsed() < WAIT_FOR_GROUP => true,
+            // waited long enough: go on (and wait again later only after they caught up)
+            (true, Some(_)) => false,
+        }
     }
 
     /// Heals the member taking the most damage (or anyone in danger), ourselves included.
@@ -362,5 +473,36 @@ impl Bot<'_> {
             return Ok(FollowerTurn::LeaderOutOfReach);
         }
         Ok(FollowerTurn::WithLeader)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(id: u32, message: &str, size: u8, min: u8, max: u8) -> Recruitment {
+        Recruitment { id, solo: size == 1, message: message.into(), name: format!("r{id}"), size, min_level: min, max_level: max }
+    }
+
+    #[test]
+    fn board_decisions() {
+        assert_eq!(map_of("Group up @220010000"), Some(220010000));
+        assert_eq!(map_of("Need help with Rae @210010000"), Some(210010000));
+        assert_eq!(map_of("LFG anyone"), None);
+        let map = 220010000;
+        // same map, levels within 3, room left
+        assert!(recruitment_fits(&rec(5, "Group up @220010000", 2, 7, 9), 1, "me", 8, map));
+        assert!(!recruitment_fits(&rec(5, "Group up @210010000", 2, 7, 9), 1, "me", 8, map));
+        assert!(!recruitment_fits(&rec(5, "Group up @220010000", 2, 4, 9), 1, "me", 8, map));
+        assert!(!recruitment_fits(&rec(5, "Group up @220010000", 6, 8, 8), 1, "me", 8, map));
+        assert!(!recruitment_fits(&rec(1, "Group up @220010000", 1, 8, 8), 1, "me", 8, map));
+        // our own group's recruitment (team id, our name)
+        assert!(!recruitment_fits(&rec(77, "Group up @220010000", 3, 8, 8), 1, "r77", 8, map));
+        // a player's recruitment without a map: levels only
+        assert!(recruitment_fits(&rec(5, "LFG", 3, 6, 9), 1, "me", 8, map));
+        let app = |player, message: &str, level| Application { player, message: message.into(), name: format!("a{player}"), class_id: 9, level };
+        assert!(applicant_fits(&app(7, "Can help @220010000", 10), 1, 8, map));
+        assert!(!applicant_fits(&app(7, "Can help @220010000", 12), 1, 8, map));
+        assert!(!applicant_fits(&app(7, "Can help @210010000", 8), 1, 8, map));
     }
 }

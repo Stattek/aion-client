@@ -89,6 +89,10 @@ IP + MAC (`gameserver.security.multi_client.max_clients_per_computer`).
    - Buttons the quest's Java handler takes at the current quest var are pressed first, those it
      takes only at other vars last (e.g. 1002: Daminu's hand-in instead of re-entering Karamatis).
    - A quest that makes no progress after a few tries is left alone for 10 minutes.
+   - Walking: a path that passes a pack (aggressive monsters within 8 m of each other, within
+     10 m of the path) is replaced by one through a point 25–40 m to the side of it, if that is at
+     most 1.6× as long and passes fewer of them. Lone aggressive monsters near the path are pulled
+     and killed one at a time; whatever hits the bot is fought first.
 8. Travel: NPCs, monsters, zones, flying rings and windstreams on other maps are reached through
    teleporters (dialog AIRLINE_SERVICE → SM_TELEPORT_MAP → CM_TELEPORT_SELECT → teleport animation →
    CM_TELEPORT_ANIMATION_DONE) and portals (use bar or a dialog button), routed breadth first over
@@ -110,20 +114,25 @@ IP + MAC (`gameserver.security.multi_client.max_clients_per_computer`).
    Flying needs no navmesh, so it goes through hills: the server doesn't check flight against the
    geodata. In an instance with nothing to do: CM_INSTANCE_LEAVE after 30 s;
    after 3 min, log out until the server destroys the empty instance (600 s), then log in at its exit.
-9. Groups (`--behavior quest|hunt`): a bot that dies 3 times in 20 minutes while questing posts a
-   recruitment on the group finder board (CM_FIND_GROUP 2, the quest's name as text), lists the
-   applications every 20 s (4) and invites applicants within 5 levels (CM_INVITE_TO_GROUP) until the
-   group has 3 members; it drops the recruitment after 15 minutes without takers. Solo bots look at
-   the board every minute (0) and apply to a recruitment within 5 levels (6), withdrawing after 3
-   minutes without an invite (5). Every bot accepts group invites, from bots or players
-   (SM_QUESTION_WINDOW 60000 → CM_QUESTION_RESPONSE). Members follow the leader (SM_GROUP_MEMBER_INFO
-   positions, every 2 s while it moves; travelling to its map when it changes maps), fight what the
-   leader fights (its SM_ATTACK / SM_CASTSPELL_RESULT targets) and what hits a member, and do no
-   quests of their own; the leader keeps questing and helps members that are hit. Bots with heals
-   that can target others heal the member who lost the most HP in the last 10 s (the tank), or the
-   lowest one under 35 %, ourselves included. A member leaves a group whose leader has been offline
-   for 3 minutes (CM_PLAYER_STATUS_INFO 6). `--recruit-first` makes the run's first bot recruit at
-   once (for testing).
+9. Groups (`--behavior quest|hunt`): bots group up on their own through the group finder board
+   (per race), with bots on the same map within 3 levels, up to 6 per group. A solo bot looks at
+   the recruitments every minute (CM_FIND_GROUP 0): it applies to a fitting one (6, text
+   `Can help @<map>`), or posts its own (2, `Group up @<map>`) and invites fitting applicants (4,
+   every 20 s; CM_INVITE_TO_GROUP). Of two solo recruiters on one map, the one with the higher
+   object id withdraws (1) and applies to the other. A leader whose group isn't full posts again
+   every 2 minutes (joining takes the solo recruitment down). Dying 3 times in 20 minutes makes a
+   solo bot recruit at once. Entries without a map (players) are matched by level only. Every bot
+   accepts group invites, from bots or players (SM_QUESTION_WINDOW 60000 → CM_QUESTION_RESPONSE).
+   Members follow the leader (SM_GROUP_MEMBER_INFO positions, every 2 s while it moves; travelling
+   to its map when it changes maps), fight what the leader fights (its SM_ATTACK /
+   SM_CASTSPELL_RESULT targets) and what hits a member, leave pulling to the leader, and do no quests
+   of their own while they can reach it. The leader keeps questing, helps members that are hit,
+   and waits up to 30 s for members more than 30 m behind. Bots with heals that can target others
+   heal the member who lost the most HP in the last 10 s (the tank), or the lowest one under 35 %,
+   ourselves included: CM_TARGET_SELECT on the member first (the server casts at the selected
+   target, not the id in CM_CASTSPELL), the enemy again afterwards. A member leaves a group whose
+   leader has been offline for 3 minutes (CM_PLAYER_STATUS_INFO 6). `--recruit-first` makes the
+   run's first bot recruit at once (for testing).
 10. Obelisks (`--behavior quest`): a death counts as far when the bot revives more than 300 m from
     where it died (or on another map). After 2 far deaths in 30 minutes, or one more than 800 m
     away, it binds at the obelisk of its race nearest to where it died (within 350 m, and less than
@@ -132,6 +141,8 @@ IP + MAC (`gameserver.security.multi_client.max_clients_per_computer`).
     SM_QUESTION_WINDOW 160012 → CM_QUESTION_RESPONSE yes → SM_BIND_POINT_INFO. `--bind-first`
     makes the run's first bot bind at the nearest other obelisk at once (for testing).
 11. Shutdown: CM_MAY_QUIT, wait 11 s, CM_QUIT.
+
+What is planned next is in [TODO.md](TODO.md).
 
 ## Known limits
 
