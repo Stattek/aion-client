@@ -4,7 +4,9 @@
 //! jump over leaves two pieces with no path between them. [`NavMap::find_leap`] looks for one
 //! such move near the two ends of a failed path query: at the open edges of the goal's piece
 //! (or ours), a point just beyond the edge on the other piece, within the jump/drop/glide limits.
-//! Tile edges aren't open (the stitch pass joins the tiles there).
+//! Tile seams count as open edges too: where the stitch pass couldn't join two tiles (heights
+//! that don't match), the seam is exactly where walking stops. Seams that are joined only cost a
+//! few probes, since a leap is only looked for when walking failed and its ends are checked.
 //!
 //! The server (`PlayerMoveController`) takes fall damage only beyond 10 m (lethal from 50 m) and
 //! none while gliding; it doesn't check jumps against the terrain.
@@ -70,9 +72,9 @@ const MAX_QUERIES: usize = 40;
 const JUMP_DISTANCES: [f32; 4] = [0.8, 1.6, 2.6, 3.5];
 const GLIDE_DISTANCES: [f32; 4] = [5.0, 8.0, 12.0, 16.0];
 
-/// Edges of a tile that border no other polygon of the tile and don't lie on the tile's own
-/// boundary (those are joined to the neighbouring tile).
-pub fn open_edges(tile: &TileMesh, bounds: ([f32; 2], [f32; 2])) -> Vec<OpenEdge> {
+/// Edges of a tile that border no other polygon of the tile (seams with the neighbouring tile
+/// included, see the module comment).
+pub fn open_edges(tile: &TileMesh, _bounds: ([f32; 2], [f32; 2])) -> Vec<OpenEdge> {
     let mut count: HashMap<(u16, u16), (u32, (u16, u16))> = HashMap::new();
     for poly in &tile.polygons {
         for i in 0..poly.len() {
@@ -80,24 +82,15 @@ pub fn open_edges(tile: &TileMesh, bounds: ([f32; 2], [f32; 2])) -> Vec<OpenEdge
             count.entry((p.min(q), p.max(q))).or_insert((0, (p, q))).0 += 1;
         }
     }
-    let on_bound = |v: [f32; 3]| {
-        let e = 0.05;
-        (v[0] - bounds.0[0]).abs() < e || (v[0] - bounds.1[0]).abs() < e || (v[1] - bounds.0[1]).abs() < e || (v[1] - bounds.1[1]).abs() < e
-    };
     let mut out = Vec::new();
     for (_, (n, (p, q))) in count {
         if n != 1 {
             continue;
         }
         let (a, b) = (tile.vertices[p as usize], tile.vertices[q as usize]);
-        // both ends on the same tile side: a seam, not an open edge
-        let seam = on_bound(a) && on_bound(b) && ((a[0] - b[0]).abs() < 0.05 || (a[1] - b[1]).abs() < 0.05);
-        if seam {
-            continue;
-        }
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
         let len = (dx * dx + dy * dy).sqrt();
-        if len < 0.5 {
+        if len < 0.3 {
             continue;
         }
         // counter-clockwise polygons: the outside is on the right of a → b
@@ -188,7 +181,7 @@ impl NavMap {
         // 1. into the goal's piece: from a reachable point beyond one of its open edges
         let mut edges = self.open_edges_near(to, SEARCH_RADIUS);
         edges.sort_by(|a, b| dist2(mid(a), to).total_cmp(&dist2(mid(b), to)));
-        for e in edges.iter().take(MAX_EDGES) {
+        'into: for e in edges.iter().take(MAX_EDGES) {
             for land in edge_points(e) {
                 for &d in &distances {
                     let (x, y) = (land[0] + e.out[0] * d, land[1] + e.out[1] * d);
@@ -196,7 +189,13 @@ impl NavMap {
                     let Some(start) = self.sample_between(x, y, land[2] - limits.jump_up, land[2] + drop) else { continue };
                     let Some(kind) = leap_kind(start, land, d, limits) else { continue };
                     if queries >= MAX_QUERIES {
-                        return None;
+                        // out of budget here: the other direction may still work
+                        break 'into;
+                    }
+                    // the landing has to be on the goal's piece (other pieces lie around too)
+                    queries += 1;
+                    if dist2(land, to) > 9.0 && self.find_path(land, to).is_none() {
+                        continue;
                     }
                     queries += 1;
                     if let Some(path) = self.find_path(from, start) {
@@ -205,24 +204,31 @@ impl NavMap {
                 }
             }
         }
-        // 2. out of our piece: from one of its open edges to a point that can walk to the goal
+        // 2. out of our piece: from one of its open edges (only ours: other pieces' edges lie
+        // around too) to a point that can walk to the goal
         let mut edges = self.open_edges_near(from, SEARCH_RADIUS);
         edges.sort_by(|a, b| dist2(mid(a), from).total_cmp(&dist2(mid(b), from)));
         queries = 0;
-        for e in edges.iter().take(MAX_EDGES) {
+        let mut ours = 0;
+        for e in edges.iter() {
+            if ours >= MAX_EDGES || queries >= MAX_QUERIES * 2 {
+                break;
+            }
+            queries += 1;
+            let Some(path_to_edge) = self.find_path(from, mid(e)) else { continue };
+            ours += 1;
             for start in edge_points(e) {
                 for &d in &distances {
                     let (x, y) = (start[0] + e.out[0] * d, start[1] + e.out[1] * d);
                     let Some(land) = self.sample_between(x, y, start[2] - drop, start[2] + limits.jump_up) else { continue };
                     let Some(kind) = leap_kind(start, land, d, limits) else { continue };
-                    if queries >= MAX_QUERIES {
+                    if queries >= MAX_QUERIES * 2 {
                         return None;
                     }
-                    queries += 2;
+                    queries += 1;
                     if self.find_path(land, to).is_some() {
-                        if let Some(path) = self.find_path(from, start) {
-                            return Some((path, Leap { from: start, to: land, kind }));
-                        }
+                        let path = self.find_path(from, start).unwrap_or_else(|| path_to_edge.clone());
+                        return Some((path, Leap { from: start, to: land, kind }));
                     }
                 }
             }
@@ -257,8 +263,8 @@ mod tests {
             ..Default::default()
         };
         let edges = open_edges(&tile, ([0.0, -10.0], [10.0, 10.0]));
-        // the shared edge 1-2 isn't open; the left edge (x = 0) lies on the tile bound
-        assert_eq!(edges.len(), 5);
+        // the shared edge 1-2 isn't open; the left edge (x = 0) on the tile bound is
+        assert_eq!(edges.len(), 6);
         let right = edges.iter().find(|e| e.a[0] == 4.0 && e.b[0] == 4.0).unwrap();
         assert_eq!(right.out, [1.0, 0.0]);
         let bottom = edges.iter().find(|e| e.a[1] == 0.0 && e.b[1] == 0.0 && e.a[0] == 0.0).unwrap();

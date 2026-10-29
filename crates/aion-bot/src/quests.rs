@@ -38,6 +38,10 @@ pub enum QuestFocus {
 
 /// How long a quest the bot can't make progress on is left alone.
 const SHELVE_FOR: Duration = Duration::from_secs(600);
+/// The Ascension quests (Elyos, Asmodian): the server holds non-Daevas at level 9 with a full
+/// experience bar (`PlayerCommonData.setExp`) until one is done (`updateDaeva`), so from level 9
+/// nothing else gains anything.
+const ASCENSION: [u32; 2] = [1006, 2008];
 /// Failed attempts (talks that changed nothing, uses without effect) before shelving.
 const MAX_FAILURES: u32 = 6;
 
@@ -549,7 +553,7 @@ impl Brain {
             .filter(|q| !self.shelved(q.quest_id))
             .filter_map(|q| self.data.quests.get(q.quest_id).filter(|t| self.wanted(t)).map(|t| (*q, t.is_campaign())))
             .collect();
-        active.sort_by_key(|(q, campaign)| (q.status != quest_status::REWARD, !campaign, q.quest_id));
+        active.sort_by_key(|(q, campaign)| (!ASCENSION.contains(&q.quest_id), q.status != quest_status::REWARD, !campaign, q.quest_id));
         for (q, _) in active {
             match self.active_task(world, &q) {
                 Some(task) => return Some(task),
@@ -572,7 +576,7 @@ impl Brain {
             .filter(|q| !self.shelved(q.quest_id))
             .filter_map(|q| self.data.quests.get(q.quest_id).filter(|t| self.wanted(t)).map(|t| (*q, t.is_campaign(), unlocks(q.quest_id))))
             .collect();
-        active.sort_by_key(|(q, campaign, unlocking)| (!campaign, !unlocking, q.status != quest_status::REWARD, q.quest_id));
+        active.sort_by_key(|(q, campaign, unlocking)| (!ASCENSION.contains(&q.quest_id), !campaign, !unlocking, q.status != quest_status::REWARD, q.quest_id));
         let (campaign, side): (Vec<_>, Vec<_>) = active.into_iter().partition(|(_, c, _)| *c);
         for (q, _, _) in campaign {
             match self.active_task(world, &q) {
