@@ -304,9 +304,13 @@ enum AirRoute {
 }
 
 impl Goal {
-    /// Goals worth a jump, drop or glide when walking can't get there.
-    fn leaps(&self) -> bool {
-        self.on_foot() && !matches!(self, Goal::Wander | Goal::Leap { .. })
+    /// Goals worth a jump, drop or glide when walking can't get there (`distance`: how far the
+    /// goal is; a leader standing close on a bit of ground the navmesh doesn't join isn't worth it).
+    fn leaps(&self, distance: f32) -> bool {
+        match self {
+            Goal::Follow => distance > 15.0,
+            _ => self.on_foot() && !matches!(self, Goal::Wander | Goal::Leap { .. }),
+        }
     }
 
     /// Walking on the ground (not fighting, looting or flying), where monsters on the way matter.
@@ -902,7 +906,7 @@ impl Bot<'_> {
                         }
                     }
                     // a jump, drop or glide (Daevas) between pieces of navmesh walking doesn't join
-                    if goal.leaps() {
+                    if goal.leaps(from.distance(&to)) {
                         let glide = (self.is_daeva() && Instant::now() >= self.fly_ready_at).then_some(GLIDE_LIMITS);
                         if let Some((path, leap)) = nav.find_leap([from.x, from.y, from.z], [to.x, to.y, to.z], &LeapLimits { glide, ..Default::default() }) {
                             info!(kind = ?leap.kind, from = ?leap.from, to = ?leap.to, ?goal, "no path: leaping");
@@ -976,7 +980,9 @@ impl Bot<'_> {
                             self.home = from;
                         }
                     }
-                    self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
+                    // on a small piece of navmesh most wander points are out of reach: don't retry at once
+                    let wait = if matches!(goal, Goal::Wander) { 3000 } else { 500 };
+                    self.state = State::Idle { until: Instant::now() + Duration::from_millis(wait) };
                     return Ok(());
                 };
                 if corners.is_empty() {
