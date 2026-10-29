@@ -77,6 +77,12 @@ pub struct Args {
     /// Class for newly created characters (existing characters keep theirs).
     #[arg(long, value_enum, default_value_t = ClassChoice::Mixed)]
     pub class: ClassChoice,
+    /// Advanced class each bot picks at Ascension (level 10, quest 1006 / 2008), the same for an
+    /// account every run: `mixed` (each starting class's two options alternate between bots),
+    /// `first`, `second`, or class names (one per starting class), e.g.
+    /// `templar,ranger,sorcerer,cleric,gunner,bard`.
+    #[arg(long, default_value = "mixed")]
+    pub advanced_class: String,
     /// The server's `game-server/data/static_data` directory; enables skills. Without it the
     /// bots only auto-attack.
     #[arg(long, env = "AION_STATIC_DATA")]

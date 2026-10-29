@@ -61,6 +61,9 @@ pub struct QuestScript {
     /// `(npc, SETPROn action, quest var values)`: the var(s) at which the handler acts on that
     /// button of that NPC (`defaultCloseDialog(env, var, …)`, `var == n`; Java handlers only).
     pub button_vars: Vec<(u32, u16, Vec<u8>)>,
+    /// Buttons that pick the advanced class (the Ascension quests: `case SETPROn: … setPlayerClass(…,
+    /// PlayerClass.X)`): (action, class name as in `PlayerClass`).
+    pub class_buttons: Vec<(u16, String)>,
     /// NPCs the handler acts on once the quest is finished (its `QuestStatus.REWARD` branch):
     /// where to hand it in (Java handlers only).
     pub reward_npcs: Vec<u32>,
@@ -467,6 +470,9 @@ static RE_FOLLOW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"defaultStartFo
 static RE_ZONE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"registerOnEnterZone\(\s*(?:ZoneName\.get\(\s*)?"([^"]+)""#).unwrap());
 /// In `onDialogEvent`: an NPC being checked, or a quest var being compared.
+static RE_CLASS_BUTTON: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"case\s+SETPRO(\d+)\s*:\s*return[^;]*setPlayerClass\([^;]*PlayerClass\.([A-Z_]+)").unwrap());
+
 static RE_REWARD_CHECK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"==\s*QuestStatus\.REWARD").unwrap());
 static RE_STATUS_CHECK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"==\s*QuestStatus\.|getStatus\(\)\s*!=|public boolean on").unwrap());
 
@@ -584,6 +590,11 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
                         s.events.push(ev);
                     }
                 }
+            }
+        }
+        for c in RE_CLASS_BUTTON.captures_iter(&text) {
+            if let Ok(n) = c[1].parse::<u16>() {
+                s.class_buttons.push((10000 + n - 1, c[2].to_string()));
             }
         }
         for c in RE_KILL_VARS.captures_iter(&text) {

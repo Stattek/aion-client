@@ -212,7 +212,8 @@ async fn session(
         }
     };
 
-    info!(%account, name = %character.name, object_id = character.object_id, level = character.level, race = ?character.race, class = character.class_id, map = character.map_id, "character");
+    let advanced_class = crate::quests::planned_advanced_class(&args.advanced_class, character.class_id, index);
+    info!(%account, name = %character.name, object_id = character.object_id, level = character.level, race = ?character.race, class = character.class_id, ascend_as = ?advanced_class, map = character.map_id, "character");
     let brain = match (&data, args.behavior) {
         (Some(d), Behavior::Quest) => Some(Brain::new(d.clone(), args.quests, character.race, character.class_id)),
         _ => None,
@@ -224,7 +225,7 @@ async fn session(
     let first = args.bots.as_ref().and_then(|b| b.0.first().copied()).unwrap_or(args.first);
     let recruit_now = args.recruit_first && index == first;
     let bind_now = args.bind_first && index == first;
-    let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, character.race, recruit_now, bind_now, character.name.clone()).await;
+    let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, character.race, recruit_now, bind_now, character.name.clone(), advanced_class).await;
     drop(in_world);
     match result {
         Ok(()) => {
@@ -442,6 +443,8 @@ struct Bot<'a> {
     bind: BindPlan,
     /// The enemy to select again once a heal on a group member is out.
     retarget: Option<u32>,
+    /// The advanced class to pick at Ascension (`--advanced-class`).
+    advanced_class: Option<&'static str>,
     /// Putting on better gear.
     gear: GearPlan,
     /// In a group: the member we follow now (the quest driver, or a player leading); none when we
@@ -465,6 +468,7 @@ async fn play(
     recruit_now: bool,
     bind_now: bool,
     name: String,
+    advanced_class: Option<&'static str>,
 ) -> Result<(), ClientError> {
     let mut bot = Bot {
         behavior: args.behavior,
@@ -495,6 +499,7 @@ async fn play(
         race,
         bind: BindPlan::new(bind_now),
         retarget: None,
+        advanced_class,
         gear: GearPlan::default(),
         guide: None,
         stats,
@@ -1700,6 +1705,14 @@ impl Bot<'_> {
                             run.items = self.inventory_total();
                             run.has_items = self.brain.as_ref().is_some_and(|b| b.collect_done(&self.world, quest));
                             run.reward_index = self.best_reward(quest);
+                            // Ascension: only our class's button
+                            if let (Some(target), Some(b)) = (self.advanced_class, self.brain.as_ref()) {
+                                let classes = b.class_buttons(quest);
+                                if let Some(&(mine, _)) = classes.iter().find(|(_, c)| c == target) {
+                                    run.avoid = classes.iter().map(|(a, _)| *a).filter(|a| *a != mine).collect();
+                                    debug!(quest, class = target, button = mine, "class choice");
+                                }
+                            }
                             if run.reward_index > 0 {
                                 debug!(quest, index = run.reward_index, "reward chosen for our gear");
                             }

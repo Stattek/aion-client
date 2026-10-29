@@ -68,6 +68,11 @@ fn poeta_quests() {
     // hand-ins named in the REWARD branch: 2006 at Ulgorn, 1004 at Kalio
     assert_eq!(q.get(2006).unwrap().script.reward_npcs, vec![203516]);
     assert_eq!(q.get(1004).unwrap().script.reward_npcs, vec![203067]);
+    // class choice buttons of the Ascension quests
+    let ely = &q.get(1006).unwrap().script.class_buttons;
+    assert!(ely.contains(&(10004, "GLADIATOR".into())) && ely.contains(&(10014, "RIDER".into())), "{ely:?}");
+    let asmo = &q.get(2008).unwrap().script.class_buttons;
+    assert!(asmo.contains(&(10006, "GLADIATOR".into())) && asmo.contains(&(10012, "CHANTER".into())), "{asmo:?}");
     // shops, gathering and crafting
     assert!(!q.sold_by.is_empty() && !q.gather_sources.is_empty() && !q.crafted.is_empty());
 

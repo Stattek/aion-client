@@ -93,6 +93,39 @@ impl Task {
 }
 
 /// Class name as quest templates list it (`PlayerClass` order).
+/// The advanced classes a starting class can become (`PlayerClass`, the server's order).
+pub fn advanced_classes(starting_class_id: u32) -> &'static [&'static str] {
+    match starting_class_id {
+        0 => &["GLADIATOR", "TEMPLAR"],
+        3 => &["ASSASSIN", "RANGER"],
+        6 => &["SORCERER", "SPIRIT_MASTER"],
+        9 => &["CLERIC", "CHANTER"],
+        12 => &["GUNNER", "RIDER"],
+        15 => &["BARD"],
+        _ => &[],
+    }
+}
+
+/// The advanced class bot `index` (of starting class `class_id`) picks at Ascension, by
+/// `--advanced-class`: `mixed`, `first`, `second` or a list of class names. `None` for a class
+/// that already advanced.
+pub fn planned_advanced_class(choice: &str, class_id: u32, index: u32) -> Option<&'static str> {
+    let options = advanced_classes(class_id);
+    if options.is_empty() {
+        return None;
+    }
+    let pick = |i: usize| options[i.min(options.len() - 1)];
+    match choice.trim().to_ascii_lowercase().as_str() {
+        "first" => Some(pick(0)),
+        "second" => Some(pick(1)),
+        "mixed" | "" => Some(pick((index / 6) as usize % options.len())),
+        list => {
+            let named = list.split(',').map(|n| n.trim().to_ascii_uppercase().replace([' ', '-'], "_")).find_map(|n| options.iter().find(|o| **o == n));
+            Some(named.copied().unwrap_or(pick((index / 6) as usize % options.len())))
+        }
+    }
+}
+
 pub fn class_name(class_id: u32) -> &'static str {
     const NAMES: [&str; 17] = [
         "WARRIOR", "GLADIATOR", "TEMPLAR", "SCOUT", "ASSASSIN", "RANGER", "MAGE", "SORCERER", "SPIRIT_MASTER", "PRIEST", "CLERIC",
@@ -255,6 +288,11 @@ impl Brain {
     /// We hold all the items the quest wants brought.
     pub fn collect_done(&self, world: &World, quest: u32) -> bool {
         self.data.quests.get(quest).is_some_and(|t| !t.collect.is_empty() && t.collect.iter().all(|&(item, n)| world.item_count(item) >= n as u64))
+    }
+
+    /// The quest's class choice buttons (Ascension).
+    pub fn class_buttons(&self, quest: u32) -> Vec<(u16, String)> {
+        self.data.quests.get(quest).map(|t| t.script.class_buttons.clone()).unwrap_or_default()
     }
 
     /// SETPRO buttons of `npc` the quest handler acts on, with the quest vars it acts at.
@@ -896,6 +934,8 @@ pub struct TalkRun {
     pub has_items: bool,
     /// Which selectable reward to take (0-based).
     pub reward_index: u16,
+    /// Buttons never to press (the other classes at Ascension).
+    pub avoid: Vec<u16>,
 }
 
 impl TalkRun {
@@ -919,6 +959,7 @@ impl TalkRun {
             reopened: false,
             has_items: false,
             reward_index: 0,
+            avoid: Vec::new(),
         };
         (run, cm::show_dialog(object_id))
     }
@@ -954,6 +995,7 @@ impl TalkRun {
             first.append(&mut last);
             order = first;
         }
+        order.retain(|a| !self.avoid.contains(a));
         match order.into_iter().find(|a| !self.sent.contains(a)) {
             Some(a) => self.send(a, 0),
             None => TalkStep::Done,
@@ -1139,6 +1181,22 @@ mod tests {
             s = run.on_page(Dialog { object_id: 3, page: action_of(&s), quest_id: 2004 }, &st);
         }
         assert!(run.progressed);
+    }
+
+    #[test]
+    fn advanced_class_plans() {
+        assert_eq!(planned_advanced_class("mixed", 0, 400), Some("GLADIATOR"));
+        assert_eq!(planned_advanced_class("mixed", 0, 406), Some("TEMPLAR"));
+        assert_eq!(planned_advanced_class("second", 9, 1), Some("CHANTER"));
+        assert_eq!(planned_advanced_class("templar,ranger,sorcerer,cleric,gunner,bard", 3, 7), Some("RANGER"));
+        assert_eq!(planned_advanced_class("second", 15, 0), Some("BARD"));
+        assert_eq!(planned_advanced_class("mixed", 1, 0), None);
+        // the other classes' buttons are skipped
+        let st = |_| quest_status::START;
+        let (mut run, _) = TalkRun::start(4, 203067, 1006, 0, vec![(10004, vec![5]), (10005, vec![5])], 5);
+        run.avoid = vec![10004];
+        let s = run.on_page(Dialog { object_id: 4, page: 2375, quest_id: 1006 }, &st);
+        assert_eq!(action_of(&s), 10005);
     }
 
     #[test]

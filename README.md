@@ -47,7 +47,11 @@ Options: `--behavior quest|hunt|wander|idle`, `--quests campaign|side|all|campai
 active can move; campaign-first: a campaign quest whenever one can move, including picking up an
 available one ahead of open side quests, and side quests only while the campaign is blocked by level
 or a prerequisite, those a campaign quest requires first), `--race elyos|asmodian|mixed`,
-`--class warrior|scout|mage|priest|engineer|artist|mixed` (new characters only), `--data <static_data>` /
+`--class warrior|scout|mage|priest|engineer|artist|mixed` (new characters only),
+`--advanced-class mixed|first|second|<names>` (the class picked at Ascension, quest 1006 / 2008, the
+same for an account every run: mixed alternates the two options between bots; names like
+`templar,ranger,sorcerer,cleric,gunner,bard` give one per starting class; the quest's own
+`case SETPROn: … setPlayerClass` buttons are read from its handler and only the chosen one is pressed), `--data <static_data>` /
 `AION_STATIC_DATA` (enables skills; without it bots only auto-attack), `--nav <dir>` / `AION_NAV_DIR` (navmeshes;
 without them, or on a map without a `.nav`, bots move in straight lines), `--attack-hit-ms`, `--prefix`, `--password`,
 `--server <id>`, `--stagger-ms`, `--report-every <s>`. A status line with counters (in world, logins,
