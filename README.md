@@ -140,7 +140,18 @@ IP + MAC (`gameserver.security.multi_client.max_clients_per_computer`).
     and 300 kinah left after paying (`bind_points.xml`). CM_SHOW_DIALOG on the obelisk →
     SM_QUESTION_WINDOW 160012 → CM_QUESTION_RESPONSE yes → SM_BIND_POINT_INFO. `--bind-first`
     makes the run's first bot bind at the nearest other obelisk at once (for testing).
-11. Shutdown: CM_MAY_QUIT, wait 11 s, CM_QUIT.
+11. Gear: every 15 s out of a fight the bot puts on the owned item that improves its slot most
+    (`items/item_templates.xml`): wearable when the class's `restrict` level is reached
+    (0 = never), `restrict_max` and race allow it, and a mastery passive from SM_SKILL_LIST allows
+    the armour type or shield (`armormastery`, `shieldmastery`); weapons stay in the class's
+    starting group (the skill book assumes it). Scores: weapons by damage per second (casters:
+    plus magic boost and accuracy), armour and accessories by defence, resist, HP and evasion,
+    plus attack stats for the class's kind (physical or magical); rings and earrings go to the
+    free or weaker hand. CM_EQUIP_ITEM → SM_INVENTORY_UPDATE_ITEM (EQUIPPED_SLOT blob entry). An
+    equip the server ignores is usually an unidentified item: CM_TUNE (no scroll) identifies it
+    in 5 s of standing still, then the equip is sent again (3 tries). Quest rewards: the
+    selectable reward that improves the bot's gear most is taken.
+12. Shutdown: CM_MAY_QUIT, wait 11 s, CM_QUIT.
 
 What is planned next is in [TODO.md](TODO.md).
 
@@ -153,11 +164,13 @@ What is planned next is in [TODO.md](TODO.md).
 - Skills with start conditions other than chain/weapon/HP/MP/DP (stealth, charge, …), toggles, and
   party/target heals are skipped. Starting weapons are assumed for the skill weapon checks.
 - No inventory management: bags eventually fill up with loot.
+- Gear: no dual wielding, weapons only of the starting group (until the skill book follows the
+  equipped weapon), no wings, plumes, stigmas, manastones or enchanting; bags still fill up.
 - Quests: `aion-bot --audit-quests [--nav nav]` lists, per race, what every campaign and side
   quest needs and which of that the bot does, and checks flight transports and teleport destinations
   against the navmesh. Not done: PvP kill quests (13 per race: the server counts only player kills),
   crafted items, and items that come from elsewhere (reward shops, other quests' rewards, world
-  drops); repeatable/event/crafting quests. The first reward is always taken.
+  drops); repeatable/event/crafting quests.
 - Chat server, groups and trading are not implemented yet.
 - After a login whose game connection never happened, the login server answers ALREADY_LOGIN (7) for a
   while; the bot waits 60 s and retries.

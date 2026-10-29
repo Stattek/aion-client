@@ -70,6 +70,8 @@ pub struct SkillTemplate {
     pub unsupported_condition: Option<String>,
     pub move_casting: bool,
     pub motion: Option<SkillMotion>,
+    /// Passive that lets the player equip a weapon group, an armour type or shields.
+    pub mastery: Option<Mastery>,
 }
 
 impl SkillTemplate {
@@ -95,6 +97,7 @@ impl SkillTemplate {
             unsupported_condition: None,
             move_casting: true,
             motion: None,
+            mastery: None,
         }
     }
 
@@ -119,6 +122,16 @@ impl SkillTemplate {
     pub fn cooldown_key(&self) -> u32 {
         self.cooldown_id.map(|c| 0x1_0000 | c as u32).unwrap_or(self.id as u32)
     }
+}
+
+/// What a mastery passive allows (`wpnmastery weapon=…`, `armormastery armor=…`, `shieldmastery`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mastery {
+    /// An item group (`SWORD`, `GREATSWORD`, …).
+    Weapon(String),
+    /// An armour type (`CLOTHES`, `LEATHER`, `CHAIN`, `PLATE`, `ROBE`).
+    Armor(String),
+    Shield,
 }
 
 #[derive(Debug, Default)]
@@ -199,6 +212,9 @@ impl SkillData {
                                 s.unsupported_condition = Some(String::from_utf8_lossy(&tag).into_owned());
                             }
                         }
+                        b"wpnmastery" if section == b"effects" => s.mastery = attr(&e, b"weapon").map(Mastery::Weapon),
+                        b"armormastery" if section == b"effects" => s.mastery = attr(&e, b"armor").map(Mastery::Armor),
+                        b"shieldmastery" if section == b"effects" => s.mastery = Some(Mastery::Shield),
                         _ if section == b"useconditions" && tag == b"move_casting" => {
                             s.move_casting = attr(&e, b"allow").as_deref() != Some("false");
                         }
@@ -228,6 +244,10 @@ impl SkillData {
             }
         }
         Ok(data)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &SkillTemplate> {
+        self.skills.values()
     }
 
     pub fn get(&self, id: u16) -> Option<&SkillTemplate> {

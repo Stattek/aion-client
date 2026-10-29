@@ -20,9 +20,11 @@ use tracing::{debug, info, warn};
 
 use crate::quests::{Brain, Flight, Hop, Location, TalkRun, TalkStep, Task};
 use bind::BindPlan;
+use gear::GearPlan;
 use group::{FollowerTurn, GroupPlan};
 
 mod bind;
+mod gear;
 mod group;
 use aion_data::FlyPath;
 use crate::stats::Stats;
@@ -424,6 +426,8 @@ struct Bot<'a> {
     bind: BindPlan,
     /// The enemy to select again once a heal on a group member is out.
     retarget: Option<u32>,
+    /// Putting on better gear.
+    gear: GearPlan,
     /// Kill task watch: quest, its status/vars and the inventory total when last changed, kills since.
     kill_watch: Option<(u32, (u8, u32), u64, u32)>,
 }
@@ -472,6 +476,7 @@ async fn play(
         race,
         bind: BindPlan::new(bind_now),
         retarget: None,
+        gear: GearPlan::default(),
         stats,
     };
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -485,6 +490,9 @@ async fn play(
                         bot.on_skill_packet(&packet);
                         bot.on_flight(&packet);
                         bot.on_trade_list(s, &packet)?;
+                        if let ServerPacket::SystemMessage { msg_id, .. } = &packet {
+                            bot.on_gear_message(*msg_id);
+                        }
                         if let Some(ev) = bot.world.apply(&packet) {
                             bot.on_event(s, ev)?;
                         }
@@ -1437,6 +1445,11 @@ impl Bot<'_> {
         let engage = self.engage_range();
         if !matches!(self.state, State::Dead { .. }) {
             self.group_tick(s)?;
+            self.gear_tick(s)?;
+        }
+        // identifying an item: stand still (moving, attacking or casting cancels it)
+        if self.gear.identifying() {
+            return Ok(());
         }
         if matches!(self.state, State::Idle { .. } | State::Moving { .. } | State::Attacking { .. } | State::Looting { .. }) && self.try_heal_group(s)? {
             return Ok(());
@@ -1541,6 +1554,10 @@ impl Bot<'_> {
                             let (mut run, packet) = TalkRun::start(object_id, npc, quest, choices, buttons, var);
                             run.items = self.inventory_total();
                             run.has_items = self.brain.as_ref().is_some_and(|b| b.collect_done(&self.world, quest));
+                            run.reward_index = self.best_reward(quest);
+                            if run.reward_index > 0 {
+                                debug!(quest, index = run.reward_index, "reward chosen for our gear");
+                            }
                             s.send(packet)?;
                             State::Talking(run)
                         }

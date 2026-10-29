@@ -98,3 +98,24 @@ fn fly_areas() {
     // Disillon has a NO_FLY zone inside a FLY map
     assert!(t.no_fly_zones.contains_key(&400060000) && t.maps[&400060000].fly);
 }
+
+#[test]
+fn equipment() {
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        eprintln!("AION_STATIC_DATA not set, skipping");
+        return;
+    };
+    let t = std::time::Instant::now();
+    let items = aion_data::ItemData::load(&dir.join("items/item_templates.xml")).unwrap();
+    eprintln!("{} equipment templates in {:?}", items.items.len(), t.elapsed());
+    let hauberk = items.get(110500003).unwrap();
+    assert_eq!(hauberk.gear(), Some((aion_data::slot::TORSO, aion_data::Gear::Armor { armor: Some("CHAIN") })));
+    assert!(hauberk.wearable_by(0, 1, false) && hauberk.score(false) > 0.0);
+    let sword = items.get(100000001).unwrap();
+    assert!(sword.weapon.is_some() && sword.score(false) > 0.0);
+    let skills = aion_data::SkillData::load(&dir.join("skills/skill_templates.xml")).unwrap();
+    assert!(skills.iter().any(|s| s.mastery == Some(aion_data::Mastery::Armor("CHAIN".into()))));
+    let q = aion_data::QuestData::load(&dir).unwrap();
+    let rewards = &q.get(1001).unwrap().reward_items;
+    assert!(rewards.iter().any(|r| r.contains(&114100806)), "{rewards:?}");
+}

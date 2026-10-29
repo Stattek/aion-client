@@ -105,6 +105,22 @@ pub fn quit(stay_connected: bool) -> Vec<u8> {
     w.into_inner()
 }
 
+/// CM_EQUIP_ITEM: u8 action (0 equip, 1 unequip, 2 switch weapon sets), u64 slot mask, u32 item.
+/// The server picks the slot itself for weapons (main hand, or both hands for two-handed).
+pub fn equip_item(object_id: u32, slot_mask: u64) -> Vec<u8> {
+    let mut w = client_packet(cm::EQUIP_ITEM);
+    w.u8(0).u64(slot_mask).u32(object_id);
+    w.into_inner()
+}
+
+/// CM_TUNE: u32 item, u32 tuning scroll (0: identify an unidentified item, a free 5 s use the
+/// server cancels on movement; unidentified equipment can't be equipped).
+pub fn identify_item(object_id: u32) -> Vec<u8> {
+    let mut w = client_packet(cm::TUNE);
+    w.u32(object_id).u32(0);
+    w.into_inner()
+}
+
 /// CM_INVITE_TO_GROUP: u8 type (0 group), name.
 pub fn invite_to_group(name: &str) -> Vec<u8> {
     let mut w = client_packet(cm::INVITE_TO_GROUP);

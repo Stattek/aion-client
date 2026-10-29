@@ -1,0 +1,271 @@
+//! Equipment from `items/item_templates.xml`: which slot an item goes in, who may wear it
+//! (`restrict`: the level per class, 0 = never; `restrict_max`; `race`), what it needs (the
+//! server's `ItemGroup`: mastery passives for weapon groups, armour types and shields), and a
+//! score to compare items for one slot.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use quick_xml::events::Event;
+use quick_xml::Reader;
+
+use crate::motion::attr;
+use crate::{read, DataError, Result};
+
+/// Equipment slot bits (`ItemSlot`).
+pub mod slot {
+    pub const MAIN_HAND: u64 = 1;
+    pub const SUB_HAND: u64 = 1 << 1;
+    pub const HELMET: u64 = 1 << 2;
+    pub const TORSO: u64 = 1 << 3;
+    pub const GLOVES: u64 = 1 << 4;
+    pub const BOOTS: u64 = 1 << 5;
+    pub const EARRING_LEFT: u64 = 1 << 6;
+    pub const EARRING_RIGHT: u64 = 1 << 7;
+    pub const RING_LEFT: u64 = 1 << 8;
+    pub const RING_RIGHT: u64 = 1 << 9;
+    pub const NECKLACE: u64 = 1 << 10;
+    pub const SHOULDER: u64 = 1 << 11;
+    pub const PANTS: u64 = 1 << 12;
+    pub const WAIST: u64 = 1 << 16;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gear {
+    /// `two_hand` weapons take both hands.
+    Weapon { two_hand: bool },
+    Shield,
+    /// `armor`: the mastery it needs (`CLOTHES`, `LEATHER`, …), none for any-armour pieces.
+    Armor { armor: Option<&'static str> },
+    Accessory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeaponStats {
+    pub min_damage: f32,
+    pub max_damage: f32,
+    pub attack_speed_ms: f32,
+    pub boost_magical_skill: f32,
+    pub magical_accuracy: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemTemplate {
+    pub id: u32,
+    pub name: String,
+    pub level: u8,
+    /// `item_group` (`SWORD`, `CH_TORSO`, `RING`, …).
+    pub group: String,
+    /// `ELYOS` / `ASMODIANS`, or none (both).
+    pub race: Option<String>,
+    /// Level needed per class id (0 = the class can't use it).
+    pub restrict: [u8; 17],
+    pub restrict_max: Option<[u8; 17]>,
+    pub weapon: Option<WeaponStats>,
+    /// `<modifiers><add name value/>`.
+    pub modifiers: Vec<(String, f32)>,
+}
+
+/// Slot mask and kind of an item group (`ItemGroup`); `None` for what bots don't equip
+/// (wings, plumes, stigmas, costumes, tools, non-equipment).
+pub fn group_gear(group: &str) -> Option<(u64, Gear)> {
+    use slot::*;
+    let armor = |kind: &'static str, part: &str| -> Option<(u64, Gear)> {
+        let mask = match part {
+            "TORSO" => TORSO,
+            "GLOVE" => GLOVES,
+            "SHOULDER" => SHOULDER,
+            "PANTS" => PANTS,
+            "SHOES" => BOOTS,
+            _ => return None,
+        };
+        Some((mask, Gear::Armor { armor: Some(kind) }))
+    };
+    Some(match group {
+        "SWORD" | "DAGGER" | "MACE" | "GUN" => (MAIN_HAND, Gear::Weapon { two_hand: false }),
+        "GREATSWORD" | "ORB" | "SPELLBOOK" | "POLEARM" | "STAFF" | "BOW" | "HARP" | "CANNON" | "KEYBLADE" => {
+            (MAIN_HAND, Gear::Weapon { two_hand: true })
+        }
+        "SHIELD" => (SUB_HAND, Gear::Shield),
+        "TORSO" => (TORSO, Gear::Armor { armor: None }),
+        "GLOVE" => (GLOVES, Gear::Armor { armor: None }),
+        "SHOULDER" => (SHOULDER, Gear::Armor { armor: None }),
+        "PANTS" => (PANTS, Gear::Armor { armor: None }),
+        "SHOES" => (BOOTS, Gear::Armor { armor: None }),
+        "EARRING" => (EARRING_LEFT | EARRING_RIGHT, Gear::Accessory),
+        "RING" => (RING_LEFT | RING_RIGHT, Gear::Accessory),
+        "NECKLACE" => (NECKLACE, Gear::Accessory),
+        "BELT" => (WAIST, Gear::Accessory),
+        "HEAD" | "LT_HEADS" | "CL_HEADS" => (HELMET, Gear::Accessory),
+        g => {
+            let (prefix, part) = g.split_once('_')?;
+            let kind = match prefix {
+                "RB" => "ROBE",
+                "CL" => "CLOTHES",
+                "LT" => "LEATHER",
+                "CH" => "CHAIN",
+                "PL" => "PLATE",
+                _ => return None,
+            };
+            return armor(kind, part);
+        }
+    })
+}
+
+/// Classes whose skills scale with magic (mage, priest and artist lines).
+pub fn is_magical_class(class_id: u32) -> bool {
+    matches!(class_id, 6..=11 | 15 | 16)
+}
+
+impl ItemTemplate {
+    pub fn gear(&self) -> Option<(u64, Gear)> {
+        group_gear(&self.group)
+    }
+
+    /// Wearable by this class, level and race (`Equipment.equipItem` checks, masteries aside).
+    pub fn wearable_by(&self, class_id: u32, level: u8, asmodian: bool) -> bool {
+        let c = class_id as usize;
+        let need = self.restrict.get(c).copied().unwrap_or(0);
+        let max_ok = self.restrict_max.is_none_or(|m| m.get(c).is_none_or(|&m| m == 0 || level <= m));
+        let race_ok = self.race.as_deref().is_none_or(|r| (r == "ASMODIANS") == asmodian);
+        need > 0 && need <= level && max_ok && race_ok
+    }
+
+    fn modifier(&self, name: &str) -> f32 {
+        self.modifiers.iter().filter(|(n, _)| n == name).map(|(_, v)| v).sum()
+    }
+
+    /// How good the item is for a class (`magical`: mage, priest, artist lines); comparable only
+    /// within one slot.
+    pub fn score(&self, magical: bool) -> f32 {
+        let defence = self.modifier("PHYSICAL_DEFENSE")
+            + 0.4 * self.modifier("MAGICAL_RESIST")
+            + 0.25 * self.modifier("MAXHP")
+            + 0.3 * (self.modifier("EVASION") + self.modifier("PARRY") + self.modifier("BLOCK"));
+        let offence = if magical {
+            0.5 * self.modifier("BOOST_MAGICAL_SKILL") + 0.5 * self.modifier("MAGICAL_ACCURACY") + 0.5 * self.modifier("MAGICAL_CRITICAL") + 0.1 * self.modifier("MAXMP")
+        } else {
+            3.0 * self.modifier("PHYSICAL_ATTACK") + 0.5 * self.modifier("PHYSICAL_CRITICAL") + 0.5 * self.modifier("PHYSICAL_ACCURACY")
+        };
+        let weapon = self.weapon.map_or(0.0, |w| {
+            let dps = (w.min_damage + w.max_damage) / 2.0 / (w.attack_speed_ms.max(100.0) / 1000.0);
+            if magical {
+                dps + w.boost_magical_skill / 2.0 + w.magical_accuracy / 3.0
+            } else {
+                dps * 3.0
+            }
+        });
+        defence + offence + weapon
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct ItemData {
+    pub items: HashMap<u32, ItemTemplate>,
+}
+
+fn levels(v: &str) -> Option<[u8; 17]> {
+    let mut out = [0u8; 17];
+    for (i, n) in v.split_whitespace().take(17).enumerate() {
+        out[i] = n.parse().ok()?;
+    }
+    Some(out)
+}
+
+impl ItemData {
+    /// Only equipment the bots could wear is kept (see `group_gear`).
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = read(path)?;
+        let mut reader = Reader::from_str(&text);
+        let mut data = ItemData::default();
+        let mut cur: Option<ItemTemplate> = None;
+        let f = |e: &quick_xml::events::BytesStart, k: &[u8]| attr(e, k).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+        loop {
+            match reader.read_event().map_err(|e| DataError::Xml { path: path.into(), message: e.to_string() })? {
+                Event::Eof => break,
+                Event::Start(e) | Event::Empty(e) => match e.name().as_ref() {
+                    b"item_template" => {
+                        if let Some(t) = cur.take() {
+                            data.items.insert(t.id, t);
+                        }
+                        let group = attr(&e, b"item_group").unwrap_or_default();
+                        if group_gear(&group).is_none() {
+                            continue;
+                        }
+                        cur = attr(&e, b"id").and_then(|v| v.parse().ok()).map(|id| ItemTemplate {
+                            id,
+                            name: attr(&e, b"name").unwrap_or_default(),
+                            level: attr(&e, b"level").and_then(|v| v.parse().ok()).unwrap_or(1),
+                            group,
+                            race: attr(&e, b"race").filter(|r| r == "ELYOS" || r == "ASMODIANS"),
+                            restrict: attr(&e, b"restrict").and_then(|v| levels(&v)).unwrap_or([1; 17]),
+                            restrict_max: attr(&e, b"restrict_max").and_then(|v| levels(&v)),
+                            weapon: None,
+                            modifiers: Vec::new(),
+                        });
+                    }
+                    b"weapon_stats" => {
+                        if let Some(t) = cur.as_mut() {
+                            t.weapon = Some(WeaponStats {
+                                min_damage: f(&e, b"min_damage"),
+                                max_damage: f(&e, b"max_damage"),
+                                attack_speed_ms: f(&e, b"attack_speed"),
+                                boost_magical_skill: f(&e, b"boost_magical_skill"),
+                                magical_accuracy: f(&e, b"magical_accuracy"),
+                            });
+                        }
+                    }
+                    b"add" => {
+                        if let (Some(t), Some(name)) = (cur.as_mut(), attr(&e, b"name")) {
+                            t.modifiers.push((name, f(&e, b"value")));
+                        }
+                    }
+                    _ => {}
+                },
+                Event::End(e) if e.name().as_ref() == b"item_template" => {
+                    if let Some(t) = cur.take() {
+                        data.items.insert(t.id, t);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(data)
+    }
+
+    pub fn get(&self, id: u32) -> Option<&ItemTemplate> {
+        self.items.get(&id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_and_wearing() {
+        assert_eq!(group_gear("CH_TORSO"), Some((slot::TORSO, Gear::Armor { armor: Some("CHAIN") })));
+        assert_eq!(group_gear("RING"), Some((slot::RING_LEFT | slot::RING_RIGHT, Gear::Accessory)));
+        assert_eq!(group_gear("GREATSWORD"), Some((slot::MAIN_HAND, Gear::Weapon { two_hand: true })));
+        assert_eq!(group_gear("WING"), None);
+        assert_eq!(group_gear("STIGMA"), None);
+        let mut t = ItemTemplate {
+            id: 1,
+            name: String::new(),
+            level: 10,
+            group: "RING".into(),
+            race: Some("ELYOS".into()),
+            restrict: [10; 17],
+            restrict_max: None,
+            weapon: None,
+            modifiers: vec![("MAGICAL_RESIST".into(), 34.0)],
+        };
+        assert!(t.wearable_by(0, 10, false) && !t.wearable_by(0, 9, false) && !t.wearable_by(0, 10, true));
+        t.restrict[0] = 0;
+        assert!(!t.wearable_by(0, 20, false));
+        // the better ring for anyone has more resist
+        let mut u = t.clone();
+        u.modifiers = vec![("MAGICAL_RESIST".into(), 50.0)];
+        assert!(u.score(true) > t.score(true));
+    }
+}

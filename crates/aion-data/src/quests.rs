@@ -109,6 +109,9 @@ pub struct QuestTemplate {
     /// Selectable rewards for everyone, and per class group (`fighter`, `knight`, `wizard`, …).
     pub selectable_rewards: u8,
     pub class_rewards: Vec<(String, u8)>,
+    /// Selectable reward items per `<rewards>` block (the server picks the block, usually the
+    /// first; the reward index is a position in its list).
+    pub reward_items: Vec<Vec<u32>>,
     pub script: QuestScript,
 }
 
@@ -131,6 +134,7 @@ impl QuestTemplate {
             work_items: Vec::new(),
             selectable_rewards: 0,
             class_rewards: Vec::new(),
+            reward_items: Vec::new(),
             script: QuestScript::default(),
         }
     }
@@ -330,7 +334,13 @@ fn load_templates(path: &Path) -> Result<HashMap<u32, QuestTemplate>> {
                         }
                     }
                     b"quest_work_item" => q.work_items.extend(attr(&e, b"item_id").and_then(|v| v.parse::<u32>().ok())),
-                    b"selectable_reward_item" => q.selectable_rewards += 1,
+                    b"rewards" => q.reward_items.push(Vec::new()),
+                    b"selectable_reward_item" => {
+                        q.selectable_rewards += 1;
+                        if let (Some(list), Some(item)) = (q.reward_items.last_mut(), attr(&e, b"item_id").and_then(|v| v.parse().ok())) {
+                            list.push(item);
+                        }
+                    }
                     t if t.ends_with(b"_selectable_reward") => {
                         let group = String::from_utf8_lossy(&t[..t.len() - b"_selectable_reward".len()]).into_owned();
                         match q.class_rewards.iter_mut().find(|(g, _)| *g == group) {

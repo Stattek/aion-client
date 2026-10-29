@@ -139,6 +139,8 @@ pub struct InventoryItem {
     pub object_id: u32,
     pub item_id: u32,
     pub count: u64,
+    /// Equipment slot mask when equipped (EQUIPPED_SLOT blob entry), 0 otherwise.
+    pub equipped: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -211,7 +213,8 @@ pub enum ServerPacket {
     /// SM_INVENTORY_INFO (`replace` on the first packet) and SM_INVENTORY_ADD_ITEM.
     InventoryItems { replace: bool, items: Vec<InventoryItem> },
     /// Stack size change of an item; `None` when the packet doesn't carry it (equipment).
-    InventoryUpdate { object_id: u32, count: Option<u64> },
+    /// `equipped`: the slot mask after an equip/unequip (0 = taken off), when the update says.
+    InventoryUpdate { object_id: u32, count: Option<u64>, equipped: Option<u64> },
     DeleteItem { object_id: u32 },
     /// Use bar of an object (quest objects, chests): `action` 1 = started (runs `time_ms`), 2 = ended or cancelled.
     UseObject { player: u32, target: u32, time_ms: u32, action: u8 },
@@ -590,16 +593,17 @@ impl ServerPacket {
                     let object_id = r.u32()?;
                     let item_id = r.u32()?;
                     r.str_z()?;
-                    let count = item_blob_count(&mut r)?.unwrap_or(1);
+                    let (count, equipped) = item_blob(&mut r)?;
                     r.skip(2 + 1)?; // slot, cloth flag
-                    items.push(InventoryItem { object_id, item_id, count });
+                    items.push(InventoryItem { object_id, item_id, count: count.unwrap_or(1), equipped: equipped.unwrap_or(0) });
                 }
                 ServerPacket::InventoryItems { replace, items }
             }
             sm::INVENTORY_UPDATE_ITEM => {
                 let object_id = r.u32()?;
                 r.str_z()?;
-                ServerPacket::InventoryUpdate { object_id, count: item_blob_count(&mut r)? }
+                let (count, equipped) = item_blob(&mut r)?;
+                ServerPacket::InventoryUpdate { object_id, count, equipped }
             }
             sm::DELETE_ITEM => ServerPacket::DeleteItem { object_id: r.u32()? },
             sm::PLAYER_INFO => {
@@ -636,16 +640,25 @@ impl ServerPacket {
     }
 }
 
-/// Skips an `ItemInfoBlob` (u16 size, then `{u8 type, body}` entries) and returns the stack size
-/// when the blob starts with GENERAL_INFO (type 0: u16 mask, u64 count, …), as it does for every
-/// item that can't be equipped (quest items, consumables, materials).
-fn item_blob_count(r: &mut Reader) -> Result<Option<u64>> {
+/// Reads an `ItemInfoBlob` (u16 size, then `{u8 type, body}` entries; `ItemInfoBlob.getFullBlob`)
+/// and returns `(stack size, equipped slot mask)`:
+/// - the stack size when the blob starts with GENERAL_INFO (type 0: u16 mask, u64 count, …), as
+///   it does for every item that can't be equipped (quest items, consumables, materials);
+/// - the slot mask when it starts with EQUIPPED_SLOT (type 6: u64), as equipment does, after a
+///   COMPOSITE_ITEM entry (type 14: 30 bytes) for two-handed weapons. An equip/unequip update
+///   (SM_INVENTORY_UPDATE_ITEM EQUIP_UNEQUIP) carries only that entry.
+fn item_blob(r: &mut Reader) -> Result<(Option<u64>, Option<u64>)> {
+    const GENERAL_INFO: u8 = 0x00;
+    const EQUIPPED_SLOT: u8 = 0x06;
+    const COMPOSITE_ITEM: u8 = 0x0E;
     let size = r.u16()? as usize;
     let blob = r.bytes(size)?;
-    if size >= 1 + 2 + 8 && blob[0] == 0 {
-        Ok(Some(u64::from_le_bytes(blob[3..11].try_into().unwrap())))
-    } else {
-        Ok(None)
+    let u64_at = |at: usize| blob.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+    match blob.first() {
+        Some(&GENERAL_INFO) => Ok((u64_at(3), None)),
+        Some(&EQUIPPED_SLOT) => Ok((None, u64_at(1))),
+        Some(&COMPOSITE_ITEM) if blob.get(31) == Some(&EQUIPPED_SLOT) => Ok((None, u64_at(32))),
+        _ => Ok((None, None)),
     }
 }
 
@@ -728,6 +741,32 @@ mod tests {
     use crate::codec::Writer;
 
     #[test]
+    fn equipped_slots_from_blobs() {
+        // SM_INVENTORY_INFO: a worn torso (EQUIPPED_SLOT first) and a two-handed weapon (COMPOSITE_ITEM first)
+        let mut w = Writer::new();
+        w.u8(1).u8(0).u8(0).u8(0).u16(2);
+        w.u32(20).u32(110500003).str_z("hauberk");
+        let mut b = Writer::new();
+        b.u8(6).u64(8).u8(0).u16(0).u64(1);
+        let b = b.into_inner();
+        w.u16(b.len() as u16).bytes(&b).u16(8).u8(0);
+        w.u32(21).u32(101500001).str_z("staff");
+        let mut b = Writer::new();
+        b.u8(14).zeros(30).u8(6).u64(3).u8(0).u16(0).u64(1);
+        let b = b.into_inner();
+        w.u16(b.len() as u16).bytes(&b).u16(3).u8(0);
+        let ServerPacket::InventoryItems { items, .. } = ServerPacket::decode(sm::INVENTORY_INFO, &w.into_inner()).unwrap() else { panic!() };
+        assert_eq!((items[0].equipped, items[1].equipped), (8, 3));
+        // SM_INVENTORY_UPDATE_ITEM after an equip: only EQUIPPED_SLOT
+        let mut w = Writer::new();
+        w.u32(20).str_z("hauberk").u16(9).u8(6).u64(0);
+        let ServerPacket::InventoryUpdate { object_id, count, equipped } = ServerPacket::decode(sm::INVENTORY_UPDATE_ITEM, &w.into_inner()).unwrap() else {
+            panic!()
+        };
+        assert_eq!((object_id, count, equipped), (20, None, Some(0)));
+    }
+
+    #[test]
     fn group_packets() {
         // SM_GROUP_MEMBER_INFO, join event: name follows
         let mut w = Writer::new();
@@ -777,7 +816,7 @@ mod tests {
             panic!()
         };
         assert!(!replace);
-        assert_eq!(items[0], InventoryItem { object_id: 10, item_id: 182200001, count: 3 });
+        assert_eq!(items[0], InventoryItem { object_id: 10, item_id: 182200001, count: 3, equipped: 0 });
         assert_eq!(items[1].count, 1);
     }
 

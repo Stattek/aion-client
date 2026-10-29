@@ -107,6 +107,10 @@ pub struct World {
     pub attacked_by: Option<(u32, Instant)>,
     /// Obelisk bind point `(map, position)`: where CM_REVIVE BIND_POINT brings us.
     pub bind_point: Option<(u32, Position)>,
+    /// Equipped items: object id → slot mask.
+    pub equipped: HashMap<u32, u64>,
+    /// Every skill we know (SM_SKILL_LIST), passives included (masteries decide what we may equip).
+    pub known_skills: std::collections::HashSet<u16>,
 }
 
 /// An open NPC dialog page.
@@ -329,18 +333,37 @@ impl World {
             ServerPacket::InventoryItems { replace, items } => {
                 if *replace {
                     self.inventory.clear();
+                    self.equipped.clear();
                 }
                 for i in items {
                     self.inventory.insert(i.object_id, (i.item_id, i.count));
+                    if i.equipped != 0 {
+                        self.equipped.insert(i.object_id, i.equipped);
+                    } else {
+                        self.equipped.remove(&i.object_id);
+                    }
                 }
             }
-            ServerPacket::InventoryUpdate { object_id, count: Some(count) } => {
-                if let Some(entry) = self.inventory.get_mut(object_id) {
+            ServerPacket::InventoryUpdate { object_id, count, equipped } => {
+                if let (Some(entry), Some(count)) = (self.inventory.get_mut(object_id), count) {
                     entry.1 = *count;
+                }
+                match equipped {
+                    Some(0) => {
+                        self.equipped.remove(object_id);
+                    }
+                    Some(slot) => {
+                        self.equipped.insert(*object_id, *slot);
+                    }
+                    None => {}
                 }
             }
             ServerPacket::DeleteItem { object_id } => {
                 self.inventory.remove(object_id);
+                self.equipped.remove(object_id);
+            }
+            ServerPacket::SkillList { skills } => {
+                self.known_skills.extend(skills.iter().map(|(id, _)| *id));
             }
             ServerPacket::TeleportLoc { .. } => return Some(WorldEvent::TeleportStarted),
             ServerPacket::TeleportMap { npc, .. } => return Some(WorldEvent::TeleportMap { npc: *npc }),

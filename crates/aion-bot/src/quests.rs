@@ -807,6 +807,8 @@ pub struct TalkRun {
     reopened: bool,
     /// We hold everything the quest wants brought: press the item check first.
     pub has_items: bool,
+    /// Which selectable reward to take (0-based).
+    pub reward_index: u16,
 }
 
 impl TalkRun {
@@ -829,6 +831,7 @@ impl TalkRun {
             got_item: false,
             reopened: false,
             has_items: false,
+            reward_index: 0,
         };
         (run, cm::show_dialog(object_id))
     }
@@ -911,7 +914,11 @@ impl TalkRun {
             p if is_reward_page(p) => {
                 self.page = p;
                 self.selected = true;
-                let action = if self.reward_choices > 0 { act::SELECTED_QUEST_REWARD1 } else { act::SELECTED_QUEST_NOREWARD };
+                let action = if self.reward_choices > 0 {
+                    act::SELECTED_QUEST_REWARD1 + self.reward_index.min(self.reward_choices.saturating_sub(1) as u16)
+                } else {
+                    act::SELECTED_QUEST_NOREWARD
+                };
                 if self.sent.contains(&action) {
                     return TalkStep::Done;
                 }

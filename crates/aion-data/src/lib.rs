@@ -6,6 +6,7 @@
 //! The retail client gets the same numbers from its own data files (skill tables and the
 //! animation files' hit events); the server data mirrors them.
 
+pub mod items;
 pub mod motion;
 pub mod quests;
 pub mod skills;
@@ -18,7 +19,8 @@ use thiserror::Error;
 pub use motion::{weapon_key, BodyType, MotionData, Times};
 pub use quests::{NpcTemplate, QuestData, QuestDrop, QuestKill, QuestRace, QuestScript, QuestTemplate, Spot, ZoneCenter};
 pub use travel::{FlyPath, FlyRing, MapInfo, Point, PortalPath, Prism, TeleLocation, TeleportKind, TravelData, WindstreamPoint};
-pub use skills::{Activation, Chain, SkillData, SkillMotion, SkillTemplate};
+pub use items::{group_gear, is_magical_class, slot, Gear, ItemData, ItemTemplate, WeaponStats};
+pub use skills::{Activation, Chain, Mastery, SkillData, SkillMotion, SkillTemplate};
 
 #[derive(Debug, Error)]
 pub enum DataError {
@@ -37,6 +39,7 @@ pub struct GameData {
     pub motions: MotionData,
     pub quests: QuestData,
     pub travel: TravelData,
+    pub items: ItemData,
 }
 
 impl GameData {
@@ -46,6 +49,7 @@ impl GameData {
             motions: MotionData::load(&static_data.join("skills/motion_times.xml"))?,
             quests: QuestData::load(static_data)?,
             travel: TravelData::load(static_data)?,
+            items: ItemData::load(&static_data.join("items/item_templates.xml"))?,
         })
     }
 
