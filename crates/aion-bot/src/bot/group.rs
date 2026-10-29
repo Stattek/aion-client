@@ -290,6 +290,18 @@ impl Bot<'_> {
             }
         }
         let target_id = if choice.target == SkillTarget::Me { self.world.me } else { target };
+        // the server casts at our selected target, not the id in CM_CASTSPELL (`useSkill` uses
+        // `player.getTarget()`; TARGETORME falls back to us on an enemy): select the member first,
+        // and the enemy again after the heal
+        let enemy = match self.state {
+            State::Attacking { target, .. } => Some(target),
+            _ => self.world.target.filter(|t| self.world.npcs.contains_key(t)),
+        };
+        if self.world.target != Some(target_id) {
+            s.send(cm::target_select(target_id, false))?;
+            self.world.target = Some(target_id);
+        }
+        self.retarget = enemy.filter(|e| *e != target_id);
         debug!(skill = choice.skill_id, name = choice.name, target = target_id, hp, damage, "group heal");
         s.send(cm::cast_spell(choice.skill_id, choice.level, target_id, choice.hit_time_ms))?;
         if let Some(book) = self.skills.as_mut() {

@@ -200,7 +200,7 @@ async fn session(
         }
     };
 
-    info!(%account, name = %character.name, level = character.level, race = ?character.race, class = character.class_id, map = character.map_id, "character");
+    info!(%account, name = %character.name, object_id = character.object_id, level = character.level, race = ?character.race, class = character.class_id, map = character.map_id, "character");
     let brain = match (&data, args.behavior) {
         (Some(d), Behavior::Quest) => Some(Brain::new(d.clone(), args.quests, character.race, character.class_id)),
         _ => None,
@@ -418,6 +418,8 @@ struct Bot<'a> {
     race: Race,
     /// Deaths far from the bind point, and the obelisk to bind at.
     bind: BindPlan,
+    /// The enemy to select again once a heal on a group member is out.
+    retarget: Option<u32>,
     /// Kill task watch: quest, its status/vars and the inventory total when last changed, kills since.
     kill_watch: Option<(u32, (u8, u32), u64, u32)>,
 }
@@ -464,6 +466,7 @@ async fn play(
         class_id: class_id as u8,
         race,
         bind: BindPlan::new(bind_now),
+        retarget: None,
         stats,
     };
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -560,7 +563,10 @@ impl Bot<'_> {
         let Some(book) = self.skills.as_mut() else { return };
         match packet {
             ServerPacket::SkillList { skills } => book.learn(skills),
-            ServerPacket::CastSpellResult { effector, skill_id, cooldown, chain_success, .. } if *effector == me => {
+            ServerPacket::CastSpellResult { effector, skill_id, cooldown, chain_success, target, .. } if *effector == me => {
+                if self.retarget.is_some() {
+                    debug!(skill = skill_id, ?target, "heal landed");
+                }
                 Stats::inc(&self.stats.skill_hits);
                 book.on_result(*skill_id, *cooldown, *chain_success);
             }
@@ -1421,6 +1427,13 @@ impl Bot<'_> {
         }
         if matches!(self.state, State::Idle { .. } | State::Moving { .. } | State::Attacking { .. } | State::Looting { .. }) && self.try_heal_group(s)? {
             return Ok(());
+        }
+        // heal out: back to the enemy before the next attack or offensive skill
+        if self.retarget.is_some() && !self.skills.as_ref().is_some_and(|b| b.busy()) {
+            if let Some(enemy) = self.retarget.take().filter(|e| self.world.npcs.get(e).is_some_and(|n| !n.dead)) {
+                s.send(cm::target_select(enemy, false))?;
+                self.world.target = Some(enemy);
+            }
         }
         match &mut self.state {
             State::Dead { since, revive_sent } => {
