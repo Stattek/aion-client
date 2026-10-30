@@ -43,8 +43,9 @@ Bot behaviour still to build, in order.
    - Put the rarest items on the broker instead of selling them to NPC merchants. This changes
      the bag code (`crates/aion-bot/src/bot/bags.rs`): today `to_sell` sells everything not kept
      to the merchant, rare items included. It has to keep items the broker should get (by
-     `ItemTemplate.quality`: e.g. RARE and above, or by value in price) out of the merchant sale and hand them to the
-     broker listing instead.
+     `ItemTemplate.quality`: e.g. RARE and above, by value in price,
+     items such as buffs, and medals obtained from siege participation)
+     out of the merchant sale and hand them to the broker listing instead.
 4. **Abyss fortress sieges**: take part in the sieges the bots can manage, forming alliances when
    a siege starts.
 5. **Group instances**: form groups for quests that send the player into a group instance.
