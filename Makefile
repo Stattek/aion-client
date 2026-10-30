@@ -1,0 +1,55 @@
+# Build, test and run the bots against the Beyond Aion server.
+# Override any variable on the command line, e.g. `make run BOTS=400-402 DURATION=600`.
+
+CARGO       ?= $(HOME)/.cargo/bin/cargo
+SERVER_DATA ?= $(HOME)/aion_servers/game-server/data
+STATIC_DATA ?= $(SERVER_DATA)/static_data
+LOGIN       ?= 127.0.0.1:2106
+NAV         ?= nav
+
+# bot accounts (`bot<index:04>`), e.g. 400-405,500,501
+BOTS        ?= 400-405,500,501
+BEHAVIOR    ?= quest
+QUESTS      ?= campaign-first
+# seconds; 0 = until Ctrl-C
+DURATION    ?= 0
+EXTRA       ?=
+RUST_LOG    ?= info,aion_bot=debug
+# memory guards: the bot's own watchdog, and a hard address-space cap from the kernel
+MAX_RSS_MB  ?= 3000
+AS_LIMIT    ?= 12000000000
+LOG         ?= aion-bots-$(shell date +%Y%m%d-%H%M%S).log
+
+BOT = ./target/release/aion-bot
+export AION_STATIC_DATA = $(STATIC_DATA)
+
+.PHONY: help build test run run-group audit nav
+
+help:
+	@echo "make build      release build of the bot"
+	@echo "make test       unit tests + server-data tests (AION_STATIC_DATA=$(STATIC_DATA))"
+	@echo "make run        run BOTS=$(BOTS) for DURATION=$(DURATION) s, log to bots-<time>.log"
+	@echo "make run-group  same, with --recruit-first (the first bot recruits a group at once)"
+	@echo "make audit      per-race quest coverage report"
+	@echo "make nav        build missing navmeshes into $(NAV)/ (all maps: ~20 min, 1.3 GB)"
+	@echo "Run one bot process at a time; RUST_LOG=info,aion_client=trace logs every packet."
+
+build:
+	$(CARGO) build --release -p aion-bot
+
+test:
+	$(CARGO) test --release --workspace
+
+run: build
+	RUST_LOG=$(RUST_LOG) prlimit --as=$(AS_LIMIT) $(BOT) --login $(LOGIN) --bots $(BOTS) \
+		--behavior $(BEHAVIOR) --quests $(QUESTS) --nav $(NAV) --data $(STATIC_DATA) \
+		--duration $(DURATION) --max-rss-mb $(MAX_RSS_MB) $(EXTRA) 2>&1 | tee $(LOG)
+
+run-group:
+	$(MAKE) run EXTRA="--recruit-first $(EXTRA)"
+
+audit: build
+	$(BOT) --audit-quests --nav $(NAV) --data $(STATIC_DATA)
+
+nav:
+	$(CARGO) run --release -p aion-nav --bin aion-nav-build -- --geo $(SERVER_DATA)/geo --out $(NAV) --all --skip-existing
