@@ -116,6 +116,9 @@ pub struct Args {
     /// Testing obelisks: the first bot of the run binds at the nearest other obelisk right away.
     #[arg(long)]
     pub bind_first: bool,
+    /// Testing bags: the first bot of the run sells at the nearest merchant right away.
+    #[arg(long)]
+    pub sell_first: bool,
     /// Stop the whole run when the process uses more memory than this (MB), instead of letting a
     /// runaway allocation freeze the machine.
     #[arg(long, default_value_t = 4096)]

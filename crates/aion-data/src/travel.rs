@@ -1,14 +1,16 @@
 //! Ways between and around maps: teleporter NPCs (`npc_teleporter.xml` + `teleport_location.xml`),
 //! portals (`portals/portal_template2.xml` + `portal_loc.xml`), flight paths and windstreams
 //! (`flypath_template.xml`), flying rings (`fly_rings/fly_rings.xml`), the map list
-//! (`world_maps.xml`) and where players may fly (`FLY` map flag, `FLY`/`NO_FLY` zones in
+//! (`world_maps.xml`, how many players an instance takes from `instance_cooltimes.xml`) and where players may fly (`FLY` map flag, `FLY`/`NO_FLY` zones in
 //! `zones/*.xml`).
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use quick_xml::events::Event;
 use quick_xml::Reader;
+use regex::Regex;
 
 use crate::motion::attr;
 use crate::{read, DataError, Result};
@@ -112,6 +114,9 @@ pub struct MapInfo {
     pub instance: bool,
     /// Flying allowed on the whole map (`FLY` flag: the Abyss maps), except in `NO_FLY` zones.
     pub fly: bool,
+    /// Instances: how many players may enter one (`instance_cooltimes.xml` `max_member_light/dark`,
+    /// the smaller); `None` when not listed.
+    pub max_members: Option<u8>,
 }
 
 /// A polygon zone: inside when `bottom <= z <= top` and (x, y) is in the polygon (`PolyArea`).
@@ -319,10 +324,11 @@ impl TravelData {
                 if let Some(id) = parse(e, b"id") {
                     let name = attr(e, b"name").or_else(|| attr(e, b"cName")).unwrap_or_default();
                     let fly = attr(e, b"flags").is_some_and(|f| f.split_whitespace().any(|f| f == "FLY"));
-                    d.maps.insert(id, MapInfo { name, instance: attr(e, b"instance").as_deref() == Some("true"), fly });
+                    d.maps.insert(id, MapInfo { name, instance: attr(e, b"instance").as_deref() == Some("true"), fly, max_members: None });
                 }
             }
         })?;
+        d.load_instance_caps(&static_data.join("instance_cooltimes/instance_cooltimes.xml"));
         d.load_fly_zones(&static_data.join("zones"))?;
         each_element(&static_data.join("bind_points/bind_points.xml"), |tag, e, _| {
             if tag == b"bind_point" {
@@ -332,6 +338,22 @@ impl TravelData {
             }
         })?;
         Ok(d)
+    }
+
+    /// `<instance_cooltime worldId=…>…<max_member_light>n</max_member_light><max_member_dark>m</…>`.
+    fn load_instance_caps(&mut self, path: &Path) {
+        static RE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"(?s)<instance_cooltime [^>]*worldId="(\d+)".*?</instance_cooltime>"#).unwrap()
+        });
+        static RE_MAX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<max_member_(?:light|dark)>(\d+)<").unwrap());
+        let Ok(text) = read(path) else { return };
+        for c in RE.captures_iter(&text) {
+            let Ok(id) = c[1].parse::<u32>() else { continue };
+            let cap = RE_MAX.captures_iter(&c[0]).filter_map(|m| m[1].parse::<u32>().ok()).min();
+            if let (Some(m), Some(cap)) = (self.maps.get_mut(&id), cap) {
+                m.max_members = Some(cap.min(255) as u8);
+            }
+        }
     }
 
     fn load_fly_zones(&mut self, dir: &Path) -> Result<()> {
@@ -388,6 +410,11 @@ impl TravelData {
         self.maps.get(&map_id).is_some_and(|m| m.instance)
     }
 
+    /// An instance only one player may enter: a group can't come along.
+    pub fn solo_instance(&self, map_id: u32) -> bool {
+        self.maps.get(&map_id).is_some_and(|m| m.instance && m.max_members.is_some_and(|n| n <= 1))
+    }
+
     /// The flight path of a flight teleport id (`FlyPathEntry` = id / 1000).
     pub fn flypath(&self, teleport_id: u32) -> Option<&FlyPath> {
         self.flypaths.get(&(teleport_id / 1000))
@@ -405,7 +432,7 @@ mod tests {
         assert!(!p.contains(5.0, 5.0, 99.0));
         assert!(!p.contains(11.0, 5.0, 150.0));
         let mut d = TravelData::default();
-        d.maps.insert(1, MapInfo { name: String::new(), instance: false, fly: true });
+        d.maps.insert(1, MapInfo { name: String::new(), instance: false, fly: true, max_members: None });
         d.no_fly_zones.insert(1, vec![p.clone()]);
         d.fly_zones.insert(2, vec![p]);
         assert!(d.can_fly_at(1, 50.0, 50.0, 150.0) && !d.can_fly_at(1, 5.0, 5.0, 150.0));

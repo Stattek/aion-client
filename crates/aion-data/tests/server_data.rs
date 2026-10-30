@@ -64,6 +64,9 @@ fn poeta_quests() {
     // 2002: kills count at vars 3..10; at var 14 the handler wants object 203538 (changeQuestStep(env, 14, 15))
     let rae = &q.get(2002).unwrap().script;
     assert_eq!(rae.kill_vars, vec![(3, 10)]);
+    // the kill handler steps itself at 54 (last raider) and 4 (the boss)
+    let asc = &q.get(1006).unwrap().script;
+    assert!(asc.kill_vars.contains(&(51, 54)) && asc.kill_vars.contains(&(54, 55)) && asc.kill_vars.contains(&(4, 5)), "{:?}", asc.kill_vars);
     assert!(rae.npc_vars.iter().any(|(n, v)| *n == 203538 && v.contains(&14)), "{:?}", rae.npc_vars);
     // hand-ins named in the REWARD branch: 2006 at Ulgorn, 1004 at Kalio
     assert_eq!(q.get(2006).unwrap().script.reward_npcs, vec![203516]);
@@ -138,4 +141,86 @@ fn quest_prerequisites() {
     // quests after Ascension need it finished
     assert!(q.quests.values().any(|t| t.requires.contains(&1006)));
     assert!(q.get(1001).unwrap().requires.is_empty() || !q.get(1001).unwrap().requires.contains(&1001));
+}
+
+#[test]
+fn solo_quests() {
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        eprintln!("AION_STATIC_DATA not set, skipping");
+        return;
+    };
+    let data = GameData::load(&dir).unwrap();
+    // instance member caps: Karamatis takes one player, Dark Poeta six; Poeta is no instance
+    assert!(data.travel.solo_instance(310010000));
+    assert_eq!(data.travel.maps[&300040000].max_members, Some(6));
+    assert!(!data.travel.solo_instance(300040000) && !data.travel.solo_instance(210010000));
+    // quests that teleport the player into an instance of their own
+    let private = |id: u32| data.quests.get(id).unwrap().script.private_instances.clone();
+    assert_eq!(private(1002), vec!["KARAMATIS".to_string()]);
+    assert_eq!(private(1006), vec!["KARAMATIS_B".to_string()]);
+    assert_eq!(private(2008), vec!["ATAXIAR_B".to_string()]);
+    // 2002 sends the player into Ataxiar, the Asmodian Karamatis
+    assert_eq!(private(2002), vec!["ATAXIAR".to_string()]);
+    assert!(data.solo(1002) && data.solo(1006) && data.solo(2008) && data.solo(2002) && data.solo(3200));
+    // plain Poeta and Ishalgen quests are not
+    assert!(!data.solo(1101) && !data.solo(1001) && !data.solo(2001));
+    eprintln!("solo quests: {}", data.solo_quests.len());
+}
+
+#[test]
+fn consumables_and_merchants() {
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        eprintln!("AION_STATIC_DATA not set, skipping");
+        return;
+    };
+    let t = std::time::Instant::now();
+    let data = GameData::load(&dir).unwrap();
+    eprintln!("{} item templates; everything loaded in {:?}", data.items.items.len(), t.elapsed());
+    use aion_data::{Buff, Consumable};
+    // the shops' Minor Life Serum: a potion that sells and can be thrown away
+    let serum = data.items.get(162000012).unwrap();
+    assert_eq!(serum.consumable(), Some(Consumable::Hp));
+    assert!(serum.sellable() && serum.breakable() && serum.price == 350, "{serum:?}");
+    assert_eq!(serum.use_delay_id, 11);
+    assert_eq!(data.items.get(162000017).unwrap().consumable(), Some(Consumable::Mp));
+    assert_eq!(data.items.get(164000071).unwrap().consumable(), Some(Consumable::Buff(Buff::AttackSpeed)));
+    // return scrolls are no buff
+    assert_eq!(data.items.get(164000090).unwrap().consumable(), None);
+    // merchants buying loot on both starting maps, for their own race
+    for (map, race) in [(210010000, aion_data::QuestRace::Elyos), (220010000, aion_data::QuestRace::Asmodians)] {
+        let merchants: Vec<u32> = data
+            .quests
+            .spawns
+            .iter()
+            .filter(|(npc, spots)| spots.iter().any(|s| s.map_id == map) && data.quests.npc(**npc).is_some_and(|t| t.buys() && t.serves(race)))
+            .map(|(npc, _)| *npc)
+            .collect();
+        eprintln!("{map}: {} merchants", merchants.len());
+        assert!(!merchants.is_empty(), "no merchant on {map}");
+    }
+}
+
+#[test]
+fn dual_wield_skills() {
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        eprintln!("AION_STATIC_DATA not set, skipping");
+        return;
+    };
+    let skills = aion_data::SkillData::load(&dir.join("skills/skill_templates.xml")).unwrap();
+    // Advanced Dual-Wielding I (scouts at 5) and II (assassins/rangers at 9)
+    assert!(skills.get(55).unwrap().dual_wield && skills.get(171).unwrap().dual_wield);
+    // Ferocious Strike isn't
+    assert!(!skills.get(2864).unwrap().dual_wield);
+}
+
+#[test]
+fn quest_sharing_flags() {
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        eprintln!("AION_STATIC_DATA not set, skipping");
+        return;
+    };
+    let q = aion_data::QuestData::load(&dir).unwrap();
+    // campaign quests can't be shared, Altgard's side quests can
+    assert!(q.get(2007).unwrap().cannot_share);
+    assert!(!q.get(2202).unwrap().cannot_share);
 }

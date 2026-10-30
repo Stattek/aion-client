@@ -84,6 +84,10 @@ pub struct QuestScript {
     pub rings: Vec<String>,
     /// Windstream ids (path × 1000 + n) whose entry the handler checks (`onEnterWindStreamEvent`).
     pub windstreams: Vec<u32>,
+    /// Instances the handler sends the player into on their own
+    /// (`InstanceService.getNextAvailableInstance(WorldMapType.X.getId(), player)`: owned by that
+    /// player, so the group can't follow): the `WorldMapType` names.
+    pub private_instances: Vec<String>,
     /// Every other event the handler registers (`OnEnterWindStream`, `OnKillRanked`, `OnQuestTimerEnd`, …).
     pub events: Vec<String>,
 }
@@ -105,6 +109,8 @@ pub struct QuestTemplate {
     pub can_report: bool,
     /// Crafting quest.
     pub crafting: bool,
+    /// `cannot_share`: group members can't be given it (CM_QUEST_SHARE).
+    pub cannot_share: bool,
     pub kills: Vec<QuestKill>,
     /// `(item id, count)` to bring.
     pub collect: Vec<(u32, u32)>,
@@ -124,7 +130,7 @@ pub struct QuestTemplate {
 }
 
 impl QuestTemplate {
-    fn new(id: u32) -> Self {
+    pub fn new(id: u32) -> Self {
         Self {
             id,
             name: String::new(),
@@ -136,6 +142,7 @@ impl QuestTemplate {
             max_repeat: 1,
             can_report: false,
             crafting: false,
+            cannot_share: false,
             kills: Vec::new(),
             collect: Vec::new(),
             drops: Vec::new(),
@@ -186,9 +193,16 @@ pub struct NpcTemplate {
     pub level: u8,
     /// `GENERAL`/`GUARD` (Elyos side), `GENERAL_DARK`/`GUARD_DARK` (Asmodian side), monsters, …
     pub tribe: String,
+    /// `<talk_info func_dialogs>`: the dialog actions it offers (`DialogAction`: 2 BUY, 3 SELL, …).
+    pub func_dialogs: Vec<u32>,
 }
 
 impl NpcTemplate {
+    /// A merchant that buys items (`Npc.canBuy`: offers SELL, or sells itself).
+    pub fn buys(&self) -> bool {
+        self.func_dialogs.iter().any(|&d| d == 2 || d == 3)
+    }
+
     /// Objects that are used (with a short cast) rather than talked to or fought.
     pub fn is_object(&self) -> bool {
         matches!(self.ai.as_str(), "quest_use_item" | "useitem" | "chest" | "action_item")
@@ -309,6 +323,7 @@ fn load_templates(path: &Path) -> Result<HashMap<u32, QuestTemplate>> {
                 q.max_repeat = attr(&e, b"max_repeat_count").and_then(|v| v.parse().ok()).unwrap_or(1);
                 q.can_report = attr(&e, b"can_report").as_deref() == Some("true");
                 q.crafting = attr(&e, b"combineskill").is_some();
+                q.cannot_share = attr(&e, b"cannot_share").as_deref() == Some("true");
                 if let Some(old) = cur.replace(q) {
                     quests.insert(old.id, old);
                 }
@@ -476,6 +491,16 @@ static RE_CLASS_BUTTON: LazyLock<Regex> =
 static RE_REWARD_CHECK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"==\s*QuestStatus\.REWARD").unwrap());
 static RE_STATUS_CHECK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"==\s*QuestStatus\.|getStatus\(\)\s*!=|public boolean on").unwrap());
 
+/// `changeQuestStep(env, from, to…)` with a literal `from` (in `onKillEvent`: a kill at that var).
+/// The text of a handler method, from its name to the closing brace at method indentation.
+fn method_body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let start = text.find(&format!(" {name}("))?;
+    let rest = &text[start..];
+    let end = rest.find("\n\t}").map_or(rest.len(), |e| e + 3);
+    Some(&rest[..end])
+}
+
+static RE_KILL_STEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"changeQuestStep\(env,\s*(\d+),").unwrap());
 static RE_KILL_VARS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"defaultOnKillEvent\(env,\s*(?:new\s+int\[\]\s*)?(?:\{[^}]*\}|\w+),\s*(\d+),\s*(\d+|true|false)(?:,\s*(\d+))?\s*\)").unwrap()
 });
@@ -605,6 +630,22 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
             let to = c[2].parse::<u8>().unwrap_or(from.saturating_add(1)); // `true`/`false`: one step
             if !s.kill_vars.contains(&(from, to)) {
                 s.kill_vars.push((from, to));
+            }
+        }
+        // steps the kill handler takes itself (Ascension: the last raider at 54, the boss after)
+        if let Some(body) = method_body(&text, "onKillEvent") {
+            for c in RE_KILL_STEP.captures_iter(body) {
+                let Ok(from) = c[1].parse::<u8>() else { continue };
+                if !s.kill_vars.contains(&(from, from.saturating_add(1))) {
+                    s.kill_vars.push((from, from.saturating_add(1)));
+                }
+            }
+        }
+        static RE_PRIVATE_INSTANCE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"getNextAvailableInstance\(\s*WorldMapType\.(\w+)\.getId\(\),\s*player\s*\)").unwrap());
+        for c in RE_PRIVATE_INSTANCE.captures_iter(&text) {
+            if !s.private_instances.iter().any(|m| *m == c[1]) {
+                s.private_instances.push(c[1].to_string());
             }
         }
         if let Some(start) = text.find("onEnterWindStreamEvent") {
@@ -807,11 +848,13 @@ fn load_npcs(path: &Path) -> Result<HashMap<u32, NpcTemplate>> {
     let text = read(path)?;
     let mut reader = Reader::from_str(&text);
     let mut npcs = HashMap::new();
+    let mut current = None;
     loop {
         match reader.read_event().map_err(|e| xml_error(path, e))? {
             Event::Eof => break,
             Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"npc_template" => {
-                if let Some(id) = attr(&e, b"npc_id").and_then(|v| v.parse().ok()) {
+                current = attr(&e, b"npc_id").and_then(|v| v.parse::<u32>().ok());
+                if let Some(id) = current {
                     npcs.insert(
                         id,
                         NpcTemplate {
@@ -819,8 +862,14 @@ fn load_npcs(path: &Path) -> Result<HashMap<u32, NpcTemplate>> {
                             ai: attr(&e, b"ai").unwrap_or_default(),
                             level: attr(&e, b"level").and_then(|v| v.parse().ok()).unwrap_or(1),
                             tribe: attr(&e, b"tribe").unwrap_or_default(),
+                            func_dialogs: Vec::new(),
                         },
                     );
+                }
+            }
+            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"talk_info" => {
+                if let (Some(t), Some(v)) = (current.and_then(|id| npcs.get_mut(&id)), attr(&e, b"func_dialogs")) {
+                    t.func_dialogs = ids(&v);
                 }
             }
             _ => {}

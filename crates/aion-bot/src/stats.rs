@@ -21,6 +21,10 @@ pub struct Stats {
     /// SM_QUEST_ACTION add/update/complete for the bot's quests.
     pub quest_updates: AtomicU64,
     pub quests_done: AtomicU64,
+    /// Potions and scrolls used.
+    pub consumables: AtomicU64,
+    /// Item stacks sold to merchants.
+    pub sold: AtomicU64,
     pub packets_in: AtomicU64,
 }
 
@@ -31,7 +35,7 @@ impl Stats {
 
     pub fn summary(&self) -> String {
         format!(
-            "in_world={} logins={} login_failures={} disconnects={} kills={} deaths={} attacks={} attack_rejects={} casts={} skill_hits={} loots={} moves={} no_path={} quest_updates={} quests_done={} packets_in={}",
+            "in_world={} logins={} login_failures={} disconnects={} kills={} deaths={} attacks={} attack_rejects={} casts={} skill_hits={} loots={} moves={} no_path={} quest_updates={} quests_done={} consumables={} sold={} packets_in={}",
             self.in_world.load(Relaxed),
             self.logins.load(Relaxed),
             self.login_failures.load(Relaxed),
@@ -47,6 +51,8 @@ impl Stats {
             self.no_path.load(Relaxed),
             self.quest_updates.load(Relaxed),
             self.quests_done.load(Relaxed),
+            self.consumables.load(Relaxed),
+            self.sold.load(Relaxed),
             self.packets_in.load(Relaxed),
         )
     }

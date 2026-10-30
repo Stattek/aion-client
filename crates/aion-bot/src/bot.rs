@@ -19,11 +19,15 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use crate::quests::{Brain, Flight, Hop, Location, TalkRun, TalkStep, Task};
+use bags::{BagPlan, SellStage};
 use bind::BindPlan;
+use consumables::ConsumablePlan;
 use gear::GearPlan;
 use group::{GroupPlan, GroupTurn};
 
+mod bags;
 mod bind;
+mod consumables;
 mod gear;
 mod group;
 use aion_data::FlyPath;
@@ -33,6 +37,13 @@ use crate::{Args, Behavior, ClassChoice, RaceChoice};
 const MAP_LOAD: Duration = Duration::from_secs(3);
 const HUNT_RADIUS: f32 = 30.0;
 const WANDER_RADIUS: f32 = 15.0;
+/// This many paths in a row not found while within `STUCK_RADIUS` of where the first failed: we
+/// stand on a bit of navmesh cut off from the rest. Forget the spots and quests given up as out
+/// of reach, wander farther and let wandering leap off.
+const STUCK_AFTER: u32 = 5;
+const STUCK_RADIUS: f32 = 10.0;
+/// Widest gap a stuck bot walks straight across (a normal jump clears `LeapLimits::gap`, 3.5 m).
+const STUCK_GAP: f32 = 8.0;
 const TARGET_TIMEOUT: Duration = Duration::from_secs(60);
 const BLACKLIST_FOR: Duration = Duration::from_secs(120);
 /// Run time before a bot gives up waiting for the server to answer a revive.
@@ -225,7 +236,8 @@ async fn session(
     let first = args.bots.as_ref().and_then(|b| b.0.first().copied()).unwrap_or(args.first);
     let recruit_now = args.recruit_first && index == first;
     let bind_now = args.bind_first && index == first;
-    let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, character.race, recruit_now, bind_now, character.name.clone(), advanced_class).await;
+    let sell_now = args.sell_first && index == first;
+    let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, character.race, recruit_now, bind_now, sell_now, character.name.clone(), advanced_class).await;
     drop(in_world);
     match result {
         Ok(()) => {
@@ -293,6 +305,8 @@ enum Goal {
     Follow,
     /// Walk to an obelisk and bind there (`object_id` 0: only its spawn spot is known).
     Bind { object_id: u32 },
+    /// A merchant to sell to (0: only its spawn spot).
+    Sell { object_id: u32 },
 }
 
 /// What flying can do for a walk the navmesh can't make.
@@ -365,6 +379,8 @@ enum State {
     TakingOff { corners: Vec<Position>, goal: Goal, since: Instant },
     /// At a merchant: dialog → BUY (SM_TRADELIST) → CM_BUY_ITEM, until the item arrives.
     Shopping { object_id: u32, quest: u32, item: u32, count: u64, had: u64, stage: ShopStage, since: Instant },
+    /// At a merchant selling loot (and buying potions), see `bags`.
+    Selling { object_id: u32, stage: SellStage, since: Instant, free_before: usize, kinah_before: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -445,6 +461,10 @@ struct Bot<'a> {
     race: Race,
     /// Deaths far from the bind point, and the obelisk to bind at.
     bind: BindPlan,
+    /// Selling loot before the cube fills up.
+    bags: BagPlan,
+    /// Potion and scroll cooldowns.
+    consumables: ConsumablePlan,
     /// The enemy to select again once a heal on a group member is out.
     retarget: Option<u32>,
     /// The advanced class to pick at Ascension (`--advanced-class`).
@@ -459,6 +479,10 @@ struct Bot<'a> {
     guide: Option<u32>,
     /// Kill task watch: quest, its status/vars and the inventory total when last changed, kills since.
     kill_watch: Option<(u32, (u8, u32), u64, u32)>,
+    /// Paths not found in a row, and where the first of them started (`STUCK_AFTER`).
+    no_paths: (u32, Position),
+    /// Where the last walk to a quest goal led (logged once per target).
+    quest_walk: Option<Position>,
 }
 
 async fn play(
@@ -474,6 +498,7 @@ async fn play(
     race: Race,
     recruit_now: bool,
     bind_now: bool,
+    sell_now: bool,
     name: String,
     advanced_class: Option<&'static str>,
 ) -> Result<(), ClientError> {
@@ -499,12 +524,16 @@ async fn play(
         visited_spots: Vec::new(),
         stranded: None,
         kill_watch: None,
+        no_paths: (0, Position::default()),
+        quest_walk: None,
         fly_ready_at: Instant::now(),
         last_threat_check: Instant::now(),
         group_plan: GroupPlan::new(recruit_now, name),
         class_id: class_id as u8,
         race,
         bind: BindPlan::new(bind_now),
+        bags: BagPlan::new(sell_now),
+        consumables: ConsumablePlan::default(),
         retarget: None,
         advanced_class,
         class_seen: class_id as u8,
@@ -524,6 +553,7 @@ async fn play(
                         bot.on_skill_packet(&packet);
                         bot.on_flight(&packet);
                         bot.on_trade_list(s, &packet)?;
+                        bot.on_bag_packet(s, &packet)?;
                         if let ServerPacket::SystemMessage { msg_id, .. } = &packet {
                             bot.on_gear_message(*msg_id);
                         }
@@ -880,6 +910,25 @@ impl Bot<'_> {
         Ok(())
     }
 
+    fn stuck(&self) -> bool {
+        self.no_paths.0 >= STUCK_AFTER
+    }
+
+    /// Counts a path not found from `from`; on becoming stuck, the spots and quests given up as
+    /// out of reach meanwhile get another chance (they were out of reach only from here).
+    fn no_path_from(&mut self, from: Position) {
+        if self.no_paths.0 == 0 || self.no_paths.1.distance(&from) > STUCK_RADIUS {
+            self.no_paths = (0, from);
+        }
+        self.no_paths.0 += 1;
+        if self.no_paths.0 == STUCK_AFTER {
+            info!(map = self.world.world_id, at = ?from, "stuck on a small piece of navmesh: retrying given-up quests, leaping off");
+            if let Some(b) = self.brain.as_mut() {
+                b.forget_unreachable();
+            }
+        }
+    }
+
     fn move_to_at(&mut self, s: &Session, to: Position, stop_short: f32, goal: Goal, speed: f32) -> Result<(), ClientError> {
         let from = self.world.position;
         self.last_path = Instant::now();
@@ -912,12 +961,21 @@ impl Bot<'_> {
                         }
                     }
                     // a jump, drop or glide (Daevas) between pieces of navmesh walking doesn't join
-                    if goal.leaps(from.distance(&to)) {
+                    if goal.leaps(from.distance(&to)) || (matches!(goal, Goal::Wander) && self.stuck()) {
                         let glide = (self.is_daeva() && Instant::now() >= self.fly_ready_at).then_some(GLIDE_LIMITS);
                         if let Some((path, leap)) = nav.find_leap([from.x, from.y, from.z], [to.x, to.y, to.z], &LeapLimits { glide, ..Default::default() }) {
                             info!(kind = ?leap.kind, from = ?leap.from, to = ?leap.to, ?goal, "no path: leaping");
                             let quest = goal.fly_quest();
                             return self.walk_then_leap(s, &nav, from, path, leap, quest);
+                        }
+                        // stuck where nothing joins: most likely ground the navmesh builder missed (a
+                        // slope players walk down); walk straight across a gap of up to STUCK_GAP
+                        if self.stuck() {
+                            if let Some((path, leap)) = nav.find_leap([from.x, from.y, from.z], [to.x, to.y, to.z], &LeapLimits { gap: STUCK_GAP, ..Default::default() }) {
+                                info!(from = ?leap.from, to = ?leap.to, ?goal, "stuck: walking straight off this piece");
+                                let leap = Leap { kind: LeapKind::Drop, ..leap };
+                                return self.walk_then_leap(s, &nav, from, path, leap, goal.fly_quest());
+                            }
                         }
                     }
                     // the goal stands on a bit of navmesh cut off from the rest (stairs or a ramp
@@ -945,6 +1003,10 @@ impl Bot<'_> {
                 let Some(corners) = corners else {
                     debug!(?goal, from = ?from, to = ?to, "no path");
                     Stats::inc(&self.stats.no_path);
+                    // (monsters and corpses out of reach don't say anything about where we stand)
+                    if goal.on_foot() {
+                        self.no_path_from(from);
+                    }
                     match goal {
                         Goal::Attack(t) | Goal::Loot(t) => {
                             self.blacklist.insert(t, Instant::now());
@@ -976,6 +1038,7 @@ impl Bot<'_> {
                             }
                         }
                         Goal::Follow | Goal::Bind { .. } => {}
+                        Goal::Sell { .. } => self.merchant_failed(),
                         Goal::Leap { quest, .. } => {
                             if let (Some(b), Some(q)) = (self.brain.as_mut(), quest) {
                                 b.failed(q, "leap out of reach");
@@ -991,6 +1054,14 @@ impl Bot<'_> {
                     self.state = State::Idle { until: Instant::now() + Duration::from_millis(wait) };
                     return Ok(());
                 };
+                self.no_paths.0 = 0;
+                if let Some(quest) = goal.detour_quest() {
+                    if self.quest_walk.is_none_or(|w| w.distance(&to) > 10.0) {
+                        let walk = path_len([from.x, from.y, from.z], &to_points(&corners));
+                        info!(quest, ?goal, from = ?(from.x as i32, from.y as i32), to = ?(to.x as i32, to.y as i32, to.z as i32), walk_m = walk as i32, "walking to a quest goal");
+                        self.quest_walk = Some(to);
+                    }
+                }
                 if corners.is_empty() {
                     // already there
                     Mover::start(from, from, speed)
@@ -1127,7 +1198,7 @@ impl Bot<'_> {
                     }
                 }
             }
-            ev @ (WorldEvent::GroupInvite { .. } | WorldEvent::GroupChanged | WorldEvent::Recruitments(_) | WorldEvent::Applications(_)) => {
+            ev @ (WorldEvent::GroupInvite { .. } | WorldEvent::GroupChanged | WorldEvent::Recruitments(_) | WorldEvent::Applications(_) | WorldEvent::QuestShareOffer { .. }) => {
                 self.on_group_event(s, ev)?;
             }
             ev @ (WorldEvent::Question { .. } | WorldEvent::BindPointChanged) => self.on_bind_event(s, &ev)?,
@@ -1173,6 +1244,7 @@ impl Bot<'_> {
                 self.movie = Some((movie, Instant::now() + watch));
                 self.state = State::Idle { until: Instant::now() + watch + Duration::from_secs(1) };
             }
+            WorldEvent::DialogPage(d) if matches!(self.state, State::Selling { .. }) => self.on_merchant_page(s, d.object_id, d.page)?,
             WorldEvent::DialogPage(d) if matches!(self.state, State::Shopping { stage: ShopStage::Dialog, .. }) => {
                 if let State::Shopping { object_id, stage, since, .. } = &mut self.state {
                     if d.object_id == *object_id && d.page != 0 {
@@ -1636,6 +1708,10 @@ impl Bot<'_> {
         if matches!(self.state, State::Idle { .. } | State::Moving { .. } | State::Attacking { .. } | State::Looting { .. }) && self.try_heal_group(s)? {
             return Ok(());
         }
+        // potions and scrolls in a fight (instant: the fight goes on this step)
+        if matches!(self.state, State::Attacking { .. } | State::Moving { goal: Goal::Attack(_), .. }) {
+            self.consumable_step(s)?;
+        }
         // heal out: back to the enemy before the next attack or offensive skill
         if self.retarget.is_some() && !self.skills.as_ref().is_some_and(|b| b.busy()) {
             if let Some(enemy) = self.retarget.take().filter(|e| self.world.npcs.get(e).is_some_and(|n| !n.dead)) {
@@ -1803,6 +1879,7 @@ impl Bot<'_> {
                         }
                         Goal::Follow => State::Idle { until: now + Duration::from_millis(500) },
                         Goal::Bind { object_id } => self.arrive_at_obelisk(s, object_id)?,
+                        Goal::Sell { object_id } => self.arrive_at_merchant(s, object_id)?,
                         Goal::Leap { leap, .. } => self.start_leap(s, leap)?,
                         Goal::FlyTo { quest } => {
                             debug!(quest, "landing");
@@ -1981,6 +2058,7 @@ impl Bot<'_> {
                 let since = *since;
                 self.binding_tick(since);
             }
+            State::Selling { .. } => self.selling_tick(s)?,
             State::Shopping { object_id, quest, item, had, stage, since, .. } => {
                 let (object_id, quest) = (*object_id, *quest);
                 let got = self.world.item_count(*item) > *had;
@@ -2108,6 +2186,10 @@ impl Bot<'_> {
             if let Some(corpse) = corpse {
                 return self.move_to(s, corpse.1, 1.5, Goal::Loot(corpse.0));
             }
+            // sell loot before the cube fills up
+            if self.bag_step(s)? {
+                return Ok(());
+            }
             // bind near where we keep dying, before going back to it
             if self.bind_step(s)? {
                 return Ok(());
@@ -2169,7 +2251,8 @@ impl Bot<'_> {
             }
         }
         let angle = rng.gen_range(0.0..std::f32::consts::TAU);
-        let r = rng.gen_range(3.0..WANDER_RADIUS);
+        // stuck on a small piece: points farther off, where a leap may land
+        let r = if self.stuck() { rng.gen_range(30.0..40.0) } else { rng.gen_range(3.0..WANDER_RADIUS) };
         let to = Position {
             x: self.home.x + r * angle.cos(),
             y: self.home.y + r * angle.sin(),
@@ -2368,7 +2451,7 @@ mod tests {
         let mut t = TravelData::default();
         // map 1: a fly zone from z 100 to 160 over x, y 0..200; map 2: fly map with a no-fly hole
         t.fly_zones.insert(1, vec![Prism { points: vec![[0.0, 0.0], [200.0, 0.0], [200.0, 200.0], [0.0, 200.0]], bottom: 100.0, top: 160.0 }]);
-        t.maps.insert(2, MapInfo { name: String::new(), instance: false, fly: true });
+        t.maps.insert(2, MapInfo { name: String::new(), instance: false, fly: true, max_members: None });
         t.no_fly_zones.insert(2, vec![Prism { points: vec![[90.0, 0.0], [110.0, 0.0], [110.0, 200.0], [90.0, 200.0]], bottom: 0.0, top: 1000.0 }]);
 
         let Some(AirRoute::Go(c)) = plan_air_route(&t, 1, p(10.0, 10.0, 100.0), p(150.0, 150.0, 105.0), 60, 60) else { panic!() };

@@ -18,7 +18,7 @@ use aion_data::{GameData, QuestRace, QuestTemplate};
 use aion_proto::game::cm::{self, dialog_action as act};
 use aion_proto::game::sm::{quest_status, QuestEntry};
 use aion_proto::game::types::{Position, Race};
-use tracing::debug;
+use tracing::{debug, info};
 
 /// Which quests the bot does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -44,6 +44,9 @@ const SHELVE_FOR: Duration = Duration::from_secs(600);
 const ASCENSION: [u32; 2] = [1006, 2008];
 /// Failed attempts (talks that changed nothing, uses without effect) before shelving.
 const MAX_FAILURES: u32 = 6;
+/// A quest this many levels below ours or fewer still fits; older ones give little experience,
+/// and better-fitting quests on other maps go first.
+const LEVEL_FIT: u8 = 4;
 
 /// One thing to do next.
 #[derive(Debug, Clone, PartialEq)]
@@ -173,6 +176,18 @@ struct Edge {
     to_map: u32,
     required_quest: Option<u32>,
     min_level: u8,
+    /// Kinah (teleporters; portals are free).
+    price: u32,
+}
+
+/// A quest of our race the bot can do, and where to pick it up: (starter NPC, map) on maps that
+/// aren't instances.
+#[derive(Debug, Clone)]
+struct Pickup {
+    quest: u32,
+    min_level: u8,
+    max_level: u8,
+    starters: Vec<(u32, u32)>,
 }
 
 /// A flight transport within a map: talk to `npc` (standing at `start`), fly `seconds`, land at
@@ -247,6 +262,8 @@ pub struct Brain {
     flights: HashMap<u32, Vec<Flight>>,
     /// Side quests a campaign quest of our race needs finished first (two levels deep).
     campaign_prereqs: std::collections::HashSet<u32>,
+    /// Quests to pick up anywhere in the world (`world_offer`).
+    pickups: Vec<Pickup>,
     /// Spawn spots without a path from where we tried: (map, spot, when).
     bad_spots: Vec<(u32, Position, Instant)>,
 }
@@ -260,6 +277,7 @@ impl Brain {
         let edges = travel_edges(&data, race);
         let flights = flights(&data, race);
         let campaign_prereqs = campaign_prereqs(&data, race);
+        let pickups = pickups(&data, race);
         Self {
             data,
             focus,
@@ -273,6 +291,7 @@ impl Brain {
             edges,
             flights,
             campaign_prereqs,
+            pickups,
             bad_spots: Vec::new(),
         }
     }
@@ -333,6 +352,21 @@ impl Brain {
             QuestFocus::All | QuestFocus::CampaignFirst => t.is_campaign() || t.is_side(),
         };
         race_ok && class_ok && kind_ok && !t.is_repeatable()
+    }
+
+    /// Whether we would start `quest` if a group member shared it: one we do (`wanted`), at our
+    /// level, its prerequisites done, not done or active already, not shelved, not solo.
+    pub fn would_take(&self, world: &World, quest: u32) -> bool {
+        let Some(t) = self.data.quests.get(quest) else { return false };
+        let level = world.stats.level.min(255) as u8;
+        self.wanted(t)
+            && t.min_level <= level
+            && (t.max_level == 0 || level <= t.max_level)
+            && t.requires.iter().all(|r| world.is_completed(*r))
+            && !world.is_completed(quest)
+            && world.quest(quest).is_none_or(|q| q.status == quest_status::NONE || q.status == quest_status::LOCKED)
+            && !self.shelved(quest)
+            && !self.data.solo(quest)
     }
 
     fn shelved(&self, quest: u32) -> bool {
@@ -403,27 +437,46 @@ impl Brain {
         self.attempts_of(world, quest).windstreams.push(id);
     }
 
-    /// First hop towards any of `maps` (breadth first over teleporters and portals).
+    /// First hop towards any of `maps` (breadth first over teleporters and portals we can pay for).
     pub fn route(&self, world: &World, maps: &[u32]) -> Option<(u32, Hop)> {
+        self.search(world, maps).map(|(hop, _)| hop)
+    }
+
+    /// Map changes (teleports, portals) from here to `map`; `None` when out of reach.
+    pub fn hops_to(&self, world: &World, map: u32) -> Option<u32> {
+        if map == world.world_id {
+            return Some(0);
+        }
+        self.search(world, &[map]).map(|(_, n)| n)
+    }
+
+    /// Breadth first search: the first hop towards any of `maps`, and how many hops it takes. A
+    /// teleport counts only if the kinah we have covers it along with the teleports before it.
+    fn search(&self, world: &World, maps: &[u32]) -> Option<((u32, Hop), u32)> {
         let from = world.world_id;
         if maps.contains(&from) {
             return None;
         }
         let level = world.stats.level.min(255) as u8;
+        let kinah = world.item_count(KINAH);
         let usable = |e: &&Edge| e.required_quest.is_none_or(|q| world.is_completed(q)) && level >= e.min_level;
-        let mut first: HashMap<u32, (u32, Hop)> = HashMap::new();
+        // map → (first hop, hops, kinah spent)
+        let mut reached: HashMap<u32, ((u32, Hop), u32, u64)> = HashMap::new();
         let mut queue = std::collections::VecDeque::from([from]);
         let mut seen = std::collections::HashSet::from([from]);
         while let Some(map) = queue.pop_front() {
+            let (first, hops, spent) = reached.get(&map).copied().map_or((None, 0, 0), |(h, n, k)| (Some(h), n, k));
             for e in self.edges.get(&map).into_iter().flatten().filter(usable) {
-                if !seen.insert(e.to_map) {
+                let cost = spent + e.price as u64;
+                if cost > kinah || seen.contains(&e.to_map) {
                     continue;
                 }
-                let hop = if map == from { (e.npc, e.hop) } else { first[&map] };
+                seen.insert(e.to_map);
+                let hop = first.unwrap_or((e.npc, e.hop));
                 if maps.contains(&e.to_map) {
-                    return Some(hop);
+                    return Some((hop, hops + 1));
                 }
-                first.insert(e.to_map, hop);
+                reached.insert(e.to_map, (hop, hops + 1, cost));
                 queue.push_back(e.to_map);
             }
         }
@@ -446,6 +499,17 @@ impl Brain {
         self.bad_spots.retain(|(_, _, t)| t.elapsed() < BAD_SPOT_FOR);
         self.bad_spots.push((world.world_id, at, Instant::now()));
         self.spot_on_map(world, npc).is_some()
+    }
+
+    /// Out of reach was judged from a spot cut off from the rest of the map: forget unreachable
+    /// spots, NPCs given up on and shelved quests.
+    pub fn forget_unreachable(&mut self) {
+        self.bad_spots.clear();
+        self.shelved.clear();
+        self.failures.clear();
+        for a in self.attempts.values_mut() {
+            a.tried_npcs.clear();
+        }
     }
 
     fn spot_on_map(&self, world: &World, npc: u32) -> Option<Position> {
@@ -561,7 +625,7 @@ impl Brain {
             }
         }
 
-        self.offer(world, |t| !t.is_campaign(), |_| true)
+        self.pick_up(world, |t| !t.is_campaign(), |_| true)
     }
 
     /// `--quests campaign-first`: active campaign quests, then picking up a campaign quest, then
@@ -584,7 +648,7 @@ impl Brain {
                 None => self.shelve(q.quest_id, "nothing left to try"),
             }
         }
-        if let Some(task) = self.offer(world, |t| !t.is_campaign(), |t| t.is_campaign()) {
+        if let Some(task) = self.pick_up(world, |t| !t.is_campaign(), |t| t.is_campaign()) {
             return Some(task);
         }
         for (q, _, _) in side {
@@ -594,12 +658,64 @@ impl Brain {
             }
         }
         let prereqs = self.campaign_prereqs.clone();
-        self.offer(world, move |t| !prereqs.contains(&t.id), |_| true)
+        self.pick_up(world, move |t| !prereqs.contains(&t.id), |_| true)
     }
 
+    /// A quest to pick up: one offered on this map (`offer`) if it fits our level; else the one
+    /// fitting best on another map we can get to (`world_offer`); else whatever this map offers.
+    fn pick_up(&self, world: &World, later: impl Fn(&QuestTemplate) -> bool, allowed: impl Fn(&QuestTemplate) -> bool) -> Option<Task> {
+        let level = world.stats.level.min(255) as u8;
+        let gap = |task: &Task| self.data.quests.get(task.quest()).map_or(0, |t| level.saturating_sub(t.min_level));
+        let here = self.offer(world, &later, &allowed);
+        if here.as_ref().is_some_and(|t| gap(t) <= LEVEL_FIT) {
+            return here;
+        }
+        match (self.world_offer(world, &allowed), here) {
+            (Some((far, map, hops)), here) if here.as_ref().is_none_or(|h| gap(&far) < gap(h)) => {
+                if let Task::Talk { quest, npc, .. } = &far {
+                    info!(quest, name = self.name(*quest), npc, map, hops, level_gap = gap(&far), "picking up a quest on another map");
+                }
+                Some(far)
+            }
+            (_, here) => here,
+        }
+    }
+
+    /// The quest to pick up on another map: of those `allowed` that we may start (level, race,
+    /// class, prerequisites done) and can do, the ones within `LEVEL_FIT` levels of ours first,
+    /// then the fewest map changes away, then the closest to our level. Returns the task, the
+    /// starter's map and the hops to it.
+    fn world_offer(&self, world: &World, allowed: impl Fn(&QuestTemplate) -> bool) -> Option<(Task, u32, u32)> {
+        let level = world.stats.level.min(255) as u8;
+        let mut hops: HashMap<u32, Option<u32>> = HashMap::new();
+        let mut best: Option<((bool, u32, u8, u32), Task, u32)> = None;
+        for p in &self.pickups {
+            if p.min_level > level || (p.max_level != 0 && level > p.max_level) {
+                continue;
+            }
+            let id = p.quest;
+            if self.shelved(id) || world.is_completed(id) || world.quest(id).is_some_and(|q| q.status != quest_status::NONE && q.status != quest_status::LOCKED) {
+                continue;
+            }
+            let Some(t) = self.data.quests.get(id).filter(|t| self.wanted(t) && allowed(t)) else { continue };
+            if !t.requires.iter().all(|r| world.is_completed(*r)) {
+                continue;
+            }
+            let tried = self.attempts.get(&id).map(|a| a.tried_npcs.as_slice()).unwrap_or(&[]);
+            let gap = level - p.min_level;
+            for &(npc, map) in p.starters.iter().filter(|(n, m)| *m != world.world_id && !tried.contains(n)) {
+                let Some(n) = *hops.entry(map).or_insert_with(|| self.hops_to(world, map)) else { continue };
+                let key = (gap > LEVEL_FIT, n, gap, id);
+                if best.as_ref().is_none_or(|(k, _, _)| key < *k) {
+                    best = Some((key, Task::Talk { quest: id, npc, accept: true }, map));
+                }
+            }
+        }
+        best.map(|((_, n, _, _), task, map)| (task, map, n))
+    }
     /// Picks up a quest from the server's list of quests startable on this map: among those
     /// `allowed`, the ones `later` says false for first, then the nearest.
-    fn offer(&self, world: &World, later: impl Fn(&QuestTemplate) -> bool, allowed: impl Fn(&QuestTemplate) -> bool) -> Option<Task> {
+    fn offer(&self, world: &World, later: &impl Fn(&QuestTemplate) -> bool, allowed: &impl Fn(&QuestTemplate) -> bool) -> Option<Task> {
         let mut offers: Vec<(bool, f32, u32, u32)> = Vec::new();
         for &(id, available) in &world.nearby_quests {
             if !available || self.shelved(id) || world.is_completed(id) {
@@ -609,13 +725,7 @@ impl Brain {
                 continue;
             }
             let Some(t) = self.data.quests.get(id).filter(|t| self.wanted(t) && allowed(t)) else { continue };
-            let s = &t.script;
-            let starters = if !s.start_npcs.is_empty() {
-                s.start_npcs.clone()
-            } else {
-                let hinted: Vec<u32> = s.npc_vars.iter().filter(|(_, v)| v.contains(&0)).map(|(n, _)| *n).collect();
-                if hinted.is_empty() { s.talk_npcs.clone() } else { hinted }
-            };
+            let starters = starters(t);
             let tried = self.attempts.get(&id).map(|a| a.tried_npcs.clone()).unwrap_or_default();
             if let Some(npc) = self.nearest_npc(world, &[&starters], &tried) {
                 let d = self.locate(world, npc).map(|l| l.cost(&world.position)).unwrap_or(f32::MAX);
@@ -831,6 +941,42 @@ pub fn flights(data: &GameData, race: QuestRace) -> HashMap<u32, Vec<Flight>> {
     flights
 }
 
+/// The NPCs that start a quest: its start NPCs, else those the handler checks at var 0, else
+/// every talk NPC.
+fn starters(t: &QuestTemplate) -> Vec<u32> {
+    let s = &t.script;
+    if !s.start_npcs.is_empty() {
+        return s.start_npcs.clone();
+    }
+    let hinted: Vec<u32> = s.npc_vars.iter().filter(|(_, v)| v.contains(&0)).map(|(n, _)| *n).collect();
+    if hinted.is_empty() { s.talk_npcs.clone() } else { hinted }
+}
+
+/// Campaign and side quests of `race` the bot can do (`audit::needs`), with where their starters
+/// stand outside instances.
+fn pickups(data: &GameData, race: QuestRace) -> Vec<Pickup> {
+    let mut out: Vec<Pickup> = data
+        .quests
+        .quests
+        .values()
+        .filter(|t| (t.race == QuestRace::All || t.race == race) && (t.is_campaign() || t.is_side()) && !t.is_repeatable())
+        .filter(|t| crate::audit::needs(data, t, race).iter().all(|n| n.supported()))
+        .filter_map(|t| {
+            let mut starters: Vec<(u32, u32)> = starters(t)
+                .into_iter()
+                .filter(|&npc| serves(data, npc, race))
+                .flat_map(|npc| data.quests.spawns.get(&npc).into_iter().flatten().map(move |s| (npc, s.map_id)))
+                .filter(|(_, map)| !data.travel.is_instance(*map))
+                .collect();
+            starters.sort_unstable();
+            starters.dedup();
+            (!starters.is_empty()).then(|| Pickup { quest: t.id, min_level: t.min_level, max_level: t.max_level, starters })
+        })
+        .collect();
+    out.sort_by_key(|p| p.quest);
+    out
+}
+
 /// Teleporter and portal NPCs by the map they stand on, with where they lead.
 fn travel_edges(data: &GameData, race: QuestRace) -> HashMap<u32, Vec<Edge>> {
     let mut edges: HashMap<u32, Vec<Edge>> = HashMap::new();
@@ -845,7 +991,7 @@ fn travel_edges(data: &GameData, race: QuestRace) -> HashMap<u32, Vec<Edge>> {
             for l in locs {
                 if let Some(to) = data.travel.teleport_locations.get(&l.loc_id).filter(|p| p.map_id != map) {
                     let hop = Hop::Teleporter { loc_id: l.loc_id };
-                    edges.entry(map).or_default().push(Edge { npc, hop, to_map: to.map_id, required_quest: l.required_quest, min_level: 0 });
+                    edges.entry(map).or_default().push(Edge { npc, hop, to_map: to.map_id, required_quest: l.required_quest, min_level: 0, price: l.price });
                 }
             }
         }
@@ -856,7 +1002,7 @@ fn travel_edges(data: &GameData, race: QuestRace) -> HashMap<u32, Vec<Edge>> {
             for p in paths.iter().filter(|p| p.race.as_deref().is_none_or(|r| r == race_name)) {
                 if let Some(to) = data.travel.portal_locations.get(&p.loc_id).filter(|l| l.map_id != map) {
                     let hop = Hop::Portal { dialog: p.dialog };
-                    edges.entry(map).or_default().push(Edge { npc, hop, to_map: to.map_id, required_quest: None, min_level: p.min_level });
+                    edges.entry(map).or_default().push(Edge { npc, hop, to_map: to.map_id, required_quest: None, min_level: p.min_level, price: 0 });
                 }
             }
         }
@@ -1114,6 +1260,105 @@ impl TalkRun {
 mod tests {
     use super::*;
     use aion_proto::codec::Reader;
+
+    /// Map 1 (here) has a teleporter to map 2 (500 kinah) and map 3 (50 000 kinah). Quest 10
+    /// starts here (level 3), 20 on map 2 (level 10), 30 on map 3 (level 11), 40 on map 2
+    /// (level 11, needs quest 99 done).
+    fn world_quests() -> (Brain, World) {
+        use aion_data::{Point, Spot, TeleLocation, TeleportKind};
+        let mut data = GameData {
+            skills: Default::default(),
+            motions: Default::default(),
+            quests: Default::default(),
+            travel: Default::default(),
+            items: Default::default(),
+            solo_quests: Default::default(),
+        };
+        for (id, min_level, npc, map, requires) in [(10, 3, 100, 1, None), (20, 10, 200, 2, None), (30, 11, 300, 3, None), (40, 11, 400, 2, Some(99))] {
+            let mut t = QuestTemplate::new(id);
+            t.category = "QUEST".into();
+            t.min_level = min_level;
+            t.requires.extend(requires);
+            t.script.kind = "report_to".into();
+            t.script.start_npcs = vec![npc];
+            t.script.talk_npcs = vec![npc];
+            data.quests.quests.insert(id, t);
+            data.quests.spawns.insert(npc, vec![Spot { map_id: map, x: 0.0, y: 0.0, z: 0.0 }]);
+        }
+        data.quests.spawns.insert(900, vec![Spot { map_id: 1, x: 5.0, y: 0.0, z: 0.0 }]);
+        let loc = |loc_id, price| TeleLocation { loc_id, kind: TeleportKind::Regular, teleport_id: 0, price, required_quest: None };
+        data.travel.teleporters.insert(900, vec![loc(1, 500), loc(2, 50_000)]);
+        data.travel.teleport_locations.insert(1, Point { map_id: 2, x: 0.0, y: 0.0, z: 0.0 });
+        data.travel.teleport_locations.insert(2, Point { map_id: 3, x: 0.0, y: 0.0, z: 0.0 });
+        let brain = Brain::new(Arc::new(data), QuestFocus::All, Race::Elyos, 0);
+        let mut world = World::new(1, 1, Position { x: 0.0, y: 0.0, z: 0.0, heading: 0 });
+        world.stats.level = 11;
+        world.nearby_quests = vec![(10, true)];
+        world.inventory.insert(7, (KINAH, 1_000));
+        (brain, world)
+    }
+
+    /// Against the server data (`AION_STATIC_DATA`): a level 11 character whose quests below
+    /// level 10 are done leaves its starting map for quests of its level.
+    #[test]
+    fn next_map_with_server_data() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        for (race, start, next) in [(Race::Asmodian, 220010000, 220030000), (Race::Elyos, 210010000, 210030000)] {
+            let started = Instant::now();
+            let mut brain = Brain::new(data.clone(), QuestFocus::CampaignFirst, race, 11);
+            let built = started.elapsed();
+            let mut world = World::new(1, start, Position { x: 0.0, y: 0.0, z: 0.0, heading: 0 });
+            world.stats.level = 11;
+            world.inventory.insert(7, (KINAH, 20_000));
+            for t in data.quests.quests.values().filter(|t| t.min_level < 10) {
+                world.completed.insert(t.id, 1);
+            }
+            assert!(brain.route(&world, &[next]).is_some(), "{race:?}: no way from {start} to {next}");
+            let (task, map, hops) = brain.world_offer(&world, |_| true).expect("a quest elsewhere");
+            let t = data.quests.get(task.quest()).unwrap();
+            eprintln!("{race:?}: {} {:?} (level {}, {}) on {map}, {hops} hops; pickups {} built in {built:?}", t.id, t.name, t.min_level, t.category, brain.pickups.len());
+            assert!(map != start && t.min_level >= 10 - LEVEL_FIT, "{race:?}: {task:?} on {map}");
+            assert!(matches!(brain.next_task(&world), Some(Task::Talk { accept: true, .. })));
+        }
+    }
+
+    #[test]
+    fn shared_quests_we_would_take() {
+        let (brain, mut world) = world_quests();
+        assert!(brain.would_take(&world, 20) && brain.would_take(&world, 10));
+        // 40 needs 99 first; unknown quests never
+        assert!(!brain.would_take(&world, 40) && !brain.would_take(&world, 12345));
+        world.stats.level = 9;
+        assert!(!brain.would_take(&world, 20));
+        world.completed.insert(10, 1);
+        assert!(!brain.would_take(&world, 10));
+    }
+
+    #[test]
+    fn quests_on_other_maps_by_level() {
+        let talk = |quest, npc| Some(Task::Talk { quest, npc, accept: true });
+        let (mut brain, mut world) = world_quests();
+        // quest 10 here is 8 levels below us: 20 on map 2 (one affordable teleport) fits better;
+        // 30 fits best but its teleport costs more than we have; 40 needs 99 first
+        assert_eq!(brain.next_task(&world), talk(20, 200));
+        assert_eq!(brain.hops_to(&world, 3), None);
+        world.inventory.insert(7, (KINAH, 100_000));
+        assert_eq!(brain.hops_to(&world, 3), Some(1));
+        assert_eq!(brain.next_task(&world), talk(30, 300));
+        // done with 30 and 99: 40 on map 2
+        world.completed.insert(30, 1);
+        world.completed.insert(99, 1);
+        assert_eq!(brain.next_task(&world), talk(40, 400));
+        // a quest here within LEVEL_FIT levels goes before travelling
+        world.stats.level = 6;
+        assert_eq!(brain.next_task(&world), talk(10, 100));
+        // nothing within reach at all: the old quest here
+        world.stats.level = 11;
+        world.completed.insert(20, 1);
+        world.completed.insert(40, 1);
+        assert_eq!(brain.next_task(&world), talk(10, 100));
+    }
 
     fn action_of(step: &TalkStep) -> u16 {
         let TalkStep::Send(p) = step else { panic!("{step:?}") };

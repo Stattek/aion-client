@@ -209,6 +209,9 @@ pub enum ServerPacket {
     QuestCompletedList { replace: bool, quests: Vec<(u32, u8)> },
     /// SM_QUEST_ACTION: 1 ADD / 2 UPDATE carry the state, 3 ABANDON removes the quest.
     QuestAction { kind: u8, quest: QuestEntry },
+    /// SM_QUEST_ACTION type 5: a group (or alliance) member shares a quest
+    /// (`Quest_ShowShareInvite`; yes = CM_DIALOG_SELECT(sharer, QUEST_ACCEPT_1, 1, 4, quest)).
+    QuestShareOffer { quest_id: u32, sharer: u32, alliance: bool },
     /// Quests that can be started on this map `(id, available now)`; not available = level too low
     /// (grey marker).
     NearbyQuests { quests: Vec<(u32, bool)> },
@@ -562,6 +565,10 @@ impl ServerPacket {
             sm::QUEST_ACTION => {
                 let kind = r.u8()?;
                 let quest_id = r.u32()?;
+                if kind == 5 {
+                    let sharer = r.u32()?;
+                    return Ok(ServerPacket::QuestShareOffer { quest_id, sharer, alliance: r.u32()? != 0 });
+                }
                 let quest = match kind {
                     1 | 2 => {
                         let status = r.u8()?;
@@ -791,6 +798,14 @@ mod tests {
         w.u8(0).u16(1).u16(1).u32(0).u32(5001).u8(1).u8(0).u8(0).u8(16).u8(0).str_z("help").str_z("Bota").u8(1).u8(9).u8(9).u32(0);
         let ServerPacket::Recruitments(r) = ServerPacket::decode(sm::FIND_GROUP, &w.into_inner()).unwrap() else { panic!() };
         assert_eq!(r[0], Recruitment { id: 5001, solo: true, message: "help".into(), name: "Bota".into(), size: 1, min_level: 9, max_level: 9 });
+    }
+
+    #[test]
+    fn quest_share_offer() {
+        let mut w = Writer::new();
+        w.u8(5).u32(2202).u32(108304).u32(0);
+        let p = ServerPacket::decode(sm::QUEST_ACTION, &w.into_inner()).unwrap();
+        assert!(matches!(p, ServerPacket::QuestShareOffer { quest_id: 2202, sharer: 108304, alliance: false }), "{p:?}");
     }
 
     #[test]

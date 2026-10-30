@@ -8,16 +8,36 @@ Bot behaviour still to build, in order.
    - Bots on the same map, same race, within 3 levels group up on their own (up to 6) through the
      group finder board; the leader waits for members who fall behind; members assist and heal.
    - Walking goes around packs of aggressive monsters; only lone ones are pulled on the way.
+   - Solo quests (117: the handler sends the player into an instance of their own, or the quest's
+     NPCs live only in instances that take one player, `instance_cooltimes.xml`): a grouped bot
+     steps away and plays them alone, leaving the group after 20 min away. Bots also leave groups
+     that stopped helping (outleveled, 10 min on another map than the leader, 30 min without quest
+     progress) and stay out of groups for 10 min.
+   - Groups led by players are left only when the player goes offline; players' invites are
+     always accepted.
+   - Moving on: when the map has no quest within 4 levels of the bot's, it picks one up on another
+     map (closest to its level, fewest teleports/portals it can pay for) and travels there.
+   - Stuck on a small piece of navmesh (5 paths in a row not found): given-up quests come back,
+     wandering goes farther and may leap. Daevas' leap search no longer misses short jumps.
 2. **Inventory and gear**
    - Done: equip the best wearable gear for the class (identifying it first when needed), and
      take the quest reward that improves the bot's gear most.
-   - Left: keep bags from filling up (sell to merchants, discard junk), use buff items (scrolls,
-     potions) when fighting, other weapon groups after ascension (the skill book has to follow
-     the equipped weapon), dual wielding.
-   - Group play: members only escort the leader, so their own quests stand still; a group should
-     pick quests its members share.
+   - Done: other weapon groups after Ascension (the skill book follows the weapon in hand).
+   - Done: bags. With 4 cube slots left (12 when a merchant is within 40 m) a bot sells what it
+     doesn't need (not quest items, gear upgrades or potions/useful scrolls) at the nearest
+     merchant, and restocks HP potions (and MP for casters) there; with no merchant on the map it
+     throws away the cheapest junk.
+   - Done: potions below 35 % HP (casters: mana below 25 %) and the class's buff scrolls in hard
+     fights.
+   - Done: dual wielding. Classes with a dual-wield passive (`wpndual`: scouts, gunners,
+     gladiators) put their second-best one-handed weapon in the off-hand.
+   - Done: groups share quests. While grouped with another bot, a bot shares its active quests
+     (CM_QUEST_SHARE) and members take the ones they would do, so the coordinator's driver
+     advances them for everyone.
 3. **Market**: list loot on the broker; anything listed too long gets relisted at 50 % of its price
-   or lower.
+   or lower. Also buy buff scrolls there: no NPC sells them.
 4. **Abyss fortress sieges**: take part in the sieges the bots can manage, forming alliances when
    a siege starts.
 5. **Group instances**: form groups for quests that send the player into a group instance.
+   Open-world quests carry no group flag; a later hint could be kill targets rated
+   `ELITE`/`HERO`/`LEGENDARY` in `npc_templates.xml`.

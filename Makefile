@@ -8,7 +8,7 @@ LOGIN       ?= 127.0.0.1:2106
 NAV         ?= nav
 
 # bot accounts (`bot<index:04>`), e.g. 400-405,500,501
-BOTS        ?= 400-405,500,501
+BOTS        ?= 400-405,500,501,502-520
 BEHAVIOR    ?= quest
 QUESTS      ?= campaign-first
 # seconds; 0 = until Ctrl-C
@@ -32,6 +32,7 @@ help:
 	@echo "make run-group  same, with --recruit-first (the first bot recruits a group at once)"
 	@echo "make audit      per-race quest coverage report"
 	@echo "make nav        build missing navmeshes into $(NAV)/ (all maps: ~20 min, 1.3 GB)"
+	@echo "Test flags for the first bot via EXTRA, e.g. EXTRA=--sell-first (sell now), --bind-first, --recruit-first."
 	@echo "Run one bot process at a time; RUST_LOG=info,aion_client=trace logs every packet."
 
 build:

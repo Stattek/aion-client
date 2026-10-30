@@ -134,6 +134,8 @@ pub enum WorldEvent {
     HpChanged,
     /// A quest was added, advanced, completed or abandoned.
     QuestChanged(QuestEntry),
+    /// A group member offers us a quest (SM_QUEST_ACTION type 5).
+    QuestShareOffer { quest: u32, sharer: u32 },
     /// SM_DIALOG_WINDOW (page 0 = closed).
     DialogPage(Dialog),
     /// Own use bar on an object started (`Some(ms)`) or ended/cancelled (`None`).
@@ -320,6 +322,7 @@ impl World {
                 }
                 return Some(WorldEvent::QuestChanged(*quest));
             }
+            ServerPacket::QuestShareOffer { quest_id, sharer, .. } => return Some(WorldEvent::QuestShareOffer { quest: *quest_id, sharer: *sharer }),
             ServerPacket::QuestAction { kind: 3, quest } => {
                 self.quests.remove(&quest.quest_id);
                 return Some(WorldEvent::QuestChanged(*quest));

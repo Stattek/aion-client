@@ -175,8 +175,18 @@ impl NavMap {
     /// When `from` can't walk to `to`: a path from `from` to the start of a jump, drop or glide
     /// that lands where `to` can be walked to (or from where it can), or `None`.
     pub fn find_leap(&self, from: [f32; 3], to: [f32; 3], limits: &LeapLimits) -> Option<(Vec<[f32; 3]>, Leap)> {
-        let distances: Vec<f32> = JUMP_DISTANCES.iter().chain(if limits.glide.is_some() { &GLIDE_DISTANCES[..] } else { &[] }).copied().collect();
-        let drop = limits.glide.map_or(limits.drop, |(g, _)| g.max(limits.drop));
+        // the longer distances for a glide, or for a gap wider than a jump's
+        let distances: Vec<f32> = JUMP_DISTANCES
+            .iter()
+            .chain(GLIDE_DISTANCES.iter().filter(|d| limits.glide.is_some() || **d <= limits.gap))
+            .copied()
+            .collect();
+        // heights below the edge to look at: a jump's (drop) first, then a glide's. Sampling one
+        // tall band finds the surface nearest its middle, so a Daeva's 45 m band would miss the
+        // ledge right below the edge.
+        let bands: Vec<(f32, f32)> = std::iter::once((0.0, limits.drop))
+            .chain(limits.glide.map(|(g, _)| g).filter(|g| *g > limits.drop).map(|g| (limits.drop, g)))
+            .collect();
         let mut queries = 0;
         // 1. into the goal's piece: from a reachable point beyond one of its open edges
         let mut edges = self.open_edges_near(to, SEARCH_RADIUS);
@@ -186,8 +196,12 @@ impl NavMap {
                 for &d in &distances {
                     let (x, y) = (land[0] + e.out[0] * d, land[1] + e.out[1] * d);
                     // we leap from up to `drop` above the landing to `jump_up` below it
-                    let Some(start) = self.sample_between(x, y, land[2] - limits.jump_up, land[2] + drop) else { continue };
-                    let Some(kind) = leap_kind(start, land, d, limits) else { continue };
+                    let Some((start, kind)) = bands.iter().find_map(|&(lo, hi)| {
+                        let start = self.sample_between(x, y, land[2] + if lo == 0.0 { -limits.jump_up } else { lo }, land[2] + hi)?;
+                        Some((start, leap_kind(start, land, d, limits)?))
+                    }) else {
+                        continue;
+                    };
                     if queries >= MAX_QUERIES {
                         // out of budget here: the other direction may still work
                         break 'into;
@@ -220,8 +234,12 @@ impl NavMap {
             for start in edge_points(e) {
                 for &d in &distances {
                     let (x, y) = (start[0] + e.out[0] * d, start[1] + e.out[1] * d);
-                    let Some(land) = self.sample_between(x, y, start[2] - drop, start[2] + limits.jump_up) else { continue };
-                    let Some(kind) = leap_kind(start, land, d, limits) else { continue };
+                    let Some((land, kind)) = bands.iter().find_map(|&(lo, hi)| {
+                        let land = self.sample_between(x, y, start[2] - hi, start[2] + if lo == 0.0 { limits.jump_up } else { -lo })?;
+                        Some((land, leap_kind(start, land, d, limits)?))
+                    }) else {
+                        continue;
+                    };
                     if queries >= MAX_QUERIES * 2 {
                         return None;
                     }

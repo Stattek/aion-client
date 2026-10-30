@@ -3,8 +3,11 @@
 //! What may be worn follows the server's `Equipment.equipItem`: the class's level in `restrict`
 //! (0 = never), `restrict_max`, race, and a mastery passive for weapon groups, armour types and
 //! shields (`SkillData.getMasterySkills`). Weapons stay in the class's starting group, which the
-//! skill book's weapon checks and hit times assume. CM_EQUIP_ITEM → SM_INVENTORY_UPDATE_ITEM
-//! (EQUIP_UNEQUIP, the new slot); a refusal is a system message only.
+//! skill book's weapon checks and hit times assume. Classes with a dual-wield passive (`wpndual`:
+//! scouts, gunners, gladiators) also hold a one-handed weapon in the off-hand
+//! (`Equipment.checkDualWieldRestriction`); the skill book follows the main hand.
+//! CM_EQUIP_ITEM → SM_INVENTORY_UPDATE_ITEM (EQUIP_UNEQUIP, the new slot); a refusal is a
+//! system message only.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -59,6 +62,16 @@ fn pick_slot(slots: u64, worn: impl Fn(u64) -> Option<f32>) -> (u64, Option<f32>
         .unwrap_or((slots, None))
 }
 
+/// Slots a one-handed weapon may go in: the main hand, and the off-hand too for a dual wielder
+/// unless the main hand holds a two-hander (equipping the off-hand would take it off).
+fn weapon_slots(dual: bool, main_hand: Option<Gear>) -> u64 {
+    if dual && main_hand != Some(Gear::Weapon { two_hand: true }) {
+        slot::MAIN_HAND | slot::SUB_HAND
+    } else {
+        slot::MAIN_HAND
+    }
+}
+
 /// Whether swapping `current` (score, none for an empty slot) for `new` is worth it.
 fn worth_it(new: f32, current: Option<f32>) -> bool {
     match current {
@@ -89,6 +102,13 @@ impl Bot<'_> {
         self.world.known_skills.iter().any(|id| skills.get(*id).and_then(|s| s.mastery.as_ref()) == Some(m))
     }
 
+    /// A dual-wield passive is learned.
+    fn can_dual_wield(&self) -> bool {
+        let Some(brain) = self.brain.as_ref() else { return false };
+        let skills = &brain.data().skills;
+        self.world.known_skills.iter().any(|id| skills.get(*id).is_some_and(|s| s.dual_wield))
+    }
+
     fn template(&self, item_id: u32) -> Option<&ItemTemplate> {
         self.brain.as_ref()?.data().items.get(item_id)
     }
@@ -110,6 +130,10 @@ impl Bot<'_> {
             return None;
         }
         let (mask, gear) = t.gear()?;
+        let mask = match gear {
+            Gear::Weapon { two_hand: false } => weapon_slots(self.can_dual_wield(), self.worn(slot::MAIN_HAND).and_then(|w| w.gear()).map(|(_, g)| g)),
+            _ => mask,
+        };
         let ok = match gear {
             // the skill book's weapon, or another group we have mastery for that keeps most skills
             Gear::Weapon { .. } => {
@@ -133,7 +157,11 @@ impl Bot<'_> {
     pub(super) fn gear_gain(&self, t: &ItemTemplate) -> Option<(u64, f32, Option<f32>)> {
         let magical = is_magical_class(self.class_now());
         let slots = self.wear_slots(t)?;
-        let (bit, current) = pick_slot(slots, |b| self.worn(b).map(|w| w.score(magical)));
+        // a weapon going to the off-hand counts a shield there as nothing (dual wielders)
+        let weapon = matches!(t.gear(), Some((_, Gear::Weapon { .. })));
+        let (bit, current) = pick_slot(slots, |b| {
+            self.worn(b).filter(|w| !(weapon && b == slot::SUB_HAND && w.gear().is_some_and(|(_, g)| g == Gear::Shield))).map(|w| w.score(magical))
+        });
         Some((bit, t.score(magical), current))
     }
 
@@ -243,5 +271,18 @@ mod tests {
         assert_eq!(pick_slot(rings, |b| Some(if b == slot::RING_LEFT { 10.0 } else { 4.0 })), (slot::RING_RIGHT, Some(4.0)));
         assert_eq!(pick_slot(slot::TORSO, |_| None), (slot::TORSO, None));
         assert!(worth_it(5.0, None) && worth_it(60.0, Some(50.0)) && !worth_it(50.5, Some(50.0)) && !worth_it(200.0, Some(199.0)));
+    }
+
+    #[test]
+    fn off_hand_for_dual_wielders() {
+        let one = Some(Gear::Weapon { two_hand: false });
+        assert_eq!(weapon_slots(false, one), slot::MAIN_HAND);
+        assert_eq!(weapon_slots(true, one), slot::MAIN_HAND | slot::SUB_HAND);
+        assert_eq!(weapon_slots(true, None), slot::MAIN_HAND | slot::SUB_HAND);
+        // a two-hander in the main hand: the off-hand stays empty
+        assert_eq!(weapon_slots(true, Some(Gear::Weapon { two_hand: true })), slot::MAIN_HAND);
+        // a second dagger goes to the empty off-hand, not over the main hand's sword
+        let both = slot::MAIN_HAND | slot::SUB_HAND;
+        assert_eq!(pick_slot(both, |b| (b == slot::MAIN_HAND).then_some(40.0)), (slot::SUB_HAND, None));
     }
 }

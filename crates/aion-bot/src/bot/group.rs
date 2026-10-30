@@ -6,8 +6,22 @@
 //! 6 posts an application, 4 lists the applications. Joining a group takes our entries down.
 //! Invites: CM_INVITE_TO_GROUP by name → SM_QUESTION_WINDOW 60000 → CM_QUESTION_RESPONSE.
 //! Members' HP and positions come from SM_GROUP_MEMBER_INFO (every 2 s while they move).
+//!
+//! Solo quests (`GameData::solo`: the quest sends the player into an instance of their own, which
+//! the group can't enter): a member whose next goal is one steps away. It stays in the group
+//! but never drives, nobody follows or waits for it, and it doesn't use the board while solo.
+//! It leaves after `AWAY_LIMIT`. A member also leaves a group that stopped helping
+//! (`leave_reason`): outleveled, stuck on another map than the leader, or its own quests standing
+//! still. It then keeps out of groups of bots for `REJOIN_AFTER`. Groups led by players are only
+//! left when the player goes offline, and players' invites are always accepted.
+//!
+//! Quest sharing (retail's quest journal "share"): while grouped with another of our bots, a bot
+//! shares its active quests one at a time (CM_QUEST_SHARE); a member that would take one answers
+//! the offer (SM_QUEST_ACTION type 5) with CM_DIALOG_SELECT(sharer, QUEST_ACCEPT_1, 1, 4, quest)
+//! and the server starts it (`PlayerController.onDialogSelect`, within 100 m). The group then
+//! has the same quests and the coordinator's driver advances them for everyone.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use aion_client::combat::SkillTarget;
@@ -57,6 +71,63 @@ const LEADER_GONE: Duration = Duration::from_secs(180);
 
 /// A member's own goal this close to it is done while the group stands nearby.
 const OWN_GOAL_NEARBY: f32 = 25.0;
+/// Away on a solo quest longer than this: leave the group.
+const AWAY_LIMIT: Duration = Duration::from_secs(20 * 60);
+/// On another map than the leader (neither away) this long: leave.
+const SEPARATED_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// None of our quests moved for this long while we had something to do: leave.
+const STALLED_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// After leaving a group for one of these reasons, keep out of groups this long.
+const REJOIN_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// Why a member leaves its group on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaveReason {
+    AwayTooLong,
+    Outleveled,
+    Separated,
+    Stalled,
+}
+
+/// What `leave_reason` looks at.
+#[derive(Debug, Default)]
+struct Standing {
+    /// Away on a solo quest for.
+    away_for: Option<Duration>,
+    my_level: i32,
+    /// The leader's level (none when we lead).
+    leader_level: Option<i32>,
+    /// On another map than the leader for.
+    separated_for: Option<Duration>,
+    /// Our quests haven't moved for (none when we have nothing to do anyway).
+    stalled_for: Option<Duration>,
+}
+
+fn leave_reason(st: &Standing) -> Option<LeaveReason> {
+    if st.away_for.is_some_and(|d| d > AWAY_LIMIT) {
+        return Some(LeaveReason::AwayTooLong);
+    }
+    if st.away_for.is_some() {
+        // the other reasons don't count while we are off on our own
+        return None;
+    }
+    if st.leader_level.is_some_and(|l| !level_fits(l, st.my_level)) {
+        return Some(LeaveReason::Outleveled);
+    }
+    if st.separated_for.is_some_and(|d| d > SEPARATED_LIMIT) {
+        return Some(LeaveReason::Separated);
+    }
+    if st.stalled_for.is_some_and(|d| d > STALLED_LIMIT) {
+        return Some(LeaveReason::Stalled);
+    }
+    None
+}
+
+/// Changes whenever any of our quests moves (status, vars) or one is finished.
+fn quests_fingerprint(world: &aion_client::World) -> u64 {
+    let moving = world.quests.values().fold(0u64, |h, q| h ^ (q.quest_id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ ((q.status as u64) << 32 | q.vars as u64));
+    moving ^ (world.completed.len() as u64) << 48
+}
 
 /// What a bot in a group does this turn.
 pub(super) enum GroupTurn {
@@ -93,6 +164,16 @@ pub(super) struct GroupPlan {
     next_applications: Instant,
     next_repost: Instant,
     leader_offline_since: Option<Instant>,
+    /// Off on a solo quest since (still in the group).
+    away_since: Option<Instant>,
+    /// On another map than the leader since.
+    separated_since: Option<Instant>,
+    /// Our quests' fingerprint and when it last changed.
+    progress: (u64, Instant),
+    /// We had a quest goal at our last group turn.
+    has_goal: bool,
+    /// Keep out of groups until then (left one that wasn't helping).
+    no_group_until: Instant,
     /// The leader has been waiting for its members since.
     waiting_since: Option<Instant>,
     /// Our character name (our own entries on the board carry it).
@@ -100,12 +181,18 @@ pub(super) struct GroupPlan {
     /// The group we are in (to leave the coordinator when it ends).
     group_id: Option<u32>,
     next_touch: Instant,
+    /// Quests shared with the group so far (cleared when a member joins), and when to share next.
+    shared: HashSet<u32>,
+    next_share: Instant,
+    /// Members of the group last time (a new one gets our quests offered again).
+    members_seen: usize,
 }
 
 impl GroupPlan {
     /// `recruit_now`: post a recruitment right away (testing).
     pub(super) fn new(recruit_now: bool, name: String) -> Self {
         let now = Instant::now();
+        COORD.add_bot_name(&name);
         // spread the first board look so bots that log in together don't all recruit at once
         let first = if recruit_now { 5 } else { rand::thread_rng().gen_range(5..30) };
         Self {
@@ -119,9 +206,17 @@ impl GroupPlan {
             next_applications: now,
             next_repost: now + REPOST_EVERY,
             leader_offline_since: None,
+            away_since: None,
+            separated_since: None,
+            progress: (0, now),
+            has_goal: false,
+            no_group_until: now,
             waiting_since: None,
             group_id: None,
             next_touch: now,
+            shared: HashSet::new(),
+            next_share: now,
+            members_seen: 0,
             name,
         }
     }
@@ -168,6 +263,22 @@ impl Bot<'_> {
         matches!(self.behavior, Behavior::Quest | Behavior::Hunt)
     }
 
+    fn in_solo_instance(&self, map: u32) -> bool {
+        self.brain.as_ref().is_some_and(|b| b.data().travel.solo_instance(map))
+    }
+
+    /// Playing on our own right now: in an instance only we can be in, or on a solo quest.
+    fn solo_now(&self) -> bool {
+        self.in_solo_instance(self.world.world_id)
+            || self.brain.as_ref().is_some_and(|b| self.quest_task.as_ref().is_some_and(|t| b.data().solo(t.quest())))
+    }
+
+    /// A member off on a solo quest, or in an instance we can't enter.
+    fn member_away(&self, group: u32, member: u32) -> bool {
+        COORD.away(group, member)
+            || self.world.group.as_ref().and_then(|g| g.members.get(&member)).is_some_and(|m| self.in_solo_instance(m.info.map_id) && m.info.map_id != self.world.world_id)
+    }
+
     /// The member we follow now: the group's quest driver, or a player leading the group.
     fn guide_id(&self) -> Option<u32> {
         let g = self.world.group.as_ref()?;
@@ -184,7 +295,9 @@ impl Bot<'_> {
         let quest = task.quest();
         let progress = self.world.quest(quest).map_or(0, |q| (q.status as u64) << 32 | q.vars as u64);
         let quests = self.world.quests.keys().copied().collect();
-        Some(Want { quest, map: self.world.world_id, at, progress, quests })
+        let solo = self.brain.as_ref().is_some_and(|b| b.data().solo(quest)) || self.in_solo_instance(self.world.world_id);
+        let distance = at.distance(&self.world.position);
+        Some(Want { quest, map: self.world.world_id, at, progress, quests, solo, distance })
     }
 
     /// Where a task takes us on this map (our own position for tasks done on the spot).
@@ -220,9 +333,30 @@ impl Bot<'_> {
             want.as_ref().map(|w| w.quest),
             want.as_ref().is_some_and(|w| w.map == self.world.world_id && w.at.distance(&self.world.position) <= OWN_GOAL_NEARBY),
         );
+        // a solo quest (or an instance only we are in, even with nothing left to do here): play
+        // on our own while still in the group
+        let away = want.as_ref().is_some_and(|w| w.solo) || self.in_solo_instance(self.world.world_id);
+        self.group_plan.has_goal = want.is_some();
         COORD.post(gid, me, want);
-        // a group led by a player follows the player; among bots, the coordinator decides
-        let driver = if leader == me || COORD.is_bot(gid, leader) { COORD.driver(gid, &members).or(Some(leader)) } else { Some(leader) };
+        if away {
+            if self.group_plan.away_since.is_none() {
+                info!(quest = want_quest, "solo quest: stepping away from the group");
+                self.group_plan.away_since = Some(Instant::now());
+            }
+            self.guide = None;
+            self.group_plan.waiting_since = None;
+            return Ok(GroupTurn::Drive);
+        }
+        if let Some(since) = self.group_plan.away_since.take() {
+            info!(away_s = since.elapsed().as_secs(), "back from a solo quest");
+        }
+        // a group led by a player follows the player; among bots, the coordinator decides (the
+        // leader when no bot has a goal, unless it is off on a solo quest)
+        let driver = if leader == me || COORD.is_bot(gid, leader) {
+            COORD.driver(gid, &members).or(Some(leader).filter(|l| *l == me || !self.member_away(gid, *l)))
+        } else {
+            Some(leader)
+        };
         if driver == Some(me) {
             if self.guide.is_some() {
                 info!(quest = want_quest, "driving the group's quests");
@@ -261,8 +395,12 @@ impl Bot<'_> {
     pub(super) fn on_group_event(&mut self, s: &Session, ev: WorldEvent) -> Result<(), ClientError> {
         match ev {
             WorldEvent::GroupInvite { inviter, code, sender_id } => {
-                // accept invites from anyone (bots answering our recruitment, or players)
-                let yes = self.world.group.is_none() && self.grouping_allowed();
+                // accept invites from anyone (bots answering our recruitment, or players); a bot's
+                // only when we don't play solo now and didn't just leave a group that wasn't helping
+                let player = !COORD.is_bot_name(&inviter);
+                let yes = self.world.group.is_none()
+                    && self.grouping_allowed()
+                    && (player || (!self.solo_now() && Instant::now() >= self.group_plan.no_group_until));
                 info!(%inviter, yes, "group invite");
                 s.send(cm::question_response(code, yes, sender_id))?;
             }
@@ -273,6 +411,11 @@ impl Bot<'_> {
                 match &self.world.group {
                     Some(g) => {
                         p.applied = None;
+                        if p.group_id != Some(g.id) {
+                            // a new group: its time without progress starts now
+                            p.progress.1 = Instant::now();
+                            p.separated_since = None;
+                        }
                         p.group_id = Some(g.id);
                         // a member stops recruiting; a leader keeps filling up to six, posting
                         // again right away (forming the group took the solo recruitment down)
@@ -292,6 +435,8 @@ impl Bot<'_> {
                         self.guide = None;
                         let p = &mut self.group_plan;
                         p.leader_offline_since = None;
+                        p.away_since = None;
+                        p.separated_since = None;
                         p.recruiting = None;
                         if matches!(self.state, State::Moving { goal: Goal::Follow, .. }) {
                             self.state = State::Idle { until: Instant::now() };
@@ -300,6 +445,16 @@ impl Bot<'_> {
                 }
             }
             WorldEvent::Applications(list) => self.invite_applicants(s, &list)?,
+            WorldEvent::QuestShareOffer { quest, sharer } => {
+                let member = self.world.group.as_ref().is_some_and(|g| g.members.contains_key(&sharer));
+                let take = member && self.brain.as_ref().is_some_and(|b| b.would_take(&self.world, quest));
+                let name = self.brain.as_ref().map(|b| b.name(quest).to_string()).unwrap_or_default();
+                info!(quest, %name, sharer, take, "shared quest offered");
+                if take {
+                    // retail's "yes": CM_DIALOG_SELECT to the sharer (`Quest_ShowShareInvite`); "no" sends nothing
+                    s.send(cm::dialog_select(sharer, cm::dialog_action::QUEST_ACCEPT_1, 1, 4, quest))?;
+                }
+            }
             WorldEvent::Recruitments(list) => self.answer_recruitments(s, &list)?,
             _ => {}
         }
@@ -372,12 +527,27 @@ impl Bot<'_> {
         let me = self.world.me;
         let map = self.world.world_id;
         let size = self.group_size();
-        if let Some(g) = &self.world.group {
+        if let Some(gid) = self.world.group.as_ref().map(|g| g.id) {
+            self.share_quests(s, now)?;
             // our quest goal stays posted while we are busy (it is recomputed between tasks)
             if now >= self.group_plan.next_touch {
-                COORD.touch(g.id, me);
+                COORD.touch(gid, me);
                 self.group_plan.next_touch = now + Duration::from_secs(10);
+                let fp = quests_fingerprint(&self.world);
+                if fp != self.group_plan.progress.0 {
+                    self.group_plan.progress = (fp, now);
+                }
             }
+            if let Some(reason) = self.leave_check(now) {
+                info!(?reason, "leaving the group");
+                s.send(cm::leave_group(me))?;
+                let p = &mut self.group_plan;
+                p.no_group_until = now + REJOIN_AFTER;
+                p.away_since = None;
+                p.separated_since = None;
+                return Ok(());
+            }
+            let Some(g) = &self.world.group else { return Ok(()) };
             // a group whose leader stays offline is no use
             let leader_online = g.leader == me || g.members.get(&g.leader).is_some_and(|m| m.online);
             let leader = g.leader == me;
@@ -393,7 +563,8 @@ impl Bot<'_> {
                 _ => {}
             }
             // a leader fills the group up to six: the recruitment again (as the group), applications
-            if leader && size < GROUP_SIZE {
+            // (not while it is off on a solo quest: the board text would name its instance)
+            if leader && size < GROUP_SIZE && p.away_since.is_none() {
                 if now >= p.next_repost {
                     s.send(find_group::recruit(me, &format!("Group up @{map}")))?;
                     p.recruiting = Some(now);
@@ -406,8 +577,19 @@ impl Bot<'_> {
             }
             return Ok(());
         }
+        // solo quest, or just out of a group that didn't help: off the board
+        let solo = self.solo_now();
         let p = &mut self.group_plan;
         p.deaths.retain(|t| t.elapsed() < STRUGGLE_WINDOW);
+        if solo || now < p.no_group_until {
+            if p.recruiting.take().is_some() {
+                s.send(find_group::remove_recruitment(me))?;
+            }
+            if p.applied.take().is_some() {
+                s.send(find_group::withdraw(me))?;
+            }
+            return Ok(());
+        }
         if let Some(since) = p.recruiting {
             if since.elapsed() > RECRUIT_FOR {
                 info!("nobody answered the recruitment");
@@ -449,6 +631,64 @@ impl Bot<'_> {
         Ok(())
     }
 
+    /// Shares our next active quest with the group (one every 2 s) while another of our bots is
+    /// in it; a member joining gets them all offered again.
+    fn share_quests(&mut self, s: &Session, now: Instant) -> Result<(), ClientError> {
+        let Some(g) = self.world.group.as_ref() else { return Ok(()) };
+        let size = g.members.len();
+        let bots = g.members.values().any(|m| m.info.name.as_deref().is_some_and(|n| COORD.is_bot_name(n)));
+        let p = &mut self.group_plan;
+        if size > p.members_seen {
+            p.shared.clear();
+        }
+        p.members_seen = size;
+        if !bots || now < p.next_share || self.behavior != Behavior::Quest {
+            return Ok(());
+        }
+        let Some(brain) = self.brain.as_ref() else { return Ok(()) };
+        let data = brain.data();
+        let next = self
+            .world
+            .quests
+            .values()
+            .filter(|q| q.status == aion_proto::game::sm::quest_status::START && !p.shared.contains(&q.quest_id))
+            .map(|q| q.quest_id)
+            .filter(|&id| data.quests.get(id).is_some_and(|t| !t.cannot_share) && !data.solo(id))
+            .min();
+        if let Some(quest) = next {
+            info!(quest, name = brain.name(quest), "sharing quest");
+            s.send(cm::quest_share(quest))?;
+            p.shared.insert(quest);
+            p.next_share = now + Duration::from_secs(2);
+        }
+        Ok(())
+    }
+
+    /// Whether we leave the group now, and why (`leave_reason`); keeps the separation timer.
+    fn leave_check(&mut self, now: Instant) -> Option<LeaveReason> {
+        let g = self.world.group.as_ref()?;
+        let me = self.world.me;
+        // a player's group is theirs to run: we leave it only when they go offline (`LEADER_GONE`)
+        if g.leader != me && !g.members.get(&g.leader).and_then(|m| m.info.name.as_deref()).is_some_and(|n| COORD.is_bot_name(n)) {
+            return None;
+        }
+        let leader = (g.leader != me).then(|| g.members.get(&g.leader)).flatten().filter(|m| m.online).map(|m| (m.info.level as i32, m.info.map_id));
+        let leader_away = g.leader != me && self.member_away(g.id, g.leader);
+        let p = &self.group_plan;
+        let away_for = p.away_since.map(|t| now.duration_since(t));
+        let apart = leader.is_some_and(|(_, map)| map != self.world.world_id) && away_for.is_none() && !leader_away;
+        let separated_since = if apart { Some(p.separated_since.unwrap_or(now)) } else { None };
+        let st = Standing {
+            away_for,
+            my_level: self.world.stats.level as i32,
+            leader_level: leader.map(|(level, _)| level),
+            separated_for: separated_since.map(|t| now.duration_since(t)),
+            stalled_for: (self.behavior == Behavior::Quest && p.has_goal).then(|| now.duration_since(p.progress.1)),
+        };
+        self.group_plan.separated_since = separated_since;
+        leave_reason(&st)
+    }
+
     /// The driver waits for members that fell behind on its map (at most `WAIT_FOR_GROUP`).
     pub(super) fn wait_for_group(&mut self) -> bool {
         let Some(g) = self.world.group.as_ref().filter(|_| self.guide.is_none()) else {
@@ -456,7 +696,9 @@ impl Bot<'_> {
             return false;
         };
         let here = self.world.position;
-        let behind = g.members.values().any(|m| m.online && m.info.hp > 0 && m.info.map_id == self.world.world_id && m.info.position.distance(&here) > GROUP_SPREAD);
+        let behind = g.members.values().any(|m| {
+            m.online && m.info.hp > 0 && m.info.map_id == self.world.world_id && m.info.position.distance(&here) > GROUP_SPREAD && !COORD.away(g.id, m.info.object_id)
+        });
         let p = &mut self.group_plan;
         match (behind, p.waiting_since) {
             (false, _) => {
@@ -593,6 +835,19 @@ mod tests {
 
     fn rec(id: u32, message: &str, size: u8, min: u8, max: u8) -> Recruitment {
         Recruitment { id, solo: size == 1, message: message.into(), name: format!("r{id}"), size, min_level: min, max_level: max }
+    }
+
+    #[test]
+    fn leaving() {
+        let min = |m: u64| Some(Duration::from_secs(m * 60));
+        let st = |away, leader, separated, stalled| Standing { away_for: away, my_level: 10, leader_level: leader, separated_for: separated, stalled_for: stalled };
+        assert_eq!(leave_reason(&st(None, Some(11), min(2), min(5))), None);
+        assert_eq!(leave_reason(&st(min(21), Some(11), None, None)), Some(LeaveReason::AwayTooLong));
+        // away for a while: nothing else counts
+        assert_eq!(leave_reason(&st(min(5), Some(20), min(15), min(40))), None);
+        assert_eq!(leave_reason(&st(None, Some(14), None, None)), Some(LeaveReason::Outleveled));
+        assert_eq!(leave_reason(&st(None, Some(13), min(11), None)), Some(LeaveReason::Separated));
+        assert_eq!(leave_reason(&st(None, None, None, min(31))), Some(LeaveReason::Stalled));
     }
 
     #[test]

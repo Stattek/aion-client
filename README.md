@@ -150,8 +150,11 @@ IP + MAC (`gameserver.security.multi_client.max_clients_per_computer`).
    drop quests move together; a member whose own goal is within 25 m (a hand-in, an object) does it
    while the group stands there. A driver keeps its turn while its quest moves (up to 10 minutes,
    else 4), and gives it up when it has nothing to do; the next is the member whose goal quest the
-   most others have, then the nearest, then whoever drove least recently. A group led by a player
-   follows the player. Bots with heals that can target others
+   most others have, then the nearest, then whoever drove least recently. So that members have the
+   same quests, a bot grouped with another bot shares its active quests one every 2 s
+   (CM_QUEST_SHARE; again for every new member), and a member that would do the quest accepts the
+   offer (SM_QUEST_ACTION 5 → CM_DIALOG_SELECT(sharer, 1002, 1, 4, quest); campaign quests are
+   `cannot_share`). A group led by a player follows the player. Bots with heals that can target others
    heal the member who lost the most HP in the last 10 s (the tank), or the lowest one under 35 %,
    ourselves included: CM_TARGET_SELECT on the member first (the server casts at the selected
    target, not the id in CM_CASTSPELL), the enemy again afterwards. A member leaves a group whose

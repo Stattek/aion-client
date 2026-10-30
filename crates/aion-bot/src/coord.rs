@@ -4,10 +4,13 @@
 //! where `drop_each_member` is set), so a group progresses everyone's quests at once when it goes
 //! where their quests need it. Each bot in a group posts its next quest goal here; one member at
 //! a time drives (does its quest tasks while the others follow and fight with it). A driver keeps
-//! its turn while its quest moves (up to `MAX_TURN`), or for `TURN` otherwise, and gives it up as
+//! its turn while its quest moves or it gets closer to its goal (up to `MAX_TURN`), or for `TURN`
+//! otherwise, and gives it up as
 //! soon as it has nothing to do. The next driver is the member whose goal quest the most others
 //! also have (they progress with it), then the nearest goal, then whoever drove least recently.
 //! Players in a bot's group aren't in here; a group led by a player follows that player.
+//! A goal of a solo quest (one that sends the player into an instance of their own) never
+//! drives: that member steps away and plays it alone while the others go on (`away`).
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -22,6 +25,8 @@ const PROGRESS_GRACE: Duration = Duration::from_secs(2 * 60);
 const MAX_TURN: Duration = Duration::from_secs(10 * 60);
 /// Goals not refreshed for this long are dropped (the bot left, or stopped questing).
 const STALE: Duration = Duration::from_secs(60);
+/// Getting this much closer to its goal counts as the driver moving on.
+const CLOSER: f32 = 10.0;
 
 /// A bot's next quest goal.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +38,10 @@ pub struct Want {
     pub progress: u64,
     /// Every quest the bot has in progress.
     pub quests: Vec<u32>,
+    /// A solo quest's goal: the group can't come along.
+    pub solo: bool,
+    /// How far the bot is from `at` (`f32::MAX` on another map).
+    pub distance: f32,
 }
 
 #[derive(Debug, Default)]
@@ -40,6 +49,9 @@ struct GroupCoord {
     driver: Option<(u32, Instant)>,
     /// The driver's quest progress key, and when it last changed.
     driver_progress: Option<(u32, u64, Instant)>,
+    /// The driver's closest approach to its goal (driver, progress key, distance), and when it
+    /// last got `CLOSER` than that.
+    driver_closest: Option<(u32, u64, f32, Instant)>,
     /// Member → its goal (none: nothing to do) and when it was posted.
     wants: HashMap<u32, (Option<Want>, Instant)>,
     /// Member → when its last turn ended.
@@ -49,12 +61,23 @@ struct GroupCoord {
 #[derive(Debug, Default)]
 pub struct Coordinator {
     groups: Mutex<HashMap<u32, GroupCoord>>,
+    /// Character names of this process's bots (everyone else is a player).
+    bot_names: Mutex<std::collections::HashSet<String>>,
 }
 
 /// Shared by every bot of the process.
 pub static COORD: LazyLock<Coordinator> = LazyLock::new(Coordinator::default);
 
 impl Coordinator {
+    pub fn add_bot_name(&self, name: &str) {
+        self.bot_names.lock().unwrap().insert(name.to_string());
+    }
+
+    /// Whether a character is one of our bots.
+    pub fn is_bot_name(&self, name: &str) -> bool {
+        self.bot_names.lock().unwrap().contains(name)
+    }
+
     /// Posts `me`'s goal for group `group`.
     pub fn post(&self, group: u32, me: u32, want: Option<Want>) {
         let mut groups = self.groups.lock().unwrap();
@@ -75,6 +98,12 @@ impl Coordinator {
         groups.get(&group).is_some_and(|g| g.wants.get(&member).is_some_and(|(_, t)| t.elapsed() < STALE))
     }
 
+    /// Whether `member` is off on a solo quest (its fresh goal is solo).
+    pub fn away(&self, group: u32, member: u32) -> bool {
+        let groups = self.groups.lock().unwrap();
+        groups.get(&group).and_then(|g| g.wants.get(&member)).is_some_and(|(w, t)| t.elapsed() < STALE && w.as_ref().is_some_and(|w| w.solo))
+    }
+
     /// The member who drives now (`members`: the whole group, us included), choosing the next
     /// one when the turn is over. `None` when no bot has anything to do.
     pub fn driver(&self, group: u32, members: &[u32]) -> Option<u32> {
@@ -82,7 +111,8 @@ impl Coordinator {
         let g = groups.entry(group).or_default();
         g.wants.retain(|m, (_, t)| members.contains(m) && t.elapsed() < STALE);
         if let Some((d, since)) = g.driver {
-            let goal = g.wants.get(&d).and_then(|(w, _)| w.clone());
+            // a solo goal ends the turn like having none
+            let goal = g.wants.get(&d).and_then(|(w, _)| w.clone()).filter(|w| !w.solo);
             if let Some(w) = &goal {
                 // progress keeps the turn going
                 let key = (w.quest as u64) << 40 ^ w.progress;
@@ -90,8 +120,14 @@ impl Coordinator {
                     Some((pd, k, _)) if pd == d && k == key => {}
                     _ => g.driver_progress = Some((d, key, Instant::now())),
                 }
+                // walking to the goal (not just wandering around it) also counts
+                match g.driver_closest {
+                    Some((pd, k, best, _)) if pd == d && k == key && w.distance > best - CLOSER => {}
+                    _ => g.driver_closest = Some((d, key, w.distance, Instant::now())),
+                }
             }
-            let moving = g.driver_progress.is_some_and(|(pd, _, t)| pd == d && t.elapsed() < PROGRESS_GRACE);
+            let fresh = |t: Instant| t.elapsed() < PROGRESS_GRACE;
+            let moving = g.driver_progress.is_some_and(|(pd, _, t)| pd == d && fresh(t)) || g.driver_closest.is_some_and(|(pd, _, _, t)| pd == d && fresh(t));
             let turn_left = since.elapsed() < TURN || (moving && since.elapsed() < MAX_TURN);
             if goal.is_some() && turn_left {
                 return Some(d);
@@ -102,6 +138,7 @@ impl Coordinator {
         let next = pick_driver(&g.wants, &g.last_turn, g.driver.map(|(d, _)| d), from.as_ref());
         g.driver = next.map(|d| (d, Instant::now()));
         g.driver_progress = None;
+        g.driver_closest = None;
         next
     }
 
@@ -120,11 +157,11 @@ impl Coordinator {
     }
 }
 
-/// The next driver: a member with a goal other than `previous` (unless it is the only one); the
+/// The next driver: a member with a (group) goal other than `previous` (unless it is the only one); the
 /// one whose goal quest most other members also have, then the nearest to the previous driver's
 /// goal `from` (100 m bands), then the least recent driver.
 fn pick_driver(wants: &HashMap<u32, (Option<Want>, Instant)>, last_turn: &HashMap<u32, Instant>, previous: Option<u32>, from: Option<&Want>) -> Option<u32> {
-    let with_goal: Vec<(u32, Want)> = wants.iter().filter_map(|(m, (w, _))| w.clone().map(|w| (*m, w))).collect();
+    let with_goal: Vec<(u32, Want)> = wants.iter().filter_map(|(m, (w, _))| w.clone().filter(|w| !w.solo).map(|w| (*m, w))).collect();
     let sharing = |m: u32, w: &Want| wants.iter().filter(|(o, (ow, _))| **o != m && ow.as_ref().is_some_and(|ow| ow.quests.contains(&w.quest))).count();
     let candidates: Vec<&(u32, Want)> = match with_goal.iter().filter(|(m, _)| Some(*m) != previous).collect::<Vec<_>>() {
         others if !others.is_empty() => others,
@@ -149,7 +186,27 @@ mod tests {
     use super::*;
 
     fn want(quest: u32, map: u32, x: f32) -> Option<Want> {
-        Some(Want { quest, map, at: Position { x, y: 0.0, z: 0.0, heading: 0 }, progress: 0, quests: vec![quest] })
+        Some(Want { quest, map, at: Position { x, y: 0.0, z: 0.0, heading: 0 }, progress: 0, quests: vec![quest], solo: false, distance: x })
+    }
+
+    fn solo(quest: u32) -> Option<Want> {
+        want(quest, 5, 0.0).map(|w| Want { solo: true, ..w })
+    }
+
+    #[test]
+    fn solo_goals_never_drive() {
+        let c = Coordinator::default();
+        let members = [1, 2];
+        c.post(9, 1, solo(1002));
+        c.post(9, 2, want(200, 5, 50.0));
+        assert_eq!(c.driver(9, &members), Some(2));
+        assert!(c.away(9, 1) && !c.away(9, 2));
+        // the driver's next goal is solo: the turn ends; nobody else has a group goal
+        c.post(9, 2, solo(2002));
+        assert_eq!(c.driver(9, &members), None);
+        // back from the instance: drives again
+        c.post(9, 1, want(100, 5, 0.0));
+        assert_eq!(c.driver(9, &members), Some(1));
     }
 
     #[test]

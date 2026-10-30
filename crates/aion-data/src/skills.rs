@@ -72,6 +72,9 @@ pub struct SkillTemplate {
     pub motion: Option<SkillMotion>,
     /// Passive that lets the player equip a weapon group, an armour type or shields.
     pub mastery: Option<Mastery>,
+    /// Passive that lets the player hold a one-handed weapon in the off-hand (`<wpndual>`,
+    /// `WeaponDualEffect`).
+    pub dual_wield: bool,
 }
 
 impl SkillTemplate {
@@ -98,6 +101,7 @@ impl SkillTemplate {
             move_casting: true,
             motion: None,
             mastery: None,
+            dual_wield: false,
         }
     }
 
@@ -215,6 +219,7 @@ impl SkillData {
                         b"wpnmastery" if section == b"effects" => s.mastery = attr(&e, b"weapon").map(Mastery::Weapon),
                         b"armormastery" if section == b"effects" => s.mastery = attr(&e, b"armor").map(Mastery::Armor),
                         b"shieldmastery" if section == b"effects" => s.mastery = Some(Mastery::Shield),
+                        b"wpndual" if section == b"effects" => s.dual_wield = true,
                         _ if section == b"useconditions" && tag == b"move_casting" => {
                             s.move_casting = attr(&e, b"allow").as_deref() != Some("false");
                         }

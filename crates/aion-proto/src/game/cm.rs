@@ -339,6 +339,8 @@ pub mod dialog_action {
     pub const CHECK_USER_HAS_QUEST_ITEM: u16 = 39;
     /// Merchant "buy": the server answers with SM_TRADELIST.
     pub const BUY: u16 = 2;
+    /// Merchant "sell": the server answers with SM_SELL_ITEM.
+    pub const SELL: u16 = 3;
     /// Teleporter "flight and teleport": the server answers with SM_TELEPORT_MAP.
     pub const AIRLINE_SERVICE: u16 = 44;
     /// Remote report of a finished `can_report` quest (quest journal, target = self).
@@ -388,6 +390,33 @@ pub fn buy_item(seller: u32, items: &[(u32, u64)]) -> Vec<u8> {
     for &(item, count) in items {
         w.u32(item).u64(count);
     }
+    w.into_inner()
+}
+
+/// CM_BUY_ITEM selling to an NPC shop: action 1 (`TradeAction.SHOP_SELL`), entries are item
+/// object ids (retail builder `0x1033ac8c`, the same layout as buying). The server takes at most 36.
+pub fn sell_items(npc: u32, items: &[(u32, u64)]) -> Vec<u8> {
+    let items = &items[..items.len().min(36)];
+    let mut w = client_packet(cm::BUY_ITEM);
+    w.u32(npc).u8(1).u8(0).u16(items.len() as u16);
+    for &(object_id, count) in items {
+        w.u32(object_id).u64(count);
+    }
+    w.into_inner()
+}
+
+/// CM_QUEST_SHARE: u32 quest id (`Send_CM_QUEST_SHARE` 0x1033b330, the quest journal's share
+/// button); members in range get SM_QUEST_ACTION type 5.
+pub fn quest_share(quest_id: u32) -> Vec<u8> {
+    let mut w = client_packet(cm::QUEST_SHARE);
+    w.u32(quest_id);
+    w.into_inner()
+}
+
+/// CM_DELETE_ITEM: u32 item object id (`Send_CM_DELETE_ITEM` 0x10337a70); only breakable items.
+pub fn delete_item(object_id: u32) -> Vec<u8> {
+    let mut w = client_packet(cm::DELETE_ITEM);
+    w.u32(object_id);
     w.into_inner()
 }
 
@@ -467,6 +496,23 @@ mod tests {
         assert_eq!(r.u32().unwrap(), 1001);
         assert_eq!(r.u16().unwrap(), 0);
         assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn sell_and_delete_layout() {
+        // retail: length 15 + 12n with the 2-byte length (`0x1033ac8c`), 11 for delete (`0x10337a70`)
+        let body = sell_items(0x77, &[(0x1000, 3), (0x1001, 1)]);
+        assert_eq!(body.len() + 2, 15 + 12 * 2);
+        let mut r = Reader::new(&body[5..]);
+        assert_eq!(r.u32().unwrap(), 0x77);
+        assert_eq!(r.u8().unwrap(), 1);
+        assert_eq!(r.u8().unwrap(), 0);
+        assert_eq!(r.u16().unwrap(), 2);
+        assert_eq!((r.u32().unwrap(), r.u64().unwrap()), (0x1000, 3));
+        let many: Vec<(u32, u64)> = (0..50).map(|i| (i, 1)).collect();
+        assert_eq!(sell_items(1, &many).len() + 2, 15 + 12 * 36);
+        assert_eq!(delete_item(0x1000).len() + 2, 11);
+        assert_eq!(&quest_share(2202)[5..], &2202u32.to_le_bytes());
     }
 
     #[test]

@@ -85,3 +85,39 @@ fn problem_tiles_finish() {
     build_tiles(&dir, POETA, &tiles);
 }
 
+
+/// A Daeva on a 3 m piece of navmesh at Altgard's arrival point (bot 401, 2026-10-29): the jump
+/// off it has to be found with glide limits too. The glide band (45 m below) used to be sampled
+/// as one band, which picked ground far below instead of the ledge right next to the edge.
+/// Needs the built `nav/220030000.nav` (`make nav`); skipped without it.
+#[test]
+fn daeva_jumps_off_a_small_piece() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav/220030000.nav");
+    if !path.exists() {
+        eprintln!("{} not built, skipping", path.display());
+        return;
+    }
+    let nav = NavMap::new(NavFile::read(&path).unwrap());
+    let (from, to) = ([1670.82, 1755.32, 261.065], [1754.08, 1805.14, 255.917]);
+    assert!(nav.find_path(from, to).is_none(), "the piece is joined now: pick another spot");
+    for glide in [None, Some((45.0, 16.0))] {
+        let (_, leap) = nav.find_leap(from, to, &aion_nav::LeapLimits { glide, ..Default::default() }).unwrap_or_else(|| panic!("no leap with glide {glide:?}"));
+        assert_eq!(leap.kind, aion_nav::LeapKind::Jump, "{leap:?}");
+    }
+}
+
+/// Bots log in at (208, 1610) in Poeta on a piece only a 7.5 m crossing leaves (ground the
+/// builder missed): no jump for a non-Daeva, but the bots' stuck fallback (8 m gap) finds it.
+#[test]
+fn stuck_bot_walks_off_poeta_ledge() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav/210010000.nav");
+    if !path.exists() {
+        eprintln!("{} not built, skipping", path.display());
+        return;
+    }
+    let nav = NavMap::new(NavFile::read(&path).unwrap());
+    let (from, to) = ([208.435, 1613.09, 104.852], [423.158, 1748.39, 120.01]);
+    assert!(nav.find_path(from, to).is_none(), "the piece is joined now: pick another spot");
+    assert!(nav.find_leap(from, to, &aion_nav::LeapLimits::default()).is_none());
+    assert!(nav.find_leap(from, to, &aion_nav::LeapLimits { gap: 8.0, ..Default::default() }).is_some());
+}

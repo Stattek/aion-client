@@ -12,6 +12,7 @@ pub mod quests;
 pub mod skills;
 pub mod travel;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -19,7 +20,7 @@ use thiserror::Error;
 pub use motion::{weapon_key, BodyType, MotionData, Times};
 pub use quests::{NpcTemplate, QuestData, QuestDrop, QuestKill, QuestRace, QuestScript, QuestTemplate, Spot, ZoneCenter};
 pub use travel::{FlyPath, FlyRing, MapInfo, Point, PortalPath, Prism, TeleLocation, TeleportKind, TravelData, WindstreamPoint};
-pub use items::{group_gear, is_magical_class, slot, Gear, ItemData, ItemTemplate, WeaponStats};
+pub use items::{group_gear, is_magical_class, mask, slot, Buff, Consumable, Gear, ItemData, ItemTemplate, WeaponStats};
 pub use skills::{Activation, Chain, Mastery, SkillData, SkillMotion, SkillTemplate};
 
 #[derive(Debug, Error)]
@@ -40,17 +41,29 @@ pub struct GameData {
     pub quests: QuestData,
     pub travel: TravelData,
     pub items: ItemData,
+    /// Quests done alone: they send the player into an instance of their own, or need NPCs
+    /// found only in instances one player may enter (`solo`).
+    pub solo_quests: HashSet<u32>,
 }
 
 impl GameData {
     pub fn load(static_data: &Path) -> Result<Self> {
+        let quests = QuestData::load(static_data)?;
+        let travel = TravelData::load(static_data)?;
+        let solo_quests = solo_quests(&quests, &travel);
         Ok(Self {
             skills: SkillData::load(&static_data.join("skills/skill_templates.xml"))?,
             motions: MotionData::load(&static_data.join("skills/motion_times.xml"))?,
-            quests: QuestData::load(static_data)?,
-            travel: TravelData::load(static_data)?,
+            quests,
+            travel,
             items: ItemData::load(&static_data.join("items/item_templates.xml"))?,
+            solo_quests,
         })
+    }
+
+    /// Whether a quest is played alone: a group can't come along into its instance.
+    pub fn solo(&self, quest: u32) -> bool {
+        self.solo_quests.contains(&quest)
     }
 
     /// `(first hit ms, last hit ms)` for a skill, as `Skill.updateHitTime` / `MotionData` compute
@@ -66,6 +79,24 @@ impl GameData {
         }
         Some((motion.delay + first.round() as u32, (times.max * scale) as u32))
     }
+}
+
+/// Quests whose handler enters a private instance, or with an NPC (to talk to, kill or use) that
+/// spawns only on maps of instances that take one player.
+fn solo_quests(quests: &QuestData, travel: &TravelData) -> HashSet<u32> {
+    let only_in_solo_instances = |npc: &u32| {
+        quests.spawns.get(npc).is_some_and(|spots| !spots.is_empty() && spots.iter().all(|s| travel.solo_instance(s.map_id)))
+    };
+    quests
+        .quests
+        .values()
+        .filter(|q| {
+            let s = &q.script;
+            !s.private_instances.is_empty()
+                || s.talk_npcs.iter().chain(&s.kill_npcs).chain(&s.end_npcs).chain(q.kills.iter().flat_map(|k| &k.npc_ids)).any(only_in_solo_instances)
+        })
+        .map(|q| q.id)
+        .collect()
 }
 
 pub(crate) fn read(path: &Path) -> Result<String> {

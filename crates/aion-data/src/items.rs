@@ -1,7 +1,8 @@
-//! Equipment from `items/item_templates.xml`: which slot an item goes in, who may wear it
+//! Items from `items/item_templates.xml`. Equipment: which slot an item goes in, who may wear it
 //! (`restrict`: the level per class, 0 = never; `restrict_max`; `race`), what it needs (the
 //! server's `ItemGroup`: mastery passives for weapon groups, armour types and shields), and a
-//! score to compare items for one slot.
+//! score to compare items for one slot. Every item: its shop price, what may be done with it
+//! (`mask`, `ItemMask`), and for potions and scrolls what using it does (`consumable`).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -49,6 +50,72 @@ pub struct WeaponStats {
     pub magical_accuracy: f32,
 }
 
+/// `ItemMask` bits.
+pub mod mask {
+    pub const SELLABLE: u32 = 1 << 2;
+    pub const BREAKABLE: u32 = 1 << 6;
+}
+
+/// What a potion or scroll does when used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Consumable {
+    Hp,
+    Mp,
+    HpMp,
+    Buff(Buff),
+}
+
+/// Buff scrolls by what they raise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Buff {
+    AttackSpeed,
+    CastSpeed,
+    PhysicalAttack,
+    MagicalAttack,
+    /// Physical defence, evasion, magic resist, anti-shock.
+    Defence,
+}
+
+impl Consumable {
+    /// From the template's cName: `remedy_hp_10a`, `potion_hp_10a` (the shops' serums),
+    /// `potion_a_mp_…`, `remedy_hp_mp_…`; `scroll_speed_atk_…`, `scroll_speed_casting_…`,
+    /// `scroll_alchemy_NN…` (stat scrolls), `scroll_shield_all_…`. PvP, arena and instance-only
+    /// potions, cures and fly-time potions, and return/form/quest scrolls are not.
+    pub fn from_cname(cname: &str) -> Option<Self> {
+        let c = cname.to_ascii_lowercase();
+        for prefix in ["remedy_", "potion_a_", "potion_"] {
+            if let Some(rest) = c.strip_prefix(prefix) {
+                let digit = |r: &str| r.starts_with(|ch: char| ch.is_ascii_digit());
+                return match () {
+                    _ if rest.strip_prefix("hp_mp_").is_some_and(digit) => Some(Consumable::HpMp),
+                    _ if rest.strip_prefix("hp_").is_some_and(digit) => Some(Consumable::Hp),
+                    _ if rest.strip_prefix("mp_").is_some_and(digit) => Some(Consumable::Mp),
+                    _ => None,
+                };
+            }
+        }
+        let buff = if c.starts_with("scroll_speed_atk_") {
+            Buff::AttackSpeed
+        } else if c.starts_with("scroll_speed_casting_") {
+            Buff::CastSpeed
+        } else if c.starts_with("scroll_shield_all_") {
+            Buff::Defence
+        } else if let Some(n) = c.strip_prefix("scroll_alchemy_") {
+            // 02 physical defence, 04 accuracy, 06 evasion, 08 physical attack, 09 magic resist,
+            // 10 magical attack
+            match n.get(..2)? {
+                "08" => Buff::PhysicalAttack,
+                "10" => Buff::MagicalAttack,
+                "02" | "06" | "09" => Buff::Defence,
+                _ => return None,
+            }
+        } else {
+            return None;
+        };
+        Some(Consumable::Buff(buff))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemTemplate {
     pub id: u32,
@@ -64,6 +131,18 @@ pub struct ItemTemplate {
     pub weapon: Option<WeaponStats>,
     /// `<modifiers><add name value/>`.
     pub modifiers: Vec<(String, f32)>,
+    /// Shop price (selling to an NPC gives a share of it).
+    pub price: u64,
+    /// `ItemMask` bits (`mask::SELLABLE`, …).
+    pub mask: u32,
+    /// `COMMON`, `RARE`, `JUNK`, …
+    pub quality: String,
+    pub cname: String,
+    /// `<actions><skilluse skillid level/>`: the skill using the item casts.
+    pub use_skill: Option<(u32, u8)>,
+    /// `<uselimits usedelay usedelayid/>`: items with the same delay id share the cooldown.
+    pub use_delay_ms: u32,
+    pub use_delay_id: u32,
 }
 
 /// Slot mask and kind of an item group (`ItemGroup`); `None` for what bots don't equip
@@ -118,6 +197,20 @@ pub fn is_magical_class(class_id: u32) -> bool {
 }
 
 impl ItemTemplate {
+    pub fn sellable(&self) -> bool {
+        self.mask & mask::SELLABLE != 0
+    }
+
+    /// May be discarded (CM_DELETE_ITEM).
+    pub fn breakable(&self) -> bool {
+        self.mask & mask::BREAKABLE != 0
+    }
+
+    /// A potion or buff scroll (it must also cast a skill).
+    pub fn consumable(&self) -> Option<Consumable> {
+        self.use_skill.and(Consumable::from_cname(&self.cname))
+    }
+
     pub fn gear(&self) -> Option<(u64, Gear)> {
         group_gear(&self.group)
     }
@@ -173,7 +266,6 @@ fn levels(v: &str) -> Option<[u8; 17]> {
 }
 
 impl ItemData {
-    /// Only equipment the bots could wear is kept (see `group_gear`).
     pub fn load(path: &Path) -> Result<Self> {
         let text = read(path)?;
         let mut reader = Reader::from_str(&text);
@@ -189,9 +281,6 @@ impl ItemData {
                             data.items.insert(t.id, t);
                         }
                         let group = attr(&e, b"item_group").unwrap_or_default();
-                        if group_gear(&group).is_none() {
-                            continue;
-                        }
                         cur = attr(&e, b"id").and_then(|v| v.parse().ok()).map(|id| ItemTemplate {
                             id,
                             name: attr(&e, b"name").unwrap_or_default(),
@@ -202,7 +291,25 @@ impl ItemData {
                             restrict_max: attr(&e, b"restrict_max").and_then(|v| levels(&v)),
                             weapon: None,
                             modifiers: Vec::new(),
+                            price: attr(&e, b"price").and_then(|v| v.parse().ok()).unwrap_or(0),
+                            mask: attr(&e, b"mask").and_then(|v| v.parse().ok()).unwrap_or(0),
+                            quality: attr(&e, b"quality").unwrap_or_default(),
+                            cname: attr(&e, b"cName").unwrap_or_default(),
+                            use_skill: None,
+                            use_delay_ms: 0,
+                            use_delay_id: 0,
                         });
+                    }
+                    b"skilluse" => {
+                        if let (Some(t), Some(skill)) = (cur.as_mut(), attr(&e, b"skillid").and_then(|v| v.parse().ok())) {
+                            t.use_skill = Some((skill, attr(&e, b"level").and_then(|v| v.parse().ok()).unwrap_or(1)));
+                        }
+                    }
+                    b"uselimits" => {
+                        if let Some(t) = cur.as_mut() {
+                            t.use_delay_ms = attr(&e, b"usedelay").and_then(|v| v.parse().ok()).unwrap_or(0);
+                            t.use_delay_id = attr(&e, b"usedelayid").and_then(|v| v.parse().ok()).unwrap_or(0);
+                        }
                     }
                     b"weapon_stats" => {
                         if let Some(t) = cur.as_mut() {
@@ -243,6 +350,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn consumables_by_cname() {
+        assert_eq!(Consumable::from_cname("remedy_hp_10a"), Some(Consumable::Hp));
+        assert_eq!(Consumable::from_cname("potion_mp_20a"), Some(Consumable::Mp));
+        assert_eq!(Consumable::from_cname("potion_a_hp_30a"), Some(Consumable::Hp));
+        assert_eq!(Consumable::from_cname("remedy_hp_mp_10a"), Some(Consumable::HpMp));
+        assert_eq!(Consumable::from_cname("potion_pvp_t_hp_01"), None);
+        assert_eq!(Consumable::from_cname("potion_cure_hp_10a"), None);
+        assert_eq!(Consumable::from_cname("potion_a_flytime_10a"), None);
+        assert_eq!(Consumable::from_cname("scroll_speed_atk_30a"), Some(Consumable::Buff(Buff::AttackSpeed)));
+        assert_eq!(Consumable::from_cname("scroll_alchemy_10a"), Some(Consumable::Buff(Buff::MagicalAttack)));
+        assert_eq!(Consumable::from_cname("scroll_alchemy_04a"), None);
+        assert_eq!(Consumable::from_cname("scroll_return_df1a"), None);
+        assert_eq!(Consumable::from_cname("scroll_d_q_10a"), None);
+    }
+
+    #[test]
     fn groups_and_wearing() {
         assert_eq!(group_gear("CH_TORSO"), Some((slot::TORSO, Gear::Armor { armor: Some("CHAIN") })));
         assert_eq!(group_gear("RING"), Some((slot::RING_LEFT | slot::RING_RIGHT, Gear::Accessory)));
@@ -259,6 +382,13 @@ mod tests {
             restrict_max: None,
             weapon: None,
             modifiers: vec![("MAGICAL_RESIST".into(), 34.0)],
+            price: 0,
+            mask: 0,
+            quality: String::new(),
+            cname: String::new(),
+            use_skill: None,
+            use_delay_ms: 0,
+            use_delay_id: 0,
         };
         assert!(t.wearable_by(0, 10, false) && !t.wearable_by(0, 9, false) && !t.wearable_by(0, 10, true));
         t.restrict[0] = 0;
