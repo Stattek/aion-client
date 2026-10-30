@@ -28,7 +28,7 @@ export AION_STATIC_DATA = $(STATIC_DATA)
 help:
 	@echo "make build      release build of the bot"
 	@echo "make test       unit tests + server-data tests (AION_STATIC_DATA=$(STATIC_DATA))"
-	@echo "make run        run BOTS=$(BOTS) for DURATION=$(DURATION) s, log to bots-<time>.log"
+	@echo "make run        run BOTS=$(BOTS) for DURATION=$(DURATION) s, log to aion-bots-<time>.log"
 	@echo "make run-group  same, with --recruit-first (the first bot recruits a group at once)"
 	@echo "make audit      per-race quest coverage report"
 	@echo "make nav        build missing navmeshes into $(NAV)/ (all maps: ~20 min, 1.3 GB)"
