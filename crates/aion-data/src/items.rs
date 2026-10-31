@@ -29,6 +29,10 @@ pub mod slot {
     pub const SHOULDER: u64 = 1 << 11;
     pub const PANTS: u64 = 1 << 12;
     pub const WAIST: u64 = 1 << 16;
+    /// Stigma slots (`ItemSlot.STIGMA1..3`, `ADV_STIGMA1..3`), filled in this order.
+    pub const STIGMAS: [u64; 3] = [1 << 30, 1 << 31, 1 << 32];
+    pub const ADV_STIGMAS: [u64; 3] = [1 << 33, 1 << 34, 1 << 35];
+    pub const ALL_STIGMAS: u64 = 0b11_1111 << 30;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,8 +56,12 @@ pub struct WeaponStats {
 
 /// `ItemMask` bits.
 pub mod mask {
+    /// May be traded or put on the broker (soul-bound items aside).
+    pub const TRADEABLE: u32 = 1 << 1;
     pub const SELLABLE: u32 = 1 << 2;
     pub const BREAKABLE: u32 = 1 << 6;
+    /// Bound to the owner on first equip (`Equipment.soulBindItem`).
+    pub const SOUL_BOUND: u32 = 1 << 7;
 }
 
 /// What a potion or scroll does when used.
@@ -143,6 +151,16 @@ pub struct ItemTemplate {
     /// `<uselimits usedelay usedelayid/>`: items with the same delay id share the cooldown.
     pub use_delay_ms: u32,
     pub use_delay_id: u32,
+    /// `<stigma>`: the skill groups the stigma gives (`Stigma.getGainSkillGroups`).
+    pub stigma: Option<StigmaInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StigmaInfo {
+    /// `gain_skill_group1`, `gain_skill_group2`: skill template groups.
+    pub groups: Vec<String>,
+    /// Can be enchanted with a copy of itself (the 4.8 stigmas; inert and pre-4.8 ones can't).
+    pub chargeable: bool,
 }
 
 /// Slot mask and kind of an item group (`ItemGroup`); `None` for what bots don't equip
@@ -201,6 +219,23 @@ impl ItemTemplate {
         self.mask & mask::SELLABLE != 0
     }
 
+    pub fn tradeable(&self) -> bool {
+        self.mask & mask::TRADEABLE != 0
+    }
+
+    /// `quality` as a rank: JUNK 0, COMMON 1, RARE 2, LEGEND 3, UNIQUE 4, EPIC 5, MYTHIC 6.
+    pub fn rarity(&self) -> u8 {
+        match self.quality.as_str() {
+            "JUNK" => 0,
+            "RARE" => 2,
+            "LEGEND" => 3,
+            "UNIQUE" => 4,
+            "EPIC" => 5,
+            "MYTHIC" => 6,
+            _ => 1,
+        }
+    }
+
     /// May be discarded (CM_DELETE_ITEM).
     pub fn breakable(&self) -> bool {
         self.mask & mask::BREAKABLE != 0
@@ -209,6 +244,21 @@ impl ItemTemplate {
     /// A potion or buff scroll (it must also cast a skill).
     pub fn consumable(&self) -> Option<Consumable> {
         self.use_skill.and(Consumable::from_cname(&self.cname))
+    }
+
+    /// A stigma stone (item group `STIGMA` with its skill groups).
+    pub fn is_stigma(&self) -> bool {
+        self.group == "STIGMA" && self.stigma.is_some()
+    }
+
+    /// Kinah the server takes for equipping this stigma (`StigmaService.notifyEquipAction`,
+    /// before the race's price modifier; 1 000 in the stigma quest's instance).
+    pub fn stigma_fee(&self) -> u64 {
+        match self.quality.as_str() {
+            "LEGEND" => 50_000,
+            "UNIQUE" => 100_000,
+            _ => 25_000,
+        }
     }
 
     pub fn gear(&self) -> Option<(u64, Gear)> {
@@ -298,7 +348,14 @@ impl ItemData {
                             use_skill: None,
                             use_delay_ms: 0,
                             use_delay_id: 0,
+                            stigma: None,
                         });
+                    }
+                    b"stigma" => {
+                        if let Some(t) = cur.as_mut() {
+                            let groups = [b"gain_skill_group1".as_slice(), b"gain_skill_group2"].iter().filter_map(|k| attr(&e, k)).collect();
+                            t.stigma = Some(StigmaInfo { groups, chargeable: attr(&e, b"chargeable").as_deref() == Some("true") });
+                        }
                     }
                     b"skilluse" => {
                         if let (Some(t), Some(skill)) = (cur.as_mut(), attr(&e, b"skillid").and_then(|v| v.parse().ok())) {
@@ -389,6 +446,7 @@ mod tests {
             use_skill: None,
             use_delay_ms: 0,
             use_delay_id: 0,
+            stigma: None,
         };
         assert!(t.wearable_by(0, 10, false) && !t.wearable_by(0, 9, false) && !t.wearable_by(0, 10, true));
         t.restrict[0] = 0;

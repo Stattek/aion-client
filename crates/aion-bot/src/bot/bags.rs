@@ -7,6 +7,9 @@
 //! (`TradeService.performSellToShop`: SELLABLE items only, at most 36 rows). Buying then: BUY (2)
 //! → SM_TRADELIST → CM_BUY_ITEM action 13 with item ids. Discarding: CM_DELETE_ITEM (BREAKABLE
 //! items only).
+//!
+//! Items for the broker (`market::broker_worthy`) are held back from the merchant, the
+//! `BROKER_HOLD` most valuable ones, until a broker visit lists them.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -19,13 +22,14 @@ use aion_proto::game::sm::{quest_status, ServerPacket};
 use aion_proto::game::types::{Position, Race};
 use tracing::{debug, info, warn};
 
+use super::market::broker_worthy;
 use super::{Bot, Goal, State};
 
-const KINAH: u32 = 182_400_001;
+pub(super) const KINAH: u32 = 182_400_001;
 const CUBE_SLOTS: usize = 27;
 /// Go and sell with this few slots left, or with `NEAR_FREE` when a merchant is `NEAR` anyway.
-const LOW_FREE: usize = 4;
-const NEAR_FREE: usize = 12;
+pub(super) const LOW_FREE: usize = 4;
+pub(super) const NEAR_FREE: usize = 12;
 const NEAR: f32 = 40.0;
 /// No merchant to sell to and this few slots left: throw away junk until `DISCARD_TO` are free.
 const DISCARD_AT: usize = 2;
@@ -33,6 +37,8 @@ const DISCARD_TO: usize = 5;
 /// Potions to carry of each kind (HP, and MP for casters); restock below `RESTOCK_BELOW`.
 const POTIONS: u64 = 20;
 const RESTOCK_BELOW: u64 = 10;
+/// Stacks kept for the broker at most; past that the merchant gets them.
+const BROKER_HOLD: usize = 6;
 /// Kinah kept back from potion buying (travel, binding).
 const KINAH_RESERVE: u64 = 1000;
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(6);
@@ -84,27 +90,40 @@ impl BagPlan {
 
 /// One stack in the cube, as the bag rules see it.
 #[derive(Debug, Clone, PartialEq)]
-struct Stack {
-    object_id: u32,
-    item_id: u32,
-    count: u64,
-    price: u64,
+pub(super) struct Stack {
+    pub(super) object_id: u32,
+    pub(super) item_id: u32,
+    pub(super) count: u64,
+    pub(super) price: u64,
     sellable: bool,
     breakable: bool,
     keep: bool,
+    /// Worth more on the broker than at the merchant.
+    pub(super) broker: bool,
 }
 
-/// Rows to sell: what isn't kept and the merchant takes, dearest first (the server stops at 36).
+/// The broker stacks held for the next broker visit: the `BROKER_HOLD` most valuable.
+fn held(stacks: &[Stack]) -> HashSet<u32> {
+    let mut rows: Vec<&Stack> = stacks.iter().filter(|s| s.broker && !s.keep).collect();
+    rows.sort_by_key(|s| std::cmp::Reverse(s.price * s.count));
+    rows.into_iter().take(BROKER_HOLD).map(|s| s.object_id).collect()
+}
+
+/// Rows to sell: what isn't kept or held for the broker and the merchant takes, dearest first
+/// (the server stops at 36).
 fn to_sell(stacks: &[Stack]) -> Vec<(u32, u64)> {
-    let mut rows: Vec<&Stack> = stacks.iter().filter(|s| !s.keep && s.sellable && s.price > 0).collect();
+    let hold = held(stacks);
+    let mut rows: Vec<&Stack> = stacks.iter().filter(|s| !s.keep && s.sellable && s.price > 0 && !hold.contains(&s.object_id)).collect();
     rows.sort_by_key(|s| std::cmp::Reverse(s.price * s.count));
     rows.into_iter().take(36).map(|s| (s.object_id, s.count)).collect()
 }
 
-/// Stacks to throw away to get `need` slots back: what isn't kept and may be broken, cheapest first.
+/// Stacks to throw away to get `need` slots back: what isn't kept and may be broken, cheapest
+/// first, what is held for the broker last.
 fn to_discard(stacks: &[Stack], need: usize) -> Vec<u32> {
+    let hold = held(stacks);
     let mut rows: Vec<&Stack> = stacks.iter().filter(|s| !s.keep && s.breakable).collect();
-    rows.sort_by_key(|s| s.price * s.count);
+    rows.sort_by_key(|s| (hold.contains(&s.object_id), s.price * s.count));
     rows.into_iter().take(need).map(|s| s.object_id).collect()
 }
 
@@ -127,7 +146,7 @@ fn potions_to_buy(have: u64, price: u64, spend: u64) -> u64 {
 
 impl Bot<'_> {
     /// Stacks taking cube slots (not kinah, not worn).
-    fn cube_stacks(&self) -> impl Iterator<Item = (u32, u32, u64)> + '_ {
+    pub(super) fn cube_stacks(&self) -> impl Iterator<Item = (u32, u32, u64)> + '_ {
         self.world.inventory.iter().filter(|(obj, (item, _))| *item != KINAH && !self.world.equipped.contains_key(obj)).map(|(o, (i, n))| (*o, *i, *n))
     }
 
@@ -145,12 +164,12 @@ impl Bot<'_> {
             .filter(|q| matches!(q.status, quest_status::START | quest_status::REWARD))
             .filter_map(|q| data.quests.get(q.quest_id))
             .flat_map(|t| {
-                t.collect.iter().map(|(i, _)| *i).chain(t.work_items.iter().copied()).chain(t.drops.iter().map(|d| d.item)).chain(t.script.use_items.iter().copied()).chain(t.script.get_items.iter().copied())
+                t.collect.iter().map(|(i, _)| *i).chain(t.work_items.iter().copied()).chain(t.drops.iter().map(|d| d.item)).chain(t.script.use_items.iter().copied()).chain(t.script.get_items.iter().copied()).chain(t.script.equip_items.iter().copied())
             })
             .collect()
     }
 
-    fn stacks(&self) -> Vec<Stack> {
+    pub(super) fn stacks(&self) -> Vec<Stack> {
         let Some(brain) = self.brain.as_ref() else { return Vec::new() };
         let items = &brain.data().items;
         let quest = self.quest_items();
@@ -159,14 +178,17 @@ impl Bot<'_> {
             .map(|(object_id, item_id, count)| {
                 let t = items.get(item_id);
                 // quest items (182…) never sell; gear upgrades get worn soon
+                // stigmas of our class (worn once their level and a slot come), and what opens into them
                 let keep = quest.contains(&item_id)
                     || item_id / 1_000_000 == 182
+                    || t.is_some_and(|t| self.stigma_of_our_class(t) || super::stigma::gives_stigmas(brain.data(), t.id, 1))
                     || t.is_none()
                     || t.is_some_and(|t| match t.consumable() {
                         Some(Consumable::Buff(b)) => buffs.contains(&b),
                         Some(_) => true,
                         None => self.gear_gain(t).is_some_and(|(_, new, current)| current.is_none_or(|c| new > c)),
                     });
+                let soul_bound = self.world.item_states.get(&object_id).is_some_and(|st| st.soul_bound);
                 Stack {
                     object_id,
                     item_id,
@@ -175,6 +197,7 @@ impl Bot<'_> {
                     sellable: t.is_some_and(|t| t.sellable()),
                     breakable: t.is_some_and(|t| t.breakable()),
                     keep,
+                    broker: !keep && !soul_bound && !self.market.merchant_only(item_id) && t.is_some_and(|t| broker_worthy(t, buffs)),
                 }
             })
             .collect()
@@ -231,7 +254,7 @@ impl Bot<'_> {
             Some((object_id, at)) => self.move_to(s, at, 1.5, Goal::Sell { object_id })?,
             None => self.move_to(s, m.spot, 3.0, Goal::Sell { object_id: 0 })?,
         }
-        if !matches!(self.state, State::Moving { .. }) {
+        if !self.on_the_way() {
             warn!(npc = m.npc, "merchant out of reach");
             self.merchant_failed();
             return Ok(false);
@@ -413,7 +436,18 @@ mod tests {
     use super::*;
 
     fn stack(object_id: u32, price: u64, sellable: bool, breakable: bool, keep: bool) -> Stack {
-        Stack { object_id, item_id: object_id, count: 1, price, sellable, breakable, keep }
+        Stack { object_id, item_id: object_id, count: 1, price, sellable, breakable, keep, broker: false }
+    }
+
+    #[test]
+    fn broker_stacks_held_up_to_the_cap() {
+        // 8 broker stacks worth 100..800 and one plain one
+        let mut stacks: Vec<Stack> = (1..=8).map(|i| Stack { broker: true, ..stack(i, i as u64 * 100, true, true, false) }).collect();
+        stacks.push(stack(20, 50, true, true, false));
+        // the 6 dearest broker stacks stay; the 2 cheapest go to the merchant with the plain one
+        assert_eq!(to_sell(&stacks), vec![(2, 1), (1, 1), (20, 1)]);
+        // thrown away last
+        assert_eq!(to_discard(&stacks, 4), vec![20, 1, 2, 3]);
     }
 
     #[test]

@@ -25,6 +25,8 @@ pub enum Need {
     Approach,
     /// Use a quest item (`registerQuestItem`).
     UseItem,
+    /// Equip an item (`registerOnEquipItem`: the stigma quests' quest stigma).
+    EquipItem,
     /// Lead a following NPC to a target NPC.
     Escort,
     /// Its NPCs are on more than one map: teleporters, portals or flight transports.
@@ -96,6 +98,9 @@ pub fn needs(data: &GameData, t: &QuestTemplate, race: QuestRace) -> BTreeSet<Ne
     }
     if !s.use_items.is_empty() {
         n.insert(Need::UseItem);
+    }
+    if !s.equip_items.is_empty() {
+        n.insert(Need::EquipItem);
     }
     if !s.escort_targets.is_empty() || s.events.iter().any(|e| e == "Escort") {
         n.insert(Need::Escort);

@@ -25,6 +25,10 @@ pub struct Stats {
     pub consumables: AtomicU64,
     /// Item stacks sold to merchants.
     pub sold: AtomicU64,
+    /// Broker listings made, listings taken back to relist, and purchases.
+    pub listed: AtomicU64,
+    pub relisted: AtomicU64,
+    pub bought: AtomicU64,
     pub packets_in: AtomicU64,
 }
 
@@ -35,7 +39,7 @@ impl Stats {
 
     pub fn summary(&self) -> String {
         format!(
-            "in_world={} logins={} login_failures={} disconnects={} kills={} deaths={} attacks={} attack_rejects={} casts={} skill_hits={} loots={} moves={} no_path={} quest_updates={} quests_done={} consumables={} sold={} packets_in={}",
+            "in_world={} logins={} login_failures={} disconnects={} kills={} deaths={} attacks={} attack_rejects={} casts={} skill_hits={} loots={} moves={} no_path={} quest_updates={} quests_done={} consumables={} sold={} listed={} relisted={} bought={} packets_in={}",
             self.in_world.load(Relaxed),
             self.logins.load(Relaxed),
             self.login_failures.load(Relaxed),
@@ -53,6 +57,9 @@ impl Stats {
             self.quests_done.load(Relaxed),
             self.consumables.load(Relaxed),
             self.sold.load(Relaxed),
+            self.listed.load(Relaxed),
+            self.relisted.load(Relaxed),
+            self.bought.load(Relaxed),
             self.packets_in.load(Relaxed),
         )
     }

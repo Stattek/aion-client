@@ -55,6 +55,9 @@ pub struct QuestScript {
     pub use_items: Vec<u32>,
     /// Zones with an enter event.
     pub zones: Vec<String>,
+    /// Name prefixes of the zones quest items work in (`isInsideItemUseZone`; the server
+    /// matches zone names that start with it, e.g. `LF1_ITEMUSEAREA_Q1006` → `…_210010000`).
+    pub use_zones: Vec<String>,
     /// Talk NPC → quest var values the handler checks near that NPC (a hint of which NPC
     /// handles which step; Java handlers only).
     pub npc_vars: Vec<(u32, Vec<u8>)>,
@@ -80,6 +83,11 @@ pub struct QuestScript {
     pub skills: Vec<u32>,
     /// Items with a get event (`registerOnGetItem`).
     pub get_items: Vec<u32>,
+    /// Items with an equip event (`registerOnEquipItem`: the stigma quests' quest stigmas).
+    pub equip_items: Vec<u32>,
+    /// `(from, to)` quest var steps the equip event takes (`onEquipItemEvent` →
+    /// `changeQuestStep(env, from, to)`).
+    pub equip_vars: Vec<(u8, u8)>,
     /// Flying rings to pass (`registerOnPassFlyingRings`).
     pub rings: Vec<String>,
     /// Windstream ids (path × 1000 + n) whose entry the handler checks (`onEnterWindStreamEvent`).
@@ -203,6 +211,11 @@ impl NpcTemplate {
         self.func_dialogs.iter().any(|&d| d == 2 || d == 3)
     }
 
+    /// A broker (OPEN_VENDOR, 33).
+    pub fn brokers(&self) -> bool {
+        self.func_dialogs.contains(&33)
+    }
+
     /// Objects that are used (with a short cast) rather than talked to or fought.
     pub fn is_object(&self) -> bool {
         matches!(self.ai.as_str(), "quest_use_item" | "useitem" | "chest" | "action_item")
@@ -222,13 +235,16 @@ impl NpcTemplate {
     }
 }
 
-/// A zone's center (`zones/*.xml`: polygon centroid, sphere or cylinder center).
+/// A zone's center (`zones/*.xml`: polygon centroid, sphere or cylinder center; `z` is halfway
+/// up) and its height range (the ground is somewhere in it, often near the bottom).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ZoneCenter {
     pub map_id: u32,
     pub x: f32,
     pub y: f32,
     pub z: f32,
+    pub bottom: f32,
+    pub top: f32,
 }
 
 #[derive(Debug, Default)]
@@ -595,6 +611,7 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
                 }
                 "QuestSkill" => push_unique(&mut s.skills, resolve(&first, &consts, &arrays, &loops)),
                 "OnGetItem" => push_unique(&mut s.get_items, resolve(&first, &consts, &arrays, &loops)),
+                "OnEquipItem" => push_unique(&mut s.equip_items, resolve(&first, &consts, &arrays, &loops)),
                 "OnPassFlyingRings" => {
                     let names: Vec<String> = if first.starts_with('"') {
                         vec![first.trim_matches('"').to_string()]
@@ -632,12 +649,31 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
                 s.kill_vars.push((from, to));
             }
         }
-        // steps the kill handler takes itself (Ascension: the last raider at 54, the boss after)
+        // steps the kill handler takes itself (Ascension: the last raider at 54, the boss after),
+        // and var ranges it counts kills in (24011: `if (var > 0 && var < 6)` adds one)
         if let Some(body) = method_body(&text, "onKillEvent") {
             for c in RE_KILL_STEP.captures_iter(body) {
                 let Ok(from) = c[1].parse::<u8>() else { continue };
                 if !s.kill_vars.contains(&(from, from.saturating_add(1))) {
                     s.kill_vars.push((from, from.saturating_add(1)));
+                }
+            }
+            static RE_KILL_RANGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bvar\w*\s*(>=?)\s*(\d+)\s*&&\s*var\w*\s*(<=?)\s*(\d+)").unwrap());
+            for c in RE_KILL_RANGE.captures_iter(body) {
+                let (Ok(lo), Ok(hi)) = (c[2].parse::<u8>(), c[4].parse::<u8>()) else { continue };
+                let from = if &c[1] == ">" { lo.saturating_add(1) } else { lo };
+                let to = if &c[3] == "<=" { hi.saturating_add(1) } else { hi };
+                if from < to && !s.kill_vars.contains(&(from, to)) {
+                    s.kill_vars.push((from, to));
+                }
+            }
+        }
+        if let Some(body) = method_body(&text, "onEquipItemEvent") {
+            static RE_STEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"changeQuestStep\(env,\s*(\d+),\s*(\d+)").unwrap());
+            for c in RE_STEP.captures_iter(body) {
+                let (Ok(from), Ok(to)) = (c[1].parse::<u8>(), c[2].parse::<u8>()) else { continue };
+                if !s.equip_vars.contains(&(from, to)) {
+                    s.equip_vars.push((from, to));
                 }
             }
         }
@@ -657,6 +693,12 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
         }
         for c in RE_ITEM.captures_iter(&text) {
             push_unique(&mut s.use_items, resolve(&c[1], &consts, &arrays, &loops));
+        }
+        static RE_USE_ZONE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"isInsideItemUseZone\(\s*"([^"]+)""#).unwrap());
+        for c in RE_USE_ZONE.captures_iter(&text) {
+            if !s.use_zones.contains(&c[1].to_string()) {
+                s.use_zones.push(c[1].to_string());
+            }
         }
         for c in RE_ZONE.captures_iter(&text) {
             if !s.zones.contains(&c[1].to_string()) {
@@ -889,6 +931,7 @@ fn load_zones(dir: &Path) -> Result<HashMap<String, ZoneCenter>> {
         let mut reader = Reader::from_str(&text);
         let mut cur: Option<(String, u32)> = None;
         let (mut sx, mut sy, mut n, mut z) = (0.0f32, 0.0f32, 0u32, 0.0f32);
+        let (mut bottom, mut top) = (0.0f32, 0.0f32);
         loop {
             let f = |e: &quick_xml::events::BytesStart, k: &[u8]| attr(e, k).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
             match reader.read_event().map_err(|e| xml_error(&path, e))? {
@@ -898,20 +941,30 @@ fn load_zones(dir: &Path) -> Result<HashMap<String, ZoneCenter>> {
                         cur = Some((attr(&e, b"name").unwrap_or_default(), attr(&e, b"mapid").and_then(|v| v.parse().ok()).unwrap_or(0)));
                         (sx, sy, n, z) = (0.0, 0.0, 0, 0.0);
                     }
-                    b"points" => z = (f(&e, b"bottom") + f(&e, b"top")) / 2.0,
+                    b"points" => {
+                        (bottom, top) = (f(&e, b"bottom"), f(&e, b"top"));
+                        z = (bottom + top) / 2.0;
+                    }
                     b"point" => {
                         sx += f(&e, b"x");
                         sy += f(&e, b"y");
                         n += 1;
                     }
-                    b"sphere" => (sx, sy, z, n) = (f(&e, b"x"), f(&e, b"y"), f(&e, b"z"), 1),
-                    b"cylinder" => (sx, sy, z, n) = (f(&e, b"x"), f(&e, b"y"), (f(&e, b"bottom") + f(&e, b"top")) / 2.0, 1),
+                    b"sphere" => {
+                        (sx, sy, z, n) = (f(&e, b"x"), f(&e, b"y"), f(&e, b"z"), 1);
+                        let r = f(&e, b"r");
+                        (bottom, top) = (z - r, z + r);
+                    }
+                    b"cylinder" => {
+                        (bottom, top) = (f(&e, b"bottom"), f(&e, b"top"));
+                        (sx, sy, z, n) = (f(&e, b"x"), f(&e, b"y"), (bottom + top) / 2.0, 1);
+                    }
                     _ => {}
                 },
                 Event::End(e) if e.name().as_ref() == b"zone" => {
                     if let Some((name, map_id)) = cur.take() {
                         if n > 0 {
-                            zones.insert(name, ZoneCenter { map_id, x: sx / n as f32, y: sy / n as f32, z });
+                            zones.insert(name, ZoneCenter { map_id, x: sx / n as f32, y: sy / n as f32, z, bottom, top });
                         }
                     }
                 }

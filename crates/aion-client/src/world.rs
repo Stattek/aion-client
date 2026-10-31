@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use aion_proto::game::sm::{
-    emotion, group_event, loot_status, quest_status, Application, GroupMember, NpcInfo, QuestEntry, Recruitment, ServerPacket, StatsInfo,
+    emotion, group_event, loot_status, quest_status, Application, GroupMember, ItemState, NpcInfo, QuestEntry, Recruitment, ServerPacket, StatsInfo,
 };
 use aion_proto::game::types::Position;
 
@@ -56,12 +56,26 @@ impl Member {
 #[derive(Debug, Clone)]
 pub struct Npc {
     pub info: NpcInfo,
+    /// Where it was at its last SM_MOVE (or spawn).
     pub position: Position,
+    /// Where that move takes it: the server walks it there without telling us more, so it is
+    /// somewhere between `position` and this.
+    pub destination: Option<Position>,
     pub hp_percent: u8,
     pub dead: bool,
     /// Loot sparkle is on (SM_LOOT_STATUS ENABLE) and nobody looted it yet.
     pub lootable: bool,
     pub seen: Instant,
+}
+
+impl Npc {
+    /// The farthest it can be from `from` now: positions along its current move lie between
+    /// the last reported one and the destination. For timings the server checks against its
+    /// own (exact) position, like projectile flight times.
+    pub fn max_distance(&self, from: &Position) -> f32 {
+        let d = self.position.distance(from);
+        self.destination.map_or(d, |to| d.max(to.distance(from)))
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -72,6 +86,8 @@ pub struct World {
     pub client_world_id: u32,
     pub position: Position,
     pub stats: StatsInfo,
+    /// Divine power (SM_STATUPDATE_DP); 0 until the server says.
+    pub dp: u32,
     pub dead: bool,
     pub npcs: HashMap<u32, Npc>,
     pub target: Option<u32>,
@@ -92,6 +108,8 @@ pub struct World {
     pub dialog: Option<Dialog>,
     /// Inventory: object id → (item id, count).
     pub inventory: HashMap<u32, (u32, u64)>,
+    /// Soul-bound / identified state of equipment in the inventory or worn.
+    pub item_states: HashMap<u32, ItemState>,
     /// Gatherables and static objects in sight: object id → (template id, position).
     pub gatherables: HashMap<u32, (u32, Position)>,
     /// Flight time left and maximum, in seconds of flight (SM_FLY_TIME).
@@ -100,6 +118,13 @@ pub struct World {
     /// Flying (own SM_EMOTION FLY until LAND), and the speed the server gave with it.
     pub flying: bool,
     pub fly_speed: Option<f32>,
+    /// Our movement speed on the ground as the server last gave it (slows such as soul sickness
+    /// included). Every own SM_EMOTION carries the speed of the current movement mode, and the
+    /// server sends CHANGE_SPEED (35) whenever it changes (`PlayerGameStats.updateSpeedInfo`).
+    pub ground_speed: Option<f32>,
+    /// On a flight transport or windstream (own START_FLYTELEPORT until LAND_FLYTELEPORT): the
+    /// emotions in between carry its speed, not ours.
+    pub on_transport: bool,
     pub group: Option<Group>,
     /// Own HP lost recently (for "who is tanking").
     pub damage: Vec<(Instant, u32)>,
@@ -337,9 +362,13 @@ impl World {
                 if *replace {
                     self.inventory.clear();
                     self.equipped.clear();
+                    self.item_states.clear();
                 }
                 for i in items {
                     self.inventory.insert(i.object_id, (i.item_id, i.count));
+                    if let Some(st) = i.state {
+                        self.item_states.insert(i.object_id, st);
+                    }
                     if i.equipped != 0 {
                         self.equipped.insert(i.object_id, i.equipped);
                     } else {
@@ -347,9 +376,12 @@ impl World {
                     }
                 }
             }
-            ServerPacket::InventoryUpdate { object_id, count, equipped } => {
+            ServerPacket::InventoryUpdate { object_id, count, equipped, state } => {
                 if let (Some(entry), Some(count)) = (self.inventory.get_mut(object_id), count) {
                     entry.1 = *count;
+                }
+                if let Some(st) = state {
+                    self.item_states.insert(*object_id, *st);
                 }
                 match equipped {
                     Some(0) => {
@@ -363,10 +395,14 @@ impl World {
             }
             ServerPacket::DeleteItem { object_id } => {
                 self.inventory.remove(object_id);
+                self.item_states.remove(object_id);
                 self.equipped.remove(object_id);
             }
             ServerPacket::SkillList { skills } => {
                 self.known_skills.extend(skills.iter().map(|(id, _)| *id));
+            }
+            ServerPacket::SkillRemove { skill_id, .. } => {
+                self.known_skills.remove(skill_id);
             }
             ServerPacket::TeleportLoc { .. } => return Some(WorldEvent::TeleportStarted),
             ServerPacket::TeleportMap { npc, .. } => return Some(WorldEvent::TeleportMap { npc: *npc }),
@@ -395,6 +431,7 @@ impl World {
                     Npc {
                         info: info.clone(),
                         position: info.position,
+                        destination: None,
                         hp_percent: info.hp_percent,
                         dead: info.hp_percent == 0,
                         lootable: false,
@@ -410,9 +447,10 @@ impl World {
                 }
                 return Some(WorldEvent::NpcRemoved(*object_id));
             }
-            ServerPacket::Move { object_id, position, .. } => {
+            ServerPacket::Move { object_id, position, destination, .. } => {
                 if let Some(npc) = self.npcs.get_mut(object_id) {
                     npc.position = *position;
+                    npc.destination = *destination;
                 }
             }
             ServerPacket::StatsInfo(stats) if stats.object_id == self.me || self.me == 0 => {
@@ -423,6 +461,7 @@ impl World {
                 self.stats.mp = *mp;
                 self.stats.max_mp = *max_mp;
             }
+            ServerPacket::StatUpdateDp { dp } => self.dp = *dp as u32,
             ServerPacket::FlyTime { current, max } => {
                 self.fp = *current;
                 self.max_fp = *max;
@@ -432,9 +471,23 @@ impl World {
                 self.fly_speed = Some(*speed);
                 return Some(WorldEvent::TookOff);
             }
-            ServerPacket::Emotion { sender, emotion: emotion::LAND, .. } if *sender == self.me => {
+            ServerPacket::Emotion { sender, emotion: emotion::LAND, speed, .. } if *sender == self.me => {
+                // `endFly` leaves the flying state before the broadcast: the speed is the ground one
                 self.flying = false;
+                if *speed > 0.0 {
+                    self.ground_speed = Some(*speed);
+                }
                 return Some(WorldEvent::Landed);
+            }
+            ServerPacket::Emotion { sender, emotion: emotion::START_FLYTELEPORT, .. } if *sender == self.me => self.on_transport = true,
+            // (the echo may come before a delayed landing, still at the transport's speed)
+            ServerPacket::Emotion { sender, emotion: emotion::LAND_FLYTELEPORT, .. } if *sender == self.me => self.on_transport = false,
+            ServerPacket::Emotion { sender, speed, .. } if *sender == self.me && !self.on_transport && *speed > 0.0 => {
+                if self.flying {
+                    self.fly_speed = Some(*speed);
+                } else {
+                    self.ground_speed = Some(*speed);
+                }
             }
             ServerPacket::StatUpdateHp { hp, max_hp } => {
                 self.took_damage(*hp);
@@ -462,7 +515,7 @@ impl World {
                     }
                 }
             }
-            ServerPacket::Attack { target, target_hp_percent, attacker, attacker_hp_percent } => {
+            ServerPacket::Attack { target, target_hp_percent, attacker, attacker_hp_percent, .. } => {
                 if let Some(npc) = self.npcs.get_mut(target) {
                     npc.hp_percent = *target_hp_percent;
                 }
@@ -531,6 +584,7 @@ impl World {
                 self.position = *position;
                 self.dead = false;
                 self.respawned = true;
+                self.on_transport = false;
                 self.npcs.clear();
                 self.target = None;
                 self.open_loot = None;

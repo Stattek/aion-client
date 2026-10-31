@@ -6,6 +6,7 @@
 //! The retail client gets the same numbers from its own data files (skill tables and the
 //! animation files' hit events); the server data mirrors them.
 
+pub mod decompose;
 pub mod items;
 pub mod motion;
 pub mod quests;
@@ -20,8 +21,9 @@ use thiserror::Error;
 pub use motion::{weapon_key, BodyType, MotionData, Times};
 pub use quests::{NpcTemplate, QuestData, QuestDrop, QuestKill, QuestRace, QuestScript, QuestTemplate, Spot, ZoneCenter};
 pub use travel::{FlyPath, FlyRing, MapInfo, Point, PortalPath, Prism, TeleLocation, TeleportKind, TravelData, WindstreamPoint};
-pub use items::{group_gear, is_magical_class, mask, slot, Buff, Consumable, Gear, ItemData, ItemTemplate, WeaponStats};
-pub use skills::{Activation, Chain, Mastery, SkillData, SkillMotion, SkillTemplate};
+pub use decompose::{Decomposable, DecomposableData};
+pub use items::{group_gear, is_magical_class, mask, slot, Buff, Consumable, Gear, ItemData, ItemTemplate, StigmaInfo, WeaponStats};
+pub use skills::{Activation, Chain, Counter, Mastery, SkillData, SkillMotion, SkillTemplate};
 
 #[derive(Debug, Error)]
 pub enum DataError {
@@ -41,6 +43,8 @@ pub struct GameData {
     pub quests: QuestData,
     pub travel: TravelData,
     pub items: ItemData,
+    /// Bundles and sacks: what they open into.
+    pub decomposables: DecomposableData,
     /// Quests done alone: they send the player into an instance of their own, or need NPCs
     /// found only in instances one player may enter (`solo`).
     pub solo_quests: HashSet<u32>,
@@ -57,6 +61,7 @@ impl GameData {
             quests,
             travel,
             items: ItemData::load(&static_data.join("items/item_templates.xml"))?,
+            decomposables: DecomposableData::load(&static_data.join("decomposable_items/decomposable_items.xml"))?,
             solo_quests,
         })
     }

@@ -1,0 +1,661 @@
+//! Market: the broker. Bots list loot that is worth more there than at a merchant, relist what
+//! doesn't sell, collect what sold, and buy gear upgrades and buff scrolls other players listed.
+//!
+//! Brokers are used only on maps that have one (none in the starting zones); until then
+//! `bags` holds the broker items back from the merchant. Retail flow: CM_SHOW_DIALOG → the
+//! broker's page → CM_DIALOG_SELECT OPEN_VENDOR (33) → broker window; every broker packet needs
+//! the broker targeted (`Player.isTargetingNpcWithFunction`). A visit: CM_BROKER_SETTLE_LIST
+//! (sold and expired listings) → CM_BROKER_SETTLE_ACCOUNT → CM_BROKER_REGISTERED (our listings;
+//! the ones listed a day or more are taken back, CM_BROKER_CANCEL_REGISTERED) → per item
+//! CM_BROKER_SELL_WINDOW (lowest price listed) → CM_REGISTER_BROKER_ITEM → CM_BROKER_SEARCH for
+//! what we want → CM_BUY_BROKER_ITEM. Listings last 8 days; the server tells whole days left.
+
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use aion_client::{ClientError, Session};
+use aion_data::{is_magical_class, Buff, Consumable, ItemTemplate, QuestRace};
+use aion_proto::game::cm::{self, dialog_action, BROKER_SEARCH_MAX_IDS};
+use aion_proto::game::sm::{BrokerPacket, Listing, OwnListing, ServerPacket};
+use aion_proto::game::types::{Position, Race};
+use tracing::{debug, info, warn};
+
+use super::bags::{buffs_for, KINAH, LOW_FREE, NEAR_FREE};
+use super::gear::worth_it;
+use super::{Bot, Goal, State};
+use crate::quests::Location;
+
+/// Listings at most (the fee doubles past 10; the server allows 15).
+const MAX_LISTINGS: usize = 10;
+/// A listing with fewer whole days left than this has been up a day or more: relist it.
+const RELIST_DAYS_LEFT: u8 = 7;
+/// Price under the cheapest listing of the same item, in percent.
+const UNDERCUT_PERCENT: u64 = 95;
+/// Visits at most this often, and the buy check this often.
+const VISIT_EVERY: Duration = Duration::from_secs(20 * 60);
+const BUY_EVERY: Duration = Duration::from_secs(30 * 60);
+/// Visits that aren't urgent (buying, relisting, a few items) only to a broker this close.
+const NEAR_BROKER: f32 = 500.0;
+/// Broker stacks that make a visit worth it.
+const LIST_AT: usize = 3;
+/// Kinah never spent on the broker, and the share of the rest a visit may spend.
+const KINAH_RESERVE: u64 = 2000;
+const BUY_SHARE_PERCENT: u64 = 40;
+/// Buff scrolls of our class to carry.
+const BUFF_SCROLLS: u64 = 5;
+/// Gear item ids searched for at most (the best gains).
+const GEAR_CANDIDATES: usize = BROKER_SEARCH_MAX_IDS - 50;
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(6);
+const WINDOW_WAIT: Duration = Duration::from_secs(2);
+const RETRY_BROKER_AFTER: Duration = Duration::from_secs(10 * 60);
+const PLAN_FOR: Duration = Duration::from_secs(10 * 60);
+/// How often to look whether a visit is due (it scans the map's spawns and the cube).
+const CHECK_EVERY: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Broker {
+    npc: u32,
+    spot: Position,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MarketStage {
+    /// CM_SHOW_DIALOG sent, waiting for the broker's page.
+    Dialog,
+    /// OPEN_VENDOR pressed, waiting for the broker window.
+    Window,
+    /// CM_BROKER_SETTLE_LIST sent.
+    SettleList,
+    /// CM_BROKER_SETTLE_ACCOUNT sent.
+    Settling,
+    /// CM_BROKER_REGISTERED sent.
+    Registered,
+    /// Taking back a listing (its id).
+    Cancelling(u32),
+    /// CM_BROKER_SELL_WINDOW sent for an item (object id).
+    Pricing(u32),
+    /// CM_REGISTER_BROKER_ITEM sent for an item (object id).
+    Listing(u32),
+    /// CM_BROKER_SEARCH sent.
+    Searching,
+    /// CM_BUY_BROKER_ITEM sent (listing id).
+    Buying(u32),
+}
+
+/// One visit's progress.
+#[derive(Debug, Default)]
+struct Visit {
+    settled: bool,
+    registered: bool,
+    to_cancel: Vec<OwnListing>,
+    /// Items priced or listed (or refused) this visit.
+    tried: HashSet<u32>,
+    listed: usize,
+    relisted: usize,
+    bought: usize,
+    no_more_listing: bool,
+    searched: bool,
+    to_buy: Vec<(u32, u64, u64)>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct MarketPlan {
+    pending: Option<(Broker, Instant)>,
+    failed: HashMap<u32, Instant>,
+    last_visit: Option<Instant>,
+    next_check: Option<Instant>,
+    last_buy_check: Option<Instant>,
+    /// Our listings when we last looked.
+    own: Vec<OwnListing>,
+    /// Price per piece to relist at (half the old one), by item id.
+    relist_price: HashMap<u32, u64>,
+    /// Items that came back unsold from an expired listing: listed at half price.
+    unsold: HashSet<u32>,
+    /// Items the broker isn't worth it for (priced below the merchant): the merchant gets them.
+    merchant_only: HashSet<u32>,
+    visit: Visit,
+    /// `--broker-price-factor`: merchant price × this when nobody lists the item.
+    price_factor: f32,
+    /// Our character name (our own listings show in searches).
+    name: String,
+    /// Testing (`--broker-first`): visit the nearest broker right away.
+    test: bool,
+}
+
+impl MarketPlan {
+    pub(super) fn new(test: bool, price_factor: f32, name: String) -> Self {
+        Self { test, price_factor, name, ..Default::default() }
+    }
+
+    pub(super) fn merchant_only(&self, item_id: u32) -> bool {
+        self.merchant_only.contains(&item_id)
+    }
+}
+
+/// Worth more on the broker than at a merchant (the caller has ruled out what we keep and
+/// soul-bound items): tradeable, with a price, and rare or better, or a buff scroll for another
+/// class line.
+pub(super) fn broker_worthy(t: &ItemTemplate, own_buffs: &[Buff]) -> bool {
+    if !t.tradeable() || t.price == 0 {
+        return false;
+    }
+    t.rarity() >= 2 || matches!(t.consumable(), Some(Consumable::Buff(b)) if !own_buffs.contains(&b))
+}
+
+/// Price per piece for a listing: under the cheapest one listed (`low`, 0 = none), else the
+/// merchant price × `factor`; halved for an item coming back unsold, at most `relist` (half the
+/// old price) for one taken back. `None` below the merchant price: selling there is better.
+fn price_for(low: u64, npc_price: u64, factor: f32, relist: Option<u64>, unsold: bool) -> Option<u64> {
+    let mut price = if low > 0 { low * UNDERCUT_PERCENT / 100 } else { (npc_price as f64 * factor as f64) as u64 };
+    if let Some(r) = relist {
+        price = price.min(r);
+    } else if unsold {
+        price /= 2;
+    }
+    (price >= npc_price.max(1)).then_some(price)
+}
+
+/// Whether one of our listings has been up long enough to relist.
+fn relist_due(l: &OwnListing) -> bool {
+    l.days_left < RELIST_DAYS_LEFT
+}
+
+/// What we would buy: a gear upgrade for a slot (its gain), or a buff scroll of ours.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Want {
+    Gear { slot: u64, gain: f32 },
+    Scroll,
+}
+
+/// Listings to buy `(listing id, count, cost)` within `budget`: per slot the gear with the best
+/// gain per kinah (best slots first), then the cheapest buff scrolls up to `scrolls` pieces.
+/// Never `me`'s own listings.
+fn pick_buys(listings: &[Listing], wants: &HashMap<u32, Want>, mut budget: u64, mut scrolls: u64, me: &str) -> Vec<(u32, u64, u64)> {
+    let mut out = Vec::new();
+    let mut gear: Vec<(&Listing, u64, f32)> = listings
+        .iter()
+        .filter(|l| l.seller != me && l.count > 0)
+        .filter_map(|l| match wants.get(&l.item_id) {
+            Some(Want::Gear { slot, gain }) => Some((l, *slot, *gain)),
+            _ => None,
+        })
+        .collect();
+    gear.sort_by(|a, b| (b.2 / b.0.total_price.max(1) as f32).total_cmp(&(a.2 / a.0.total_price.max(1) as f32)));
+    let mut slots = HashSet::new();
+    for (l, slot, _) in gear {
+        if l.total_price <= budget && slots.insert(slot) {
+            budget -= l.total_price;
+            out.push((l.id, l.count, l.total_price));
+        }
+    }
+    let mut scroll_rows: Vec<&Listing> = listings.iter().filter(|l| l.seller != me && l.count > 0 && wants.get(&l.item_id) == Some(&Want::Scroll)).collect();
+    scroll_rows.sort_by_key(|l| l.total_price / l.count);
+    for l in scroll_rows {
+        if scrolls == 0 {
+            break;
+        }
+        let unit = l.total_price / l.count;
+        let n = if l.split { scrolls.min(l.count).min(budget / unit.max(1)) } else if l.count <= scrolls && l.total_price <= budget { l.count } else { 0 };
+        if n > 0 {
+            budget -= unit * n;
+            scrolls -= n;
+            out.push((l.id, n, unit * n));
+        }
+    }
+    out
+}
+
+impl Bot<'_> {
+    fn kinah_now(&self) -> u64 {
+        self.world.item_count(KINAH)
+    }
+
+    /// Brokers of our race on this map, not failed lately.
+    fn brokers(&mut self) -> Vec<Broker> {
+        let Some(brain) = self.brain.as_ref() else { return Vec::new() };
+        let data = brain.data();
+        let race = if self.race == Race::Asmodian { QuestRace::Asmodians } else { QuestRace::Elyos };
+        let map = self.world.world_id;
+        let failed = &mut self.market.failed;
+        failed.retain(|_, t| t.elapsed() < RETRY_BROKER_AFTER);
+        data.quests
+            .spawns
+            .iter()
+            .filter(|(npc, _)| !failed.contains_key(npc) && data.quests.npc(**npc).is_some_and(|t| t.brokers() && t.serves(race)))
+            .flat_map(|(&npc, spots)| spots.iter().filter(|s| s.map_id == map).map(move |s| Broker { npc, spot: Position { x: s.x, y: s.y, z: s.z, heading: 0 } }))
+            .collect()
+    }
+
+    /// Our stacks the broker should get, dearest first.
+    fn broker_stacks(&self) -> Vec<(u32, u32, u64, u64)> {
+        let mut rows: Vec<(u32, u32, u64, u64)> = self.stacks().iter().filter(|s| s.broker).map(|s| (s.object_id, s.item_id, s.count, s.price)).collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.2 * r.3));
+        rows
+    }
+
+    /// The broker errand: plan a visit when there is something to list, collect, relist or buy,
+    /// and walk to the broker. Returns true when busy with it.
+    pub(super) fn market_step(&mut self, s: &Session) -> Result<bool, ClientError> {
+        if self.market.pending.is_some_and(|(_, since)| since.elapsed() > PLAN_FOR) {
+            self.market.pending = None;
+        }
+        if self.market.pending.is_none() {
+            let test = self.market.test;
+            if !test && (self.market.last_visit.is_some_and(|t| t.elapsed() < VISIT_EVERY) || self.market.next_check.is_some_and(|t| Instant::now() < t)) {
+                return Ok(false);
+            }
+            self.market.next_check = Some(Instant::now() + CHECK_EVERY);
+            let here = self.world.position;
+            let Some(b) = self.brokers().into_iter().min_by(|a, b| a.spot.distance(&here).total_cmp(&b.spot.distance(&here))) else {
+                return if test { self.travel_to_broker(s) } else { Ok(false) };
+            };
+            let stacks = self.broker_stacks().len();
+            let free = self.free_slots();
+            let urgent = stacks >= 6 || (stacks > 0 && free <= LOW_FREE);
+            let worth = stacks >= LIST_AT
+                || (stacks > 0 && free <= NEAR_FREE)
+                || self.market.own.iter().any(relist_due)
+                || (self.market.last_buy_check.is_none_or(|t| t.elapsed() > BUY_EVERY) && self.kinah_now() > KINAH_RESERVE);
+            let near = b.spot.distance(&here) <= NEAR_BROKER;
+            if !(test || urgent || (worth && near)) {
+                return Ok(false);
+            }
+            self.market.test = false;
+            info!(npc = b.npc, stacks, free, kinah = self.kinah_now(), distance = b.spot.distance(&here) as i32, test, "going to the broker");
+            self.market.pending = Some((b, Instant::now()));
+        }
+        let Some((b, _)) = self.market.pending else { return Ok(false) };
+        let visible = self.world.nearest_with_template(&[b.npc], 150.0, &|_| true).map(|n| (n.info.object_id, n.position));
+        match visible {
+            Some((object_id, at)) => self.move_to(s, at, 1.5, Goal::Broker { object_id })?,
+            None => self.move_to(s, b.spot, 3.0, Goal::Broker { object_id: 0 })?,
+        }
+        if !self.on_the_way() {
+            warn!(npc = b.npc, "broker out of reach");
+            self.broker_failed();
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Testing (`--broker-first`) on a map without a broker: travel towards the nearest map with
+    /// one (teleporters and portals, as quests do). The visit starts once there.
+    fn travel_to_broker(&mut self, s: &Session) -> Result<bool, ClientError> {
+        let Some(brain) = self.brain.take() else { return Ok(false) };
+        let race = if self.race == Race::Asmodian { QuestRace::Asmodians } else { QuestRace::Elyos };
+        let quests = &brain.data().quests;
+        let maps: Vec<u32> = quests
+            .spawns
+            .iter()
+            .filter(|(npc, _)| quests.npc(**npc).is_some_and(|t| t.brokers() && t.serves(race)))
+            .flat_map(|(_, spots)| spots.iter().map(|s| s.map_id))
+            .collect();
+        let r = match brain.route(&self.world, &maps) {
+            Some((npc, hop)) => {
+                info!(?hop, map = self.world.world_id, "no broker here: travelling to a map with one (--broker-first)");
+                let r = self.go(s, &brain, 0, npc, Location::Travel { npc, hop }, |object_id| (Goal::Hop { object_id, hop, quest: 0 }, 1.5));
+                if matches!(r, Ok(false)) {
+                    warn!(npc, "can't get to the teleporter or portal (--broker-first)");
+                    self.market.test = false;
+                }
+                r
+            }
+            None => {
+                warn!(map = self.world.world_id, kinah = self.kinah_now(), "no broker map in reach (--broker-first)");
+                self.market.test = false;
+                Ok(false)
+            }
+        };
+        self.brain = Some(brain);
+        r
+    }
+
+    pub(super) fn broker_failed(&mut self) {
+        if let Some((b, _)) = self.market.pending.take() {
+            self.market.failed.insert(b.npc, Instant::now());
+        }
+    }
+
+    /// At the broker: target it and open its dialog (`object_id` 0: only its spawn spot reached).
+    pub(super) fn arrive_at_broker(&mut self, s: &Session, object_id: u32) -> Result<State, ClientError> {
+        let now = Instant::now();
+        if object_id == 0 {
+            if self.market.pending.is_some_and(|(b, _)| self.world.nearest_with_template(&[b.npc], 30.0, &|_| true).is_none()) {
+                warn!("no broker at its spawn spot");
+                self.broker_failed();
+            }
+            return Ok(State::Idle { until: now + Duration::from_millis(300) });
+        }
+        self.market.visit = Visit::default();
+        s.send(cm::target_select(object_id, false))?;
+        s.send(cm::show_dialog(object_id))?;
+        Ok(State::Brokering { object_id, stage: MarketStage::Dialog, since: now })
+    }
+
+    /// The broker's pages: open the broker window, then start once it shows.
+    pub(super) fn on_broker_page(&mut self, s: &Session, page_object: u32, page: u16) -> Result<(), ClientError> {
+        let State::Brokering { object_id, stage, .. } = self.state else { return Ok(()) };
+        if page_object != object_id || page == 0 {
+            return Ok(());
+        }
+        match stage {
+            MarketStage::Dialog => {
+                s.send(cm::dialog_select(object_id, dialog_action::OPEN_VENDOR, 0, page, 0))?;
+                self.set_market_stage(MarketStage::Window);
+            }
+            MarketStage::Window => self.market_next(s)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn set_market_stage(&mut self, next: MarketStage) {
+        if let State::Brokering { stage, since, .. } = &mut self.state {
+            *stage = next;
+            *since = Instant::now();
+        }
+    }
+
+    /// Sends the visit's next request, or ends the visit.
+    fn market_next(&mut self, s: &Session) -> Result<(), ClientError> {
+        let State::Brokering { object_id, .. } = self.state else { return Ok(()) };
+        if !self.market.visit.settled {
+            self.market.visit.settled = true;
+            s.send(cm::broker_settle_list(object_id, 0))?;
+            self.set_market_stage(MarketStage::SettleList);
+            return Ok(());
+        }
+        if !self.market.visit.registered {
+            self.market.visit.registered = true;
+            s.send(cm::broker_registered(object_id))?;
+            self.set_market_stage(MarketStage::Registered);
+            return Ok(());
+        }
+        if let Some(l) = self.market.visit.to_cancel.pop() {
+            if self.free_slots() > 0 {
+                info!(item = l.item_id, count = l.count, price = l.total_price, days_left = l.days_left, "taking a listing back to relist it");
+                s.send(cm::broker_cancel_registered(object_id, l.id))?;
+                self.set_market_stage(MarketStage::Cancelling(l.id));
+                return Ok(());
+            }
+        }
+        // listing comes before buying: never put up what this visit bought
+        let listings = self.market.own.len() + self.market.visit.listed;
+        if !self.market.visit.searched && !self.market.visit.no_more_listing && listings < MAX_LISTINGS {
+            let next = self.broker_stacks().into_iter().find(|r| !self.market.visit.tried.contains(&r.0));
+            if let Some((obj, ..)) = next {
+                self.market.visit.tried.insert(obj);
+                s.send(cm::broker_sell_window(obj))?;
+                self.set_market_stage(MarketStage::Pricing(obj));
+                return Ok(());
+            }
+        }
+        if !self.market.visit.searched && self.market.last_buy_check.is_none_or(|t| t.elapsed() > BUY_EVERY) {
+            self.market.visit.searched = true;
+            self.market.last_buy_check = Some(Instant::now());
+            let ids: Vec<u32> = self.buy_wants().keys().copied().collect();
+            if !ids.is_empty() && self.kinah_now() > KINAH_RESERVE && self.free_slots() > 1 {
+                debug!(candidates = ids.len(), "searching the broker");
+                s.send(cm::broker_search(object_id, 6, 0, &ids))?;
+                self.set_market_stage(MarketStage::Searching);
+                return Ok(());
+            }
+        }
+        if let Some((id, count, cost)) = self.market.visit.to_buy.pop() {
+            if cost <= self.kinah_now().saturating_sub(KINAH_RESERVE) && self.free_slots() > 0 {
+                info!(listing = id, count, cost, kinah = self.kinah_now(), "buying on the broker");
+                s.send(cm::buy_broker_item(object_id, id, count))?;
+                self.stats.bought.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.market.visit.bought += 1;
+                self.set_market_stage(MarketStage::Buying(id));
+                return Ok(());
+            }
+        }
+        self.end_visit(s, object_id, true)
+    }
+
+    fn end_visit(&mut self, s: &Session, object_id: u32, ok: bool) -> Result<(), ClientError> {
+        s.send(cm::close_dialog(object_id))?;
+        if ok {
+            let v = &self.market.visit;
+            info!(listed = v.listed, relisted = v.relisted, bought = v.bought, kinah = self.kinah_now(), "broker visit over");
+            self.market.pending = None;
+        } else {
+            self.broker_failed();
+        }
+        self.market.last_visit = Some(Instant::now());
+        self.state = State::Idle { until: Instant::now() + Duration::from_millis(700) };
+        Ok(())
+    }
+
+    /// What we would buy, by item id: gear upgrades for slots (the best gains) and our class's
+    /// buff scrolls while we carry few.
+    fn buy_wants(&self) -> HashMap<u32, Want> {
+        let Some(brain) = self.brain.as_ref() else { return HashMap::new() };
+        let data = brain.data();
+        let level = self.world.stats.level.clamp(1, 255) as u8;
+        let mut gear: Vec<(u32, Want)> = data
+            .items
+            .items
+            .values()
+            .filter(|t| t.tradeable() && t.level <= level && t.gear().is_some())
+            .filter_map(|t| {
+                let (slot, score, current) = self.gear_gain(t)?;
+                worth_it(score, current).then(|| (t.id, Want::Gear { slot, gain: score - current.unwrap_or(0.0) }))
+            })
+            .collect();
+        gear.sort_by(|a, b| match (b.1, a.1) {
+            (Want::Gear { gain: x, .. }, Want::Gear { gain: y, .. }) => x.total_cmp(&y),
+            _ => std::cmp::Ordering::Equal,
+        });
+        let mut wants: HashMap<u32, Want> = gear.into_iter().take(GEAR_CANDIDATES).collect();
+        // a stigma for a free slot that no stigma in the cube fills, when the fee stays affordable
+        // (all stigmas count as one slot: one per visit)
+        let free = self.free_stigma_slots();
+        if free.len() > self.spare_stigmas().len() && super::stigma::affordable(self.kinah_now(), 25_000) {
+            let held: Vec<u32> = self.world.inventory.values().map(|(id, _)| *id).collect();
+            wants.extend(
+                data.items
+                    .items
+                    .values()
+                    .filter(|t| t.tradeable() && t.is_stigma() && !held.contains(&t.id))
+                    .map(|t| (t.id, self.stigma_score(t)))
+                    .filter(|(_, score)| *score > 0.0)
+                    .map(|(id, score)| (id, Want::Gear { slot: aion_data::slot::ALL_STIGMAS, gain: score })),
+            );
+        }
+        let buffs = buffs_for(is_magical_class(self.class_now()));
+        let scroll_ids: Vec<u32> = data
+            .items
+            .items
+            .values()
+            .filter(|t| t.tradeable() && t.level <= level.max(10) && matches!(t.consumable(), Some(Consumable::Buff(b)) if buffs.contains(&b)))
+            .map(|t| t.id)
+            .collect();
+        if self.carried_scrolls() < BUFF_SCROLLS {
+            wants.extend(scroll_ids.into_iter().map(|id| (id, Want::Scroll)));
+        }
+        wants
+    }
+
+    fn carried_scrolls(&self) -> u64 {
+        let Some(brain) = self.brain.as_ref() else { return 0 };
+        let buffs = buffs_for(is_magical_class(self.class_now()));
+        self.cube_stacks()
+            .filter(|(_, i, _)| matches!(brain.data().items.get(*i).and_then(|t| t.consumable()), Some(Consumable::Buff(b)) if buffs.contains(&b)))
+            .map(|(_, _, n)| n)
+            .sum()
+    }
+
+    /// SM_BROKER_SERVICE during a visit (and the settle icon any time).
+    pub(super) fn on_market_packet(&mut self, s: &Session, packet: &ServerPacket) -> Result<(), ClientError> {
+        let ServerPacket::Broker(p) = packet else { return Ok(()) };
+        let State::Brokering { object_id, stage, .. } = self.state else { return Ok(()) };
+        match (p, stage) {
+            (BrokerPacket::Settled { items, kinah }, MarketStage::SettleList) => {
+                if items.is_empty() {
+                    return self.market_next(s);
+                }
+                for it in items.iter().filter(|it| it.earned == 0) {
+                    self.market.unsold.insert(it.item_id);
+                }
+                info!(kinah, sold = items.iter().filter(|it| it.earned > 0).count(), unsold = items.iter().filter(|it| it.earned == 0).count(), "collecting from the broker");
+                s.send(cm::broker_settle_account(object_id))?;
+                self.set_market_stage(MarketStage::Settling);
+            }
+            (BrokerPacket::Settled { .. } | BrokerPacket::RemoveSettledIcon, MarketStage::Settling) => self.market_next(s)?,
+            (BrokerPacket::Registered(list), _) => {
+                self.market.own = list.clone();
+                if stage == MarketStage::Registered {
+                    for l in list.iter().filter(|l| relist_due(l)) {
+                        let unit = l.total_price / l.count.max(1);
+                        self.market.relist_price.insert(l.item_id, unit / 2);
+                    }
+                    self.market.visit.to_cancel = list.iter().filter(|l| relist_due(l)).cloned().collect();
+                    self.market_next(s)?;
+                }
+            }
+            (BrokerPacket::Cancelled { id }, MarketStage::Cancelling(want)) if *id == want => {
+                self.stats.relisted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.market.visit.relisted += 1;
+                self.market.own.retain(|l| l.id != *id);
+                self.market_next(s)?;
+            }
+            (BrokerPacket::SellWindow { object_id: item, low, .. }, MarketStage::Pricing(want)) if *item == want => self.list_item(s, object_id, want, *low)?,
+            (BrokerPacket::RegisterResult { message, listing }, MarketStage::Listing(_)) => {
+                match listing {
+                    Some(l) if *message == 0 => {
+                        info!(item = l.item_id, count = l.count, price = l.total_price, "listed on the broker");
+                        self.stats.listed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.market.visit.listed += 1;
+                        self.market.relist_price.remove(&l.item_id);
+                        self.market.unsold.remove(&l.item_id);
+                    }
+                    _ => {
+                        warn!(message, "the broker refused the listing");
+                        self.market.visit.no_more_listing = true;
+                    }
+                }
+                self.market_next(s)?;
+            }
+            (BrokerPacket::Searched { items, .. }, MarketStage::Searching) => {
+                let budget = self.kinah_now().saturating_sub(KINAH_RESERVE) * BUY_SHARE_PERCENT / 100;
+                let scrolls = BUFF_SCROLLS.saturating_sub(self.carried_scrolls());
+                let mut picks = pick_buys(items, &self.buy_wants(), budget, scrolls, &self.market.name);
+                debug!(found = items.len(), picks = picks.len(), budget, "broker search");
+                for l in items.iter().take(10) {
+                    debug!(item = l.item_id, count = l.count, price = l.total_price, avg = l.avg_price, seller = %l.seller, split = l.split, "broker listing");
+                }
+                picks.reverse(); // popped from the end: best first
+                self.market.visit.to_buy = picks;
+                self.market_next(s)?;
+            }
+            // the server shows the search again after a purchase
+            (BrokerPacket::Searched { .. }, MarketStage::Buying(_)) => self.market_next(s)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Prices an item with the broker's lowest listing and lists it, or leaves it to the merchant.
+    fn list_item(&mut self, s: &Session, broker: u32, object_id: u32, low: u64) -> Result<(), ClientError> {
+        let Some(&(item_id, count)) = self.world.inventory.get(&object_id) else { return self.market_next(s) };
+        let npc_price = self.brain.as_ref().and_then(|b| b.data().items.get(item_id)).map_or(0, |t| t.price);
+        let relist = self.market.relist_price.get(&item_id).copied();
+        let unsold = self.market.unsold.contains(&item_id);
+        let Some(unit) = price_for(low, npc_price, self.market.price_factor, relist, unsold) else {
+            info!(item = item_id, low, npc_price, "not worth the broker: for the merchant");
+            self.market.merchant_only.insert(item_id);
+            return self.market_next(s);
+        };
+        // 2 % fee, at least 10 (the server may add a tax on top)
+        let fee = (unit * count / 50).max(10);
+        if self.kinah_now() < fee * 2 {
+            debug!(fee, kinah = self.kinah_now(), "no kinah for the broker fee");
+            self.market.visit.no_more_listing = true;
+            return self.market_next(s);
+        }
+        debug!(item = item_id, count, unit, low, npc_price, ?relist, unsold, "listing");
+        s.send(cm::register_broker_item(broker, object_id, unit, count, true))?;
+        self.set_market_stage(MarketStage::Listing(object_id));
+        Ok(())
+    }
+
+    /// Timeouts: a broker that doesn't open fails; an unanswered step is skipped.
+    pub(super) fn market_tick(&mut self, s: &Session) -> Result<(), ClientError> {
+        let State::Brokering { object_id, stage, since } = self.state else { return Ok(()) };
+        match stage {
+            MarketStage::Dialog if since.elapsed() > ANSWER_TIMEOUT => {
+                warn!("broker didn't answer");
+                self.end_visit(s, object_id, false)?;
+            }
+            // the window may come without a new page: the broker is targeted, go on
+            MarketStage::Window if since.elapsed() > WINDOW_WAIT => self.market_next(s)?,
+            MarketStage::Dialog | MarketStage::Window => {}
+            _ if since.elapsed() > ANSWER_TIMEOUT => {
+                debug!(?stage, "no broker answer: next step");
+                self.market_next(s)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listing(id: u32, item_id: u32, total_price: u64, count: u64, seller: &str, split: bool) -> Listing {
+        Listing { id, item_id, total_price, avg_price: 0, count, seller: seller.into(), split }
+    }
+
+    #[test]
+    fn prices() {
+        // under the cheapest listing
+        assert_eq!(price_for(1000, 100, 3.0, None, false), Some(950));
+        // nobody lists it: merchant price × factor
+        assert_eq!(price_for(0, 100, 3.0, None, false), Some(300));
+        assert_eq!(price_for(0, 100, 4.5, None, false), Some(450));
+        // taken back after a day: at most half the old price
+        assert_eq!(price_for(1000, 100, 3.0, Some(400), false), Some(400));
+        // came back unsold: half
+        assert_eq!(price_for(0, 100, 3.0, None, true), Some(150));
+        // never under the merchant price
+        assert_eq!(price_for(90, 100, 3.0, None, false), None);
+        assert_eq!(price_for(0, 100, 3.0, Some(60), false), None);
+    }
+
+    #[test]
+    fn relisting_after_a_day() {
+        let l = |days_left| OwnListing { id: 1, item_id: 2, total_price: 100, count: 1, days_left };
+        assert!(!relist_due(&l(8)));
+        assert!(!relist_due(&l(7)));
+        assert!(relist_due(&l(6)));
+        assert!(relist_due(&l(0)));
+    }
+
+    #[test]
+    fn buying() {
+        let wants: HashMap<u32, Want> = [
+            (10, Want::Gear { slot: 8, gain: 20.0 }),
+            (11, Want::Gear { slot: 8, gain: 30.0 }),
+            (12, Want::Gear { slot: 32, gain: 5.0 }),
+            (50, Want::Scroll),
+        ]
+        .into();
+        let listings = [
+            listing(1, 10, 1000, 1, "Other", false),  // 0.020 gain/kinah
+            listing(2, 11, 3000, 1, "Other", false),  // 0.010: same slot, worse value
+            listing(3, 12, 100, 1, "Other", false),   // 0.050
+            listing(4, 12, 50, 1, "Me", false),       // ours
+            listing(5, 99, 10, 1, "Other", false),    // not wanted
+            listing(6, 50, 400, 4, "Other", true),    // 100 each, split
+            listing(7, 50, 300, 10, "Other", false),  // 30 each, but 10 > wanted and no split
+        ];
+        let picks = pick_buys(&listings, &wants, 2000, 3, "Me");
+        assert_eq!(picks, vec![(3, 1, 100), (1, 1, 1000), (6, 3, 300)]);
+        // a small budget buys what fits
+        assert_eq!(pick_buys(&listings, &wants, 150, 0, "Me"), vec![(3, 1, 100)]);
+    }
+}

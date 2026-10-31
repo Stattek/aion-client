@@ -43,6 +43,8 @@ pub struct SkillTemplate {
     pub id: u16,
     pub name: String,
     pub level: u8,
+    /// `group`: the skill's line across ranks (stigmas give skills by group).
+    pub group: String,
     pub activation: Activation,
     /// `skillsubtype`: ATTACK, HEAL, BUFF, DEBUFF, …
     pub sub_type: String,
@@ -75,6 +77,33 @@ pub struct SkillTemplate {
     /// Passive that lets the player hold a one-handed weapon in the off-hand (`<wpndual>`,
     /// `WeaponDualEffect`).
     pub dual_wield: bool,
+    /// `counter_skill`: usable only for 5 s after the player dodged, parried, blocked or resisted
+    /// an attack (`Skill.canUseSkill`; the server ignores the cast silently otherwise).
+    pub counter: Option<Counter>,
+    /// Items the skill uses up (`<actions><itemuse itemid count>`, e.g. Bandage Heal's
+    /// bandages); without them the server refuses it with 1300018.
+    pub items: Vec<(u32, u32)>,
+}
+
+/// What a counter skill waits for (`counter_skill`; `AttackStatus.getBaseStatus`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Counter {
+    Dodge,
+    Parry,
+    Block,
+    Resist,
+}
+
+impl Counter {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "DODGE" => Counter::Dodge,
+            "PARRY" => Counter::Parry,
+            "BLOCK" => Counter::Block,
+            "RESIST" => Counter::Resist,
+            _ => return None,
+        })
+    }
 }
 
 impl SkillTemplate {
@@ -83,6 +112,7 @@ impl SkillTemplate {
             id,
             name: String::new(),
             level: 1,
+            group: String::new(),
             activation: Activation::Other,
             sub_type: String::new(),
             cooldown: 0,
@@ -102,6 +132,8 @@ impl SkillTemplate {
             motion: None,
             mastery: None,
             dual_wield: false,
+            counter: None,
+            items: Vec::new(),
         }
     }
 
@@ -141,6 +173,8 @@ pub enum Mastery {
 #[derive(Debug, Default)]
 pub struct SkillData {
     skills: HashMap<u16, SkillTemplate>,
+    /// Skill ids per `group`.
+    groups: HashMap<String, Vec<u16>>,
 }
 
 const SUPPORTED_START_CONDITIONS: &[&[u8]] = &[b"chain", b"weapon", b"mp", b"hp", b"dp"];
@@ -163,6 +197,7 @@ impl SkillData {
                         let mut s = SkillTemplate::new(id);
                         s.name = attr(&e, b"name").unwrap_or_default();
                         s.level = attr(&e, b"lvl").and_then(|v| v.parse().ok()).unwrap_or(1);
+                        s.group = attr(&e, b"group").unwrap_or_default();
                         s.activation = match attr(&e, b"activation").as_deref() {
                             Some("ACTIVE") => Activation::Active,
                             Some("PASSIVE") => Activation::Passive,
@@ -177,6 +212,7 @@ impl SkillData {
                         s.cooldown_id = attr(&e, b"cooldownId").and_then(|v| v.parse().ok());
                         s.cast_ms = attr(&e, b"duration").and_then(|v| v.parse().ok()).unwrap_or(0);
                         s.ammo_speed = attr(&e, b"ammospeed").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                        s.counter = attr(&e, b"counter_skill").as_deref().and_then(Counter::parse);
                         if is_start {
                             cur = Some(s);
                         } else {
@@ -186,7 +222,7 @@ impl SkillData {
                     }
                     let Some(s) = cur.as_mut() else { continue };
                     match tag.as_slice() {
-                        b"startconditions" | b"useconditions" | b"endconditions" | b"effects" if is_start => section = tag.clone(),
+                        b"startconditions" | b"useconditions" | b"endconditions" | b"effects" | b"actions" if is_start => section = tag.clone(),
                         b"properties" => {
                             s.first_target = attr(&e, b"first_target").unwrap_or_default();
                             s.target_relation = attr(&e, b"target_relation").unwrap_or_default();
@@ -210,6 +246,18 @@ impl SkillData {
                                     })
                                 }
                                 b"weapon" => s.weapons = attr(&e, b"weapon").map(|w| w.split_whitespace().map(str::to_string).collect()),
+                                // what the skill needs to start (DP skills: `<dp value="2000"/>`,
+                                // the server refuses them silently below it); costs come from the
+                                // end conditions, the larger of the two counts
+                                b"mp" | b"hp" | b"dp" => {
+                                    let value = attr(&e, b"value").and_then(|v| v.parse().ok()).unwrap_or(0);
+                                    let cost = match tag.as_slice() {
+                                        b"mp" => &mut s.mp_cost,
+                                        b"hp" => &mut s.hp_cost,
+                                        _ => &mut s.dp_cost,
+                                    };
+                                    *cost = (*cost).max(value);
+                                }
                                 _ => {}
                             }
                             if !SUPPORTED_START_CONDITIONS.contains(&tag.as_slice()) && s.unsupported_condition.is_none() {
@@ -220,15 +268,20 @@ impl SkillData {
                         b"armormastery" if section == b"effects" => s.mastery = attr(&e, b"armor").map(Mastery::Armor),
                         b"shieldmastery" if section == b"effects" => s.mastery = Some(Mastery::Shield),
                         b"wpndual" if section == b"effects" => s.dual_wield = true,
+                        b"itemuse" if section == b"actions" => {
+                            if let Some(item) = attr(&e, b"itemid").and_then(|v| v.parse().ok()) {
+                                s.items.push((item, attr(&e, b"count").and_then(|v| v.parse().ok()).unwrap_or(1)));
+                            }
+                        }
                         _ if section == b"useconditions" && tag == b"move_casting" => {
                             s.move_casting = attr(&e, b"allow").as_deref() != Some("false");
                         }
                         _ if section == b"endconditions" => {
                             let value = attr(&e, b"value").and_then(|v| v.parse().ok()).unwrap_or(0);
                             match tag.as_slice() {
-                                b"mp" => s.mp_cost = value,
-                                b"hp" => s.hp_cost = value,
-                                b"dp" => s.dp_cost = value,
+                                b"mp" => s.mp_cost = s.mp_cost.max(value),
+                                b"hp" => s.hp_cost = s.hp_cost.max(value),
+                                b"dp" => s.dp_cost = s.dp_cost.max(value),
                                 _ => {}
                             }
                         }
@@ -241,14 +294,27 @@ impl SkillData {
                             data.skills.insert(s.id, s);
                         }
                     }
-                    b"startconditions" | b"useconditions" | b"endconditions" | b"effects" => section.clear(),
+                    b"startconditions" | b"useconditions" | b"endconditions" | b"effects" | b"actions" => section.clear(),
                     _ => {}
                 },
                 Event::Eof => break,
                 _ => {}
             }
         }
+        for s in data.skills.values() {
+            if !s.group.is_empty() {
+                data.groups.entry(s.group.clone()).or_default().push(s.id);
+            }
+        }
+        for ids in data.groups.values_mut() {
+            ids.sort_unstable();
+        }
         Ok(data)
+    }
+
+    /// The skills of a group (`SkillData.getSkillTemplatesByGroup`).
+    pub fn in_group(&self, group: &str) -> impl Iterator<Item = &SkillTemplate> {
+        self.groups.get(group).into_iter().flatten().filter_map(|id| self.skills.get(id))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &SkillTemplate> {

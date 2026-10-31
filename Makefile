@@ -13,6 +13,11 @@ BEHAVIOR    ?= quest
 QUESTS      ?= campaign-first
 # seconds; 0 = until Ctrl-C
 DURATION    ?= 0
+# ms between bot logins: the game server warns above 30 connections a minute from one IP
+# (network.properties flood.long.warn) and refuses above 60, so stay over 2000
+STAGGER_MS  ?= 2100
+# broker listings of items nobody else lists: the merchant price times this
+BROKER_PRICE_FACTOR ?= 3
 EXTRA       ?=
 RUST_LOG    ?= info,aion_bot=debug
 # memory guards: the bot's own watchdog, and a hard address-space cap from the kernel
@@ -23,16 +28,18 @@ LOG         ?= aion-bots-$(shell date +%Y%m%d-%H%M%S).log
 BOT = ./target/release/aion-bot
 export AION_STATIC_DATA = $(STATIC_DATA)
 
-.PHONY: help build test run run-group audit nav
+.PHONY: help build test run run-group run-broker audit nav
 
 help:
 	@echo "make build      release build of the bot"
 	@echo "make test       unit tests + server-data tests (AION_STATIC_DATA=$(STATIC_DATA))"
 	@echo "make run        run BOTS=$(BOTS) for DURATION=$(DURATION) s, log to aion-bots-<time>.log"
 	@echo "make run-group  same, with --recruit-first (the first bot recruits a group at once)"
+	@echo "make run-broker same, with --broker-first (the first bot goes to a broker at once, travelling to a map with one)"
 	@echo "make audit      per-race quest coverage report"
 	@echo "make nav        build missing navmeshes into $(NAV)/ (all maps: ~20 min, 1.3 GB)"
-	@echo "Test flags for the first bot via EXTRA, e.g. EXTRA=--sell-first (sell now), --bind-first, --recruit-first."
+	@echo "Test flags for the first bot via EXTRA, e.g. EXTRA=--sell-first (sell now), --bind-first, --recruit-first, --broker-first."
+	@echo "Logins are STAGGER_MS=$(STAGGER_MS) ms apart; broker listings nobody undercuts: merchant price x BROKER_PRICE_FACTOR=$(BROKER_PRICE_FACTOR)."
 	@echo "Run one bot process at a time; RUST_LOG=info,aion_client=trace logs every packet."
 
 build:
@@ -44,10 +51,14 @@ test:
 run: build
 	RUST_LOG=$(RUST_LOG) prlimit --as=$(AS_LIMIT) $(BOT) --login $(LOGIN) --bots $(BOTS) \
 		--behavior $(BEHAVIOR) --quests $(QUESTS) --nav $(NAV) --data $(STATIC_DATA) \
-		--duration $(DURATION) --max-rss-mb $(MAX_RSS_MB) $(EXTRA) 2>&1 | tee $(LOG)
+		--duration $(DURATION) --max-rss-mb $(MAX_RSS_MB) --stagger-ms $(STAGGER_MS) \
+		--broker-price-factor $(BROKER_PRICE_FACTOR) $(EXTRA) 2>&1 | tee $(LOG)
 
 run-group:
 	$(MAKE) run EXTRA="--recruit-first $(EXTRA)"
+
+run-broker:
+	$(MAKE) run EXTRA="--broker-first $(EXTRA)"
 
 audit: build
 	$(BOT) --audit-quests --nav $(NAV) --data $(STATIC_DATA)

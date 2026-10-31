@@ -744,11 +744,11 @@ impl Bot<'_> {
         };
         let Some(&(target, hp, damage, distance)) = pick else { return Ok(false) };
         let me = target == self.world.me;
-        let Some(choice) = book.choose_heal(self.world.stats.mp, distance, me) else { return Ok(false) };
+        let Some(choice) = book.choose_heal(self.world.stats.mp, distance, me, &self.world.inventory) else { return Ok(false) };
         if choice.cast_ms > 0 {
             // moving cancels a cast
             self.stop_moving(s)?;
-            if matches!(self.state, State::Moving { .. }) {
+            if self.on_the_way() {
                 self.state = State::Idle { until: Instant::now() + Duration::from_millis(choice.cast_ms as u64 + 300) };
             }
         }
@@ -819,7 +819,7 @@ impl Bot<'_> {
         if leader.position.distance(&self.world.position) > FOLLOW_DIST {
             debug!(distance = leader.position.distance(&self.world.position), "following the leader");
             self.move_to(s, leader.position, FOLLOW_DIST / 2.0, Goal::Follow)?;
-            if matches!(self.state, State::Moving { .. }) {
+            if self.on_the_way() {
                 return Ok(FollowerTurn::Busy);
             }
             // no path to the leader (it flies, or is across a gap)

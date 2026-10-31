@@ -119,6 +119,12 @@ pub struct Args {
     /// Testing bags: the first bot of the run sells at the nearest merchant right away.
     #[arg(long)]
     pub sell_first: bool,
+    /// Testing the broker: the first bot of the run visits the nearest broker right away.
+    #[arg(long)]
+    pub broker_first: bool,
+    /// Broker listings of items nobody else lists: the merchant price times this.
+    #[arg(long, default_value_t = 3.0)]
+    pub broker_price_factor: f32,
     /// Stop the whole run when the process uses more memory than this (MB), instead of letting a
     /// runaway allocation freeze the machine.
     #[arg(long, default_value_t = 4096)]

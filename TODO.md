@@ -34,24 +34,36 @@ Bot behaviour still to build, in order.
    - Done: groups share quests. While grouped with another bot, a bot shares its active quests
      (CM_QUEST_SHARE) and members take the ones they would do, so the coordinator's driver
      advances them for everyone.
-3. **Market**: list loot on the broker; anything listed too long gets relisted at 50 % of its price
-   or lower. Also buy buff scrolls there: no NPC sells them.
-   - Take part in the player economy: buy stigmas, gear and other useful items (potions, buff
-     scrolls) from other players at the broker, only what is useful to the bot's class (stigmas
-     for its class, gear it can wear and that beats what it has).
-   - Sell on the broker what the bot has no use for, and when the cube is running out of space.
-   - Put the rarest items on the broker instead of selling them to NPC merchants. This changes
-     the bag code (`crates/aion-bot/src/bot/bags.rs`): today `to_sell` sells everything not kept
-     to the merchant, rare items included. It has to keep items the broker should get (by
-     `ItemTemplate.quality`: e.g. RARE and above, by value in price,
-     items such as buffs, and medals obtained from siege participation)
-     out of the merchant sale and hand them to the broker listing instead.
-4. **Abyss fortress sieges**: take part in the sieges the bots can manage, forming alliances when
+3. **Market** (done)
+   - Bots use the broker on maps that have one (none in Poeta/Ishalgen). Loot worth more there
+     (tradeable and RARE or better, or buff scrolls for the other class line) is held back from
+     merchants, the 6 most valuable stacks; the rest goes to the merchant as before.
+   - A visit collects sold and expired listings, takes back listings up a day or more (fewer than
+     7 of 8 days left) and relists them at half price (expired ones too), and lists up to 10:
+     5 % under the cheapest listing of the item, else the merchant price × `--broker-price-factor`
+     (default 3); never under the merchant price (then the merchant gets it).
+   - Buying: gear that beats what the bot wears (best gain per kinah, one per slot) and buff
+     scrolls of its class (up to 5), with at most 40 % of the kinah above 2000, never its own
+     listings. `--broker-first` sends the first bot to the nearest broker for testing.
+4. **Stigmas** (built, unit-tested; live test pending on level-20 bots)
+   - The stigma quests (Elyos 1929, Asmodian 2900) unlock the slots: their step that waits for
+     the quest stigma to be equipped (`onEquipItemEvent`) is a quest task now.
+   - Slots: 1/2/3 regular from level 20/30/40, advanced 1/2/3 from 45/50/55, filled in order.
+     The bot wears the stigmas whose skills its skill book would cast (attacks first, then
+     heals, then buffs), only into empty slots, and only with the equip fee (25 000 kinah,
+     LEGEND 50 000, UNIQUE 100 000) plus a reserve on hand.
+   - Stigma bundles and sacks are opened; selectable ones (the quests' Stigma Support Bundle)
+     get the best stigma for the bot picked (SM_SHOW_DECOMPOSABLE → CM_SELECT_DECOMPOSABLE).
+   - Stigmas of the bot's class and unopened bundles are kept; other classes' go to the broker.
+     The broker buys one stigma per visit for a free slot no held stigma fills.
+   - Not done: no NPC sells 4.8 stigmas (none in the server data); swapping a worn stigma for a
+     better one; enchanting (charging) stigmas.
+5. **Abyss fortress sieges**: take part in the sieges the bots can manage, forming alliances when
    a siege starts.
-5. **Group instances**: form groups for quests that send the player into a group instance.
+6. **Group instances**: form groups for quests that send the player into a group instance.
    Open-world quests carry no group flag; a later hint could be kill targets rated
    `ELITE`/`HERO`/`LEGENDARY` in `npc_templates.xml`.
-6. **Getting out of places with no way out**: when a bot can't get out of where it is (stuck on a
+7. **Getting out of places with no way out**: when a bot can't get out of where it is (stuck on a
    piece of navmesh that no walk, jump, drop or glide leaves, cut off from every quest goal and
    teleporter), it uses the Return and Escape features to go back to the obelisk it is bound at,
    instead of wandering in place until the run ends.

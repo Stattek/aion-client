@@ -47,6 +47,8 @@ const MAX_FAILURES: u32 = 6;
 /// A quest this many levels below ours or fewer still fits; older ones give little experience,
 /// and better-fitting quests on other maps go first.
 const LEVEL_FIT: u8 = 4;
+/// This close to an item-use zone's center counts as inside it.
+const USE_ZONE_NEAR: f32 = 8.0;
 
 /// One thing to do next.
 #[derive(Debug, Clone, PartialEq)]
@@ -63,6 +65,8 @@ pub enum Task {
     Approach { quest: u32, npc: u32 },
     /// Use a quest item from the inventory.
     UseItem { quest: u32, item: u32 },
+    /// Equip a quest item (the stigma quests' quest stigma, into a stigma slot).
+    EquipItem { quest: u32, item: u32 },
     /// Walk into a quest zone.
     Visit { quest: u32, zone: String, at: Position },
     /// Fly through flying rings: `(center, plane normal)` each.
@@ -88,6 +92,7 @@ impl Task {
             | Task::Gather { quest, .. }
             | Task::Approach { quest, .. }
             | Task::UseItem { quest, .. }
+            | Task::EquipItem { quest, .. }
             | Task::Visit { quest, .. }
             | Task::Rings { quest, .. }
             | Task::Windstream { quest, .. }
@@ -259,7 +264,7 @@ pub struct Brain {
     /// Map → ways out of it.
     edges: HashMap<u32, Vec<Edge>>,
     /// Map → flight transports on it.
-    flights: HashMap<u32, Vec<Flight>>,
+    flights: Arc<HashMap<u32, Vec<Flight>>>,
     /// Side quests a campaign quest of our race needs finished first (two levels deep).
     campaign_prereqs: std::collections::HashSet<u32>,
     /// Quests to pick up anywhere in the world (`world_offer`).
@@ -275,7 +280,7 @@ impl Brain {
     pub fn new(data: Arc<GameData>, focus: QuestFocus, race: Race, class_id: u32) -> Self {
         let race = if race == Race::Asmodian { QuestRace::Asmodians } else { QuestRace::Elyos };
         let edges = travel_edges(&data, race);
-        let flights = flights(&data, race);
+        let flights = Arc::new(flights(&data, race));
         let campaign_prereqs = campaign_prereqs(&data, race);
         let pickups = pickups(&data, race);
         Self {
@@ -354,19 +359,27 @@ impl Brain {
         race_ok && class_ok && kind_ok && !t.is_repeatable()
     }
 
-    /// Whether we would start `quest` if a group member shared it: one we do (`wanted`), at our
-    /// level, its prerequisites done, not done or active already, not shelved, not solo.
+    /// Whether we would start `quest` if a group member shared it: one we do (`wanted`), fitting
+    /// our level (`LEVEL_FIT`), its prerequisites done, not done or active already, not shelved, not solo.
     pub fn would_take(&self, world: &World, quest: u32) -> bool {
         let Some(t) = self.data.quests.get(quest) else { return false };
         let level = world.stats.level.min(255) as u8;
         self.wanted(t)
             && t.min_level <= level
+            && level - t.min_level <= LEVEL_FIT
             && (t.max_level == 0 || level <= t.max_level)
             && t.requires.iter().all(|r| world.is_completed(*r))
             && !world.is_completed(quest)
             && world.quest(quest).is_none_or(|q| q.status == quest_status::NONE || q.status == quest_status::LOCKED)
             && !self.shelved(quest)
             && !self.data.solo(quest)
+    }
+
+    /// Worth doing now at our level: Ascension, or a quest at most `LEVEL_FIT` levels below us.
+    /// Outleveled quests (old missions of the starting zone, say) wait until nothing fitting is left.
+    fn fits(&self, world: &World, quest: u32) -> bool {
+        let level = world.stats.level.min(255) as u8;
+        ASCENSION.contains(&quest) || self.data.quests.get(quest).is_none_or(|t| level.saturating_sub(t.min_level) <= LEVEL_FIT)
     }
 
     fn shelved(&self, quest: u32) -> bool {
@@ -483,14 +496,10 @@ impl Brain {
         None
     }
 
-    /// Flight transports on the current map this character may take (quest done, kinah).
-    pub fn flights<'a>(&'a self, world: &'a World) -> impl Iterator<Item = &'a Flight> {
-        let kinah = world.item_count(KINAH);
-        self.flights
-            .get(&world.world_id)
-            .into_iter()
-            .flatten()
-            .filter(move |f| f.required_quest.is_none_or(|q| world.is_completed(q)) && kinah >= f.price as u64)
+    /// What moving needs from the game data, for the bot to keep while the brain is busy (it is
+    /// taken out of the bot while a quest task runs, and quest walks are what fly or take flights).
+    pub fn travel(&self) -> Travel {
+        Travel { data: self.data.clone(), flights: self.flights.clone() }
     }
 
     /// No path to this spot: skip it for a while. Returns whether the NPC has another spot on
@@ -618,19 +627,33 @@ impl Brain {
             .filter_map(|q| self.data.quests.get(q.quest_id).filter(|t| self.wanted(t)).map(|t| (*q, t.is_campaign())))
             .collect();
         active.sort_by_key(|(q, campaign)| (!ASCENSION.contains(&q.quest_id), q.status != quest_status::REWARD, !campaign, q.quest_id));
-        for (q, _) in active {
+        // quests fitting our level first (started, then a new one), outleveled ones after
+        let (fit, old): (Vec<_>, Vec<_>) = active.into_iter().partition(|(q, _)| self.fits(world, q.quest_id));
+        if let Some(task) = self.first_active(world, fit.iter().map(|(q, _)| *q)) {
+            return Some(task);
+        }
+        let pick = self.pick_up(world, |t| !t.is_campaign(), |_| true);
+        if pick.as_ref().is_some_and(|t| self.fits(world, t.quest())) {
+            return pick;
+        }
+        self.first_active(world, old.iter().map(|(q, _)| *q)).or(pick)
+    }
+
+    /// The first of `quests` (started ones) with something to do; those with nothing are shelved.
+    fn first_active(&mut self, world: &World, quests: impl Iterator<Item = QuestEntry>) -> Option<Task> {
+        for q in quests {
             match self.active_task(world, &q) {
                 Some(task) => return Some(task),
                 None => self.shelve(q.quest_id, "nothing left to try"),
             }
         }
-
-        self.pick_up(world, |t| !t.is_campaign(), |_| true)
+        None
     }
 
     /// `--quests campaign-first`: active campaign quests, then picking up a campaign quest, then
     /// active side quests (those unlocking a campaign quest first), then picking up a side quest
-    /// (the same order).
+    /// (the same order); all of that first for quests fitting our level (`fits`), then for
+    /// outleveled ones.
     fn campaign_first_task(&mut self, world: &World) -> Option<Task> {
         let unlocks = |id: u32| self.campaign_prereqs.contains(&id);
         let mut active: Vec<(QuestEntry, bool, bool)> = world
@@ -641,24 +664,25 @@ impl Brain {
             .filter_map(|q| self.data.quests.get(q.quest_id).filter(|t| self.wanted(t)).map(|t| (*q, t.is_campaign(), unlocks(q.quest_id))))
             .collect();
         active.sort_by_key(|(q, campaign, unlocking)| (!ASCENSION.contains(&q.quest_id), !campaign, !unlocking, q.status != quest_status::REWARD, q.quest_id));
-        let (campaign, side): (Vec<_>, Vec<_>) = active.into_iter().partition(|(_, c, _)| *c);
-        for (q, _, _) in campaign {
-            match self.active_task(world, &q) {
-                Some(task) => return Some(task),
-                None => self.shelve(q.quest_id, "nothing left to try"),
-            }
-        }
-        if let Some(task) = self.pick_up(world, |t| !t.is_campaign(), |t| t.is_campaign()) {
+        let (fit, old): (Vec<_>, Vec<_>) = active.into_iter().partition(|(q, _, _)| self.fits(world, q.quest_id));
+        let (campaign, side): (Vec<_>, Vec<_>) = fit.into_iter().partition(|(_, c, _)| *c);
+        if let Some(task) = self.first_active(world, campaign.iter().map(|(q, _, _)| *q)) {
             return Some(task);
         }
-        for (q, _, _) in side {
-            match self.active_task(world, &q) {
-                Some(task) => return Some(task),
-                None => self.shelve(q.quest_id, "nothing left to try"),
-            }
+        let pick_campaign = self.pick_up(world, |t| !t.is_campaign(), |t| t.is_campaign());
+        if pick_campaign.as_ref().is_some_and(|t| self.fits(world, t.quest())) {
+            return pick_campaign;
+        }
+        if let Some(task) = self.first_active(world, side.iter().map(|(q, _, _)| *q)) {
+            return Some(task);
         }
         let prereqs = self.campaign_prereqs.clone();
-        self.pick_up(world, move |t| !prereqs.contains(&t.id), |_| true)
+        let pick_side = self.pick_up(world, move |t| !prereqs.contains(&t.id), |_| true);
+        if pick_side.as_ref().is_some_and(|t| self.fits(world, t.quest())) {
+            return pick_side;
+        }
+        // nothing fits our level: outleveled quests (campaign first, as sorted), then anything
+        self.first_active(world, old.iter().map(|(q, _, _)| *q)).or(pick_campaign).or(pick_side)
     }
 
     /// A quest to pick up: one offered on this map (`offer`) if it fits our level; else the one
@@ -748,6 +772,17 @@ impl Brain {
         let hinted: Vec<u32> = s.npc_vars.iter().filter(|(_, v)| v.contains(&var0)).map(|(n, _)| *n).collect();
         let quest = q.quest_id;
 
+        // the step that waits for an item to be equipped (`onEquipItemEvent`); steps past 63
+        // are the whole var value (`changeQuestStep` with varNum -1)
+        if q.status == quest_status::START {
+            let at = |from: u8| if from > 0x3f { q.vars & 0x00ff_ffff == from as u32 } else { var0 == from };
+            if s.equip_vars.iter().any(|&(from, _)| at(from)) {
+                if let Some(&item) = s.equip_items.iter().find(|i| world.item_count(**i) > 0 && !used_items.contains(i)) {
+                    return Some(Task::EquipItem { quest, item });
+                }
+            }
+        }
+
         if q.status == quest_status::REWARD {
             if t.can_report && t.reward_choices(self.reward_group) == 0 && !reported {
                 return Some(Task::Report { quest });
@@ -829,6 +864,13 @@ impl Brain {
             if let Some(task) = self.zone_task(world, quest, s, &visited) {
                 return Some(task);
             }
+            // the item works only in its zone (`isInsideItemUseZone`): walk in first
+            if let Some((zone, z)) = self.use_zone(world, s) {
+                let center = Position { x: z.x, y: z.y, z: z.z, heading: 0 };
+                if world.position.distance_2d(&center) > USE_ZONE_NEAR {
+                    return Some(Task::Visit { quest, zone, at: center });
+                }
+            }
             return Some(Task::UseItem { quest, item });
         }
         // kill events only count in their var range, when the handler says
@@ -884,6 +926,14 @@ impl Brain {
         None
     }
 
+    /// The zone on this map the quest's items have to be used in, by the name prefix the handler
+    /// gives (`MapRegion.isInsideItemUseZone` matches names starting with it).
+    fn use_zone(&self, world: &World, s: &aion_data::QuestScript) -> Option<(String, aion_data::ZoneCenter)> {
+        s.use_zones.iter().find_map(|prefix| {
+            self.data.quests.zones.iter().find(|(name, z)| z.map_id == world.world_id && name.starts_with(prefix.as_str())).map(|(n, z)| (n.clone(), *z))
+        })
+    }
+
     fn zone_task(&self, world: &World, quest: u32, s: &aion_data::QuestScript, visited: &[String]) -> Option<Task> {
         s.zones.iter().filter(|z| !visited.contains(z)).find_map(|zone| {
             let z = self.data.quests.zones.get(zone).filter(|z| z.map_id == world.world_id)?;
@@ -916,6 +966,25 @@ fn campaign_prereqs(data: &GameData, race: QuestRace) -> std::collections::HashS
 /// Whether `npc` is a teleporter that serves `race` (the other race's ones are hostile).
 fn serves(data: &GameData, npc: u32, race: QuestRace) -> bool {
     data.quests.npc(npc).is_none_or(|t| t.serves(race))
+}
+
+/// Game data and flight transports, shared with the brain.
+#[derive(Debug, Clone)]
+pub struct Travel {
+    pub data: Arc<GameData>,
+    flights: Arc<HashMap<u32, Vec<Flight>>>,
+}
+
+impl Travel {
+    /// Flight transports on the current map this character may take (quest done, kinah).
+    pub fn flights<'a>(&'a self, world: &'a World) -> impl Iterator<Item = &'a Flight> {
+        usable_flights(&self.flights, world)
+    }
+}
+
+fn usable_flights<'a>(flights: &'a HashMap<u32, Vec<Flight>>, world: &'a World) -> impl Iterator<Item = &'a Flight> {
+    let kinah = world.item_count(KINAH);
+    flights.get(&world.world_id).into_iter().flatten().filter(move |f| f.required_quest.is_none_or(|q| world.is_completed(q)) && kinah >= f.price as u64)
 }
 
 /// Flight transports by map, starting at each spawn of their teleporter.
@@ -977,6 +1046,16 @@ fn pickups(data: &GameData, race: QuestRace) -> Vec<Pickup> {
     out
 }
 
+/// Teleporters that serve only Daevas whatever their locations say (`DialogService` AIRLINE_SERVICE:
+/// the Poeta and Ishalgen ones answer others with a NO_RIGHT page): the quest that makes us one.
+fn daeva_only(npc: u32) -> Option<u32> {
+    match npc {
+        203194 => Some(1006), // Poeta: Ascension (Elyos)
+        203679 => Some(2008), // Ishalgen: Ascension (Asmodians)
+        _ => None,
+    }
+}
+
 /// Teleporter and portal NPCs by the map they stand on, with where they lead.
 fn travel_edges(data: &GameData, race: QuestRace) -> HashMap<u32, Vec<Edge>> {
     let mut edges: HashMap<u32, Vec<Edge>> = HashMap::new();
@@ -991,7 +1070,8 @@ fn travel_edges(data: &GameData, race: QuestRace) -> HashMap<u32, Vec<Edge>> {
             for l in locs {
                 if let Some(to) = data.travel.teleport_locations.get(&l.loc_id).filter(|p| p.map_id != map) {
                     let hop = Hop::Teleporter { loc_id: l.loc_id };
-                    edges.entry(map).or_default().push(Edge { npc, hop, to_map: to.map_id, required_quest: l.required_quest, min_level: 0, price: l.price });
+                    let required_quest = l.required_quest.or(daeva_only(npc));
+                    edges.entry(map).or_default().push(Edge { npc, hop, to_map: to.map_id, required_quest, min_level: 0, price: l.price });
                 }
             }
         }
@@ -1098,6 +1178,18 @@ pub struct TalkRun {
     pub avoid: Vec<u16>,
 }
 
+/// What a talk needs to know about its quest (the caller works it out from game data and our
+/// state).
+#[derive(Debug, Default)]
+pub struct QuestTalk {
+    pub reward_choices: u8,
+    pub buttons: Vec<(u16, Vec<u8>)>,
+    pub var: u8,
+    pub has_items: bool,
+    pub reward_index: u16,
+    pub avoid: Vec<u16>,
+}
+
 impl TalkRun {
     /// Starts talking (CM_SHOW_DIALOG).
     pub fn start(object_id: u32, npc: u32, quest: u32, reward_choices: u8, buttons: Vec<(u16, Vec<u8>)>, var: u8) -> (Self, Vec<u8>) {
@@ -1122,6 +1214,30 @@ impl TalkRun {
             avoid: Vec::new(),
         };
         (run, cm::show_dialog(object_id))
+    }
+
+    /// Takes what the caller knows about the quest.
+    pub fn set_quest_talk(&mut self, t: QuestTalk) {
+        self.reward_choices = t.reward_choices;
+        self.buttons = t.buttons;
+        self.var = t.var;
+        self.has_items = t.has_items;
+        self.reward_index = t.reward_index;
+        self.avoid = t.avoid;
+    }
+
+    /// Whether page `d` is about another of our quests than the one we came for (the NPC shows
+    /// e.g. its reward first): then call `switch_quest` before `on_page`.
+    pub fn switches_quest(&self, d: &Dialog) -> bool {
+        d.object_id == self.object_id && d.quest_id != 0 && d.quest_id != self.quest
+    }
+
+    /// Talks about `quest` from now on, with its own buttons and reward choice.
+    pub fn switch_quest(&mut self, quest: u32, t: QuestTalk) {
+        debug!(from = self.quest, to = quest, "dialog switched quest");
+        self.quest = quest;
+        self.sent.clear();
+        self.set_quest_talk(t);
     }
 
     fn send(&mut self, action: u16, ext: u16) -> TalkStep {
@@ -1167,11 +1283,9 @@ impl TalkRun {
         if d.object_id != self.object_id {
             return TalkStep::Wait;
         }
-        if d.quest_id != 0 && d.quest_id != self.quest {
-            // the NPC shows another of our quests first (e.g. its reward): handle that one
-            debug!(from = self.quest, to = d.quest_id, "dialog switched quest");
-            self.quest = d.quest_id;
-            self.sent.clear();
+        if self.switches_quest(&d) {
+            // the caller didn't switch: nothing known about that quest (first reward, no buttons)
+            self.switch_quest(d.quest_id, QuestTalk::default());
         }
         let echo = self.last.is_some_and(|(a, _)| a == d.page);
         self.last = None;
@@ -1261,6 +1375,30 @@ mod tests {
     use super::*;
     use aion_proto::codec::Reader;
 
+    #[test]
+    fn starting_zone_teleporters_need_ascension() {
+        use aion_data::{Point, Spot, TeleLocation, TeleportKind};
+        let mut data = GameData {
+            skills: Default::default(),
+            motions: Default::default(),
+            quests: Default::default(),
+            travel: Default::default(),
+            items: Default::default(),
+            decomposables: Default::default(),
+            solo_quests: Default::default(),
+        };
+        let loc = TeleLocation { loc_id: 4, kind: TeleportKind::Regular, teleport_id: 0, price: 800, required_quest: None };
+        for npc in [203194, 900] {
+            data.quests.spawns.insert(npc, vec![Spot { map_id: 1, x: 0.0, y: 0.0, z: 0.0 }]);
+            data.travel.teleporters.insert(npc, vec![loc]);
+        }
+        data.travel.teleport_locations.insert(4, Point { map_id: 2, x: 0.0, y: 0.0, z: 0.0 });
+        let edges = travel_edges(&data, QuestRace::All);
+        let need = |npc| edges[&1].iter().find(|e| e.npc == npc).map(|e| e.required_quest);
+        assert_eq!(need(203194), Some(Some(1006)));
+        assert_eq!(need(900), Some(None));
+    }
+
     /// Map 1 (here) has a teleporter to map 2 (500 kinah) and map 3 (50 000 kinah). Quest 10
     /// starts here (level 3), 20 on map 2 (level 10), 30 on map 3 (level 11), 40 on map 2
     /// (level 11, needs quest 99 done).
@@ -1272,6 +1410,7 @@ mod tests {
             quests: Default::default(),
             travel: Default::default(),
             items: Default::default(),
+            decomposables: Default::default(),
             solo_quests: Default::default(),
         };
         for (id, min_level, npc, map, requires) in [(10, 3, 100, 1, None), (20, 10, 200, 2, None), (30, 11, 300, 3, None), (40, 11, 400, 2, Some(99))] {
@@ -1296,6 +1435,29 @@ mod tests {
         world.nearby_quests = vec![(10, true)];
         world.inventory.insert(7, (KINAH, 1_000));
         (brain, world)
+    }
+
+    /// The stigma quests' step: at the whole var value 99 with the quest stigma in the cube,
+    /// equip it; at another step, or once tried, not.
+    #[test]
+    fn equip_step_of_the_stigma_quest() {
+        let (mut brain, mut world) = world_quests();
+        let mut t = QuestTemplate::new(50);
+        t.category = "MISSION".into();
+        t.script.kind = "java".into();
+        t.script.talk_npcs = vec![100];
+        t.script.npc_vars = vec![(100, vec![99 & 0x3f])];
+        t.script.equip_items = vec![140000001, 140000002];
+        t.script.equip_vars = vec![(99, 97)];
+        Arc::get_mut(&mut brain.data).expect("only the brain holds the data").quests.quests.insert(50, t);
+        world.inventory.insert(8, (140000002, 1));
+        let q = QuestEntry { quest_id: 50, status: quest_status::START, vars: 99 };
+        world.quests.insert(50, q);
+        assert_eq!(brain.active_task(&world, &q), Some(Task::EquipItem { quest: 50, item: 140000002 }));
+        brain.item_used(&world, 50, 140000002);
+        assert_ne!(brain.active_task(&world, &q), Some(Task::EquipItem { quest: 50, item: 140000002 }));
+        let q = QuestEntry { quest_id: 50, status: quest_status::START, vars: 4 };
+        assert!(!matches!(brain.active_task(&world, &q), Some(Task::EquipItem { .. })));
     }
 
     /// Against the server data (`AION_STATIC_DATA`): a level 11 character whose quests below
@@ -1326,13 +1488,34 @@ mod tests {
     #[test]
     fn shared_quests_we_would_take() {
         let (brain, mut world) = world_quests();
-        assert!(brain.would_take(&world, 20) && brain.would_take(&world, 10));
+        assert!(brain.would_take(&world, 20));
+        // 10 is 8 levels below us: outleveled
+        assert!(!brain.would_take(&world, 10));
         // 40 needs 99 first; unknown quests never
         assert!(!brain.would_take(&world, 40) && !brain.would_take(&world, 12345));
-        world.stats.level = 9;
-        assert!(!brain.would_take(&world, 20));
+        world.stats.level = 7;
+        assert!(!brain.would_take(&world, 20) && brain.would_take(&world, 10));
         world.completed.insert(10, 1);
         assert!(!brain.would_take(&world, 10));
+    }
+
+    #[test]
+    fn outleveled_quests_in_progress_wait() {
+        let talk = |quest, npc, accept| Some(Task::Talk { quest, npc, accept });
+        for focus in [QuestFocus::All, QuestFocus::CampaignFirst] {
+            let (mut brain, mut world) = world_quests();
+            brain.focus = focus;
+            // quest 10 (level 3) started long ago, 8 levels below us: 20 on map 2 fits first
+            world.quests.insert(10, QuestEntry { quest_id: 10, status: quest_status::START, vars: 0 });
+            assert_eq!(brain.next_task(&world), talk(20, 200, true), "{focus:?}");
+            // once 20 is done (and 30, 40 are out of reach) the old quest comes back
+            world.completed.insert(20, 1);
+            assert_eq!(brain.next_task(&world), talk(10, 100, false), "{focus:?}");
+            // at a level it fits, it goes first
+            world.completed.remove(&20);
+            world.stats.level = 7;
+            assert_eq!(brain.next_task(&world), talk(10, 100, false), "{focus:?}");
+        }
     }
 
     #[test]
@@ -1406,6 +1589,22 @@ mod tests {
         // reward window → pick the first reward
         let s = run.on_page(Dialog { object_id: 5, page: 5, quest_id: 1001 }, &st);
         assert_eq!(action_of(&s), act::SELECTED_QUEST_REWARD1);
+    }
+
+    #[test]
+    fn dialog_switch_drops_the_other_quests_reward_choice() {
+        let st = |_| quest_status::REWARD;
+        // came for 1005 with reward 3 of 3 chosen; the NPC shows 1123's reward (no choices) first
+        let (mut run, _) = TalkRun::start(5, 203075, 1005, 3, vec![], 0);
+        run.reward_index = 2;
+        let d = Dialog { object_id: 5, page: 5, quest_id: 1123 };
+        assert!(run.switches_quest(&d));
+        run.switch_quest(1123, QuestTalk::default());
+        assert_eq!(action_of(&run.on_page(d, &st)), act::SELECTED_QUEST_NOREWARD);
+        // the same without the caller's switch
+        let (mut run, _) = TalkRun::start(5, 203075, 1005, 3, vec![], 0);
+        run.reward_index = 2;
+        assert_eq!(action_of(&run.on_page(d, &st)), act::SELECTED_QUEST_NOREWARD);
     }
 
     #[test]

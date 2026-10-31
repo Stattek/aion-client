@@ -224,3 +224,88 @@ fn quest_sharing_flags() {
     assert!(q.get(2007).unwrap().cannot_share);
     assert!(!q.get(2202).unwrap().cannot_share);
 }
+
+#[test]
+fn item_use_zones() {
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        eprintln!("AION_STATIC_DATA not set, skipping");
+        return;
+    };
+    let data = GameData::load(&dir).unwrap();
+    // Ascension (Elyos): the bottle is filled only on the island in Cliona Lake
+    let q = data.quests.get(1006).expect("Ascension");
+    assert_eq!(q.script.use_zones, vec!["LF1_ITEMUSEAREA_Q1006".to_string()]);
+    let z = data.quests.zones.get("LF1_ITEMUSEAREA_Q1006_210010000").expect("zone");
+    assert_eq!((z.map_id, z.bottom, z.top), (210010000, 95.0, 145.0));
+}
+
+#[test]
+fn kill_var_ranges() {
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        eprintln!("AION_STATIC_DATA not set, skipping");
+        return;
+    };
+    let data = GameData::load(&dir).unwrap();
+    // Funny Floating Fungus: fungus kills count at vars 1..5 (`var > 0 && var < 6`), the one at 6 rewards
+    let q = data.quests.get(24011).expect("24011");
+    let mut vars = q.script.kill_vars.clone();
+    vars.sort();
+    assert_eq!(vars, vec![(1, 6), (6, 7)]);
+}
+
+#[test]
+fn dp_skills_need_their_dp() {
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        eprintln!("AION_STATIC_DATA not set, skipping");
+        return;
+    };
+    let data = GameData::load(&dir).unwrap();
+    // Minstrel's Flair: `<startconditions><dp value="2000"/>`
+    assert_eq!(data.skills.get(4457).expect("Minstrel's Flair").dp_cost, 2000);
+}
+
+#[test]
+fn counter_and_item_skills() {
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        eprintln!("AION_STATIC_DATA not set, skipping");
+        return;
+    };
+    let data = GameData::load(&dir).unwrap();
+    // Scout's Counterattack: only after a dodge
+    let counter = data.skills.get(3209).expect("Counterattack");
+    assert_eq!(counter.counter, Some(aion_data::Counter::Dodge));
+    assert!(counter.items.is_empty());
+    // Bandage Heal uses up a bandage
+    let bandage = data.skills.get(245).expect("Bandage Heal");
+    assert_eq!(bandage.items, vec![(169300002, 1)]);
+    assert_eq!(bandage.counter, None);
+}
+
+#[test]
+fn stigmas_bundles_and_the_stigma_quests() {
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        eprintln!("AION_STATIC_DATA not set, skipping");
+        return;
+    };
+    let data = GameData::load(&dir).unwrap();
+    // Crippling Cut (Inert): a gladiator stigma giving the FI_CRIPPLINGCUT skills
+    let s = data.items.get(140001304).expect("Crippling Cut (Inert)");
+    assert!(s.is_stigma());
+    assert_eq!(s.stigma.as_ref().unwrap().groups, vec!["FI_CRIPPLINGCUT".to_string()]);
+    assert!(data.skills.in_group("FI_CRIPPLINGCUT").count() > 0);
+    assert_eq!(s.restrict[1], 20);
+    // LEGEND stigmas cost more to equip
+    assert_eq!(data.items.get(140001103).unwrap().stigma_fee(), 50_000);
+    // the stigma quests' reward bundle: pick one
+    let bundle = data.decomposables.get(188053787).expect("Stigma Support Bundle");
+    assert!(bundle.selectable && bundle.items.contains(&140001304));
+    // a Stigma Sack opens into bundles
+    assert!(data.decomposables.get(188053783).is_some_and(|d| !d.selectable && d.items.contains(&188053784)));
+    // the quest stigma's equip step
+    let asmo = &data.quests.get(2900).expect("No Escaping Destiny").script;
+    assert_eq!(asmo.equip_vars, vec![(99, 97)]);
+    assert_eq!(asmo.equip_items, vec![140000001, 140000002, 140000003, 140000004]);
+    let ely = &data.quests.get(1929).expect("A Sliver of Darkness").script;
+    assert_eq!(ely.equip_vars, vec![(98, 96)]);
+    assert_eq!(ely.equip_items.len(), 4);
+}

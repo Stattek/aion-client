@@ -421,8 +421,10 @@ pub mod sm {
     pub const STATS_STATUS_UNK: u16 = 276;
     pub const MARK_FRIENDLIST: u16 = 279;
     pub const CHALLENGE_LIST: u16 = 280;
+    /// SM_SHOW_DECOMPOSABLE: the choices of a selectable bundle (`S_DISASSEMBLY_ITEMLIST`).
     pub const FIRST_SHOW_DECOMPOSABLE: u16 = 284;
     pub const MEGAPHONE: u16 = 285;
+    /// SM_SELECT_DECOMPOSABLE_RESULT: whether the pick was handed out (`S_SELECT_DISASSEMBLY_ITEM_RESULT`).
     pub const SECONDARY_SHOW_DECOMPOSABLE: u16 = 286;
     pub const TUNE_RESULT: u16 = 288;
     pub const UNWRAP_ITEM: u16 = 289;

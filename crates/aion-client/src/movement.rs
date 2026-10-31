@@ -25,7 +25,10 @@ pub struct Mover {
     corners: Vec<usize>,
     /// Corner currently walked towards.
     leg: usize,
+    /// Speed the move was started with (the unslowed one for walking).
+    nominal: f32,
     speed: f32,
+    /// When walking at `speed` from the start would have got us where we are now.
     started: Instant,
     last_update: Instant,
 }
@@ -60,7 +63,8 @@ impl Mover {
             along.push(along[i - 1] + points[i - 1].distance(&points[i]));
         }
         let now = Instant::now();
-        let mut mover = Self { points, along, corners: corner_idx, leg: 0, speed: speed.max(0.5), started: now, last_update: now };
+        let speed = speed.max(0.5);
+        let mut mover = Self { points, along, corners: corner_idx, leg: 0, nominal: speed, speed, started: now, last_update: now };
         let packet = mover.leg_packet(from);
         (mover, packet)
     }
@@ -79,6 +83,27 @@ impl Mover {
             d.heading = prev.heading_towards(&d);
         }
         d
+    }
+
+    /// The speed the move was started with.
+    pub fn nominal(&self) -> f32 {
+        self.nominal
+    }
+
+    pub fn speed(&self) -> f32 {
+        self.speed
+    }
+
+    /// Goes on at another speed (a slow came or went) from where we are now.
+    pub fn set_speed(&mut self, speed: f32) {
+        let speed = speed.max(0.5);
+        if (speed - self.speed).abs() < 0.01 {
+            return;
+        }
+        let d = self.travelled();
+        self.speed = speed;
+        let now = Instant::now();
+        self.started = now.checked_sub(Duration::from_secs_f32(d / speed)).unwrap_or(now);
     }
 
     fn total(&self) -> f32 {
@@ -192,6 +217,19 @@ mod tests {
         let second = m.position_at(m.along[m.corners[0]] + 5.0);
         assert!((second.y - 5.0).abs() < 0.01 && second.heading == 30, "{second:?}");
         assert_eq!(m.position_at(1e9).y, 10.0);
+    }
+
+    #[test]
+    fn speed_change_keeps_the_distance_walked() {
+        let from = Position { x: 0.0, y: 0.0, z: 0.0, heading: 0 };
+        let to = Position { x: 100.0, y: 0.0, z: 0.0, heading: 0 };
+        let (mut m, _) = Mover::start(from, to, 6.0);
+        m.started -= Duration::from_secs(2);
+        let before = m.position().x;
+        m.set_speed(3.0);
+        assert!((m.position().x - before).abs() < 0.05, "{} vs {before}", m.position().x);
+        assert_eq!(m.nominal(), 6.0);
+        assert_eq!(m.speed(), 3.0);
     }
 
     #[test]

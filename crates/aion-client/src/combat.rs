@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aion_data::{weapon_key, Activation, BodyType, GameData, SkillTemplate};
+use aion_data::{weapon_key, Activation, BodyType, Counter, GameData, SkillTemplate};
 use tracing::debug;
 
 /// Starting weapon group per class (`player_initial_data.xml`); specializations inherit it.
@@ -67,6 +67,8 @@ pub enum Refusal {
     CantCast,
     /// 1300023 `STR_SKILL_CANCELED`: the cast was interrupted (a hit, a move).
     Interrupted,
+    /// 1300018 `STR_SKILL_NOT_ENOUGH_ITEM`: an item the skill uses up is missing.
+    NotEnoughItem,
 }
 
 impl Refusal {
@@ -79,9 +81,19 @@ impl Refusal {
             1300021 => Refusal::NotReady,
             1300026 | 1300066 | 1300006 => Refusal::CantCast,
             1300023 => Refusal::Interrupted,
+            1300018 => Refusal::NotEnoughItem,
             _ => return None,
         })
     }
+}
+
+/// What the skill book would use a skill for (stigmas are chosen by it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SkillUse {
+    Buff,
+    FriendHeal,
+    SelfHeal,
+    Attack,
 }
 
 /// What a chosen skill is aimed at.
@@ -104,15 +116,31 @@ pub struct Choice {
     pub range: f32,
 }
 
+/// How long after a dodge/parry/block/resist a counter skill is tried. The server allows 5 s
+/// from when it sent the SM_ATTACK; the margin covers the way there and back.
+pub const COUNTER_WINDOW: Duration = Duration::from_millis(4000);
+
 /// Situation the skill choice depends on.
 #[derive(Debug, Clone, Copy)]
-pub struct Context {
+pub struct Context<'a> {
     pub hp_percent: u32,
     pub mp: u32,
+    /// Divine power: DP skills need theirs (the server ignores the cast silently otherwise).
+    pub dp: u32,
     /// Distance to the enemy target, if there is one.
     pub target_distance: Option<f32>,
+    /// The farthest the target can be (it may be walking somewhere): projectile flight times
+    /// use it, since the server keeps a client hit time that is too long but flags a short one.
+    pub target_max_distance: Option<f32>,
     /// Weapon attack range (meters) from SM_STATS_INFO.
     pub attack_range: f32,
+    /// Inventory (object id → (template id, count)): skills that use up items need them.
+    pub inventory: &'a HashMap<u32, (u32, u64)>,
+}
+
+/// Whether the inventory holds what a skill uses up.
+fn has_items(t: &SkillTemplate, inventory: &HashMap<u32, (u32, u64)>) -> bool {
+    t.items.iter().all(|&(item, count)| inventory.values().filter(|(tpl, _)| *tpl == item).map(|(_, n)| n).sum::<u64>() >= count as u64)
 }
 
 #[derive(Debug)]
@@ -140,6 +168,8 @@ pub struct SkillBook {
     last_buff: HashMap<u16, Instant>,
     /// Consecutive unanswered casts per skill.
     failures: HashMap<u16, u32>,
+    /// When we last dodged, parried, blocked or resisted a hit (counter skills).
+    last_counter: HashMap<Counter, Instant>,
 }
 
 impl SkillBook {
@@ -159,6 +189,7 @@ impl SkillBook {
             last_chain: None,
             last_buff: HashMap::new(),
             failures: HashMap::new(),
+            last_counter: HashMap::new(),
         }
     }
 
@@ -171,6 +202,31 @@ impl SkillBook {
             && t.unsupported_condition.is_none()
             && t.weapons.as_ref().is_none_or(|w| w.iter().any(|g| g == weapon_group))
             && (t.is_offensive() || t.is_self_heal() || t.is_self_buff() || t.is_friend_heal())
+    }
+
+    /// What we would cast a skill for with the weapon in hand, if anything.
+    pub fn would_use(&self, t: &SkillTemplate) -> Option<SkillUse> {
+        if !self.usable(t) {
+            return None;
+        }
+        Some(if t.is_offensive() {
+            SkillUse::Attack
+        } else if t.is_self_heal() {
+            SkillUse::SelfHeal
+        } else if t.is_friend_heal() {
+            SkillUse::FriendHeal
+        } else {
+            SkillUse::Buff
+        })
+    }
+
+    /// SM_SKILL_REMOVE: a skill we no longer have (a stigma taken off).
+    pub fn forget(&mut self, skill_id: u16) {
+        self.learned.retain(|&(id, _)| id != skill_id);
+        self.known.retain(|&(id, _)| id != skill_id);
+        if self.pending.as_ref().is_some_and(|p| p.skill_id == skill_id) {
+            self.pending = None;
+        }
     }
 
     /// The weapon group skills are checked against (`SWORD`, `GREATSWORD`, …).
@@ -251,15 +307,25 @@ impl SkillBook {
         }
     }
 
+    /// Counter skills only right after the matching dodge/parry/block/resist.
+    fn counter_ok(&self, t: &SkillTemplate, now: Instant) -> bool {
+        t.counter.is_none_or(|c| self.last_counter.get(&c).is_some_and(|at| now.duration_since(*at) < COUNTER_WINDOW))
+    }
+
+    /// We fended off a hit (SM_ATTACK counter flag on us): counter skills open up.
+    pub fn on_counter(&mut self, counter: Counter) {
+        self.last_counter.insert(counter, Instant::now());
+    }
+
     /// Picks the next skill, or `None` to keep auto-attacking.
     pub fn choose(&self, ctx: &Context) -> Option<Choice> {
         if self.busy() {
             return None;
         }
         let now = Instant::now();
-        let affordable = |t: &SkillTemplate| t.mp_cost <= ctx.mp;
+        let affordable = |t: &SkillTemplate| t.mp_cost <= ctx.mp && t.dp_cost <= ctx.dp && has_items(t, ctx.inventory);
         let candidates: Vec<&SkillTemplate> =
-            self.known().filter(|t| self.ready(t, now) && affordable(t) && self.chain_ok(t, now)).collect();
+            self.known().filter(|t| self.ready(t, now) && affordable(t) && self.chain_ok(t, now) && self.counter_ok(t, now)).collect();
 
         let make = |t: &SkillTemplate, target: SkillTarget, distance: f32| {
             let (hit, _) = self.data.skill_hit_times(t, self.body, self.weapon_key, 1.0, distance).unwrap_or((0, 0));
@@ -293,7 +359,7 @@ impl SkillBook {
         // chain follow-ups first (they expire), then the skill with the longest cooldown
         let offensive = candidates.iter().filter(|t| t.is_offensive() && in_range(t));
         let best = offensive.max_by_key(|t| (t.chain.as_ref().is_some_and(|c| c.precategory.is_some()), t.cooldown, t.id))?;
-        Some(make(best, SkillTarget::Enemy, dist))
+        Some(make(best, SkillTarget::Enemy, ctx.target_max_distance.unwrap_or(dist).max(dist)))
     }
 
     /// Whether we know a heal that can be cast on others.
@@ -303,7 +369,7 @@ impl SkillBook {
 
     /// A heal for a group member `distance` meters away (`Friend`), or for ourselves (`Me`, at
     /// distance 0): instant ones first, then the strongest (longest cooldown).
-    pub fn choose_heal(&self, mp: u32, distance: f32, me: bool) -> Option<Choice> {
+    pub fn choose_heal(&self, mp: u32, distance: f32, me: bool, inventory: &HashMap<u32, (u32, u64)>) -> Option<Choice> {
         if self.busy() {
             return None;
         }
@@ -311,7 +377,7 @@ impl SkillBook {
         let t = self
             .known()
             .filter(|t| t.is_friend_heal() || (me && t.is_self_heal()))
-            .filter(|t| self.ready(t, now) && t.mp_cost <= mp && distance <= t.range.unwrap_or(25.0))
+            .filter(|t| self.ready(t, now) && t.mp_cost <= mp && t.dp_cost == 0 && has_items(t, inventory) && distance <= t.range.unwrap_or(25.0))
             .min_by_key(|t| (t.cast_ms, u32::MAX - t.cooldown))?;
         let (hit, _) = self.data.skill_hit_times(t, self.body, self.weapon_key, 1.0, distance).unwrap_or((0, 0));
         let level = self.known.iter().find(|&&(id, _)| id == t.id).map(|&(_, l)| l).unwrap_or(1);
@@ -370,6 +436,10 @@ impl SkillBook {
             // don't restart it under every blow
             Refusal::Interrupted => {
                 self.disabled_until.insert(p.skill_id, Instant::now() + Duration::from_secs(8));
+            }
+            // our inventory view was off (the choice checks the items)
+            Refusal::NotEnoughItem => {
+                self.disabled_until.insert(p.skill_id, Instant::now() + Duration::from_secs(60));
             }
             _ => {}
         }

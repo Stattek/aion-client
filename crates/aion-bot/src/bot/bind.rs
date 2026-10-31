@@ -168,7 +168,7 @@ impl Bot<'_> {
             Some((object_id, at)) => self.move_to(s, at, 1.5, Goal::Bind { object_id })?,
             None => self.move_to(s, o.spot, 3.0, Goal::Bind { object_id: 0 })?,
         }
-        if !matches!(self.state, State::Moving { .. }) {
+        if !self.on_the_way() {
             warn!(npc = o.npc, "obelisk out of reach");
             self.bind_failed();
             return Ok(false);

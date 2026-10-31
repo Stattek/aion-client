@@ -143,6 +143,8 @@ pub struct InventoryItem {
     pub count: u64,
     /// Equipment slot mask when equipped (EQUIPPED_SLOT blob entry), 0 otherwise.
     pub equipped: u64,
+    /// Equipment only.
+    pub state: Option<ItemState>,
 }
 
 #[derive(Debug, Clone)]
@@ -160,11 +162,14 @@ pub enum ServerPacket {
     QuitResponse { result: u8, value: u32 },
     NpcInfo(NpcInfo),
     Delete { object_id: u32, animation: u8 },
-    Move { object_id: u32, position: Position, move_type: u8 },
+    /// `destination`: where a moving NPC is heading (absolute target point), if it is.
+    Move { object_id: u32, position: Position, move_type: u8, destination: Option<Position> },
     StatsInfo(StatsInfo),
     StatUpdateHp { hp: u32, max_hp: u32 },
     AttackStatus { object_id: u32, value: i32, kind: u8, percent: u8 },
-    Attack { attacker: u32, target: u32, target_hp_percent: u8, attacker_hp_percent: u8 },
+    /// `counter`: what the target did against the first hit, `counter_flag::*` (it lets a
+    /// player target use a counter skill for 5 s, `Player.setLastCounterSkill`).
+    Attack { attacker: u32, target: u32, target_hp_percent: u8, attacker_hp_percent: u8, counter: u16 },
     AttackResponse { message: u8, count: u8 },
     TargetSelected { object_id: u32, level: u16, max_hp: u32, hp: u32 },
     /// Own death: revive options.
@@ -190,6 +195,8 @@ pub enum ServerPacket {
     /// Cutscene start. The server ignores CM_MOVE until the client answers CM_PLAY_MOVIE_END.
     PlayMovie(PlayMovie),
     StatUpdateMp { mp: u32, max_mp: u32 },
+    /// SM_STATUPDATE_DP: divine power now (DP skills need it, `<dp value>`).
+    StatUpdateDp { dp: u16 },
     /// Learned skills `(id, level)`; `append` is false for the full list sent on entering the world.
     SkillList { skills: Vec<(u16, u16)> },
     /// A cast with a cast time started (sent to everyone around the caster).
@@ -197,6 +204,12 @@ pub enum ServerPacket {
     /// A skill went off. `cooldown` is in 100 ms units; `chain_success` enables chain follow-ups.
     CastSpellResult { effector: u32, target: Option<u32>, skill_id: u16, level: u8, cooldown: u32, hit_time: u16, chain_success: bool },
     SkillCancel { effector: u32, skill_id: u16 },
+    /// SM_SKILL_REMOVE: a skill we lost (a stigma taken off, a temporary skill).
+    SkillRemove { skill_id: u16, level: u8 },
+    /// SM_SHOW_DECOMPOSABLE: the items a selectable bundle offers us, `(row index, item id, count)`.
+    ShowDecomposable { object_id: u32, items: Vec<(u8, u32, u32)> },
+    /// SM_SELECT_DECOMPOSABLE_RESULT: `granted` = the pick is in the cube and the bundle used up.
+    SelectDecomposableResult { object_id: u32, granted: bool },
     /// `(skill id, remaining seconds)`.
     SkillCooldown { cooldowns: Vec<(u16, u32)> },
     /// System message by id (`SM_SYSTEM_MESSAGE` static factories in the server name them).
@@ -219,7 +232,7 @@ pub enum ServerPacket {
     InventoryItems { replace: bool, items: Vec<InventoryItem> },
     /// Stack size change of an item; `None` when the packet doesn't carry it (equipment).
     /// `equipped`: the slot mask after an equip/unequip (0 = taken off), when the update says.
-    InventoryUpdate { object_id: u32, count: Option<u64>, equipped: Option<u64> },
+    InventoryUpdate { object_id: u32, count: Option<u64>, equipped: Option<u64>, state: Option<ItemState> },
     DeleteItem { object_id: u32 },
     /// Use bar of an object (quest objects, chests): `action` 1 = started (runs `time_ms`), 2 = ended or cancelled.
     UseObject { player: u32, target: u32, time_ms: u32, action: u8 },
@@ -238,6 +251,7 @@ pub enum ServerPacket {
     GatherUpdate { action: u8, item_id: u32 },
     /// An item use cast (`cast_ms` 0 = done).
     ItemUsageAnimation { player: u32, item_id: u32, cast_ms: u32 },
+    Broker(BrokerPacket),
     Other { index: u16 },
 }
 
@@ -257,13 +271,30 @@ pub mod emotion {
     /// Quest/teleporter flight along a path (value: flight path id); the client flies it and
     /// answers CM_EMOTION LAND_FLYTELEPORT (7) at the end.
     pub const START_FLYTELEPORT: u8 = 6;
+    /// End of a flight transport/windstream (echo of our CM_EMOTION 7).
+    pub const LAND_FLYTELEPORT: u8 = 7;
     /// Took off (answer to CM_EMOTION FLY; no answer when the server refuses).
     pub const FLY: u8 = 13;
     /// Landed: CM_EMOTION LAND, or the server ended the flight (flight time used up, left the fly zone).
     pub const LAND: u8 = 14;
     pub const DIE: u8 = 18;
+    /// Weapon drawn / sheathed, running or standing (echoes of our CM_EMOTION).
+    pub const ATTACKMODE_IN_MOVE: u8 = 24;
+    pub const NEUTRALMODE_IN_MOVE: u8 = 25;
+    pub const ATTACKMODE_IN_STANDING: u8 = 38;
+    pub const NEUTRALMODE_IN_STANDING: u8 = 39;
+    /// Our movement speed changed (buff, slow, soul sickness): the speed field has the new one.
+    pub const CHANGE_SPEED: u8 = 35;
     pub const START_LOOT: u8 = 40;
     pub const END_LOOT: u8 = 41;
+}
+
+/// SM_ATTACK counter flag: how the target fended off the first hit (`SM_ATTACK.writeImpl`).
+pub mod counter_flag {
+    pub const BLOCK: u16 = 32;
+    pub const PARRY: u16 = 64;
+    pub const DODGE: u16 = 128;
+    pub const RESIST: u16 = 256;
 }
 
 /// `SM_LOOT_STATUS.Status`.
@@ -338,7 +369,10 @@ impl ServerPacket {
                 let (x, y, z) = (r.f32()?, r.f32()?, r.f32()?);
                 let heading = r.u8()?;
                 let move_type = r.u8()?;
-                ServerPacket::Move { object_id, position: Position { x, y, z, heading }, move_type }
+                // POSITION | MANUAL: a target point follows; with ABSOLUTE it is the destination
+                // (NPCs: `NpcMoveController.getTargetX2`), else a player's direction vector
+                let destination = if move_type & 0xE0 == 0xE0 { Some(Position { x: r.f32()?, y: r.f32()?, z: r.f32()?, heading }) } else { None };
+                ServerPacket::Move { object_id, position: Position { x, y, z, heading }, move_type, destination }
             }
             sm::STATS_INFO => {
                 let object_id = r.u32()?;
@@ -441,7 +475,10 @@ impl ServerPacket {
                 let attacker = r.u32()?;
                 r.skip(1 + 2 + 1 + 1)?;
                 let target = r.u32()?;
-                ServerPacket::Attack { attacker, target, target_hp_percent: r.u8()?, attacker_hp_percent: r.u8()? }
+                let (target_hp_percent, attacker_hp_percent) = (r.u8()?, r.u8()?);
+                // the counter flag (a critical-proc id in its place otherwise; 0 when short)
+                let counter = r.u16().unwrap_or(0);
+                ServerPacket::Attack { attacker, target, target_hp_percent, attacker_hp_percent, counter }
             }
             sm::ATTACK_RESPONSE => ServerPacket::AttackResponse { message: r.u8()?, count: r.u8()? },
             sm::TARGET_SELECTED => ServerPacket::TargetSelected {
@@ -487,6 +524,7 @@ impl ServerPacket {
                 no_skip: r.u8()?,
             }),
             sm::STATUPDATE_MP => ServerPacket::StatUpdateMp { mp: r.u32()?, max_mp: r.u32()? },
+            sm::STATUPDATE_DP => ServerPacket::StatUpdateDp { dp: r.u16()? },
             sm::SKILL_LIST => {
                 let n = r.u16()?;
                 r.skip(1)?;
@@ -518,6 +556,21 @@ impl ServerPacket {
                 ServerPacket::CastSpellResult { effector, target, skill_id, level, cooldown, hit_time, chain_success }
             }
             sm::SKILL_CANCEL => ServerPacket::SkillCancel { effector: r.u32()?, skill_id: r.u16()? },
+            sm::SKILL_REMOVE => ServerPacket::SkillRemove { skill_id: r.u16()?, level: r.u8()? },
+            sm::FIRST_SHOW_DECOMPOSABLE => {
+                let object_id = r.u64()? as u32;
+                let n = r.u8()?;
+                let mut items = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    let index = r.u8()?;
+                    let item = r.u32()?;
+                    let count = r.u32()?;
+                    r.skip(4)?; // random bonus, enchant level, appraisal state, constant 1
+                    items.push((index, item, count));
+                }
+                ServerPacket::ShowDecomposable { object_id, items }
+            }
+            sm::SECONDARY_SHOW_DECOMPOSABLE => ServerPacket::SelectDecomposableResult { object_id: r.u64()? as u32, granted: r.u8()? == 0 },
             sm::SKILL_COOLDOWN => {
                 let n = r.u16()?;
                 r.skip(1)?;
@@ -604,17 +657,17 @@ impl ServerPacket {
                     let object_id = r.u32()?;
                     let item_id = r.u32()?;
                     r.str_z()?;
-                    let (count, equipped) = item_blob(&mut r)?;
+                    let b = item_blob(&mut r)?;
                     r.skip(2 + 1)?; // slot, cloth flag
-                    items.push(InventoryItem { object_id, item_id, count: count.unwrap_or(1), equipped: equipped.unwrap_or(0) });
+                    items.push(InventoryItem { object_id, item_id, count: b.count.unwrap_or(1), equipped: b.equipped.unwrap_or(0), state: b.state });
                 }
                 ServerPacket::InventoryItems { replace, items }
             }
             sm::INVENTORY_UPDATE_ITEM => {
                 let object_id = r.u32()?;
                 r.str_z()?;
-                let (count, equipped) = item_blob(&mut r)?;
-                ServerPacket::InventoryUpdate { object_id, count, equipped }
+                let b = item_blob(&mut r)?;
+                ServerPacket::InventoryUpdate { object_id, count: b.count, equipped: b.equipped, state: b.state }
             }
             sm::DELETE_ITEM => ServerPacket::DeleteItem { object_id: r.u32()? },
             sm::PLAYER_INFO => {
@@ -646,31 +699,214 @@ impl ServerPacket {
                 ServerPacket::ItemUsageAnimation { player, item_id: r.u32()?, cast_ms: r.u32()? }
             }
             sm::USE_OBJECT => ServerPacket::UseObject { player: r.u32()?, target: r.u32()?, time_ms: r.u32()?, action: r.u8()? },
+            sm::BROKER_SERVICE => ServerPacket::Broker(broker_service(&mut r)?),
             index => ServerPacket::Other { index },
         })
     }
 }
 
-/// Reads an `ItemInfoBlob` (u16 size, then `{u8 type, body}` entries; `ItemInfoBlob.getFullBlob`)
-/// and returns `(stack size, equipped slot mask)`:
-/// - the stack size when the blob starts with GENERAL_INFO (type 0: u16 mask, u64 count, …), as
-///   it does for every item that can't be equipped (quest items, consumables, materials);
-/// - the slot mask when it starts with EQUIPPED_SLOT (type 6: u64), as equipment does, after a
-///   COMPOSITE_ITEM entry (type 14: 30 bytes) for two-handed weapons. An equip/unequip update
-///   (SM_INVENTORY_UPDATE_ITEM EQUIP_UNEQUIP) carries only that entry.
-fn item_blob(r: &mut Reader) -> Result<(Option<u64>, Option<u64>)> {
-    const GENERAL_INFO: u8 = 0x00;
-    const EQUIPPED_SLOT: u8 = 0x06;
-    const COMPOSITE_ITEM: u8 = 0x0E;
+/// A listing seen in a broker search.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listing {
+    /// Listing id: the listed item's object id (CM_BUY_BROKER_ITEM takes it).
+    pub id: u32,
+    pub item_id: u32,
+    /// Price of the whole listing.
+    pub total_price: u64,
+    pub avg_price: u64,
+    pub count: u64,
+    pub seller: String,
+    pub split: bool,
+}
+
+/// One of our listings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnListing {
+    pub id: u32,
+    pub item_id: u32,
+    pub total_price: u64,
+    pub count: u64,
+    /// Whole days until it expires (listings last 8).
+    pub days_left: u8,
+}
+
+/// A sold or expired listing waiting to be settled.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettledListing {
+    pub item_id: u32,
+    /// Kinah it brought; 0 when it expired unsold (the item comes back).
+    pub earned: u64,
+    pub count: u64,
+}
+
+/// SM_BROKER_SERVICE, by its type byte (`SM_BROKER_SERVICE.writeImpl`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum BrokerPacket {
+    /// 0: a page of search results (36 at most, pages of 9).
+    Searched { total: u32, page: u16, items: Vec<Listing> },
+    /// 1: our listings.
+    Registered(Vec<OwnListing>),
+    /// 3: answer to CM_REGISTER_BROKER_ITEM; `message` 0 = listed (`BrokerMessages` otherwise).
+    RegisterResult { message: u8, listing: Option<OwnListing> },
+    /// 4: a listing taken back.
+    Cancelled { id: u32 },
+    /// 5, the icon: sold or expired listings are waiting, worth `kinah`.
+    SettledIcon { kinah: u64 },
+    /// 5 otherwise: the settle list (after CM_BROKER_SETTLE_ACCOUNT: what is left).
+    Settled { kinah: u64, items: Vec<SettledListing> },
+    /// 6: nothing left to settle.
+    RemoveSettledIcon,
+    /// 7: lowest and highest price of an item on the broker (0 when none is listed).
+    SellWindow { object_id: u32, low: u64, high: u64 },
+    Unknown(u8),
+}
+
+/// `EnchantInfoBlobEntry.SIZE`.
+const ENCHANT_INFO_SIZE: usize = 138;
+
+fn broker_service(r: &mut Reader) -> Result<BrokerPacket> {
+    // item tail after the creator: u16 0, u8 0, POLISH_INFO (4), WRAP_INFO (1), u8 split
+    fn tail(r: &mut Reader) -> Result<bool> {
+        r.skip(2 + 1 + 4 + 1)?;
+        Ok(r.u8()? != 0)
+    }
+    fn own(r: &mut Reader) -> Result<OwnListing> {
+        let (id, item_id, total_price, count) = (r.u32()?, r.u32()?, r.u64()?, r.u64()?);
+        r.skip(8)?;
+        let days_left = r.u8()?;
+        r.skip(ENCHANT_INFO_SIZE)?;
+        r.str_z()?; // creator
+        tail(r)?;
+        Ok(OwnListing { id, item_id, total_price, count, days_left })
+    }
+    Ok(match r.u8()? {
+        0 => {
+            let total = r.u32()?;
+            r.skip(1)?;
+            let page = r.u16()?;
+            let n = r.u16()?;
+            let mut items = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                let (id, item_id, total_price, avg_price, count) = (r.u32()?, r.u32()?, r.u64()?, r.u64()?, r.u64()?);
+                r.skip(ENCHANT_INFO_SIZE)?;
+                let seller = r.str_z()?;
+                r.str_z()?; // creator
+                let split = tail(r)?;
+                items.push(Listing { id, item_id, total_price, avg_price, count, seller, split });
+            }
+            BrokerPacket::Searched { total, page, items }
+        }
+        1 => {
+            r.skip(4)?;
+            let n = r.u16()?;
+            BrokerPacket::Registered((0..n).map(|_| own(r)).collect::<Result<_>>()?)
+        }
+        3 => {
+            let message = r.u8()?;
+            let listing = if message == 0 {
+                r.skip(1)?; // position in the list
+                Some(own(r)?)
+            } else {
+                None
+            };
+            BrokerPacket::RegisterResult { message, listing }
+        }
+        4 => {
+            r.skip(1)?;
+            BrokerPacket::Cancelled { id: r.u32()? }
+        }
+        // the icon (u64 kinah, u32 0, u16 0, u16 1, u8 0) is as long as an empty settle list
+        // (u64 kinah, u32 0, u16 page, u8 0, u16 0): its u16 1 tells them apart
+        5 if r.remaining() == 17 && r.peek(14) == Some(1) => BrokerPacket::SettledIcon { kinah: r.u64()? },
+        5 => {
+            let kinah = r.u64()?;
+            r.skip(4 + 2 + 1)?; // total count, page, clear flag
+            let n = r.u16()?;
+            let mut items = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                let (item_id, earned, count) = (r.u32()?, r.u64()?, r.u64()?);
+                r.skip(8 + 4 + ENCHANT_INFO_SIZE)?;
+                r.str_z()?; // creator
+                items.push(SettledListing { item_id, earned, count });
+            }
+            BrokerPacket::Settled { kinah, items }
+        }
+        6 => BrokerPacket::RemoveSettledIcon,
+        7 => {
+            r.skip(1)?;
+            let object_id = r.u32()?;
+            r.skip(4 + 4 + 1)?;
+            BrokerPacket::SellWindow { object_id, low: r.u64()?, high: r.u64()? }
+        }
+        t => BrokerPacket::Unknown(t),
+    })
+}
+
+/// Bind and identify state of an equipment item (its ENCHANT_INFO blob entry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ItemState {
+    pub soul_bound: bool,
+    /// False until identified: the server writes -1 optional sockets for those
+    /// (`EnchantInfoBlobEntry.writeInfo`), and refuses to equip them.
+    pub identified: bool,
+}
+
+/// What an `ItemInfoBlob` tells about an item.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ItemBlob {
+    count: Option<u64>,
+    equipped: Option<u64>,
+    state: Option<ItemState>,
+}
+
+/// Reads an `ItemInfoBlob` (u16 size, then `{u8 type, body}` entries; `ItemInfoBlob.getFullBlob`):
+/// - the stack size from GENERAL_INFO (type 0: u16 mask, u64 count, …), the last entry; it is
+///   the only one for items that can't be equipped (quest items, consumables, materials);
+/// - the slot mask from EQUIPPED_SLOT (type 6: u64), which equipment starts with, after a
+///   COMPOSITE_ITEM entry (type 14) for two-handed weapons. An equip/unequip update
+///   (SM_INVENTORY_UPDATE_ITEM EQUIP_UNEQUIP) carries only that entry;
+/// - soul-bound and identified from ENCHANT_INFO (type 11: u8 soul bound, u8 enchant level,
+///   u32 skin, i8 optional sockets, …), which follows the slot-type entry.
+///
+/// Entries are walked by their fixed sizes (`*BlobEntry.getSize`) up to GENERAL_INFO; an unknown
+/// type ends the walk with what was read so far.
+fn item_blob(r: &mut Reader) -> Result<ItemBlob> {
     let size = r.u16()? as usize;
     let blob = r.bytes(size)?;
     let u64_at = |at: usize| blob.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
-    match blob.first() {
-        Some(&GENERAL_INFO) => Ok((u64_at(3), None)),
-        Some(&EQUIPPED_SLOT) => Ok((None, u64_at(1))),
-        Some(&COMPOSITE_ITEM) if blob.get(31) == Some(&EQUIPPED_SLOT) => Ok((None, u64_at(32))),
-        _ => Ok((None, None)),
+    let mut out = ItemBlob::default();
+    let mut at = 0;
+    while let Some(&kind) = blob.get(at) {
+        let body = at + 1;
+        let len = match kind {
+            0x00 => {
+                out.count = u64_at(body + 2);
+                break;
+            }
+            0x06 => {
+                out.equipped = u64_at(body);
+                8
+            }
+            0x0B => {
+                if let (Some(&bound), Some(&sockets)) = (blob.get(body), blob.get(body + 6)) {
+                    out.state = Some(ItemState { soul_bound: bound != 0, identified: sockets != 0xFF });
+                }
+                138
+            }
+            0x01 | 0x04 | 0x0D => 16, // weapon, accessory, wing
+            0x02 | 0x03 => 20,        // armour, shield
+            0x05 => 8,                // arrow
+            0x08 | 0x0F | 0x11 => 4,  // stigma shard, conditioning, polish
+            0x0A => 7,                // stat bonus
+            0x0E => 30,               // composite item
+            0x10 => 3,                // premium option
+            0x12 => 1,                // wrap
+            0x13 => 32,               // plume
+            _ => break,
+        };
+        at = body + len;
     }
+    Ok(out)
 }
 
 /// Target block of SM_CASTSPELL / SM_CASTSPELL_RESULT: u8 type, then an object id (0/3/4) or a
@@ -752,6 +988,21 @@ mod tests {
     use crate::codec::Writer;
 
     #[test]
+    fn decomposable_choices() {
+        let mut w = Writer::new();
+        w.u64(0x1234).u8(2);
+        for (i, item) in [(0u8, 140001304u32), (1, 140001305)] {
+            w.u8(i).u32(item).u32(1).u8(0).u8(0).u8(0).u8(1);
+        }
+        let p = ServerPacket::decode(sm::FIRST_SHOW_DECOMPOSABLE, &w.into_inner()).unwrap();
+        assert!(matches!(p, ServerPacket::ShowDecomposable { object_id: 0x1234, ref items } if items == &[(0, 140001304, 1), (1, 140001305, 1)]));
+        let mut w = Writer::new();
+        w.u64(0x1234).u8(0);
+        let p = ServerPacket::decode(sm::SECONDARY_SHOW_DECOMPOSABLE, &w.into_inner()).unwrap();
+        assert!(matches!(p, ServerPacket::SelectDecomposableResult { object_id: 0x1234, granted: true }));
+    }
+
+    #[test]
     fn equipped_slots_from_blobs() {
         // SM_INVENTORY_INFO: a worn torso (EQUIPPED_SLOT first) and a two-handed weapon (COMPOSITE_ITEM first)
         let mut w = Writer::new();
@@ -771,10 +1022,117 @@ mod tests {
         // SM_INVENTORY_UPDATE_ITEM after an equip: only EQUIPPED_SLOT
         let mut w = Writer::new();
         w.u32(20).str_z("hauberk").u16(9).u8(6).u64(0);
-        let ServerPacket::InventoryUpdate { object_id, count, equipped } = ServerPacket::decode(sm::INVENTORY_UPDATE_ITEM, &w.into_inner()).unwrap() else {
+        let ServerPacket::InventoryUpdate { object_id, count, equipped, state } =
+            ServerPacket::decode(sm::INVENTORY_UPDATE_ITEM, &w.into_inner()).unwrap()
+        else {
             panic!()
         };
-        assert_eq!((object_id, count, equipped), (20, None, Some(0)));
+        assert_eq!((object_id, count, equipped, state), (20, None, Some(0), None));
+    }
+
+    /// A full equipment blob: EQUIPPED_SLOT, armour slots, ENCHANT_INFO, PREMIUM_OPTION, two stat
+    /// bonuses, GENERAL_INFO.
+    fn armour_blob(soul_bound: bool, sockets: i8) -> Vec<u8> {
+        let mut b = Writer::new();
+        b.u8(6).u64(0).u8(2).zeros(20);
+        b.u8(11).u8(soul_bound as u8).u8(0).u32(110300578).u8(sockets as u8).u8(0).zeros(138 - 8);
+        b.u8(0x10).zeros(3).u8(0x0A).zeros(7).u8(0x0A).zeros(7);
+        b.u8(0).u16(0).u64(1).str_z("").u8(0).u32(0).u32(0).u32(0).u16(0).u32(0).u16(18);
+        b.into_inner()
+    }
+
+    fn broker(body: Writer) -> BrokerPacket {
+        let ServerPacket::Broker(b) = ServerPacket::decode(sm::BROKER_SERVICE, &body.into_inner()).unwrap() else { panic!() };
+        b
+    }
+
+    /// `writeRegisteredItemInfo`.
+    fn own_listing(w: &mut Writer, id: u32, item_id: u32, total: u64, count: u64, days: u8) {
+        w.u32(id).u32(item_id).u64(total).u64(count).u64(count).u8(days).zeros(138).str_z("");
+        w.u16(0).u8(0).zeros(4).u8(0).u8(1);
+    }
+
+    #[test]
+    fn broker_service_packets() {
+        // search results (`writeItemInfo`)
+        let mut w = Writer::new();
+        w.u8(0).u32(1).u8(0).u16(0).u16(1);
+        w.u32(500).u32(110100636).u64(3000).u64(2500).u64(1).zeros(138).str_z("Seller").str_z("");
+        w.u16(0).u8(0).zeros(4).u8(0).u8(0);
+        let want = Listing { id: 500, item_id: 110100636, total_price: 3000, avg_price: 2500, count: 1, seller: "Seller".into(), split: false };
+        assert_eq!(broker(w), BrokerPacket::Searched { total: 1, page: 0, items: vec![want] });
+        // our listings
+        let mut w = Writer::new();
+        w.u8(1).u32(0).u16(2);
+        own_listing(&mut w, 600, 1, 100, 1, 7);
+        own_listing(&mut w, 601, 2, 50, 5, 3);
+        let BrokerPacket::Registered(l) = broker(w) else { panic!() };
+        assert_eq!((l.len(), l[1].id, l[1].count, l[1].days_left), (2, 601, 5, 3));
+        // listed
+        let mut w = Writer::new();
+        w.u8(3).u8(0).u8(1);
+        own_listing(&mut w, 602, 3, 900, 1, 8);
+        let BrokerPacket::RegisterResult { message: 0, listing: Some(l) } = broker(w) else { panic!() };
+        assert_eq!((l.id, l.total_price), (602, 900));
+        // refused (no space): 174 + 2 + 7 filler bytes
+        let mut w = Writer::new();
+        w.u8(3).u8(1).zeros(174).u16(255).zeros(7);
+        assert_eq!(broker(w), BrokerPacket::RegisterResult { message: 1, listing: None });
+        let mut w = Writer::new();
+        w.u8(4).u8(0).u32(602);
+        assert_eq!(broker(w), BrokerPacket::Cancelled { id: 602 });
+        // type 5: the icon (17 bytes) and the settle list share the id
+        let mut w = Writer::new();
+        w.u8(5).u64(1234).u32(0).u16(0).u16(1).u8(0);
+        assert_eq!(broker(w), BrokerPacket::SettledIcon { kinah: 1234 });
+        let mut w = Writer::new();
+        w.u8(5).u64(900).u32(2).u16(0).u8(0).u16(2);
+        w.u32(3).u64(900).u64(1).u64(1).u32(0).zeros(138).str_z("");
+        w.u32(4).u64(0).u64(2).u64(2).u32(0).zeros(138).str_z("");
+        let want = vec![SettledListing { item_id: 3, earned: 900, count: 1 }, SettledListing { item_id: 4, earned: 0, count: 2 }];
+        assert_eq!(broker(w), BrokerPacket::Settled { kinah: 900, items: want });
+        // an empty settle list has the icon's length (seen live)
+        let mut w = Writer::new();
+        w.u8(5).u64(0).u32(0).u16(0).u8(0).u16(0);
+        assert_eq!(broker(w), BrokerPacket::Settled { kinah: 0, items: vec![] });
+        let mut w = Writer::new();
+        w.u16(6);
+        assert_eq!(broker(w), BrokerPacket::RemoveSettledIcon);
+        let mut w = Writer::new();
+        w.u8(7).u8(0).u32(77).u32(0).u32(0).u8(3).u64(150).u64(400);
+        assert_eq!(broker(w), BrokerPacket::SellWindow { object_id: 77, low: 150, high: 400 });
+    }
+
+    #[test]
+    fn npc_move_destination() {
+        // NPC_RUN_SLOW (0xE4): absolute target point follows
+        let mut w = Writer::new();
+        w.u32(9).f32(1.0).f32(2.0).f32(3.0).u8(10).u8(0xE4).f32(4.0).f32(5.0).f32(6.0);
+        let ServerPacket::Move { position, destination, .. } = ServerPacket::decode(sm::MOVE, &w.into_inner()).unwrap() else { panic!() };
+        assert_eq!((position.x, destination.map(|d| (d.x, d.y, d.z))), (1.0, Some((4.0, 5.0, 6.0))));
+        // IMMEDIATE: position only
+        let mut w = Writer::new();
+        w.u32(9).f32(1.0).f32(2.0).f32(3.0).u8(10).u8(0);
+        let ServerPacket::Move { destination, .. } = ServerPacket::decode(sm::MOVE, &w.into_inner()).unwrap() else { panic!() };
+        assert_eq!(destination, None);
+    }
+
+    #[test]
+    fn item_state_from_enchant_info() {
+        for (bound, sockets, want) in [
+            (false, -1, ItemState { soul_bound: false, identified: false }),
+            (false, 0, ItemState { soul_bound: false, identified: true }),
+            (true, 2, ItemState { soul_bound: true, identified: true }),
+        ] {
+            let b = armour_blob(bound, sockets);
+            let mut w = Writer::new();
+            w.u32(20).str_z("jerkin").u16(b.len() as u16).bytes(&b);
+            let ServerPacket::InventoryUpdate { count, equipped, state, .. } = ServerPacket::decode(sm::INVENTORY_UPDATE_ITEM, &w.into_inner()).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!((count, equipped, state), (Some(1), Some(0), Some(want)));
+        }
     }
 
     #[test]
@@ -835,7 +1193,7 @@ mod tests {
             panic!()
         };
         assert!(!replace);
-        assert_eq!(items[0], InventoryItem { object_id: 10, item_id: 182200001, count: 3, equipped: 0 });
+        assert_eq!(items[0], InventoryItem { object_id: 10, item_id: 182200001, count: 3, equipped: 0, state: None });
         assert_eq!(items[1].count, 1);
     }
 

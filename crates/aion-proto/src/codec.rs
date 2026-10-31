@@ -49,6 +49,11 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
+    /// The byte `at` bytes past the current position, without moving.
+    pub fn peek(&self, at: usize) -> Option<u8> {
+        self.buf.get(self.pos + at).copied()
+    }
+
     pub fn skip(&mut self, n: usize) -> Result<()> {
         self.bytes(n).map(|_| ())
     }

@@ -113,6 +113,21 @@ pub fn equip_item(object_id: u32, slot_mask: u64) -> Vec<u8> {
     w.into_inner()
 }
 
+/// CM_EQUIP_ITEM action 1: take an item off (it goes back to the cube; a stigma's skills go).
+pub fn unequip_item(object_id: u32) -> Vec<u8> {
+    let mut w = client_packet(cm::EQUIP_ITEM);
+    w.u8(1).u64(0).u32(object_id);
+    w.into_inner()
+}
+
+/// CM_SELECT_DECOMPOSABLE: u64 bundle object id, u8 row index of SM_SHOW_DECOMPOSABLE. Picks
+/// the item of a selectable bundle (opened with CM_USE_ITEM).
+pub fn select_decomposable(object_id: u32, index: u8) -> Vec<u8> {
+    let mut w = client_packet(cm::SELECT_DECOMPOSABLE);
+    w.u64(object_id as u64).u8(index);
+    w.into_inner()
+}
+
 /// CM_TUNE: u32 item, u32 tuning scroll (0: identify an unidentified item, a free 5 s use the
 /// server cancels on movement; unidentified equipment can't be equipped).
 pub fn identify_item(object_id: u32) -> Vec<u8> {
@@ -341,6 +356,8 @@ pub mod dialog_action {
     pub const BUY: u16 = 2;
     /// Merchant "sell": the server answers with SM_SELL_ITEM.
     pub const SELL: u16 = 3;
+    /// Broker: opens its window; the broker packets need it targeted.
+    pub const OPEN_VENDOR: u16 = 33;
     /// Teleporter "flight and teleport": the server answers with SM_TELEPORT_MAP.
     pub const AIRLINE_SERVICE: u16 = 44;
     /// Remote report of a finished `can_report` quest (quest journal, target = self).
@@ -402,6 +419,75 @@ pub fn sell_items(npc: u32, items: &[(u32, u64)]) -> Vec<u8> {
     for &(object_id, count) in items {
         w.u32(object_id).u64(count);
     }
+    w.into_inner()
+}
+
+/// CM_BROKER_SELL_WINDOW: u32 item object id (`0x1033c570`). The server answers with the lowest
+/// and highest price of that item on the broker (SM_BROKER_SERVICE type 7).
+pub fn broker_sell_window(object_id: u32) -> Vec<u8> {
+    let mut w = client_packet(cm::BROKER_SELL_WINDOW);
+    w.u32(object_id);
+    w.into_inner()
+}
+
+/// Largest item id list sent in one broker search.
+pub const BROKER_SEARCH_MAX_IDS: usize = 300;
+
+/// CM_BROKER_SEARCH: u32 broker, u8 sort, u16 page, u16 category mask (0: by the item ids), u16
+/// count, u32 item ids (`0x1033b8e8`). Sort 6 is the price per piece, cheapest first.
+pub fn broker_search(broker: u32, sort: u8, page: u16, item_ids: &[u32]) -> Vec<u8> {
+    let ids = &item_ids[..item_ids.len().min(BROKER_SEARCH_MAX_IDS)];
+    let mut w = client_packet(cm::BROKER_SEARCH);
+    w.u32(broker).u8(sort).u16(page).u16(0).u16(ids.len() as u16);
+    for &id in ids {
+        w.u32(id);
+    }
+    w.into_inner()
+}
+
+/// CM_BROKER_REGISTERED: u32 broker (`0x1033bb30`): our listings.
+pub fn broker_registered(broker: u32) -> Vec<u8> {
+    let mut w = client_packet(cm::BROKER_REGISTERED);
+    w.u32(broker);
+    w.into_inner()
+}
+
+/// CM_BUY_BROKER_ITEM: u32 broker, u32 listing id (the listed item's object id), u64 count
+/// (`0x1033bce0`). Less than the whole stack only when the seller allowed splitting.
+pub fn buy_broker_item(broker: u32, listing: u32, count: u64) -> Vec<u8> {
+    let mut w = client_packet(cm::BUY_BROKER_ITEM);
+    w.u32(broker).u32(listing).u64(count);
+    w.into_inner()
+}
+
+/// CM_REGISTER_BROKER_ITEM: u32 broker, u32 item object id, u64 price per piece, u64 count, u8
+/// splitting allowed (`0x1033be98`). The fee is 2 % of the total (4 % past 10 listings, at least 10).
+pub fn register_broker_item(broker: u32, object_id: u32, unit_price: u64, count: u64, split: bool) -> Vec<u8> {
+    let mut w = client_packet(cm::REGISTER_BROKER_ITEM);
+    w.u32(broker).u32(object_id).u64(unit_price).u64(count).u8(split as u8);
+    w.into_inner()
+}
+
+/// CM_BROKER_CANCEL_REGISTERED: u32 broker, u32 listing id (`0x1033c060`): the item comes back.
+pub fn broker_cancel_registered(broker: u32, listing: u32) -> Vec<u8> {
+    let mut w = client_packet(cm::BROKER_CANCEL_REGISTERED);
+    w.u32(broker).u32(listing);
+    w.into_inner()
+}
+
+/// CM_BROKER_SETTLE_LIST: u32 broker, u16 page (`0x1033c210`): sold and expired listings
+/// waiting (SM_BROKER_SERVICE type 5).
+pub fn broker_settle_list(broker: u32, page: u16) -> Vec<u8> {
+    let mut w = client_packet(cm::BROKER_SETTLE_LIST);
+    w.u32(broker).u16(page);
+    w.into_inner()
+}
+
+/// CM_BROKER_SETTLE_ACCOUNT: u32 broker (`0x1033c3c0`): collect the kinah of sold listings and
+/// the expired ones.
+pub fn broker_settle_account(broker: u32) -> Vec<u8> {
+    let mut w = client_packet(cm::BROKER_SETTLE_ACCOUNT);
+    w.u32(broker);
     w.into_inner()
 }
 
@@ -483,6 +569,24 @@ mod tests {
         let body = create_character(1, "bot0000", "Botty", Gender::Male, Race::Elyos, StartClass::Warrior);
         // header 5 + id 4 + "bot0000\0" 16 + name 52 + 12 + appearance 76 + type 1
         assert_eq!(body.len(), 5 + 4 + 16 + 52 + 12 + 76 + 1);
+    }
+
+    /// Body sizes as the game.dll builders store them (header excluded).
+    #[test]
+    fn broker_packet_sizes() {
+        assert_eq!(broker_sell_window(1).len() - 5, 4);
+        assert_eq!(broker_registered(1).len() - 5, 4);
+        assert_eq!(buy_broker_item(1, 2, 3).len() - 5, 16);
+        assert_eq!(register_broker_item(1, 2, 3, 4, true).len() - 5, 25);
+        assert_eq!(broker_cancel_registered(1, 2).len() - 5, 8);
+        assert_eq!(broker_settle_account(1).len() - 5, 4);
+        assert_eq!(broker_settle_list(1, 0).len() - 5, 6);
+        let body = broker_search(7, 6, 0, &[100, 200]);
+        let mut r = Reader::new(&body[5..]);
+        assert_eq!((r.u32().unwrap(), r.u8().unwrap(), r.u16().unwrap(), r.u16().unwrap(), r.u16().unwrap()), (7, 6, 0, 0, 2));
+        assert_eq!((r.u32().unwrap(), r.u32().unwrap(), r.remaining()), (100, 200, 0));
+        let many: Vec<u32> = (0..1000).collect();
+        assert_eq!(broker_search(7, 6, 0, &many).len() - 5, 11 + 4 * BROKER_SEARCH_MAX_IDS);
     }
 
     #[test]
