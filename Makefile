@@ -8,7 +8,7 @@ LOGIN       ?= 127.0.0.1:2106
 NAV         ?= nav
 
 # bot accounts (`bot<index:04>`), e.g. 400-405,500,501
-BOTS        ?= 400-405,500,501,502-520
+BOTS        ?= 400-405,500,501,502-580
 BEHAVIOR    ?= quest
 QUESTS      ?= campaign-first
 # seconds; 0 = until Ctrl-C
@@ -18,6 +18,9 @@ DURATION    ?= 0
 STAGGER_MS  ?= 2100
 # broker listings of items nobody else lists: the merchant price times this
 BROKER_PRICE_FACTOR ?= 3
+# async runtime worker threads (TOKIO_WORKER_THREADS); bots are tasks shared by all workers,
+# and path queries run on them, so more threads than cores adds no CPU
+THREADS     ?= $(shell nproc)
 EXTRA       ?=
 RUST_LOG    ?= info,aion_bot=debug
 # memory guards: the bot's own watchdog, and a hard address-space cap from the kernel
@@ -25,6 +28,7 @@ MAX_RSS_MB  ?= 3000
 AS_LIMIT    ?= 12000000000
 LOG         ?= aion-bots-$(shell date +%Y%m%d-%H%M%S).log
 
+LOG_DIR := logs
 BOT = ./target/release/aion-bot
 export AION_STATIC_DATA = $(STATIC_DATA)
 
@@ -40,6 +44,7 @@ help:
 	@echo "make nav        build missing navmeshes into $(NAV)/ (all maps: ~20 min, 1.3 GB)"
 	@echo "Test flags for the first bot via EXTRA, e.g. EXTRA=--sell-first (sell now), --bind-first, --recruit-first, --broker-first."
 	@echo "Logins are STAGGER_MS=$(STAGGER_MS) ms apart; broker listings nobody undercuts: merchant price x BROKER_PRICE_FACTOR=$(BROKER_PRICE_FACTOR)."
+	@echo "Runtime worker threads: THREADS=$(THREADS) (default: CPU cores)."
 	@echo "Run one bot process at a time; RUST_LOG=info,aion_client=trace logs every packet."
 
 build:
@@ -48,11 +53,17 @@ build:
 test:
 	$(CARGO) test --release --workspace
 
-run: build
-	RUST_LOG=$(RUST_LOG) prlimit --as=$(AS_LIMIT) $(BOT) --login $(LOGIN) --bots $(BOTS) \
+$(LOG_DIR):
+	mkdir -p "$(LOG_DIR)"
+
+clean-logs:
+	rm -rf "$(LOG_DIR)"
+
+run: build $(LOG_DIR)
+	RUST_LOG=$(RUST_LOG) TOKIO_WORKER_THREADS=$(THREADS) prlimit --as=$(AS_LIMIT) $(BOT) --login $(LOGIN) --bots $(BOTS) \
 		--behavior $(BEHAVIOR) --quests $(QUESTS) --nav $(NAV) --data $(STATIC_DATA) \
 		--duration $(DURATION) --max-rss-mb $(MAX_RSS_MB) --stagger-ms $(STAGGER_MS) \
-		--broker-price-factor $(BROKER_PRICE_FACTOR) $(EXTRA) 2>&1 | tee $(LOG)
+		--broker-price-factor $(BROKER_PRICE_FACTOR) $(EXTRA) 2>&1 | tee "$(LOG_DIR)/$(LOG)"
 
 run-group:
 	$(MAKE) run EXTRA="--recruit-first $(EXTRA)"

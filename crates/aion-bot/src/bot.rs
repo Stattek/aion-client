@@ -180,9 +180,30 @@ fn character_name(index: u32, attempt: u32) -> String {
     format!("Bot{letters}{suffix}")
 }
 
-fn start_class(choice: ClassChoice, index: u32) -> StartClass {
-    const ALL: [StartClass; 6] =
-        [StartClass::Warrior, StartClass::Scout, StartClass::Mage, StartClass::Priest, StartClass::Engineer, StartClass::Artist];
+const ALL_CLASSES: [StartClass; 6] =
+    [StartClass::Warrior, StartClass::Scout, StartClass::Mage, StartClass::Priest, StartClass::Engineer, StartClass::Artist];
+
+/// Bot `index`'s place among the bots of its own race: with `--race mixed` the races alternate,
+/// so every second index. Classes cycle over this, not over `index`, so each race gets all six
+/// (cycling over `index` gave the even, Elyos indices only Warrior/Mage/Engineer).
+fn race_slot(race: RaceChoice, index: u32) -> u32 {
+    match race {
+        RaceChoice::Mixed => index / 2,
+        RaceChoice::Elyos | RaceChoice::Asmodian => index,
+    }
+}
+
+/// Bot `index`'s place among the bots of its own race and starting class, for alternating the
+/// advanced classes at Ascension.
+fn class_slot(race: RaceChoice, class: ClassChoice, index: u32) -> u32 {
+    let slot = race_slot(race, index);
+    match class {
+        ClassChoice::Mixed => slot / ALL_CLASSES.len() as u32,
+        _ => slot,
+    }
+}
+
+fn start_class(choice: ClassChoice, race: RaceChoice, index: u32) -> StartClass {
     match choice {
         ClassChoice::Warrior => StartClass::Warrior,
         ClassChoice::Scout => StartClass::Scout,
@@ -190,7 +211,7 @@ fn start_class(choice: ClassChoice, index: u32) -> StartClass {
         ClassChoice::Priest => StartClass::Priest,
         ClassChoice::Engineer => StartClass::Engineer,
         ClassChoice::Artist => StartClass::Artist,
-        ClassChoice::Mixed => ALL[index as usize % ALL.len()],
+        ClassChoice::Mixed => ALL_CLASSES[race_slot(race, index) as usize % ALL_CLASSES.len()],
     }
 }
 
@@ -225,7 +246,7 @@ async fn session(
             let mut created = None;
             for attempt in 0..4 {
                 let name = character_name(index, attempt);
-                let class = start_class(args.class, index);
+                let class = start_class(args.class, args.race, index);
                 match s.create_character(&name, Gender::Male, race, class).await {
                     Ok(c) => {
                         info!(%account, name, ?class, "created character");
@@ -239,7 +260,7 @@ async fn session(
         }
     };
 
-    let advanced_class = crate::quests::planned_advanced_class(&args.advanced_class, character.class_id, index);
+    let advanced_class = crate::quests::planned_advanced_class(&args.advanced_class, character.class_id, class_slot(args.race, args.class, index));
     info!(%account, name = %character.name, object_id = character.object_id, level = character.level, race = ?character.race, class = character.class_id, ascend_as = ?advanced_class, map = character.map_id, "character");
     let brain = match (&data, args.behavior) {
         (Some(d), Behavior::Quest) => Some(Brain::new(d.clone(), args.quests, character.race, character.class_id)),
@@ -2918,6 +2939,34 @@ fn trim_path(from: Position, mut corners: Vec<Position>, short: f32) -> Vec<Posi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_bots_spread_every_class_over_both_races() {
+        // any 12 consecutive indices: each race gets each starting class once
+        for start in [0, 400, 501] {
+            for (race, parity) in [(Race::Elyos, 0), (Race::Asmodian, 1)] {
+                let classes: Vec<StartClass> = (start..start + 12)
+                    .filter(|i| i % 2 == parity)
+                    .map(|i| start_class(ClassChoice::Mixed, RaceChoice::Mixed, i))
+                    .collect();
+                for c in ALL_CLASSES {
+                    assert_eq!(classes.iter().filter(|&&x| x == c).count(), 1, "{race:?} from {start}: {classes:?}");
+                }
+            }
+        }
+        // the two Asmodian mages among 24 bots ascend differently
+        let mages: Vec<u32> = (0..24)
+            .filter(|i| i % 2 == 1 && start_class(ClassChoice::Mixed, RaceChoice::Mixed, *i) == StartClass::Mage)
+            .collect();
+        assert_eq!(mages.len(), 2);
+        let plans: Vec<_> = mages
+            .iter()
+            .map(|&i| crate::quests::planned_advanced_class("mixed", 6, class_slot(RaceChoice::Mixed, ClassChoice::Mixed, i)))
+            .collect();
+        assert_ne!(plans[0], plans[1]);
+        // a single race still cycles every six
+        assert_eq!(start_class(ClassChoice::Mixed, RaceChoice::Asmodian, 2), StartClass::Mage);
+    }
 
     #[test]
     fn air_routes_stay_in_the_fly_area() {

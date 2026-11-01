@@ -43,7 +43,7 @@ pub enum ClassChoice {
     Priest,
     Engineer,
     Artist,
-    /// Cycle through all six starting classes by bot index.
+    /// Cycle through all six starting classes by bot index, within each race.
     Mixed,
 }
 

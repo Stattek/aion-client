@@ -118,10 +118,11 @@ pub fn advanced_classes(starting_class_id: u32) -> &'static [&'static str] {
     }
 }
 
-/// The advanced class bot `index` (of starting class `class_id`) picks at Ascension, by
-/// `--advanced-class`: `mixed`, `first`, `second` or a list of class names. `None` for a class
-/// that already advanced.
-pub fn planned_advanced_class(choice: &str, class_id: u32, index: u32) -> Option<&'static str> {
+/// The advanced class a bot of starting class `class_id` picks at Ascension, by
+/// `--advanced-class`: `mixed`, `first`, `second` or a list of class names. `slot` is the bot's
+/// place among bots of the same race and starting class (`mixed` alternates on it). `None` for a
+/// class that already advanced.
+pub fn planned_advanced_class(choice: &str, class_id: u32, slot: u32) -> Option<&'static str> {
     let options = advanced_classes(class_id);
     if options.is_empty() {
         return None;
@@ -130,10 +131,10 @@ pub fn planned_advanced_class(choice: &str, class_id: u32, index: u32) -> Option
     match choice.trim().to_ascii_lowercase().as_str() {
         "first" => Some(pick(0)),
         "second" => Some(pick(1)),
-        "mixed" | "" => Some(pick((index / 6) as usize % options.len())),
+        "mixed" | "" => Some(pick(slot as usize % options.len())),
         list => {
             let named = list.split(',').map(|n| n.trim().to_ascii_uppercase().replace([' ', '-'], "_")).find_map(|n| options.iter().find(|o| **o == n));
-            Some(named.copied().unwrap_or(pick((index / 6) as usize % options.len())))
+            Some(named.copied().unwrap_or(pick(slot as usize % options.len())))
         }
     }
 }
@@ -1643,8 +1644,9 @@ mod tests {
 
     #[test]
     fn advanced_class_plans() {
-        assert_eq!(planned_advanced_class("mixed", 0, 400), Some("GLADIATOR"));
-        assert_eq!(planned_advanced_class("mixed", 0, 406), Some("TEMPLAR"));
+        assert_eq!(planned_advanced_class("mixed", 0, 0), Some("GLADIATOR"));
+        assert_eq!(planned_advanced_class("mixed", 0, 1), Some("TEMPLAR"));
+        assert_eq!(planned_advanced_class("mixed", 0, 2), Some("GLADIATOR"));
         assert_eq!(planned_advanced_class("second", 9, 1), Some("CHANTER"));
         assert_eq!(planned_advanced_class("templar,ranger,sorcerer,cleric,gunner,bard", 3, 7), Some("RANGER"));
         assert_eq!(planned_advanced_class("second", 15, 0), Some("BARD"));
