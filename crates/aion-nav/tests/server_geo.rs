@@ -121,3 +121,61 @@ fn stuck_bot_walks_off_poeta_ledge() {
     assert!(nav.find_leap(from, to, &aion_nav::LeapLimits::default()).is_none());
     assert!(nav.find_leap(from, to, &aion_nav::LeapLimits { gap: 8.0, ..Default::default() }).is_some());
 }
+
+/// Bots left 8-13 m under the Verteron Citadel floor or above Altgard's ground (2026-11-01: a long
+/// path leg's straight line ran through the citadel and the bot stopped on it; the server saved
+/// that z). `snap` doesn't reach them, `nearest_ground` does, and from there the map is walkable.
+/// Needs the built `nav/210030000.nav` and `nav/220030000.nav`; skipped without them.
+#[test]
+fn stranded_bots_find_the_ground() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav");
+    let cases: [(u32, [f32; 3], [f32; 3], f32); 3] = [
+        // Verteron Citadel, under the floor (bot 502)
+        (210030000, [1315.09, 2016.13, 132.381], [1670.61, 1523.0, 119.0], 145.06),
+        // Altgard, above the ground (bot 559)
+        (220030000, [1751.72, 1234.92, 275.596], [1743.17, 1223.93, 265.5], 266.57),
+        // Altgard (bot 509)
+        (220030000, [1636.76, 1099.04, 263.633], [1743.17, 1223.93, 265.5], 255.18),
+    ];
+    for (map, at, elsewhere, ground) in cases {
+        let path = dir.join(format!("{map}.nav"));
+        if !path.exists() {
+            eprintln!("{} not built, skipping", path.display());
+            continue;
+        }
+        let nav = NavMap::new(NavFile::read(&path).unwrap());
+        assert!(nav.snap(at).is_none(), "{at:?} snaps now: pick another spot");
+        let g = nav.nearest_ground(at).unwrap_or_else(|| panic!("no ground near {at:?}"));
+        assert!((g[2] - ground).abs() < 0.5, "{at:?}: ground {g:?}");
+        assert!(nav.find_path(g, elsewhere).is_some(), "{g:?} cut off from {elsewhere:?}");
+    }
+}
+
+/// The path that took bot 502 under the citadel floor: following the ground from one 2 m sample
+/// to the next (what the bot's mover does) stays on it all the way; the straight line between
+/// the corners of its 188 m leg is 11 m under the floor halfway.
+#[test]
+fn ground_follows_a_long_leg_through_verteron_citadel() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav/210030000.nav");
+    if !path.exists() {
+        eprintln!("{} not built, skipping", path.display());
+        return;
+    }
+    let nav = NavMap::new(NavFile::read(&path).unwrap());
+    let from = [1292.22, 2166.55, 150.856];
+    let corners = nav.find_path(from, [1670.69, 1523.03, 115.02]).expect("path");
+    let (mut prev, mut z) = (from, from[2]);
+    let mut worst_line = 0.0f32;
+    for c in corners {
+        let n = (((c[0] - prev[0]).hypot(c[1] - prev[1])) / 2.0).ceil() as usize;
+        for k in 1..n {
+            let t = k as f32 / n as f32;
+            let (x, y) = (prev[0] + (c[0] - prev[0]) * t, prev[1] + (c[1] - prev[1]) * t);
+            z = nav.ground_z(x, y, z).unwrap_or_else(|| panic!("lost the ground at ({x}, {y}) near z {z}"));
+            worst_line = worst_line.max((prev[2] + (c[2] - prev[2]) * t - z).abs());
+        }
+        prev = c;
+        z = c[2];
+    }
+    assert!(worst_line > 8.0, "the straight line stays near the ground now ({worst_line} m): the test shows nothing");
+}

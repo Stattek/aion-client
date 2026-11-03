@@ -63,7 +63,13 @@ Bot behaviour still to build, in order.
 6. **Group instances**: form groups for quests that send the player into a group instance.
    Open-world quests carry no group flag; a later hint could be kill targets rated
    `ELITE`/`HERO`/`LEGENDARY` in `npc_templates.xml`.
-7. **Getting out of places with no way out**: when a bot can't get out of where it is (stuck on a
-   piece of navmesh that no walk, jump, drop or glide leaves, cut off from every quest goal and
-   teleporter), it uses the Return and Escape features to go back to the obelisk it is bound at,
-   instead of wandering in place until the run ends.
+7. **Getting out of places with no way out** (done)
+   - A bot whose goals that lead elsewhere (quest goals, teleporters and flights, the group
+     leader, merchants, brokers, obelisks) have all found no path for 5 minutes, with no leap or
+     flight started meanwhile, casts Return (on the ground, 20 min cooldown) or else Escape
+     (also in the air, 1 h cooldown) and the server takes it to its bound obelisk. Not in
+     instances (those are left and relogged out of), not when that obelisk is right here.
+   - Bots saved off the navmesh (inside the ground or above it) step onto the nearest navmesh
+     up to 30 m up or down first; walks follow the ground between path corners, so they don't
+     end up there any more.
+   - `--escape-first` makes the first bot cast at once, and again a minute after an interrupted cast (testing).

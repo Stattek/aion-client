@@ -309,3 +309,24 @@ fn stigmas_bundles_and_the_stigma_quests() {
     assert_eq!(ely.equip_vars, vec![(98, 96)]);
     assert_eq!(ely.equip_items.len(), 4);
 }
+
+/// Return (243) and Escape (302), the bots' way out of places they can't walk out of
+/// (`aion-bot` `escape`): cast times and cooldowns as the bot expects them.
+#[test]
+fn return_and_escape() {
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        eprintln!("AION_STATIC_DATA not set, skipping");
+        return;
+    };
+    let data = GameData::load(&dir).unwrap();
+    let ret = data.skills.get(243).expect("Return");
+    assert_eq!((ret.name.as_str(), ret.cast_ms, ret.cooldown), ("Return", 6000, 12000));
+    let esc = data.skills.get(302).expect("Escape");
+    assert_eq!((esc.name.as_str(), esc.cast_ms, esc.cooldown), ("Escape", 20000, 36000));
+    assert_ne!(ret.cooldown_key(), esc.cooldown_key(), "separate cooldowns");
+    // both autolearned at level 1, so every bot has them
+    let tree = std::fs::read_to_string(dir.join("skill_tree/skill_tree.xml")).unwrap();
+    for id in [243, 302] {
+        assert!(tree.contains(&format!("<skill skillId=\"{id}\" minLevel=\"1\" autolearn=\"true\" />")), "{id} not autolearned");
+    }
+}

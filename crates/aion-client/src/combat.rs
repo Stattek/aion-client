@@ -297,6 +297,17 @@ impl SkillBook {
             && self.disabled_until.get(&t.id).is_none_or(|&u| now >= u)
     }
 
+    /// Whether a learned skill of any kind (also ones never chosen for fights, like Return) is
+    /// off cooldown and not held back after a refusal or cancel.
+    pub fn ready_to_cast(&self, skill_id: u16) -> bool {
+        self.learned.iter().any(|&(id, _)| id == skill_id) && self.data.skills.get(skill_id).is_some_and(|t| self.ready(t, Instant::now()))
+    }
+
+    /// A skill's cast time (ms) from its template.
+    pub fn cast_ms(&self, skill_id: u16) -> Option<u32> {
+        self.data.skills.get(skill_id).map(|t| t.cast_ms)
+    }
+
     fn chain_ok(&self, t: &SkillTemplate, now: Instant) -> bool {
         match t.chain.as_ref().and_then(|c| c.precategory.as_ref().map(|p| (p, c.time_ms))) {
             None => true,

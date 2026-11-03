@@ -122,6 +122,10 @@ pub struct Args {
     /// Testing the broker: the first bot of the run visits the nearest broker right away.
     #[arg(long)]
     pub broker_first: bool,
+    /// Testing Return/Escape: the first bot of the run counts as trapped right away and casts
+    /// Return (or Escape) to go to its bound obelisk.
+    #[arg(long)]
+    pub escape_first: bool,
     /// Broker listings of items nobody else lists: the merchant price times this.
     #[arg(long, default_value_t = 3.0)]
     pub broker_price_factor: f32,

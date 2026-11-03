@@ -52,8 +52,16 @@ impl Mover {
             let n = (d / SAMPLE_STEP).ceil() as usize;
             for k in 1..n {
                 let t = k as f32 / n as f32;
-                let (x, y, z) = (prev.x + (c.x - prev.x) * t, prev.y + (c.y - prev.y) * t, prev.z + (c.z - prev.z) * t);
-                points.push(Position { x, y, z: ground(x, y, z).unwrap_or(z), heading: 0 });
+                let (x, y) = (prev.x + (c.x - prev.x) * t, prev.y + (c.y - prev.y) * t);
+                // The ground is looked for near the last sample, not near the straight line between
+                // the corners: on a long leg over a rise or a dip that line runs well inside or above
+                // the ground (11 m under the Verteron Citadel floor), out of the ground lookup's
+                // reach, and a bot stopping there was left off the navmesh for good. Without ground
+                // here, head straight from the last sample for the corner.
+                let last = points[points.len() - 1];
+                let towards = last.z + (c.z - last.z) / (n - k + 1) as f32;
+                let z = ground(x, y, last.z).or_else(|| ground(x, y, towards)).unwrap_or(towards);
+                points.push(Position { x, y, z, heading: 0 });
             }
             points.push(c);
             corner_idx.push(points.len() - 1);
@@ -217,6 +225,26 @@ mod tests {
         let second = m.position_at(m.along[m.corners[0]] + 5.0);
         assert!((second.y - 5.0).abs() < 0.01 && second.heading == 30, "{second:?}");
         assert_eq!(m.position_at(1e9).y, 10.0);
+    }
+
+    #[test]
+    fn long_leg_follows_ground_far_from_the_straight_line() {
+        // Verteron Citadel: one 188 m leg from z 139.8 down to z 124.6, while the floor in between
+        // ramps up to 145. The ground lookup (like the navmesh's) only answers within 4 m of the
+        // height asked about.
+        let ramp = |_x: f32, y: f32, near: f32| {
+            let g = if y > 2060.0 { 139.8 + (2107.8 - y) * 0.11 } else if y >= 1960.0 { 145.0 } else { 145.0 - (1960.0 - y) * 0.5 };
+            Some(g).filter(|g: &f32| (g - near).abs() <= 4.0)
+        };
+        let p = |y: f32, z: f32| Position { x: 1315.0, y, z, heading: 0 };
+        let (m, _) = Mover::start_path(p(2107.8, 139.8), &[p(1920.0, 124.6)], 6.0, ramp);
+        let mid = m.points.iter().find(|q| (q.y - 2011.0).abs() < 1.0).unwrap();
+        assert!((mid.z - 145.0).abs() < 0.01, "on the floor, not inside it: {mid:?}");
+        assert!(m.points.iter().all(|q| q.z >= 124.0 && q.z <= 145.01), "{:?}", m.points);
+        // a lookup that never finds ground: straight on for the corner, as before
+        let (m, _) = Mover::start_path(p(2107.8, 139.8), &[p(1920.0, 124.6)], 6.0, |_, _, _| None);
+        let mid = m.points[m.points.len() / 2];
+        assert!((mid.z - 132.2).abs() < 0.5, "{mid:?}");
     }
 
     #[test]

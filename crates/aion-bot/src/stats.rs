@@ -29,6 +29,8 @@ pub struct Stats {
     pub listed: AtomicU64,
     pub relisted: AtomicU64,
     pub bought: AtomicU64,
+    /// Return/Escape casts that took a trapped bot to its obelisk.
+    pub escapes: AtomicU64,
     pub packets_in: AtomicU64,
 }
 
@@ -39,7 +41,7 @@ impl Stats {
 
     pub fn summary(&self) -> String {
         format!(
-            "in_world={} logins={} login_failures={} disconnects={} kills={} deaths={} attacks={} attack_rejects={} casts={} skill_hits={} loots={} moves={} no_path={} quest_updates={} quests_done={} consumables={} sold={} listed={} relisted={} bought={} packets_in={}",
+            "in_world={} logins={} login_failures={} disconnects={} kills={} deaths={} attacks={} attack_rejects={} casts={} skill_hits={} loots={} moves={} no_path={} quest_updates={} quests_done={} consumables={} sold={} listed={} relisted={} bought={} escapes={} packets_in={}",
             self.in_world.load(Relaxed),
             self.logins.load(Relaxed),
             self.login_failures.load(Relaxed),
@@ -60,6 +62,7 @@ impl Stats {
             self.listed.load(Relaxed),
             self.relisted.load(Relaxed),
             self.bought.load(Relaxed),
+            self.escapes.load(Relaxed),
             self.packets_in.load(Relaxed),
         )
     }

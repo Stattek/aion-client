@@ -34,6 +34,19 @@ const GROUND: PointSampleDistance3d = PointSampleDistance3d {
     animation_link_max_vertical_distance: 0.5,
 };
 
+/// How far up or down [`NavMap::nearest_ground`] looks.
+pub const RESETTLE_RANGE: f32 = 30.0;
+
+/// For a position farther off the mesh than [`SNAP`] reaches (a saved z inside or above the
+/// ground): the nearest navmesh straight up or down.
+const RESETTLE: PointSampleDistance3d = PointSampleDistance3d {
+    horizontal_distance: 3.0,
+    distance_above: RESETTLE_RANGE,
+    distance_below: RESETTLE_RANGE,
+    vertical_preference_ratio: 1.0,
+    animation_link_max_vertical_distance: 0.5,
+};
+
 pub(crate) struct Loaded {
     pub(crate) archipelago: Archipelago<XYZ>,
     /// Tiles already looked at (also those with no mesh).
@@ -128,6 +141,14 @@ impl NavMap {
         self.ensure_tiles([p[0], p[1]], [p[0], p[1]]);
         let loaded = self.loaded.read().unwrap();
         loaded.archipelago.sample_point(Vec3::from(p), &SNAP).ok().map(|s| s.point().to_array())
+    }
+
+    /// Nearest navmesh to `p` within [`RESETTLE_RANGE`] up or down (and 3 m sideways), for a
+    /// position [`Self::snap`] doesn't reach.
+    pub fn nearest_ground(&self, p: [f32; 3]) -> Option<[f32; 3]> {
+        self.ensure_tiles([p[0], p[1]], [p[0], p[1]]);
+        let loaded = self.loaded.read().unwrap();
+        loaded.archipelago.sample_point(Vec3::from(p), &RESETTLE).ok().map(|s| s.point().to_array())
     }
 
     /// Ground height under (x, y) closest to `near_z`.

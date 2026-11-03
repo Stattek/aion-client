@@ -32,7 +32,7 @@ LOG_DIR := logs
 BOT = ./target/release/aion-bot
 export AION_STATIC_DATA = $(STATIC_DATA)
 
-.PHONY: help build test run run-group run-broker audit nav
+.PHONY: help build test run run-group run-broker run-escape audit nav
 
 help:
 	@echo "make build      release build of the bot"
@@ -40,9 +40,10 @@ help:
 	@echo "make run        run BOTS=$(BOTS) for DURATION=$(DURATION) s, log to aion-bots-<time>.log"
 	@echo "make run-group  same, with --recruit-first (the first bot recruits a group at once)"
 	@echo "make run-broker same, with --broker-first (the first bot goes to a broker at once, travelling to a map with one)"
+	@echo "make run-escape same, with --escape-first (the first bot casts Return, or Escape, to its obelisk at once)"
 	@echo "make audit      per-race quest coverage report"
 	@echo "make nav        build missing navmeshes into $(NAV)/ (all maps: ~20 min, 1.3 GB)"
-	@echo "Test flags for the first bot via EXTRA, e.g. EXTRA=--sell-first (sell now), --bind-first, --recruit-first, --broker-first."
+	@echo "Test flags for the first bot via EXTRA, e.g. EXTRA=--sell-first (sell now), --bind-first, --recruit-first, --broker-first, --escape-first."
 	@echo "Logins are STAGGER_MS=$(STAGGER_MS) ms apart; broker listings nobody undercuts: merchant price x BROKER_PRICE_FACTOR=$(BROKER_PRICE_FACTOR)."
 	@echo "Runtime worker threads: THREADS=$(THREADS) (default: CPU cores)."
 	@echo "Run one bot process at a time; RUST_LOG=info,aion_client=trace logs every packet."
@@ -70,6 +71,9 @@ run-group:
 
 run-broker:
 	$(MAKE) run EXTRA="--broker-first $(EXTRA)"
+
+run-escape:
+	$(MAKE) run EXTRA="--escape-first $(EXTRA)"
 
 audit: build
 	$(BOT) --audit-quests --nav $(NAV) --data $(STATIC_DATA)

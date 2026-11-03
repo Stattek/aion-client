@@ -30,6 +30,7 @@ use group::{GroupPlan, GroupTurn};
 mod bags;
 mod bind;
 mod consumables;
+mod escape;
 mod gear;
 mod market;
 mod stigma;
@@ -275,7 +276,8 @@ async fn session(
     let bind_now = args.bind_first && index == first;
     let sell_now = args.sell_first && index == first;
     let broker_now = args.broker_first && index == first;
-    let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, character.race, recruit_now, bind_now, sell_now, broker_now, character.name.clone(), advanced_class).await;
+    let escape_now = args.escape_first && index == first;
+    let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, character.race, recruit_now, bind_now, sell_now, broker_now, escape_now, character.name.clone(), advanced_class).await;
     drop(in_world);
     match result {
         Ok(()) => {
@@ -383,6 +385,13 @@ impl Goal {
         }
     }
 
+    /// Goals that take us somewhere else: when none finds a path for long, we are trapped
+    /// (`escape`). Not wandering, fights or loot: those fail on open maps too (cliffs).
+    fn way_out(&self) -> bool {
+        self.fly_quest().is_some()
+            || matches!(self, Goal::Follow | Goal::Bind { .. } | Goal::Sell { .. } | Goal::Broker { .. } | Goal::Buy { .. } | Goal::Flight { .. })
+    }
+
     /// The quest a walk is for, when a flight transport may shorten it.
     fn detour_quest(&self) -> Option<u32> {
         match self {
@@ -407,6 +416,8 @@ enum State {
     Flying { id: u32, started: Instant, last_update: Instant, path: Option<FlyPath> },
     /// Using a teleporter or portal NPC.
     Hopping { object_id: u32, hop: Hop, quest: u32, since: Instant, asked: bool },
+    /// Casting Return or Escape (`escape`) until the teleport comes, or `until`.
+    Returning { skill: u16, until: Instant },
     /// Teleport animation playing (SM_TELEPORT_LOC); CM_TELEPORT_ANIMATION_DONE at `until`.
     Teleporting { until: Instant },
     /// Gathering (CM_GATHER) until SM_GATHER_UPDATE says done.
@@ -544,6 +555,8 @@ struct Bot<'a> {
     kill_watch: Option<(u32, (u8, u32), u64, u32)>,
     /// Paths not found in a row, and where the first of them started (`STUCK_AFTER`).
     no_paths: (u32, Position),
+    /// How long no way out has been found (`escape`).
+    trap: escape::Trap,
     /// Where the last walk to a quest goal led (logged once per target).
     quest_walk: Option<Position>,
 }
@@ -563,6 +576,7 @@ async fn play(
     bind_now: bool,
     sell_now: bool,
     broker_now: bool,
+    escape_now: bool,
     name: String,
     advanced_class: Option<&'static str>,
 ) -> Result<(), ClientError> {
@@ -592,6 +606,7 @@ async fn play(
         stranded: None,
         kill_watch: None,
         no_paths: (0, Position::default()),
+        trap: escape::Trap::new(escape_now),
         quest_walk: None,
         fly_ready_at: Instant::now(),
         fly_wait_until: None,
@@ -873,6 +888,7 @@ impl Bot<'_> {
     /// Walks `path` (from `from`) to where `leap` starts; the leap itself follows on arrival.
     fn walk_then_leap(&mut self, s: &Session, nav: &NavMap, from: Position, path: Vec<[f32; 3]>, leap: Leap, quest: Option<u32>) -> Result<(), ClientError> {
         let goal = Goal::Leap { leap, quest };
+        self.trap.cleared();
         if path.is_empty() || path_len([from.x, from.y, from.z], &path) < 0.5 {
             let next = self.start_leap(s, leap)?;
             self.state = next;
@@ -1050,6 +1066,7 @@ impl Bot<'_> {
 
     /// CM_EMOTION FLY; the move starts on the server's SM_EMOTION FLY (none comes if it refuses).
     fn take_off(&mut self, s: &Session, corners: Vec<Position>, goal: Goal) -> Result<(), ClientError> {
+        self.trap.cleared();
         self.state = self.taking_off(s, corners, goal)?;
         Ok(())
     }
@@ -1289,7 +1306,32 @@ impl Bot<'_> {
         }
     }
 
+    /// On foot somewhere the navmesh doesn't reach (more than its snap range above or below:
+    /// a z saved inside the ground or in mid-air, which the server keeps across logins): every
+    /// path from here would fail, so step onto the nearest navmesh straight up or down. The
+    /// server takes the client's z (its movement checks are horizontal only), like a real
+    /// client falling to the ground or being put back on it.
+    fn settle_on_mesh(&mut self, s: &Session, nav: &NavMap) -> Result<(), ClientError> {
+        let p = self.world.position;
+        if self.world.flying || nav.snap([p.x, p.y, p.z]).is_some() {
+            return Ok(());
+        }
+        let Some([x, y, z]) = nav.nearest_ground([p.x, p.y, p.z]) else {
+            // nothing to stand on near here (stuck in mid-air): only Return or Escape helps
+            self.trap.blocked(Instant::now());
+            return Ok(());
+        };
+        info!(map = self.world.world_id, from = ?p, to = ?(x, y, z), dz = z - p.z, "off the navmesh: stepping onto it");
+        self.world.position = Position { x, y, z, heading: p.heading };
+        s.send(cm::move_packet(&self.world.position, move_type::STOP, None))?;
+        self.no_paths.0 = 0;
+        Ok(())
+    }
+
     fn move_to_at(&mut self, s: &Session, to: Position, stop_short: f32, goal: Goal, speed: f32) -> Result<(), ClientError> {
+        if let Some(nav) = self.nav_map() {
+            self.settle_on_mesh(s, &nav)?;
+        }
         let from = self.world.position;
         self.last_path = Instant::now();
         let (mover, packet) = match self.nav_map() {
@@ -1386,6 +1428,9 @@ impl Bot<'_> {
                     if goal.on_foot() {
                         self.no_path_from(from);
                     }
+                    if goal.way_out() {
+                        self.trap.blocked(Instant::now());
+                    }
                     match goal {
                         Goal::Attack(t) | Goal::Loot(t) => {
                             self.blacklist.insert(t, Instant::now());
@@ -1436,6 +1481,9 @@ impl Bot<'_> {
                     return Ok(());
                 };
                 self.no_paths.0 = 0;
+                if goal.way_out() {
+                    self.trap.cleared();
+                }
                 if let Some(quest) = goal.detour_quest() {
                     if self.quest_walk.is_none_or(|w| w.distance(&to) > 10.0) {
                         let walk = path_len([from.x, from.y, from.z], &to_points(&corners));
@@ -1617,6 +1665,8 @@ impl Bot<'_> {
                 }
             }
             WorldEvent::Respawned => {
+                // (also how a Return / Escape teleport arrives: before the state is reset)
+                self.on_escape_teleport();
                 self.after_revive();
                 self.world.flying = false;
                 self.weapon_drawn = false;
@@ -1670,6 +1720,7 @@ impl Bot<'_> {
                 }
             }
             WorldEvent::TeleportStarted => {
+                self.on_escape_teleport();
                 // retail answers when the animation has played (`FUN_1014d100` case 1)
                 self.state = State::Teleporting { until: Instant::now() + Duration::from_millis(2500) };
             }
@@ -2123,6 +2174,9 @@ impl Bot<'_> {
             // revived or teleported: the client reloads the map and reports ready again
             self.world.respawned = false;
             self.home = self.world.position;
+            // (a Return to an obelisk on the same map comes without a teleport animation)
+            self.on_escape_teleport();
+            self.no_paths = (0, self.world.position);
             tokio::time::sleep(MAP_LOAD).await;
             s.send(cm::level_ready())?;
             self.state = State::Idle { until: Instant::now() + Duration::from_secs(1) };
@@ -2560,6 +2614,10 @@ impl Bot<'_> {
                     self.state = State::Idle { until: now };
                 }
             }
+            State::Returning { skill, until } => {
+                let (skill, until) = (*skill, *until);
+                self.step_returning(skill, until);
+            }
             State::Teleporting { until } => {
                 if now >= *until {
                     s.send(cm::teleport_animation_done())?;
@@ -2665,6 +2723,10 @@ impl Bot<'_> {
                 .map(|n| (n.info.object_id, n.position));
             if let Some(corpse) = corpse {
                 return self.move_to(s, corpse.1, 1.5, Goal::Loot(corpse.0));
+            }
+            // trapped where no goal finds a way out: Return / Escape to the bound obelisk
+            if self.escape_step(s)? {
+                return Ok(());
             }
             // the broker first (it takes what is worth more there), then merchants
             if self.market_step(s)? {
@@ -3074,6 +3136,17 @@ mod tests {
         assert_eq!(path.len(), 1);
         assert!((path[0].x - 9.0).abs() < 1e-4 && path[0].y == 0.0, "{path:?}");
         assert!(trim_path(p(0.0, 0.0), vec![p(1.0, 0.0)], 5.0).is_empty());
+    }
+
+    #[test]
+    fn way_out_goals_are_the_ones_leading_elsewhere() {
+        assert!(!Goal::Wander.way_out());
+        assert!(!Goal::Attack(1).way_out());
+        assert!(!Goal::Loot(1).way_out());
+        assert!(Goal::Follow.way_out());
+        assert!(Goal::Reach { quest: 1, npc: None }.way_out());
+        assert!(Goal::Talk { object_id: 1, npc: 2, quest: 3 }.way_out());
+        assert!(Goal::Sell { object_id: 0 }.way_out());
     }
 
     #[test]
