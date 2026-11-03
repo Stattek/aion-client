@@ -1726,6 +1726,11 @@ impl Bot<'_> {
                 }
                 if let Some(b) = self.brain.as_mut() {
                     b.progressed(&q);
+                    // a talk's own advance is counted when the talk is over (`talk_step`)
+                    let talking = matches!(&self.state, State::Talking(run) if run.quest == q.quest_id);
+                    if !talking || q.status != quest_status::START {
+                        b.advanced_otherwise(q.quest_id);
+                    }
                 }
                 match &mut self.state {
                     State::Talking(run) => run.on_quest(&q),
@@ -1777,8 +1782,10 @@ impl Bot<'_> {
                     self.world.dialog = None;
                 }
                 debug!(quest = run.quest, npc = run.npc, progressed = run.progressed, "talk over");
-                if !run.progressed {
-                    if let Some(b) = self.brain.as_mut() {
+                if let Some(b) = self.brain.as_mut() {
+                    if run.progressed {
+                        b.talk_advanced(run.quest, run.npc);
+                    } else {
                         b.npc_useless(&self.world, run.quest, run.npc);
                     }
                 }

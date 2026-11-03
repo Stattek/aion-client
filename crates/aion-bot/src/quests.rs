@@ -272,7 +272,16 @@ pub struct Brain {
     pickups: Vec<Pickup>,
     /// Spawn spots without a path from where we tried: (map, spot, when).
     bad_spots: Vec<(u32, Position, Instant)>,
+    /// Quest → (NPC whose talk last advanced it, talks in a row that did). Survives the var
+    /// change, unlike `Attempts`.
+    talk_streaks: HashMap<u32, (u32, u32)>,
 }
+
+/// An NPC the handler names without any var check (so the bot can't tell its step) is skipped
+/// after advancing the quest this many talks in a row: handlers like 1131's `case SETPRO1:
+/// setQuestVarById(0, var + 1)` step the var on every talk, and talking again would only count
+/// it past 63 (the server warns and the 6-bit var spills into the next one).
+const TALK_STREAK_MAX: u32 = 3;
 
 /// An unreachable spawn spot is skipped for this long (another spot of the NPC is tried).
 const BAD_SPOT_FOR: Duration = Duration::from_secs(20 * 60);
@@ -298,6 +307,7 @@ impl Brain {
             flights,
             campaign_prereqs,
             pickups,
+            talk_streaks: HashMap::new(),
             bad_spots: Vec::new(),
         }
     }
@@ -405,6 +415,32 @@ impl Brain {
     pub fn progressed(&mut self, q: &QuestEntry) {
         self.failures.remove(&q.quest_id);
         self.shelved.remove(&q.quest_id);
+    }
+
+    /// A talk with `npc` advanced the quest.
+    pub fn talk_advanced(&mut self, quest: u32, npc: u32) {
+        let streak = self.talk_streaks.entry(quest).or_insert((npc, 0));
+        if streak.0 != npc {
+            *streak = (npc, 0);
+        }
+        streak.1 += 1;
+    }
+
+    /// The quest advanced some other way (a kill, an item, a zone): the talk streak is over.
+    pub fn advanced_otherwise(&mut self, quest: u32) {
+        self.talk_streaks.remove(&quest);
+    }
+
+    /// The handler's talk NPCs to try when no var check names one: the NPC whose talk advanced
+    /// the quest last comes after the others (talking again would just repeat its step), and not
+    /// at all after `TALK_STREAK_MAX` advances in a row.
+    fn talk_fallback(&self, world: &World, quest: u32, talk_npcs: &[u32], tried: &[u32]) -> Option<u32> {
+        let Some(&(last, streak)) = self.talk_streaks.get(&quest) else {
+            return self.nearest_npc(world, &[talk_npcs], tried);
+        };
+        let others: Vec<u32> = talk_npcs.iter().copied().filter(|&n| n != last).collect();
+        let again: &[u32] = if streak >= TALK_STREAK_MAX { &[] } else { &[last] };
+        self.nearest_npc(world, &[&others, again], tried)
     }
 
     fn attempts(&mut self, q: &QuestEntry) -> &mut Attempts {
@@ -881,14 +917,14 @@ impl Brain {
         let kill_first = (!s.npc_vars.is_empty() && hinted.is_empty() && self.located(world, kill_npcs))
             || world.nearest_with_template(kill_npcs, 60.0, &|n| !n.dead).is_some();
         if !kill_first {
-            if let Some(npc) = self.nearest_npc(world, &[&s.talk_npcs], &tried) {
+            if let Some(npc) = self.talk_fallback(world, quest, &s.talk_npcs, &tried) {
                 return Some(Task::Talk { quest, npc, accept: false });
             }
         }
         if self.located(world, kill_npcs) {
             return Some(Task::Kill { quest, npcs: kill_npcs.to_vec() });
         }
-        if let Some(npc) = self.nearest_npc(world, &[&s.talk_npcs], &tried) {
+        if let Some(npc) = self.talk_fallback(world, quest, &s.talk_npcs, &tried) {
             return Some(Task::Talk { quest, npc, accept: false });
         }
         if let Some(task) = self.zone_task(world, quest, s, &visited) {
@@ -1459,6 +1495,50 @@ mod tests {
         assert_ne!(brain.active_task(&world, &q), Some(Task::EquipItem { quest: 50, item: 140000002 }));
         let q = QuestEntry { quest_id: 50, status: quest_status::START, vars: 4 };
         assert!(!matches!(brain.active_task(&world, &q), Some(Task::EquipItem { .. })));
+    }
+
+    /// Quest 1131's handler: three talk NPCs without var checks, the middle one steps var 0 on
+    /// every talk. After it advanced the quest the others come first, and after three advances in
+    /// a row it isn't talked to again (the server counted 1131's var past 63 that way).
+    #[test]
+    fn npc_that_steps_the_var_on_every_talk() {
+        use aion_data::Spot;
+        let (mut brain, mut world) = world_quests();
+        let mut t = QuestTemplate::new(60);
+        t.category = "QUEST".into();
+        t.script.kind = "java".into();
+        t.script.start_npcs = vec![501];
+        t.script.talk_npcs = vec![501, 502, 503];
+        let data = Arc::get_mut(&mut brain.data).expect("only the brain holds the data");
+        data.quests.quests.insert(60, t);
+        for (npc, x) in [(501, 30.0), (502, 1.0), (503, 50.0)] {
+            data.quests.spawns.insert(npc, vec![Spot { map_id: 1, x, y: 0.0, z: 0.0 }]);
+        }
+        let talk = |npc| Some(Task::Talk { quest: 60, npc, accept: false });
+        let mut q = QuestEntry { quest_id: 60, status: quest_status::START, vars: 0 };
+        world.quests.insert(60, q);
+        assert_eq!(brain.active_task(&world, &q), talk(502), "nearest first");
+
+        q.vars = 1;
+        world.quests.insert(60, q);
+        brain.talk_advanced(60, 502);
+        assert_eq!(brain.active_task(&world, &q), talk(501), "the others before the one that just advanced it");
+        brain.npc_useless(&world, 60, 501);
+        assert_eq!(brain.active_task(&world, &q), talk(503));
+        brain.npc_useless(&world, 60, 503);
+        assert_eq!(brain.active_task(&world, &q), talk(502), "back to it once the others didn't help");
+
+        for vars in 2..=3 {
+            q.vars = vars;
+            world.quests.insert(60, q);
+            brain.talk_advanced(60, 502);
+        }
+        brain.npc_useless(&world, 60, 501);
+        brain.npc_useless(&world, 60, 503);
+        assert_ne!(brain.active_task(&world, &q), talk(502), "three advances in a row: not again");
+
+        brain.advanced_otherwise(60);
+        assert_eq!(brain.active_task(&world, &q), talk(502), "streak over");
     }
 
     /// Against the server data (`AION_STATIC_DATA`): a level 11 character whose quests below
