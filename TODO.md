@@ -58,8 +58,26 @@ Bot behaviour still to build, in order.
      The broker buys one stigma per visit for a free slot no held stigma fills.
    - Not done: no NPC sells 4.8 stigmas (none in the server data); swapping a worn stigma for a
      better one; enchanting (charging) stigmas.
-5. **Abyss fortress sieges**: take part in the sieges the bots can manage, forming alliances when
-   a siege starts.
+5. **Abyss fortress sieges** (built, unit/data-tested; live test pending: needs Daevas of level 30
+   with the Abyss entry quests done, and a siege started with `//siege start 1131`)
+   - Daevas of level 30+ join a siege of a lower Abyss fortress (boss level ≤ 45: Siel's Western
+     1131 and Eastern 1132, Sulfur 1141) that their race doesn't hold, as attackers; group members
+     join the fortress another member of their group is on, whatever their level. They come after
+     the siege starts (the server moves everyone of another race out of the fortress then).
+   - On the way: teleports and portals to Reshanta (the Abyss gate statues need quest 1044 /
+     2042; portal quests and prices now count), then island by island in the air (fly, land,
+     wait for flight time) to a spot outside the nearest gate, where they wait up to 2 min for
+     group members.
+   - In order: the gate, the shield's field generator, the boss, guards; attackers are fought
+     first. While the generator lives they don't fly inside the fortress zone (the shield kills),
+     they walk in through the broken gate.
+   - They leave when the siege is over or the fortress is theirs, after 5 deaths, or after 20 min
+     with nothing to attack, and don't join that fortress again for 70 min.
+   - `--siege-first` (`make run-siege`): the first bot joins any siege going on (upper fortresses
+     too, any level), its group with it. Gates (5.6 M HP) aren't scaled by the siege HP settings
+     (`gameserver.siege.health.multiplier.fortress` scales only LEGENDARY bosses): `//damage` a
+     gate to test.
+   - Not done: defending our race's fortresses, artifacts, alliances, siege weapons, kisks.
 6. **Group instances**: form groups for quests that send the player into a group instance.
    Open-world quests carry no group flag; a later hint could be kill targets rated
    `ELITE`/`HERO`/`LEGENDARY` in `npc_templates.xml`.

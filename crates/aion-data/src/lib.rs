@@ -10,6 +10,7 @@ pub mod decompose;
 pub mod items;
 pub mod motion;
 pub mod quests;
+pub mod siege;
 pub mod skills;
 pub mod travel;
 
@@ -21,6 +22,7 @@ use thiserror::Error;
 pub use motion::{weapon_key, BodyType, MotionData, Times};
 pub use quests::{NpcTemplate, QuestData, QuestDrop, QuestKill, QuestRace, QuestScript, QuestTemplate, Spot, ZoneCenter};
 pub use travel::{FlyPath, FlyRing, MapInfo, Point, PortalPath, Prism, TeleLocation, TeleportKind, TravelData, WindstreamPoint};
+pub use siege::{Fortress, SiegeData, SiegeRace, SiegeSet, SiegeSpawn};
 pub use decompose::{Decomposable, DecomposableData};
 pub use items::{group_gear, is_magical_class, mask, slot, Buff, Consumable, Gear, ItemData, ItemTemplate, StigmaInfo, WeaponStats};
 pub use skills::{Activation, Chain, Counter, Mastery, SkillData, SkillMotion, SkillTemplate};
@@ -48,6 +50,8 @@ pub struct GameData {
     /// Quests done alone: they send the player into an instance of their own, or need NPCs
     /// found only in instances one player may enter (`solo`).
     pub solo_quests: HashSet<u32>,
+    /// Fortresses and what spawns in them during a siege.
+    pub siege: SiegeData,
 }
 
 impl GameData {
@@ -55,6 +59,7 @@ impl GameData {
         let quests = QuestData::load(static_data)?;
         let travel = TravelData::load(static_data)?;
         let solo_quests = solo_quests(&quests, &travel);
+        let siege = SiegeData::load(static_data, &quests.npcs)?;
         Ok(Self {
             skills: SkillData::load(&static_data.join("skills/skill_templates.xml"))?,
             motions: MotionData::load(&static_data.join("skills/motion_times.xml"))?,
@@ -63,6 +68,7 @@ impl GameData {
             items: ItemData::load(&static_data.join("items/item_templates.xml"))?,
             decomposables: DecomposableData::load(&static_data.join("decomposable_items/decomposable_items.xml"))?,
             solo_quests,
+            siege,
         })
     }
 

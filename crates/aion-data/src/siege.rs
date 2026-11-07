@@ -1,0 +1,183 @@
+//! Fortresses and their siege spawns: `siege/siege_locations.xml` (which locations are
+//! fortresses, on which map), `spawns/Sieges/*.xml` (what spawns per fortress, owner race and
+//! mode) and the fortress zones (`zones/*.xml`, `zone_type="FORT"` with a `siege_id`).
+//!
+//! Server (`FortressSiege.onSiegeStart`): when a fortress turns vulnerable, the PEACE set of its
+//! owner race goes and the SIEGE set comes: the boss (`abyss_type="BOSS"`), the gates
+//! (`abyss_type="DOOR"`, `ai=fortressgate`, with the `static_id` of their geo door), the field
+//! generator (`ai=siege_shieldnpc`: while it lives a shield kills enemies flying through it) and
+//! guards. Only the SIEGE sets are kept here. The race whose players do the most damage to the
+//! boss before it dies takes the fortress; siege rewards go by abyss points earned inside the
+//! FORT zone while the fortress is vulnerable.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::quests::NpcTemplate;
+use crate::travel::{each_element, parse, Prism};
+use crate::motion::attr;
+use crate::Result;
+
+/// Who holds a fortress (`SiegeRace`, also the race byte of SM_SIEGE_LOCATION_INFO: 0, 1, 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SiegeRace {
+    Elyos,
+    Asmodians,
+    Balaur,
+}
+
+impl SiegeRace {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "ELYOS" => Some(Self::Elyos),
+            "ASMODIANS" => Some(Self::Asmodians),
+            "BALAUR" => Some(Self::Balaur),
+            _ => None,
+        }
+    }
+
+    /// The race byte of SM_SIEGE_LOCATION_INFO.
+    pub fn from_id(id: u8) -> Option<Self> {
+        match id {
+            0 => Some(Self::Elyos),
+            1 => Some(Self::Asmodians),
+            2 => Some(Self::Balaur),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SiegeSpawn {
+    pub npc: u32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    /// The geo object the NPC stands for (gates: their door).
+    pub static_id: Option<u32>,
+}
+
+/// What spawns in a fortress during a siege, for one owner race.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SiegeSet {
+    pub bosses: Vec<SiegeSpawn>,
+    pub gates: Vec<SiegeSpawn>,
+    pub generators: Vec<SiegeSpawn>,
+    /// Everything else (guards, towers, mines, gate stones, …).
+    pub others: Vec<SiegeSpawn>,
+}
+
+impl SiegeSet {
+    pub fn npc_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.bosses.iter().chain(&self.gates).chain(&self.generators).chain(&self.others).map(|s| s.npc)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fortress {
+    pub id: u32,
+    pub world: u32,
+    /// The FORT zone (abyss points earned in it count for the siege).
+    pub zone: Option<Prism>,
+    /// SIEGE spawn set per owner race.
+    pub sets: HashMap<SiegeRace, SiegeSet>,
+    /// Level of the Balaur boss (the lower Abyss fortresses: 40; upper ones 50).
+    pub boss_level: u8,
+}
+
+impl Fortress {
+    pub fn inside(&self, x: f32, y: f32, z: f32) -> bool {
+        self.zone.as_ref().is_some_and(|p| p.contains(x, y, z))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SiegeData {
+    pub fortresses: HashMap<u32, Fortress>,
+}
+
+impl SiegeData {
+    pub fn load(static_data: &Path, npcs: &HashMap<u32, NpcTemplate>) -> Result<Self> {
+        let mut fortresses: HashMap<u32, Fortress> = HashMap::new();
+        each_element(&static_data.join("siege/siege_locations.xml"), |tag, e, _| {
+            if tag == b"siege_location" && attr(e, b"type").as_deref() == Some("FORTRESS") {
+                if let (Some(id), Some(world)) = (parse(e, b"id"), parse(e, b"world")) {
+                    fortresses.insert(id, Fortress { id, world, zone: None, sets: HashMap::new(), boss_level: 0 });
+                }
+            }
+        })?;
+        // spawns: <siege_spawn siege_id><siege_race race><siege_mod mod><spawn npc_id><spot …/>
+        for path in xml_files(&static_data.join("spawns/Sieges")) {
+            let (mut siege, mut race, mut siege_mode, mut npc) = (None::<u32>, None::<SiegeRace>, false, None::<u32>);
+            each_element(&path, |tag, e, _| match tag {
+                b"siege_spawn" => siege = parse(e, b"siege_id"),
+                b"siege_race" => race = attr(e, b"race").as_deref().and_then(SiegeRace::parse),
+                b"siege_mod" => siege_mode = attr(e, b"mod").as_deref() == Some("SIEGE"),
+                b"spawn" => npc = parse(e, b"npc_id"),
+                b"spot" => {
+                    let (Some(id), Some(race), Some(npc)) = (siege, race, npc) else { return };
+                    let Some(f) = fortresses.get_mut(&id).filter(|_| siege_mode) else { return };
+                    let spawn = SiegeSpawn {
+                        npc,
+                        x: parse(e, b"x").unwrap_or(0.0),
+                        y: parse(e, b"y").unwrap_or(0.0),
+                        z: parse(e, b"z").unwrap_or(0.0),
+                        static_id: parse(e, b"static_id"),
+                    };
+                    let t = npcs.get(&npc);
+                    let set = f.sets.entry(race).or_default();
+                    match (t.map(|t| t.abyss_type.as_str()), t.map(|t| t.ai.as_str())) {
+                        (Some("BOSS"), _) => set.bosses.push(spawn),
+                        (Some("DOOR"), _) => set.gates.push(spawn),
+                        (_, Some("siege_shieldnpc")) => set.generators.push(spawn),
+                        _ => set.others.push(spawn),
+                    }
+                }
+                _ => {}
+            })?;
+        }
+        // FORT zones: <zone siege_id zone_type="FORT"><points bottom top><point x y/>
+        for path in xml_files(&static_data.join("zones")) {
+            let mut cur: Option<(u32, Prism)> = None;
+            let mut done: Vec<(u32, Prism)> = Vec::new();
+            each_element(&path, |tag, e, _| match tag {
+                b"zone" => {
+                    done.extend(cur.take());
+                    if attr(e, b"zone_type").as_deref() == Some("FORT") {
+                        cur = parse(e, b"siege_id").map(|id| (id, Prism { points: Vec::new(), bottom: 0.0, top: 0.0 }));
+                    }
+                }
+                b"points" => {
+                    if let Some((_, p)) = cur.as_mut() {
+                        p.bottom = parse(e, b"bottom").unwrap_or(0.0);
+                        p.top = parse(e, b"top").unwrap_or(0.0);
+                    }
+                }
+                b"point" => {
+                    if let Some((_, p)) = cur.as_mut() {
+                        p.points.push([parse(e, b"x").unwrap_or(0.0), parse(e, b"y").unwrap_or(0.0)]);
+                    }
+                }
+                _ => {}
+            })?;
+            done.extend(cur.take());
+            for (id, prism) in done {
+                if let Some(f) = fortresses.get_mut(&id) {
+                    f.zone.get_or_insert(prism);
+                }
+            }
+        }
+        for f in fortresses.values_mut() {
+            let boss = f.sets.get(&SiegeRace::Balaur).and_then(|s| s.bosses.first()).or_else(|| f.sets.values().find_map(|s| s.bosses.first()));
+            f.boss_level = boss.and_then(|b| npcs.get(&b.npc)).map_or(0, |t| t.level);
+        }
+        Ok(Self { fortresses })
+    }
+}
+
+fn xml_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut files: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "xml")).collect();
+    files.sort();
+    files
+}

@@ -330,3 +330,59 @@ fn return_and_escape() {
         assert!(tree.contains(&format!("<skill skillId=\"{id}\" minLevel=\"1\" autolearn=\"true\" />")), "{id} not autolearned");
     }
 }
+
+/// Portals into Reshanta: the Abyss gate statues need the race's flight quest (1044 / 2042), the
+/// Cygnea/Enshar portals cost kinah, and return scrolls (`portal_scroll`) are no NPC's paths (they
+/// used to land on Enshar's 833046, a free Reshanta portal for Asmodians).
+#[test]
+fn abyss_portals_need_their_quest() {
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        eprintln!("AION_STATIC_DATA not set, skipping");
+        return;
+    };
+    let data = GameData::load(&dir).unwrap();
+    let t = &data.travel;
+    let to_abyss = |npc: u32| -> Vec<_> {
+        t.portals.get(&npc).into_iter().flatten().filter(|p| t.portal_locations.get(&p.loc_id).is_some_and(|l| l.map_id == 400010000)).cloned().collect()
+    };
+    for (npc, quest) in [(730059, 1044), (730060, 1044), (730061, 1044), (730062, 2042), (730063, 2042), (730064, 2042)] {
+        let paths = to_abyss(npc);
+        assert!(!paths.is_empty(), "{npc}: no Reshanta path");
+        assert!(paths.iter().all(|p| p.required_quest == Some(quest)), "{npc}: {paths:?}");
+    }
+    assert!(to_abyss(805260).iter().any(|p| p.price == 36000 && p.required_quest.is_some()), "{:?}", to_abyss(805260));
+    assert!(to_abyss(833046).is_empty(), "scroll paths credited to 833046: {:?}", to_abyss(833046));
+}
+
+/// The lower Abyss fortresses as the bots attack them: Balaur boss, gates with their geo doors,
+/// shield generator, and the FORT zone that counts for siege rewards.
+#[test]
+fn lower_abyss_fortresses() {
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        eprintln!("AION_STATIC_DATA not set, skipping");
+        return;
+    };
+    let data = GameData::load(&dir).unwrap();
+    let forts = &data.siege.fortresses;
+    let siel = &forts[&1131];
+    assert_eq!((siel.world, siel.boss_level), (400010000, 40));
+    let set = &siel.sets[&aion_data::SiegeRace::Balaur];
+    let boss = set.bosses.iter().find(|b| b.npc == 263011).expect("Ulsaruk");
+    assert!((boss.x - 2789.92).abs() < 0.1 && (boss.y - 2608.72).abs() < 0.1, "{boss:?}");
+    let mut statics: Vec<_> = set.gates.iter().filter(|g| g.npc == 275105).filter_map(|g| g.static_id).collect();
+    statics.sort();
+    assert_eq!(statics, [25, 53]);
+    assert!(set.generators.iter().any(|g| g.npc == 263510), "{:?}", set.generators);
+    assert!(siel.inside(boss.x, boss.y, boss.z), "boss outside the FORT zone");
+    assert!(!siel.inside(2846.0, 931.0, 1534.0), "Teminon inside the FORT zone");
+
+    let sulfur = &forts[&1141];
+    let set = &sulfur.sets[&aion_data::SiegeRace::Balaur];
+    assert!(set.bosses.iter().any(|b| b.npc == 264511));
+    assert_eq!(set.gates.iter().filter(|g| g.npc == 275402).count(), 2);
+    assert!(set.generators.iter().any(|g| g.npc == 264710));
+    // lower fortresses by boss level: exactly 1131, 1132, 1141 in Reshanta
+    let mut lower: Vec<u32> = forts.values().filter(|f| f.world == 400010000 && f.boss_level > 0 && f.boss_level <= 45).map(|f| f.id).collect();
+    lower.sort();
+    assert_eq!(lower, [1131, 1132, 1141]);
+}

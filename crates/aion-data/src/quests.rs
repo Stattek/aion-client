@@ -203,6 +203,10 @@ pub struct NpcTemplate {
     pub tribe: String,
     /// `<talk_info func_dialogs>`: the dialog actions it offers (`DialogAction`: 2 BUY, 3 SELL, …).
     pub func_dialogs: Vec<u32>,
+    /// Siege role (`abyss_type`): `BOSS`, `DOOR` (fortress gates), `GUARD`, … or empty.
+    pub abyss_type: String,
+    /// `rating`: NORMAL, ELITE, HERO, LEGENDARY.
+    pub rating: String,
 }
 
 impl NpcTemplate {
@@ -905,6 +909,8 @@ fn load_npcs(path: &Path) -> Result<HashMap<u32, NpcTemplate>> {
                             level: attr(&e, b"level").and_then(|v| v.parse().ok()).unwrap_or(1),
                             tribe: attr(&e, b"tribe").unwrap_or_default(),
                             func_dialogs: Vec::new(),
+                            abyss_type: attr(&e, b"abyss_type").unwrap_or_default(),
+                            rating: attr(&e, b"rating").unwrap_or_default(),
                         },
                     );
                 }

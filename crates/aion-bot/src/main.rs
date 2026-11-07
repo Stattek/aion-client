@@ -126,6 +126,10 @@ pub struct Args {
     /// Return (or Escape) to go to its bound obelisk.
     #[arg(long)]
     pub escape_first: bool,
+    /// Testing sieges: the first bot of the run joins any fortress siege going on (upper ones
+    /// too, any level; start one with `//siege start <id>`), its group members with it.
+    #[arg(long)]
+    pub siege_first: bool,
     /// Broker listings of items nobody else lists: the merchant price times this.
     #[arg(long, default_value_t = 3.0)]
     pub broker_price_factor: f32,

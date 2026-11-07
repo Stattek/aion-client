@@ -1119,7 +1119,7 @@ fn travel_edges(data: &GameData, race: QuestRace) -> HashMap<u32, Vec<Edge>> {
             for p in paths.iter().filter(|p| p.race.as_deref().is_none_or(|r| r == race_name)) {
                 if let Some(to) = data.travel.portal_locations.get(&p.loc_id).filter(|l| l.map_id != map) {
                     let hop = Hop::Portal { dialog: p.dialog };
-                    edges.entry(map).or_default().push(Edge { npc, hop, to_map: to.map_id, required_quest: None, min_level: p.min_level, price: 0 });
+                    edges.entry(map).or_default().push(Edge { npc, hop, to_map: to.map_id, required_quest: p.required_quest, min_level: p.min_level, price: p.price });
                 }
             }
         }
@@ -1423,6 +1423,7 @@ mod tests {
             items: Default::default(),
             decomposables: Default::default(),
             solo_quests: Default::default(),
+            siege: Default::default(),
         };
         let loc = TeleLocation { loc_id: 4, kind: TeleportKind::Regular, teleport_id: 0, price: 800, required_quest: None };
         for npc in [203194, 900] {
@@ -1449,6 +1450,7 @@ mod tests {
             items: Default::default(),
             decomposables: Default::default(),
             solo_quests: Default::default(),
+            siege: Default::default(),
         };
         for (id, min_level, npc, map, requires) in [(10, 3, 100, 1, None), (20, 10, 200, 2, None), (30, 11, 300, 3, None), (40, 11, 400, 2, Some(99))] {
             let mut t = QuestTemplate::new(id);

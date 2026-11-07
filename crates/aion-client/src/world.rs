@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use aion_proto::game::sm::{
-    emotion, group_event, loot_status, quest_status, Application, GroupMember, ItemState, NpcInfo, QuestEntry, Recruitment, ServerPacket, StatsInfo,
+    emotion, group_event, loot_status, quest_status, Application, GroupMember, ItemState, NpcInfo, QuestEntry, Recruitment, ServerPacket, SiegeLoc, StatsInfo,
 };
 use aion_proto::game::types::Position;
 
@@ -132,6 +132,9 @@ pub struct World {
     pub attacked_by: Option<(u32, Instant)>,
     /// Obelisk bind point `(map, position)`: where CM_REVIVE BIND_POINT brings us.
     pub bind_point: Option<(u32, Position)>,
+    /// Fortresses, artifacts and outposts by location id: owner, under siege (SM_SIEGE_LOCATION_INFO
+    /// at login and after captures, SM_SIEGE_LOCATION_STATE when sieges start or end).
+    pub sieges: HashMap<u32, SiegeLoc>,
     /// Equipped items: object id → slot mask.
     pub equipped: HashMap<u32, u64>,
     /// Every skill we know (SM_SKILL_LIST), passives included (masteries decide what we may equip).
@@ -179,6 +182,8 @@ pub enum WorldEvent {
     Question { code: u32, sender_id: u32 },
     /// The obelisk bind point changed.
     BindPointChanged,
+    /// A siege location's owner or siege state changed (after the full list at login).
+    SiegeChanged(u32),
     /// Someone invites us to a group (answer with CM_QUESTION_RESPONSE `code`, `sender_id`).
     GroupInvite { inviter: String, code: u32, sender_id: u32 },
     /// Joined, left, or the members or leader changed.
@@ -462,6 +467,20 @@ impl World {
                 self.stats.max_mp = *max_mp;
             }
             ServerPacket::StatUpdateDp { dp } => self.dp = *dp as u32,
+            ServerPacket::SiegeLocations { update, locs } => {
+                let mut changed = None;
+                for l in locs {
+                    if self.sieges.insert(l.id, *l).is_some_and(|old| old != *l) || *update {
+                        changed = Some(l.id);
+                    }
+                }
+                return changed.map(WorldEvent::SiegeChanged);
+            }
+            ServerPacket::SiegeState { id, vulnerable } => {
+                let loc = self.sieges.entry(*id).or_insert(SiegeLoc { id: *id, legion_id: 0, race: 2, vulnerable: false, can_teleport: false, next_state: 0 });
+                loc.vulnerable = *vulnerable;
+                return Some(WorldEvent::SiegeChanged(*id));
+            }
             ServerPacket::FlyTime { current, max } => {
                 self.fp = *current;
                 self.max_fp = *max;

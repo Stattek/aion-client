@@ -52,6 +52,10 @@ pub struct PortalPath {
     /// `portal_dialog`: the dialog action that starts the teleport; `portal_use`: none (the use bar does).
     pub dialog: Option<u16>,
     pub min_level: u8,
+    /// `kinah` the portal takes.
+    pub price: u32,
+    /// `<quest_req>`: quest that must be completed first (the Abyss gate statues: 1044 / 2042).
+    pub required_quest: Option<u32>,
 }
 
 /// A flight path or windstream.
@@ -168,12 +172,12 @@ fn xml_error(path: &Path, e: impl std::fmt::Display) -> DataError {
     DataError::Xml { path: path.into(), message: e.to_string() }
 }
 
-fn parse<T: std::str::FromStr>(e: &quick_xml::events::BytesStart, key: &[u8]) -> Option<T> {
+pub(crate) fn parse<T: std::str::FromStr>(e: &quick_xml::events::BytesStart, key: &[u8]) -> Option<T> {
     attr(e, key).and_then(|v| v.parse().ok())
 }
 
 /// Calls `f(tag, element, is_start)` for every element of an XML file (missing files are skipped).
-fn each_element(path: &Path, mut f: impl FnMut(&[u8], &quick_xml::events::BytesStart, bool)) -> Result<()> {
+pub(crate) fn each_element(path: &Path, mut f: impl FnMut(&[u8], &quick_xml::events::BytesStart, bool)) -> Result<()> {
     let Ok(text) = read(path) else { return Ok(()) };
     let mut reader = Reader::from_str(&text);
     loop {
@@ -228,6 +232,8 @@ impl TravelData {
         let mut portal: Option<(u32, bool)> = None;
         each_element(&static_data.join("portals/portal_template2.xml"), |tag, e, _| match tag {
             b"portal_use" | b"portal_dialog" => portal = parse(e, b"npc_id").map(|n| (n, tag == b"portal_dialog")),
+            // return scrolls (items, not NPCs): their paths used to go to the last dialog NPC
+            b"portal_scroll" => portal = None,
             b"portal_path" => {
                 if let Some((npc, is_dialog)) = portal {
                     d.portals.entry(npc).or_default().push(PortalPath {
@@ -235,7 +241,14 @@ impl TravelData {
                         race: attr(e, b"race"),
                         dialog: if is_dialog { parse(e, b"dialog") } else { None },
                         min_level: parse(e, b"min_level").unwrap_or(0),
+                        price: parse(e, b"kinah").unwrap_or(0),
+                        required_quest: None,
                     });
+                }
+            }
+            b"quest_req" => {
+                if let Some(path) = portal.and_then(|(npc, _)| d.portals.get_mut(&npc)).and_then(|p| p.last_mut()) {
+                    path.required_quest = parse(e, b"quest_id");
                 }
             }
             _ => {}

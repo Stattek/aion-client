@@ -15,6 +15,22 @@ pub struct VersionCheck {
     pub chat_servers: Vec<([u8; 4], u16)>,
 }
 
+/// One fortress, artifact or outpost in SM_SIEGE_LOCATION_INFO (`SM_SIEGE_LOCATION_INFO.writeImpl`,
+/// 40 bytes each).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SiegeLoc {
+    pub id: u32,
+    pub legion_id: u32,
+    /// Owner: 0 Elyos, 1 Asmodians, 2 Balaur.
+    pub race: u8,
+    /// Under siege now (the server writes 2 for yes, 0 for no).
+    pub vulnerable: bool,
+    /// The owner race may teleport there.
+    pub can_teleport: bool,
+    /// 0 invulnerable, 1 vulnerable.
+    pub next_state: u8,
+}
+
 /// SM_NPC_INFO leading fields (`SM_NPC_INFO.writeImpl`, client `NpcInfo_Parse` 0x1035fbb0).
 #[derive(Debug, Clone)]
 pub struct NpcInfo {
@@ -188,6 +204,11 @@ pub enum ServerPacket {
     Applications(Vec<Application>),
     /// SM_BIND_POINT_INFO: where we revive (`kind` 0 obelisk, 4 kisk).
     BindPoint { kind: u8, map_id: u32, position: Position },
+    /// SM_SIEGE_LOCATION_INFO: every siege location at login (`update` false), changed ones
+    /// after a capture (`update` true).
+    SiegeLocations { update: bool, locs: Vec<SiegeLoc> },
+    /// SM_SIEGE_LOCATION_STATE: a siege started (`vulnerable`) or ended with the fortress held.
+    SiegeState { id: u32, vulnerable: bool },
     /// SM_FLY_TIME: own flight time (FP) in seconds of flight.
     FlyTime { current: u32, max: u32 },
     LootStatus { object_id: u32, status: u8 },
@@ -388,6 +409,26 @@ impl ServerPacket {
                 ServerPacket::StatsInfo(StatsInfo { object_id, level, max_hp, hp, max_mp, mp, attack_range, attack_speed, class_id })
             }
             sm::FLY_TIME => ServerPacket::FlyTime { current: r.u32()?, max: r.u32()? },
+            sm::SIEGE_LOCATION_INFO => {
+                let update = r.u8()? == 1;
+                let n = r.u16()?;
+                let mut locs = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    let id = r.u32()?;
+                    let legion_id = r.u32()?;
+                    // emblem id, type, 0, colour a r g b
+                    r.skip(1 + 1 + 2 + 4)?;
+                    let race = r.u8()?;
+                    let vulnerable = r.u8()? != 0;
+                    let can_teleport = r.u8()? == 1;
+                    let next_state = r.u8()?;
+                    // 0, 0, timer, server id, 0, occupied count
+                    r.skip(2 + 2 + 4 + 4 + 4 + 4)?;
+                    locs.push(SiegeLoc { id, legion_id, race, vulnerable, can_teleport, next_state });
+                }
+                ServerPacket::SiegeLocations { update, locs }
+            }
+            sm::SIEGE_LOCATION_STATE => ServerPacket::SiegeState { id: r.u32()?, vulnerable: r.u8()? == 1 },
             sm::BIND_POINT_INFO => {
                 let kind = r.u8()?;
                 r.skip(1)?;
@@ -1156,6 +1197,25 @@ mod tests {
         w.u8(0).u16(1).u16(1).u32(0).u32(5001).u8(1).u8(0).u8(0).u8(16).u8(0).str_z("help").str_z("Bota").u8(1).u8(9).u8(9).u32(0);
         let ServerPacket::Recruitments(r) = ServerPacket::decode(sm::FIND_GROUP, &w.into_inner()).unwrap() else { panic!() };
         assert_eq!(r[0], Recruitment { id: 5001, solo: true, message: "help".into(), name: "Bota".into(), size: 1, min_level: 9, max_level: 9 });
+    }
+
+    #[test]
+    fn siege_locations_and_state() {
+        let mut w = Writer::new();
+        w.u8(0).u16(2);
+        for (id, race, vulnerable) in [(1131u32, 2u8, 2u8), (1141, 1, 0)] {
+            w.u32(id).u32(0).u8(0).u8(0).u16(0).u8(0).u8(0).u8(0).u8(0);
+            w.u8(race).u8(vulnerable).u8(0).u8(1).u16(0).u16(0).u32(0).u32(1).u32(0).u32(3);
+        }
+        let ServerPacket::SiegeLocations { update, locs } = ServerPacket::decode(sm::SIEGE_LOCATION_INFO, &w.into_inner()).unwrap() else { panic!() };
+        assert!(!update);
+        assert_eq!(locs.len(), 2);
+        assert_eq!((locs[0].id, locs[0].race, locs[0].vulnerable, locs[0].next_state), (1131, 2, true, 1));
+        assert_eq!((locs[1].id, locs[1].race, locs[1].vulnerable), (1141, 1, false));
+        let mut w = Writer::new();
+        w.u32(1131).u8(1);
+        let p = ServerPacket::decode(sm::SIEGE_LOCATION_STATE, &w.into_inner()).unwrap();
+        assert!(matches!(p, ServerPacket::SiegeState { id: 1131, vulnerable: true }), "{p:?}");
     }
 
     #[test]

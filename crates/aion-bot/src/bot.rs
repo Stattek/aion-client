@@ -31,6 +31,7 @@ mod bags;
 mod bind;
 mod consumables;
 mod escape;
+mod siege;
 mod gear;
 mod market;
 mod stigma;
@@ -277,7 +278,8 @@ async fn session(
     let sell_now = args.sell_first && index == first;
     let broker_now = args.broker_first && index == first;
     let escape_now = args.escape_first && index == first;
-    let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, character.race, recruit_now, bind_now, sell_now, broker_now, escape_now, character.name.clone(), advanced_class).await;
+    let siege_now = args.siege_first && index == first;
+    let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, character.race, recruit_now, bind_now, sell_now, broker_now, escape_now, siege_now, character.name.clone(), advanced_class).await;
     drop(in_world);
     match result {
         Ok(()) => {
@@ -351,6 +353,8 @@ enum Goal {
     Sell { object_id: u32 },
     /// A broker to visit (0: only its spawn spot).
     Broker { object_id: u32 },
+    /// To or into a fortress under siege (`on_foot`: inside its zone, where the shield kills flyers).
+    Siege { loc: u32, on_foot: bool },
 }
 
 /// What flying can do for a walk the navmesh can't make.
@@ -381,6 +385,8 @@ impl Goal {
         match self {
             Goal::Hop { quest, .. } | Goal::FlyTo { quest } | Goal::TakeOff { quest, .. } | Goal::Rings { quest } | Goal::WindEntry { quest, .. } => Some(*quest),
             Goal::Leap { quest, .. } => *quest,
+            // (quest 0, like the way down after a flight)
+            Goal::Siege { on_foot: false, .. } => Some(0),
             _ => self.detour_quest(),
         }
     }
@@ -389,7 +395,7 @@ impl Goal {
     /// (`escape`). Not wandering, fights or loot: those fail on open maps too (cliffs).
     fn way_out(&self) -> bool {
         self.fly_quest().is_some()
-            || matches!(self, Goal::Follow | Goal::Bind { .. } | Goal::Sell { .. } | Goal::Broker { .. } | Goal::Buy { .. } | Goal::Flight { .. })
+            || matches!(self, Goal::Follow | Goal::Bind { .. } | Goal::Sell { .. } | Goal::Broker { .. } | Goal::Buy { .. } | Goal::Flight { .. } | Goal::Siege { .. })
     }
 
     /// The quest a walk is for, when a flight transport may shorten it.
@@ -557,6 +563,8 @@ struct Bot<'a> {
     no_paths: (u32, Position),
     /// How long no way out has been found (`escape`).
     trap: escape::Trap,
+    /// The fortress siege we take part in (`siege`).
+    siege: siege::SiegePlan,
     /// Where the last walk to a quest goal led (logged once per target).
     quest_walk: Option<Position>,
 }
@@ -577,6 +585,7 @@ async fn play(
     sell_now: bool,
     broker_now: bool,
     escape_now: bool,
+    siege_now: bool,
     name: String,
     advanced_class: Option<&'static str>,
 ) -> Result<(), ClientError> {
@@ -607,6 +616,7 @@ async fn play(
         kill_watch: None,
         no_paths: (0, Position::default()),
         trap: escape::Trap::new(escape_now),
+        siege: siege::SiegePlan::new(siege_now),
         quest_walk: None,
         fly_ready_at: Instant::now(),
         fly_wait_until: None,
@@ -1208,6 +1218,22 @@ impl Bot<'_> {
         }
     }
 
+    /// No flight reaches `to` and no walk gets closer (islands in the air, as in Reshanta): ground
+    /// on another island towards it, as far as a full flight time goes, and the flight there (or
+    /// the wait for the flight time it takes). From there the next hop is planned the same way.
+    fn air_hop(&self, nav: &NavMap, from: Position, to: Position) -> Option<(Position, AirRoute)> {
+        let travel = self.travel.as_ref()?;
+        if !self.is_daeva() || !travel.data.travel.maps.get(&self.world.world_id).is_some_and(|m| m.fly) {
+            return None;
+        }
+        let max_fp = if self.world.max_fp > 0 { self.world.max_fp } else { BASE_FLY_TIME };
+        let reach = (max_fp as f32 - FP_MARGIN) * self.fly_speed() * HOP_REACH;
+        let candidates = hop_candidates(from, to, reach, |p| nav.nearest_ground(p));
+        let stop = pick_hop(from, to, &candidates, |p| self.air_route(from, Position { x: p[0], y: p[1], z: p[2], heading: 0 }).is_some())?;
+        let stop = Position { x: stop[0], y: stop[1], z: stop[2], heading: 0 };
+        Some((stop, self.air_route(from, stop)?))
+    }
+
     /// No flight from here reaches `to` (too long for the flight time): the walkable point
     /// nearest to it from which one does, and the path there. Points are tried on rings around
     /// the target (nearest first) at heights between ours and its, a few paths at most.
@@ -1367,6 +1393,21 @@ impl Bot<'_> {
                             }
                             // too far to fly from here: walk to where a flight can start
                             None if self.can_take_off() && !matches!(goal, Goal::TakeOff { .. }) => {
+                                // farther than one flight, over open air (Reshanta): an island on the way first
+                                if let Some((stop, route)) = self.air_hop(&nav, from, to) {
+                                    match route {
+                                        AirRoute::Go(corners) => {
+                                            info!(quest, ?stop, ?to, "no path: flying to an island on the way");
+                                            return self.take_off(s, corners, Goal::FlyTo { quest });
+                                        }
+                                        AirRoute::Wait(wait) => {
+                                            info!(quest, fp = self.world.fp, wait_s = wait.as_secs(), "island on the way: waiting for flight time");
+                                            self.state = State::Idle { until: Instant::now() + wait };
+                                            self.fly_wait_until = Some(Instant::now() + wait);
+                                            return Ok(());
+                                        }
+                                    }
+                                }
                                 if let Some((p, path)) = self.take_off_point(&nav, from, to) {
                                     info!(quest, at = ?p, ?to, walk_m = path_len([from.x, from.y, from.z], &path) as i32, "no path: walking to a take-off point");
                                     let corners: Vec<Position> = path.into_iter().map(|[x, y, z]| Position { x, y, z, heading: 0 }).collect();
@@ -1465,6 +1506,7 @@ impl Bot<'_> {
                         Goal::Follow | Goal::Bind { .. } => {}
                         Goal::Sell { .. } => self.merchant_failed(),
                         Goal::Broker { .. } => self.broker_failed(),
+                        Goal::Siege { loc, .. } => self.siege_unreachable(loc),
                         Goal::Leap { quest, .. } => {
                             if let (Some(b), Some(q)) = (self.brain.as_mut(), quest) {
                                 b.failed(q, "leap out of reach");
@@ -1547,10 +1589,12 @@ impl Bot<'_> {
                 self.weapon_drawn = false;
                 Stats::inc(&self.stats.deaths);
                 self.group_plan.died();
+                self.siege.died();
                 self.bind.died(self.world.world_id, self.world.position);
                 self.state = State::Dead { since: Instant::now(), revive_sent: None };
             }
             WorldEvent::NpcDied(id) => {
+                self.on_siege_npc_died(id);
                 if matches!(self.state, State::Attacking { target, .. } if target == id)
                     || matches!(self.state, State::Moving { goal: Goal::Attack(t), .. } if t == id)
                 {
@@ -1813,6 +1857,11 @@ impl Bot<'_> {
                 }
             }
             WorldEvent::LootAvailable(_) | WorldEvent::HpChanged => {}
+            WorldEvent::SiegeChanged(id) => {
+                if let Some(l) = self.world.sieges.get(&id) {
+                    debug!(id, race = l.race, vulnerable = l.vulnerable, "siege location changed");
+                }
+            }
         }
         Ok(())
     }
@@ -2382,6 +2431,7 @@ impl Bot<'_> {
                         Goal::Bind { object_id } => self.arrive_at_obelisk(s, object_id)?,
                         Goal::Sell { object_id } => self.arrive_at_merchant(s, object_id)?,
                         Goal::Broker { object_id } => self.arrive_at_broker(s, object_id)?,
+                        Goal::Siege { .. } => State::Idle { until: now },
                         Goal::Leap { leap, .. } => self.start_leap(s, leap)?,
                         Goal::TakeOff { quest, to } => match self.air_route(self.world.position, to) {
                             Some(AirRoute::Go(corners)) => {
@@ -2728,6 +2778,10 @@ impl Bot<'_> {
             if self.escape_step(s)? {
                 return Ok(());
             }
+            // a fortress siege to join or go on with (before errands and quests)
+            if self.siege_step(s)? {
+                return Ok(());
+            }
             // the broker first (it takes what is worth more there), then merchants
             if self.market_step(s)? {
                 return Ok(());
@@ -2923,6 +2977,51 @@ fn pack_detour(world: &World, nav: &NavMap, from: Position, to: Position, direct
 /// landing comes first; then per cruise height climbing straight towards the point over the
 /// target, then climbing up, crossing over and coming down; going up, the straight line last
 /// (it may cut through the edge the target stands on).
+/// Share of a full flight time's distance an island hop may span (climbs, the way down).
+const HOP_REACH: f32 = 0.8;
+/// An island hop has to get this much closer to the goal.
+const HOP_GAIN: f32 = 50.0;
+
+/// Ground (`ground(p)`: the navmesh nearest to `p`, within 30 m up or down) along and beside the
+/// line towards `to`, up to `reach` away (2D), at heights between ours and the goal's and beyond.
+fn hop_candidates(from: Position, to: Position, reach: f32, ground: impl Fn([f32; 3]) -> Option<[f32; 3]>) -> Vec<[f32; 3]> {
+    let d = from.distance_2d(&to);
+    if d < 1.0 {
+        return Vec::new();
+    }
+    let (ux, uy) = ((to.x - from.x) / d, (to.y - from.y) / d);
+    let (lo, hi) = (from.z.min(to.z) - 120.0, from.z.max(to.z) + 120.0);
+    let mut out = Vec::new();
+    let mut along = reach.min(d);
+    while along >= 60.0 {
+        for side in [0.0f32, 40.0, -40.0, 90.0, -90.0] {
+            let (x, y) = (from.x + ux * along - uy * side, from.y + uy * along + ux * side);
+            let mut z = lo;
+            while z <= hi {
+                if let Some(g) = ground([x, y, z]) {
+                    if !out.iter().any(|o: &[f32; 3]| (o[0] - g[0]).abs() < 1.0 && (o[1] - g[1]).abs() < 1.0 && (o[2] - g[2]).abs() < 1.0) {
+                        out.push(g);
+                    }
+                }
+                z += 50.0;
+            }
+        }
+        along -= 40.0;
+    }
+    out
+}
+
+/// The candidate closest to `to` that a flight reaches (`reachable`) and that gets at least
+/// `HOP_GAIN` closer than where we are.
+fn pick_hop(from: Position, to: Position, candidates: &[[f32; 3]], reachable: impl Fn([f32; 3]) -> bool) -> Option<[f32; 3]> {
+    let goal = [to.x, to.y, to.z];
+    let dist = |p: [f32; 3]| ((p[0] - goal[0]).powi(2) + (p[1] - goal[1]).powi(2) + (p[2] - goal[2]).powi(2)).sqrt();
+    let now = dist([from.x, from.y, from.z]);
+    let mut c: Vec<[f32; 3]> = candidates.iter().copied().filter(|&p| dist(p) < now - HOP_GAIN).collect();
+    c.sort_by(|a, b| dist(*a).total_cmp(&dist(*b)));
+    c.into_iter().find(|&p| reachable(p))
+}
+
 fn plan_air_route(t: &aion_data::TravelData, map: u32, from: Position, to: Position, fp: u32, max_fp: u32, speed: f32) -> Option<AirRoute> {
     let ok = |p: [f32; 3]| t.can_fly_at(map, p[0], p[1], p[2]);
     let start = [from.x, from.y, from.z + 1.0];
@@ -3136,6 +3235,25 @@ mod tests {
         assert_eq!(path.len(), 1);
         assert!((path[0].x - 9.0).abs() < 1e-4 && path[0].y == 0.0, "{path:?}");
         assert!(trim_path(p(0.0, 0.0), vec![p(1.0, 0.0)], 5.0).is_empty());
+    }
+
+    #[test]
+    fn island_hops_towards_the_goal() {
+        let p = |x: f32, y: f32, z: f32| Position { x, y, z, heading: 0 };
+        let (from, to) = (p(0.0, 0.0, 100.0), p(1500.0, 0.0, 100.0));
+        // islands every 300 m along the line, each 20 m higher than the last
+        let ground = |q: [f32; 3]| {
+            let k = (q[0] / 300.0).round();
+            ((q[0] - k * 300.0).abs() < 30.0 && q[1].abs() < 30.0 && (q[2] - (100.0 + 20.0 * k)).abs() <= 30.0).then_some([q[0], q[1], 100.0 + 20.0 * k])
+        };
+        let c = hop_candidates(from, to, 500.0, ground);
+        assert!(!c.is_empty());
+        // reachable within 500 m: the 300 m island is the best (600 m is out of reach)
+        let hop = pick_hop(from, to, &c, |q| q[0] <= 500.0).unwrap();
+        assert!((hop[0] - 300.0).abs() < 31.0 && (hop[2] - 120.0).abs() < 0.1, "{hop:?}");
+        // nothing reachable that gets closer
+        assert!(pick_hop(from, to, &c, |q| q[0] < 10.0).is_none());
+        assert!(pick_hop(from, to, &[[0.0, 40.0, 100.0]], |_| true).is_none());
     }
 
     #[test]
