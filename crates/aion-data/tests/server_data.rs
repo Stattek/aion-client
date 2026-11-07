@@ -186,6 +186,10 @@ fn consumables_and_merchants() {
     assert_eq!(data.items.get(164000071).unwrap().consumable(), Some(Consumable::Buff(Buff::AttackSpeed)));
     // return scrolls are no buff
     assert_eq!(data.items.get(164000090).unwrap().consumable(), None);
+    // shops that only sell (coin vendors, Altgard's 799917) don't buy
+    assert!(!data.quests.npc(804518).unwrap().buys());
+    assert!(!data.quests.npc(799917).unwrap().buys());
+    assert!(data.quests.npc(203131).unwrap().buys());
     // merchants buying loot on both starting maps, for their own race
     for (map, race) in [(210010000, aion_data::QuestRace::Elyos), (220010000, aion_data::QuestRace::Asmodians)] {
         let merchants: Vec<u32> = data

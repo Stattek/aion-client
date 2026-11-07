@@ -29,11 +29,16 @@ const RETRY_AFTER: Duration = Duration::from_secs(60);
 const BIND_HERE: f32 = 30.0;
 /// Waited past the cast time for the teleport before giving up on a cast.
 const CAST_SLACK: Duration = Duration::from_secs(5);
+/// Flights or leaps in a row without a walk found afterwards: where they lead is no way out
+/// either (hopping between ledges). One alone isn't suspicious: the next walk usually follows.
+const HOPS_TO_TRAP: u8 = 2;
 
 #[derive(Debug, Default)]
 pub(super) struct Trap {
     /// Since when no goal that leads elsewhere has found a path.
     since: Option<Instant>,
+    /// Flights and leaps since the last way out.
+    hops: u8,
     tried_at: Option<Instant>,
     /// A Return cast didn't take us away (the server thinks we fly): Escape next time.
     return_failed: bool,
@@ -54,9 +59,20 @@ impl Trap {
         self.since.get_or_insert(now);
     }
 
-    /// A way out: a path for such a goal, a leap or a flight started, or we got teleported.
+    /// A flight or leap started because walking found no path: it only counts as a way out if
+    /// a walk is found from where it ends.
+    pub(super) fn flew(&mut self, now: Instant) {
+        self.hops = self.hops.saturating_add(1);
+        if self.hops >= HOPS_TO_TRAP {
+            self.blocked(now);
+        }
+    }
+
+    /// A way out: a path for such a goal, quest progress, a flight that isn't just looking for
+    /// ground (island hops, rings, windstreams, up to a monster), or we got teleported.
     pub(super) fn cleared(&mut self) {
         self.since = None;
+        self.hops = 0;
         self.return_failed = false;
         self.logged = false;
     }
@@ -172,6 +188,22 @@ mod tests {
         // a way out resets it
         trap.cleared();
         assert!(!trap.due(t0 + Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn hopping_without_ever_walking_is_a_trap() {
+        let t0 = Instant::now();
+        let mut trap = Trap::new(false);
+        trap.flew(t0); // one flight says nothing
+        assert!(!trap.due(t0 + TRAPPED_FOR));
+        trap.flew(t0 + Duration::from_secs(20));
+        trap.flew(t0 + Duration::from_secs(40)); // the clock keeps its start
+        assert!(!trap.due(t0 + TRAPPED_FOR));
+        assert!(trap.due(t0 + Duration::from_secs(20) + TRAPPED_FOR));
+        // a walk from where we landed: over, and the next flight starts counting anew
+        trap.cleared();
+        trap.flew(t0 + Duration::from_secs(400));
+        assert!(!trap.due(t0 + Duration::from_secs(2000)));
     }
 
     #[test]

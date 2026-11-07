@@ -83,11 +83,32 @@ Bot behaviour still to build, in order.
    `ELITE`/`HERO`/`LEGENDARY` in `npc_templates.xml`.
 7. **Getting out of places with no way out** (done)
    - A bot whose goals that lead elsewhere (quest goals, teleporters and flights, the group
-     leader, merchants, brokers, obelisks) have all found no path for 5 minutes, with no leap or
-     flight started meanwhile, casts Return (on the ground, 20 min cooldown) or else Escape
+     leader, merchants, brokers, obelisks) have all found no path for 5 minutes, or that keeps
+     flying or leaping (twice in a row or more) without then finding a walk or advancing a quest,
+     casts Return (on the ground, 20 min cooldown) or else Escape
      (also in the air, 1 h cooldown) and the server takes it to its bound obelisk. Not in
      instances (those are left and relogged out of), not when that obelisk is right here.
    - Bots saved off the navmesh (inside the ground or above it) step onto the nearest navmesh
      up to 30 m up or down first; walks follow the ground between path corners, so they don't
      end up there any more.
    - `--escape-first` makes the first bot cast at once, and again a minute after an interrupted cast (testing).
+8. **Instance portals in travel routes** (done)
+   - The bug (2026-11-03 run): `travel_edges` treated every portal as a link between maps,
+     instance entrances included (100 of 156 portal paths), so a route could go through an
+     instance. Bot 533 (Morheim, 1661 kinah, probably too little for the teleporter) tried
+     Nochsana's portal 800510 for quests 24014-24016; the server refused without a group
+     (`STR_MSG_ENTER_ONLY_PARTY_DON`).
+   - "teleporter/portal did nothing" came 75 times (74 on those quests) from 03:32 to the end of
+     the run, 20 s each: a failed hop is held against the quest (`failed(quest, "travel failed")`),
+     not the route, so the next quest takes the same portal.
+   - Now: an instance is only ever a route's destination: 1-player ones for anyone, 2-6 players
+     with a group, bigger ones never (no alliances). Hops that do nothing are left out of all
+     routes for 20 min.
+   - Not done: instance level limits and entry cooldowns aren't checked first; the failed hop
+     covers them after one 20 s try.
+9. **Gathering, seen live on 2026-11-07**
+   - Done: a gather runs as long as the server sends progress (a low skill takes about 40 s, the
+     old fixed 30 s gave up first); a plant someone else is gathering (action 8) just means
+     another plant; a kind the server refuses (no skill, too low) is left alone from then on.
+   - Not live-tested: the last two; no bot met them in the final test.
+

@@ -210,9 +210,10 @@ pub struct NpcTemplate {
 }
 
 impl NpcTemplate {
-    /// A merchant that buys items (`Npc.canBuy`: offers SELL, or sells itself).
+    /// A merchant that buys items: offers SELL (3). A shop with only BUY (2) won't: the server
+    /// drops SELL there (`CM_DIALOG_SELECT`: unsupported dialog action, audit-logged).
     pub fn buys(&self) -> bool {
-        self.func_dialogs.iter().any(|&d| d == 2 || d == 3)
+        self.func_dialogs.contains(&3)
     }
 
     /// A broker (OPEN_VENDOR, 33).

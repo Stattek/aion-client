@@ -184,6 +184,22 @@ struct Edge {
     min_level: u8,
     /// Kinah (teleporters; portals are free).
     price: u32,
+    /// It leads into an instance taking this many players (`TravelData::instance_cap`).
+    instance: Option<u8>,
+}
+
+/// Whether a route may take an edge leading to a map, given what that map is (`instance`), whether
+/// the route ends there and whether we are in a group. An instance is never a way through (each
+/// entry makes a new one, with cooldowns and level limits, and its exit is no shortcut), only a
+/// destination; the server wants a group for one that takes 2-6 players, an alliance beyond that.
+fn enterable(instance: Option<u8>, destination: bool, grouped: bool) -> bool {
+    match instance {
+        None => true,
+        Some(_) if !destination => false,
+        Some(0 | 1) => true,
+        Some(2..=6) => grouped,
+        Some(_) => false,
+    }
 }
 
 /// A quest of our race the bot can do, and where to pick it up: (starter NPC, map) on maps that
@@ -272,6 +288,8 @@ pub struct Brain {
     pickups: Vec<Pickup>,
     /// Spawn spots without a path from where we tried: (map, spot, when).
     bad_spots: Vec<(u32, Position, Instant)>,
+    /// Teleporter and portal hops that did nothing, and when.
+    bad_hops: Vec<(u32, Hop, Instant)>,
     /// Quest → (NPC whose talk last advanced it, talks in a row that did). Survives the var
     /// change, unlike `Attempts`.
     talk_streaks: HashMap<u32, (u32, u32)>,
@@ -285,6 +303,8 @@ const TALK_STREAK_MAX: u32 = 3;
 
 /// An unreachable spawn spot is skipped for this long (another spot of the NPC is tried).
 const BAD_SPOT_FOR: Duration = Duration::from_secs(20 * 60);
+/// A teleporter or portal hop that did nothing is left out of routes for this long.
+const BAD_HOP_FOR: Duration = Duration::from_secs(20 * 60);
 
 impl Brain {
     pub fn new(data: Arc<GameData>, focus: QuestFocus, race: Race, class_id: u32) -> Self {
@@ -309,6 +329,7 @@ impl Brain {
             pickups,
             talk_streaks: HashMap::new(),
             bad_spots: Vec::new(),
+            bad_hops: Vec::new(),
         }
     }
 
@@ -500,6 +521,16 @@ impl Brain {
         self.search(world, &[map]).map(|(_, n)| n)
     }
 
+    /// A teleporter or portal did nothing when asked: routes avoid that hop for a while.
+    pub fn hop_failed(&mut self, npc: u32, hop: Hop) {
+        self.bad_hops.retain(|(n, h, t)| t.elapsed() < BAD_HOP_FOR && (*n, *h) != (npc, hop));
+        self.bad_hops.push((npc, hop, Instant::now()));
+    }
+
+    fn hop_refused(&self, npc: u32, hop: Hop) -> bool {
+        self.bad_hops.iter().any(|(n, h, t)| *n == npc && *h == hop && t.elapsed() < BAD_HOP_FOR)
+    }
+
     /// Breadth first search: the first hop towards any of `maps`, and how many hops it takes. A
     /// teleport counts only if the kinah we have covers it along with the teleports before it.
     fn search(&self, world: &World, maps: &[u32]) -> Option<((u32, Hop), u32)> {
@@ -509,7 +540,13 @@ impl Brain {
         }
         let level = world.stats.level.min(255) as u8;
         let kinah = world.item_count(KINAH);
-        let usable = |e: &&Edge| e.required_quest.is_none_or(|q| world.is_completed(q)) && level >= e.min_level;
+        let grouped = world.group.is_some();
+        let usable = |e: &&Edge| {
+            e.required_quest.is_none_or(|q| world.is_completed(q))
+                && level >= e.min_level
+                && enterable(e.instance, maps.contains(&e.to_map), grouped)
+                && !self.hop_refused(e.npc, e.hop)
+        };
         // map → (first hop, hops, kinah spent)
         let mut reached: HashMap<u32, ((u32, Hop), u32, u64)> = HashMap::new();
         let mut queue = std::collections::VecDeque::from([from]);
@@ -842,7 +879,8 @@ impl Brain {
             }
             let mut droppers: Vec<u32> =
                 t.drops.iter().filter(|d| d.item == item && d.step.is_none_or(|st| st == var0)).map(|d| d.npc).collect();
-            if t.drops.iter().all(|d| d.item != item) {
+            let gathered = t.drops.iter().all(|d| d.item != item);
+            if gathered {
                 // not a quest drop: gathered (ore, plants) when something yields it, else bought
                 droppers = data.quests.gather_sources.get(&item).cloned().unwrap_or_default();
                 if droppers.is_empty() {
@@ -865,14 +903,7 @@ impl Brain {
             if !self.located(world, &droppers) {
                 continue;
             }
-            let q = &data.quests;
-            return Some(if droppers.iter().all(|n| q.gatherables.contains(n)) {
-                Task::Gather { quest, npcs: droppers }
-            } else if droppers.iter().all(|&n| q.npc(n).is_some_and(|n| n.is_object())) {
-                Task::Use { quest, npcs: droppers }
-            } else {
-                Task::Kill { quest, npcs: droppers }
-            });
+            return Some(collect_task(&data.quests, quest, droppers, gathered));
         }
 
         // NPCs the handler checks at this step; holding all the items to bring, the people come
@@ -1108,7 +1139,8 @@ fn travel_edges(data: &GameData, race: QuestRace) -> HashMap<u32, Vec<Edge>> {
                 if let Some(to) = data.travel.teleport_locations.get(&l.loc_id).filter(|p| p.map_id != map) {
                     let hop = Hop::Teleporter { loc_id: l.loc_id };
                     let required_quest = l.required_quest.or(daeva_only(npc));
-                    edges.entry(map).or_default().push(Edge { npc, hop, to_map: to.map_id, required_quest, min_level: 0, price: l.price });
+                    let instance = data.travel.instance_cap(to.map_id);
+                    edges.entry(map).or_default().push(Edge { npc, hop, to_map: to.map_id, required_quest, min_level: 0, price: l.price, instance });
                 }
             }
         }
@@ -1119,7 +1151,8 @@ fn travel_edges(data: &GameData, race: QuestRace) -> HashMap<u32, Vec<Edge>> {
             for p in paths.iter().filter(|p| p.race.as_deref().is_none_or(|r| r == race_name)) {
                 if let Some(to) = data.travel.portal_locations.get(&p.loc_id).filter(|l| l.map_id != map) {
                     let hop = Hop::Portal { dialog: p.dialog };
-                    edges.entry(map).or_default().push(Edge { npc, hop, to_map: to.map_id, required_quest: p.required_quest, min_level: p.min_level, price: p.price });
+                    let instance = data.travel.instance_cap(to.map_id);
+                    edges.entry(map).or_default().push(Edge { npc, hop, to_map: to.map_id, required_quest: p.required_quest, min_level: p.min_level, price: p.price, instance });
                 }
             }
         }
@@ -1407,10 +1440,121 @@ impl TalkRun {
     }
 }
 
+/// The task that gets a quest item from `sources`. `gathered`: they come from the gatherable
+/// templates yielding the item, some of which may have no spawns (400603 Aria), so they don't
+/// all show up in `gatherables`.
+fn collect_task(q: &aion_data::QuestData, quest: u32, sources: Vec<u32>, gathered: bool) -> Task {
+    if gathered || sources.iter().all(|n| q.gatherables.contains(n)) {
+        Task::Gather { quest, npcs: sources }
+    } else if sources.iter().all(|&n| q.npc(n).is_some_and(|n| n.is_object())) {
+        Task::Use { quest, npcs: sources }
+    } else {
+        Task::Kill { quest, npcs: sources }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use aion_proto::codec::Reader;
+
+    #[test]
+    fn instances_are_destinations_not_ways_through() {
+        use aion_data::{MapInfo, Point, PortalPath, Spot, TeleLocation, TeleportKind};
+        let mut data = GameData {
+            skills: Default::default(),
+            motions: Default::default(),
+            quests: Default::default(),
+            travel: Default::default(),
+            items: Default::default(),
+            decomposables: Default::default(),
+            solo_quests: Default::default(),
+            siege: Default::default(),
+        };
+        let map = |instance, max_members| MapInfo { name: String::new(), instance, fly: false, max_members };
+        data.travel.maps.insert(1, map(false, None));
+        data.travel.maps.insert(3, map(false, None));
+        data.travel.maps.insert(5, map(true, Some(6)));
+        data.travel.maps.insert(6, map(true, Some(1)));
+        let spot = |map_id| vec![Spot { map_id, x: 0.0, y: 0.0, z: 0.0 }];
+        let portal = |loc_id| vec![PortalPath { loc_id, race: None, dialog: Some(10000), min_level: 0, price: 0, required_quest: None }];
+        let point = |map_id| Point { map_id, x: 0.0, y: 0.0, z: 0.0 };
+        // map 1: a free portal into group instance 5 (whose exit leads to map 3), a free one into
+        // solo instance 6, and a teleporter to map 3
+        for (npc, on, to_loc, to_map) in [(900, 1, 50, 5), (901, 5, 30, 3), (902, 1, 60, 6)] {
+            data.quests.spawns.insert(npc, spot(on));
+            data.travel.portals.insert(npc, portal(to_loc));
+            data.travel.portal_locations.insert(to_loc, point(to_map));
+        }
+        data.quests.spawns.insert(903, spot(1));
+        data.travel.teleporters.insert(903, vec![TeleLocation { loc_id: 4, kind: TeleportKind::Regular, teleport_id: 0, price: 500, required_quest: None }]);
+        data.travel.teleport_locations.insert(4, point(3));
+
+        let mut brain = Brain::new(Arc::new(data), QuestFocus::CampaignFirst, Race::Asmodian, 11);
+        let mut world = World::new(1, 1, Position::default());
+        // too poor for the teleporter: the free way through instance 5 is no way
+        assert_eq!(brain.route(&world, &[3]), None);
+        world.inventory.insert(7, (KINAH, 1000));
+        let teleporter = (903, Hop::Teleporter { loc_id: 4 });
+        assert_eq!(brain.route(&world, &[3]), Some(teleporter));
+        // the instance itself: a solo one is open to anyone, a group one takes a group
+        assert_eq!(brain.route(&world, &[6]), Some((902, Hop::Portal { dialog: Some(10000) })));
+        assert_eq!(brain.route(&world, &[5]), None);
+        world.group = Some(Default::default());
+        assert_eq!(brain.route(&world, &[5]), Some((900, Hop::Portal { dialog: Some(10000) })));
+        // inside it, its exit is a way out
+        world.world_id = 5;
+        assert_eq!(brain.route(&world, &[3]), Some((901, Hop::Portal { dialog: Some(10000) })));
+        // a hop that did nothing is avoided, whichever quest wants it
+        world.world_id = 1;
+        brain.hop_failed(teleporter.0, teleporter.1);
+        assert_eq!(brain.route(&world, &[3]), None);
+    }
+
+    #[test]
+    fn no_open_map_needs_an_instance_on_the_way() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        for (race, start) in [(Race::Asmodian, 220010000), (Race::Elyos, 210010000)] {
+            let brain = Brain::new(data.clone(), QuestFocus::CampaignFirst, race, 11);
+            let mut world = World::new(1, start, Position::default());
+            world.stats.level = 65;
+            world.inventory.insert(7, (KINAH, 100_000_000));
+            for t in data.quests.quests.values() {
+                world.completed.insert(t.id, 1);
+            }
+            // every open map a walk over all edges finds, instances or not
+            let mut seen = std::collections::BTreeSet::from([start]);
+            let mut todo = vec![start];
+            while let Some(m) = todo.pop() {
+                for e in brain.edges.get(&m).into_iter().flatten() {
+                    if seen.insert(e.to_map) {
+                        todo.push(e.to_map);
+                    }
+                }
+            }
+            let open: Vec<u32> = seen.iter().copied().filter(|m| !data.travel.is_instance(*m) && *m != start).collect();
+            let lost: Vec<u32> = open.iter().copied().filter(|m| brain.route(&world, &[*m]).is_none()).collect();
+            eprintln!("{race:?}: {} open maps in the graph, lost without instances: {lost:?}", open.len());
+            assert!(lost.is_empty(), "{race:?}: only through instances: {lost:?}");
+        }
+        // Morheim, poor: bot 533's route through Nochsana's portal 800510 is gone
+        let brain = Brain::new(data.clone(), QuestFocus::CampaignFirst, Race::Asmodian, 11);
+        let mut world = World::new(1, 220020000, Position::default());
+        world.stats.level = 20;
+        world.inventory.insert(7, (KINAH, 1661));
+        assert!(brain.route(&world, &[220030000]).is_none_or(|(npc, _)| npc != 800510));
+    }
+
+    #[test]
+    fn gathered_items_are_gathered_even_with_unspawned_sources() {
+        let mut q = aion_data::QuestData::default();
+        q.gatherables.insert(400601); // 400603 yields the same item but has no spawns
+        assert!(matches!(collect_task(&q, 1206, vec![400601, 400603], true), Task::Gather { .. }));
+        assert!(matches!(collect_task(&q, 1206, vec![400601], false), Task::Gather { .. }));
+        // a quest drop from monsters stays a kill
+        assert!(matches!(collect_task(&q, 1, vec![210411], false), Task::Kill { .. }));
+    }
 
     #[test]
     fn starting_zone_teleporters_need_ascension() {

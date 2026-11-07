@@ -271,7 +271,9 @@ impl World {
                 Some(WorldEvent::GroupChanged)
             }
             ServerPacket::GroupMemberInfo(m) if m.object_id != self.me => {
-                let g = self.group.get_or_insert_with(|| Group { id: m.group_id, ..Default::default() });
+                // not in a group: a late update after SM_LEAVE_GROUP_MEMBER must not bring it back
+                // with no leader (joining and logging in start with SM_GROUP_INFO)
+                let g = self.group.as_mut()?;
                 if m.event == group_event::LEAVE {
                     g.members.remove(&m.object_id);
                     return Some(WorldEvent::GroupChanged);
@@ -670,5 +672,47 @@ impl World {
             .filter(|(_, d)| *d <= max_dist)
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(n, _)| n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn member(object_id: u32, event: u8) -> ServerPacket {
+        ServerPacket::GroupMemberInfo(GroupMember {
+            group_id: 7,
+            object_id,
+            max_hp: 100,
+            hp: 100,
+            max_mp: 100,
+            mp: 100,
+            map_id: 1,
+            position: Position::default(),
+            class_id: 0,
+            level: 10,
+            event,
+            flying: false,
+            name: None,
+        })
+    }
+
+    #[test]
+    fn member_updates_after_leaving_dont_bring_the_group_back() {
+        let mut w = World::new(1, 1, Position::default());
+        // before any SM_GROUP_INFO
+        assert!(w.apply(&member(2, group_event::MOVEMENT)).is_none());
+        assert!(w.group.is_none());
+
+        w.apply(&ServerPacket::GroupInfo { group_id: 7, leader_id: 2 });
+        w.apply(&member(2, group_event::MOVEMENT));
+        assert!(w.group.as_ref().unwrap().members.contains_key(&2));
+
+        w.apply(&ServerPacket::LeftGroup);
+        assert!(w.group.is_none());
+        for event in [group_event::MOVEMENT, group_event::LEAVE] {
+            w.apply(&member(2, event));
+            assert!(w.group.is_none());
+        }
     }
 }

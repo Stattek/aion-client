@@ -123,6 +123,10 @@ const FIGHT_FRESH: Duration = Duration::from_secs(10);
 const USELESS_KILLS: u32 = 8;
 /// Spawn spots of quest monsters already checked are skipped for this long.
 const SPOT_MEMORY: Duration = Duration::from_secs(300);
+/// A flight transport that did nothing isn't tried again for this long.
+const BAD_FLIGHT_FOR: Duration = Duration::from_secs(20 * 60);
+/// `STR_GATHER_INCORRECT_SKILL`, `STR_GATHER_LEARN_SKILL`, `STR_GATHER_OUT_OF_SKILL_POINT`.
+const GATHER_REFUSALS: [u32; 3] = [1330066, 1330054, 1330001];
 
 pub async fn run(
     args: Arc<Args>,
@@ -407,6 +411,25 @@ impl Goal {
     }
 }
 
+/// When a fight last got anywhere: `TARGET_TIMEOUT` counts from here.
+#[derive(Debug, Clone, Copy)]
+struct FightClock {
+    target: u32,
+    since: Instant,
+    /// The target's lowest HP so far.
+    hp: u8,
+}
+
+/// The clock on arriving at `target` with `hp` percent left: it keeps running through
+/// re-approaches (a target we can't get closer to, as one hovering overhead, would otherwise
+/// never time out) and restarts when the target has lost HP or is another one.
+fn fight_clock(clock: Option<FightClock>, target: u32, hp: u8, now: Instant) -> FightClock {
+    match clock {
+        Some(c) if c.target == target && hp >= c.hp => c,
+        _ => FightClock { target, since: now, hp },
+    }
+}
+
 #[derive(Debug)]
 enum State {
     Idle { until: Instant },
@@ -427,7 +450,7 @@ enum State {
     /// Teleport animation playing (SM_TELEPORT_LOC); CM_TELEPORT_ANIMATION_DONE at `until`.
     Teleporting { until: Instant },
     /// Gathering (CM_GATHER) until SM_GATHER_UPDATE says done.
-    Gathering { quest: u32, since: Instant },
+    Gathering { object_id: u32, quest: u32, since: Instant },
     /// In a windstream (see `step`).
     Windstream(WindstreamRun),
     /// Talking to an obelisk: answer its bind question, wait for SM_BIND_POINT_INFO.
@@ -490,6 +513,13 @@ struct Bot<'a> {
     quest_target_retries: HashMap<u32, u8>,
     /// SM_ATTACK_RESPONSE rejections per target.
     rejects: HashMap<u32, u32>,
+    /// Gatherable templates the server told us we can't gather (no skill, or too low).
+    cant_gather: std::collections::HashSet<u32>,
+    /// Flight transports (NPC, location) that did nothing, and when (the server's price can be
+    /// above the one in its data: `PricesService`).
+    bad_flights: HashMap<(u32, u32), Instant>,
+    /// The fight going on, across re-approaches (`fight_clock`).
+    fight: Option<FightClock>,
     /// Cutscene being "watched" and when to send CM_PLAY_MOVIE_END.
     movie: Option<(PlayMovie, Instant)>,
     /// A dialog page that came with a cutscene in the middle of a talk: handled once it ends.
@@ -597,6 +627,9 @@ async fn play(
         attack_no: 0,
         blacklist: HashMap::new(),
         quest_target_retries: HashMap::new(),
+        cant_gather: Default::default(),
+        bad_flights: HashMap::new(),
+        fight: None,
         rejects: HashMap::new(),
         movie: None,
         movie_page: None,
@@ -775,6 +808,16 @@ impl Bot<'_> {
             // ids: `SM_SYSTEM_MESSAGE` factories in the server (e.g. skill refusals right after a cast)
             ServerPacket::SystemMessage { msg_id, .. } => {
                 debug!(msg_id, "system message");
+                // the server won't let us gather this kind of plant or ore: not worth standing there
+                if GATHER_REFUSALS.contains(msg_id) {
+                    if let State::Gathering { object_id, .. } = self.state {
+                        if let Some((template, _)) = self.world.gatherables.get(&object_id) {
+                            debug!(template = *template, msg_id, "can't gather this kind");
+                            self.cant_gather.insert(*template);
+                        }
+                        self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
+                    }
+                }
                 if let Some(reason) = book.on_system_message(*msg_id) {
                     self.refusal = Some(reason);
                 }
@@ -898,7 +941,7 @@ impl Bot<'_> {
     /// Walks `path` (from `from`) to where `leap` starts; the leap itself follows on arrival.
     fn walk_then_leap(&mut self, s: &Session, nav: &NavMap, from: Position, path: Vec<[f32; 3]>, leap: Leap, quest: Option<u32>) -> Result<(), ClientError> {
         let goal = Goal::Leap { leap, quest };
-        self.trap.cleared();
+        self.trap.flew(Instant::now());
         if path.is_empty() || path_len([from.x, from.y, from.z], &path) < 0.5 {
             let next = self.start_leap(s, leap)?;
             self.state = next;
@@ -1383,7 +1426,13 @@ impl Bot<'_> {
                         match self.air_route(from, to) {
                             Some(AirRoute::Go(corners)) => {
                                 info!(quest, ?to, "no path: flying");
-                                return self.take_off(s, corners, Goal::FlyTo { quest });
+                                // (quest 0: sieges, which plan their own way)
+                                if quest == 0 {
+                                    return self.take_off(s, corners, Goal::FlyTo { quest });
+                                }
+                                self.trap.flew(Instant::now());
+                                self.state = self.taking_off(s, corners, Goal::FlyTo { quest })?;
+                                return Ok(());
                             }
                             Some(AirRoute::Wait(wait)) => {
                                 info!(quest, fp = self.world.fp, wait_s = wait.as_secs(), "no path: waiting for flight time");
@@ -1556,7 +1605,10 @@ impl Bot<'_> {
         let cost = |a: f32, f: &Flight, b: f32| a + f.seconds * RUN_SPEED + FLIGHT_OVERHEAD + b;
         let good = |c: f32| walk.is_none_or(|w| c < w * FLIGHT_GAIN);
         // straight lines first: a lower bound of the cost, so the search can stop early
-        let mut flights: Vec<(f32, Flight)> = travel.flights(&self.world).map(|f| (cost(f.start.distance(&from), f, f.end.distance(&to)), *f)).collect();
+        let now = Instant::now();
+        let refused = |f: &&Flight| self.bad_flights.get(&(f.npc, f.loc_id)).is_some_and(|t| now.duration_since(*t) < BAD_FLIGHT_FOR);
+        let mut flights: Vec<(f32, Flight)> =
+            travel.flights(&self.world).filter(|f| !refused(f)).map(|f| (cost(f.start.distance(&from), f, f.end.distance(&to)), *f)).collect();
         flights.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (bound, f) in flights.into_iter().take(8) {
             if !good(bound) {
@@ -1769,16 +1821,30 @@ impl Bot<'_> {
                 self.state = State::Teleporting { until: Instant::now() + Duration::from_millis(2500) };
             }
             WorldEvent::Gather(action) => {
-                if let State::Gathering { quest, .. } = self.state {
+                if let State::Gathering { object_id, quest, .. } = self.state {
                     match action {
-                        6 => self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) },
-                        5 | 7 | 8 => {
+                        6 => {
+                            debug!(quest, "gathered");
+                            self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
+                        }
+                        // someone else is gathering it (groups go for the same plant): another one
+                        8 => {
+                            self.used.insert(object_id, Instant::now());
+                            self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
+                        }
+                        5 | 7 => {
+                            debug!(action, quest, "gathering over without an item");
                             if let Some(b) = self.brain.as_mut() {
                                 b.failed(quest, "gathering failed");
                             }
                             self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
                         }
-                        _ => {}
+                        // still going (a low skill takes over 30 s, an update every 2.5 s)
+                        _ => {
+                            if let State::Gathering { since, .. } = &mut self.state {
+                                *since = Instant::now();
+                            }
+                        }
                     }
                 }
             }
@@ -1815,6 +1881,7 @@ impl Bot<'_> {
             WorldEvent::QuestChanged(q) => {
                 let name = self.brain.as_ref().map(|b| b.name(q.quest_id).to_string()).unwrap_or_default();
                 info!(quest = q.quest_id, name, status = q.status, var0 = q.var(0), "quest update");
+                self.trap.cleared(); // getting something done: not trapped
                 Stats::inc(&self.stats.quest_updates);
                 if q.status == quest_status::COMPLETE {
                     Stats::inc(&self.stats.quests_done);
@@ -1921,6 +1988,7 @@ impl Bot<'_> {
     /// Targets a monster and walks into fighting range, drawing the weapon on the way.
     fn engage(&mut self, s: &Session, id: u32, pos: Position) -> Result<(), ClientError> {
         debug!(target = id, "hunting");
+        self.fight = None;
         s.send(cm::target_select(id, false))?;
         let engage = self.engage_range();
         let moving = pos.distance_2d(&self.world.position) > engage + 0.1;
@@ -2043,6 +2111,7 @@ impl Bot<'_> {
                 }
             }
             Task::Gather { quest, npcs } => {
+                let npcs: Vec<u32> = npcs.iter().copied().filter(|t| !self.cant_gather.contains(t)).collect();
                 self.used.retain(|_, t| t.elapsed() < Duration::from_secs(60));
                 let me = self.world.position;
                 let object = self
@@ -2359,7 +2428,10 @@ impl Bot<'_> {
                         Goal::Attack(target) => {
                             s.send(cm::target_select(target, false))?;
                             self.world.target = Some(target);
-                            self.state = State::Attacking { target, since: now, next_hit: now };
+                            let hp = self.world.npcs.get(&target).map_or(100, |n| n.hp_percent);
+                            let clock = fight_clock(self.fight, target, hp, now);
+                            self.fight = Some(clock);
+                            self.state = State::Attacking { target, since: clock.since, next_hit: now };
                             return self.draw_weapon(s, false);
                         }
                         Goal::Loot(corpse) => {
@@ -2414,7 +2486,7 @@ impl Bot<'_> {
                             self.used.insert(object_id, now);
                             s.send(cm::target_select(object_id, false))?;
                             s.send(cm::gather(true))?;
-                            State::Gathering { quest, since: now }
+                            State::Gathering { object_id, quest, since: now }
                         }
                         Goal::Approach { quest, npc } => {
                             // the at-distance event fires on arrival, if this is the step for it
@@ -2436,6 +2508,7 @@ impl Bot<'_> {
                         Goal::TakeOff { quest, to } => match self.air_route(self.world.position, to) {
                             Some(AirRoute::Go(corners)) => {
                                 info!(quest, ?to, "flying from the take-off point");
+                                self.trap.flew(now);
                                 self.taking_off(s, corners, Goal::FlyTo { quest })?
                             }
                             Some(AirRoute::Wait(wait)) => {
@@ -2454,10 +2527,13 @@ impl Bot<'_> {
                         // stay up there, landing would be a fall
                         Goal::FlyTo { quest } if self.in_the_air(self.world.position) => {
                             debug!(quest, "flight over, staying up");
+                            self.visited_spots.push((self.world.position, now));
                             State::Idle { until: now + Duration::from_millis(300) }
                         }
                         Goal::FlyTo { quest } => {
                             debug!(quest, "landing");
+                            // a spawn spot flown to is checked, like one walked to
+                            self.visited_spots.push((self.world.position, now));
                             self.land(s)?;
                             State::Idle { until: now + Duration::from_millis(1500) }
                         }
@@ -2654,12 +2730,21 @@ impl Bot<'_> {
                     self.state = State::Idle { until: now + Duration::from_millis(700) };
                 }
             }
-            State::Hopping { quest, since, .. } => {
+            State::Hopping { object_id, hop, quest, since, .. } => {
                 if now > *since && now.duration_since(*since) > Duration::from_secs(20) {
-                    let quest = *quest;
-                    warn!(quest, "teleporter/portal did nothing");
+                    let (object_id, hop, quest) = (*object_id, *hop, *quest);
+                    let npc = self.world.npcs.get(&object_id).map(|n| n.info.template_id);
+                    warn!(quest, ?npc, ?hop, "teleporter/portal did nothing");
                     if let Some(b) = self.brain.as_mut() {
                         b.failed(quest, "travel failed");
+                        // whatever refused it would refuse the next quest going this way too
+                        if let Some(npc) = npc {
+                            b.hop_failed(npc, hop);
+                        }
+                    }
+                    // (flight transports are picked while the brain is away on a quest task)
+                    if let (Some(npc), Hop::Teleporter { loc_id }) = (npc, hop) {
+                        self.bad_flights.insert((npc, loc_id), now);
                     }
                     self.state = State::Idle { until: now };
                 }
@@ -3107,6 +3192,21 @@ fn trim_path(from: Position, mut corners: Vec<Position>, short: f32) -> Vec<Posi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runs_through_re_approaches_until_the_target_loses_hp() {
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(30);
+        let first = fight_clock(None, 7, 100, t0);
+        assert_eq!(first.since, t0);
+        // no damage since: re-approaching doesn't restart it, nor does the target healing
+        assert_eq!(fight_clock(Some(first), 7, 100, later).since, t0);
+        let hurt = fight_clock(Some(first), 7, 90, later);
+        assert_eq!(hurt.since, later);
+        assert_eq!(fight_clock(Some(hurt), 7, 95, later + TARGET_TIMEOUT).since, later);
+        // another target
+        assert_eq!(fight_clock(Some(first), 8, 100, later).since, later);
+    }
 
     #[test]
     fn mixed_bots_spread_every_class_over_both_races() {

@@ -423,6 +423,12 @@ impl TravelData {
         self.maps.get(&map_id).is_some_and(|m| m.instance)
     }
 
+    /// For an instance, how many players may enter one (0 when not listed: no limit, no group
+    /// needed); `None` for an open map.
+    pub fn instance_cap(&self, map_id: u32) -> Option<u8> {
+        self.maps.get(&map_id).filter(|m| m.instance).map(|m| m.max_members.unwrap_or(0))
+    }
+
     /// An instance only one player may enter: a group can't come along.
     pub fn solo_instance(&self, map_id: u32) -> bool {
         self.maps.get(&map_id).is_some_and(|m| m.instance && m.max_members.is_some_and(|n| n <= 1))
