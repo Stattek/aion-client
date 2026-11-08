@@ -2,7 +2,10 @@
 //! throwing away junk when no merchant is reachable.
 //!
 //! The cube holds 27 stacks (`StorageType.CUBE`, + 9 per expansion, which bots don't buy); every
-//! item but kinah and what is worn takes one. Selling (retail): CM_SHOW_DIALOG → the merchant's
+//! item but kinah, what is worn and what goes to the special (quest) cube (`<inventory id>` 1/2)
+//! takes one. When the server says the cube is full (STR_MSG_FULL_INVENTORY on a purchase) we
+//! believe it over our count, and make room with less kept back: only what active quests need,
+//! quest items, stigmas, gear upgrades and the potions we drink. Selling (retail): CM_SHOW_DIALOG → the merchant's
 //! page → CM_DIALOG_SELECT SELL (3) → SM_SELL_ITEM → CM_BUY_ITEM action 1 with item object ids
 //! (`TradeService.performSellToShop`: SELLABLE items only, at most 36 rows). Buying then: BUY (2)
 //! → SM_TRADELIST → CM_BUY_ITEM action 13 with item ids. Discarding: CM_DELETE_ITEM (BREAKABLE
@@ -47,6 +50,11 @@ const PLAN_FOR: Duration = Duration::from_secs(10 * 60);
 /// After a sale, passing a merchant isn't reason enough to sell again for this long (what is
 /// left either isn't worth a slot or the server's sell limit holds it back).
 const NEAR_AGAIN_AFTER: Duration = Duration::from_secs(10 * 60);
+/// STR_MSG_FULL_INVENTORY (`TradeService.buyFromShop`: fewer free cube slots than the items need).
+pub(super) const MSG_FULL_INVENTORY: u32 = 1300762;
+/// After the server said the cube is full, it counts as full (and kept items are fewer) until a
+/// sale or discard frees a slot, or this long.
+const SERVER_FULL_FOR: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Merchant {
@@ -80,6 +88,8 @@ pub(super) struct BagPlan {
     /// What we are buying at the merchant (item id, count).
     buying: Vec<(u32, u64)>,
     last_sale: Option<Instant>,
+    /// When the server last said the cube is full.
+    server_full: Option<Instant>,
 }
 
 impl BagPlan {
@@ -98,6 +108,8 @@ pub(super) struct Stack {
     sellable: bool,
     breakable: bool,
     keep: bool,
+    /// Why it is kept.
+    why: Option<&'static str>,
     /// Worth more on the broker than at the merchant.
     pub(super) broker: bool,
 }
@@ -111,8 +123,8 @@ fn held(stacks: &[Stack]) -> HashSet<u32> {
 
 /// Rows to sell: what isn't kept or held for the broker and the merchant takes, dearest first
 /// (the server stops at 36).
-fn to_sell(stacks: &[Stack]) -> Vec<(u32, u64)> {
-    let hold = held(stacks);
+fn to_sell(stacks: &[Stack], hold_for_broker: bool) -> Vec<(u32, u64)> {
+    let hold = if hold_for_broker { held(stacks) } else { HashSet::new() };
     let mut rows: Vec<&Stack> = stacks.iter().filter(|s| !s.keep && s.sellable && s.price > 0 && !hold.contains(&s.object_id)).collect();
     rows.sort_by_key(|s| std::cmp::Reverse(s.price * s.count));
     rows.into_iter().take(36).map(|s| (s.object_id, s.count)).collect()
@@ -145,9 +157,15 @@ fn potions_to_buy(have: u64, price: u64, spend: u64) -> u64 {
 }
 
 impl Bot<'_> {
-    /// Stacks taking cube slots (not kinah, not worn).
+    /// Stacks taking cube slots (not kinah, not worn, not in the special cube).
     pub(super) fn cube_stacks(&self) -> impl Iterator<Item = (u32, u32, u64)> + '_ {
-        self.world.inventory.iter().filter(|(obj, (item, _))| *item != KINAH && !self.world.equipped.contains_key(obj)).map(|(o, (i, n))| (*o, *i, *n))
+        let items = self.brain.as_ref().map(|b| &b.data().items);
+        self.world
+            .inventory
+            .iter()
+            .filter(|(obj, (item, _))| *item != KINAH && !self.world.equipped.contains_key(obj))
+            .filter(move |(_, (item, _))| !items.and_then(|d| d.get(*item)).is_some_and(|t| t.special_cube()))
+            .map(|(o, (i, n))| (*o, *i, *n))
     }
 
     pub(super) fn free_slots(&self) -> usize {
@@ -169,25 +187,55 @@ impl Bot<'_> {
             .collect()
     }
 
+    /// The server said the cube is full lately (and no slot was freed since).
+    pub(super) fn server_full(&self) -> bool {
+        self.bags.server_full.is_some_and(|t| t.elapsed() < SERVER_FULL_FOR)
+    }
+
+    /// STR_MSG_FULL_INVENTORY: the cube is full whatever we count.
+    pub(super) fn on_cube_full(&mut self) {
+        let stacks = self.stacks();
+        let keep = stacks.iter().filter(|s| s.keep).count();
+        let sellable = stacks.iter().filter(|s| !s.keep && s.sellable).count();
+        let breakable = stacks.iter().filter(|s| !s.keep && s.breakable).count();
+        let kept: Vec<(u32, &str)> = stacks.iter().filter_map(|s| s.why.map(|w| (s.item_id, w))).collect();
+        warn!(our_free = self.free_slots(), stacks = stacks.len(), keep, sellable, breakable, ?kept, "the server says the cube is full");
+        self.bags.server_full = Some(Instant::now());
+        // a plan made on our count may wait for a merchant that is NEAR only; plan again
+        self.bags.pending = None;
+    }
+
     pub(super) fn stacks(&self) -> Vec<Stack> {
         let Some(brain) = self.brain.as_ref() else { return Vec::new() };
         let items = &brain.data().items;
         let quest = self.quest_items();
-        let buffs = buffs_for(is_magical_class(self.class_now()));
+        let magical = is_magical_class(self.class_now());
+        let buffs = buffs_for(magical);
+        // cube full by the server's count: keep only what we can't do without
+        let tight = self.server_full();
         self.cube_stacks()
             .map(|(object_id, item_id, count)| {
                 let t = items.get(item_id);
-                // quest items (182…) never sell; gear upgrades get worn soon
-                // stigmas of our class (worn once their level and a slot come), and what opens into them
-                let keep = quest.contains(&item_id)
-                    || item_id / 1_000_000 == 182
-                    || t.is_some_and(|t| self.stigma_of_our_class(t) || super::stigma::gives_stigmas(brain.data(), t.id, 1))
-                    || t.is_none()
-                    || t.is_some_and(|t| match t.consumable() {
-                        Some(Consumable::Buff(b)) => buffs.contains(&b),
-                        Some(_) => true,
-                        None => self.gear_gain(t).is_some_and(|(_, new, current)| current.is_none_or(|c| new > c)),
-                    });
+                // quest items (182…, not sellable) never sell; the 182… monster junk (`junk_*`,
+                // 3.5k of them) does; gear upgrades get worn soon; stigmas of our class (worn once
+                // their level and a slot come), and what opens into them
+                let why = if quest.contains(&item_id) {
+                    Some("quest")
+                } else if item_id / 1_000_000 == 182 && !t.is_some_and(|t| t.sellable()) {
+                    Some("182")
+                } else if t.is_some_and(|t| self.stigma_of_our_class(t) || super::stigma::gives_stigmas(brain.data(), t.id, 1)) {
+                    Some("stigma")
+                } else if t.is_none() {
+                    (!tight).then_some("unknown")
+                } else {
+                    t.and_then(|t| match t.consumable() {
+                        Some(Consumable::Buff(b)) => (!tight && buffs.contains(&b)).then_some("buff"),
+                        Some(Consumable::Mp) if tight => magical.then_some("potion"),
+                        Some(_) => Some("potion"),
+                        None => self.gear_gain(t).is_some_and(|(_, new, current)| current.is_none_or(|c| new > c)).then_some("upgrade"),
+                    })
+                };
+                let keep = why.is_some();
                 let soul_bound = self.world.item_states.get(&object_id).is_some_and(|st| st.soul_bound);
                 Stack {
                     object_id,
@@ -197,6 +245,7 @@ impl Bot<'_> {
                     sellable: t.is_some_and(|t| t.sellable()),
                     breakable: t.is_some_and(|t| t.breakable()),
                     keep,
+                    why,
                     broker: !keep && !soul_bound && !self.market.merchant_only(item_id) && t.is_some_and(|t| broker_worthy(t, buffs)),
                 }
             })
@@ -227,7 +276,7 @@ impl Bot<'_> {
     /// The bag errand: plan a sale when the cube fills, walk to the merchant, or throw junk away
     /// when no merchant helps. Returns true when it is busy with that.
     pub(super) fn bag_step(&mut self, s: &Session) -> Result<bool, ClientError> {
-        let free = self.free_slots();
+        let free = if self.server_full() { 0 } else { self.free_slots() };
         let test = std::mem::take(&mut self.bags.test);
         if self.bags.pending.is_some_and(|(_, since)| since.elapsed() > PLAN_FOR) {
             self.bags.pending = None;
@@ -276,6 +325,7 @@ impl Bot<'_> {
             s.send(cm::delete_item(*object_id))?;
         }
         self.bags.failed_sales = 0;
+        self.bags.server_full = None;
         self.state = State::Idle { until: Instant::now() + Duration::from_secs(1) };
         Ok(true)
     }
@@ -318,7 +368,7 @@ impl Bot<'_> {
         let State::Selling { object_id, stage, .. } = self.state else { return Ok(()) };
         match (*index, stage) {
             (sm::SELL_ITEM, SellStage::List) => {
-                let rows = to_sell(&self.stacks());
+                let rows = to_sell(&self.stacks(), !self.server_full());
                 info!(stacks = rows.len(), free = self.free_slots(), kinah = self.world.item_count(KINAH), "selling");
                 if !rows.is_empty() {
                     s.send(cm::sell_items(object_id, &rows))?;
@@ -397,6 +447,7 @@ impl Bot<'_> {
                         self.bags.failed_sales += 1;
                     } else {
                         self.bags.failed_sales = 0;
+                        self.bags.server_full = None;
                     }
                     let npc = self.bags.pending.map(|(m, _)| m.npc).unwrap_or(0);
                     let rows = self.restock(npc);
@@ -436,7 +487,7 @@ mod tests {
     use super::*;
 
     fn stack(object_id: u32, price: u64, sellable: bool, breakable: bool, keep: bool) -> Stack {
-        Stack { object_id, item_id: object_id, count: 1, price, sellable, breakable, keep, broker: false }
+        Stack { object_id, item_id: object_id, count: 1, price, sellable, breakable, keep, why: keep.then_some("test"), broker: false }
     }
 
     #[test]
@@ -445,7 +496,9 @@ mod tests {
         let mut stacks: Vec<Stack> = (1..=8).map(|i| Stack { broker: true, ..stack(i, i as u64 * 100, true, true, false) }).collect();
         stacks.push(stack(20, 50, true, true, false));
         // the 6 dearest broker stacks stay; the 2 cheapest go to the merchant with the plain one
-        assert_eq!(to_sell(&stacks), vec![(2, 1), (1, 1), (20, 1)]);
+        assert_eq!(to_sell(&stacks, true), vec![(2, 1), (1, 1), (20, 1)]);
+        // the server says the cube is full: the merchant gets everything
+        assert_eq!(to_sell(&stacks, false).len(), 9);
         // thrown away last
         assert_eq!(to_discard(&stacks, 4), vec![20, 1, 2, 3]);
     }
@@ -463,12 +516,12 @@ mod tests {
             stack(5, 0, true, true, false),
             stack(6, 10, false, false, false),
         ];
-        assert_eq!(to_sell(&stacks), vec![(2, 1), (1, 1)]);
+        assert_eq!(to_sell(&stacks, true), vec![(2, 1), (1, 1)]);
         // throw away the cheapest breakable ones that aren't kept
         assert_eq!(to_discard(&stacks, 2), vec![5, 4]);
         assert_eq!(to_discard(&stacks, 10), vec![5, 4, 1, 2]);
         let many: Vec<Stack> = (0..50).map(|i| stack(i, 10, true, true, false)).collect();
-        assert_eq!(to_sell(&many).len(), 36);
+        assert_eq!(to_sell(&many, true).len(), 36);
     }
 
     #[test]

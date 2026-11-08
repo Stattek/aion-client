@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use aion_client::world::Dialog;
 use aion_client::World;
-use aion_data::{GameData, QuestRace, QuestTemplate};
+use aion_data::{GameData, QuestProgress, QuestRace, QuestTemplate};
 use aion_proto::game::cm::{self, dialog_action as act};
 use aion_proto::game::sm::{quest_status, QuestEntry};
 use aion_proto::game::types::{Position, Race};
@@ -293,7 +293,17 @@ pub struct Brain {
     /// Quest → (NPC whose talk last advanced it, talks in a row that did). Survives the var
     /// change, unlike `Attempts`.
     talk_streaks: HashMap<u32, (u32, u32)>,
+    /// (quest, map) → when we were on the map and the server's SM_NEARBY_QUESTS left the quest
+    /// out although our data says we could start it there: `world_offer` doesn't send us back.
+    not_offered: HashMap<(u32, u32), Instant>,
+    /// Map and time of the last `note_offers` pass.
+    offers_checked: Option<(u32, Instant)>,
 }
+
+/// A quest the server didn't offer on its map isn't fetched from other maps for this long.
+const NOT_OFFERED_FOR: Duration = Duration::from_secs(30 * 60);
+/// How often the server's offer list is compared with the pickups of this map.
+const OFFERS_EVERY: Duration = Duration::from_secs(5);
 
 /// An NPC the handler names without any var check (so the bot can't tell its step) is skipped
 /// after advancing the quest this many talks in a row: handlers like 1131's `case SETPRO1:
@@ -330,6 +340,41 @@ impl Brain {
             talk_streaks: HashMap::new(),
             bad_spots: Vec::new(),
             bad_hops: Vec::new(),
+            not_offered: HashMap::new(),
+            offers_checked: None,
+        }
+    }
+
+    /// Compares the server's list of quests startable on this map with the pickups that start
+    /// here and that our data says we may start: the ones missing have some condition we don't
+    /// model (or no starter spawned), so we stop coming here for them (`not_offered`).
+    fn note_offers(&mut self, world: &World) {
+        let map = world.world_id;
+        if world.nearby_quests_map != Some(map) {
+            return;
+        }
+        let now = Instant::now();
+        if self.offers_checked.is_some_and(|(m, at)| m == map && now.duration_since(at) < OFFERS_EVERY) {
+            return;
+        }
+        self.offers_checked = Some((map, now));
+        self.not_offered.retain(|_, at| now.duration_since(*at) < NOT_OFFERED_FOR);
+        let level = world.stats.level.min(255) as u8;
+        for p in &self.pickups {
+            if !p.starters.iter().any(|(_, m)| *m == map) || p.min_level > level || (p.max_level != 0 && level > p.max_level) {
+                continue;
+            }
+            let id = p.quest;
+            if world.is_completed(id) || world.quest(id).is_some_and(|q| q.status != quest_status::NONE && q.status != quest_status::LOCKED) {
+                continue;
+            }
+            if world.nearby_quests.iter().any(|(q, _)| *q == id) || self.not_offered.contains_key(&(id, map)) {
+                continue;
+            }
+            if self.data.quests.get(id).is_some_and(|t| startable(world, t)) {
+                debug!(quest = id, name = self.name(id), map, "the server doesn't offer this quest here: not coming back for it");
+                self.not_offered.insert((id, map), now);
+            }
         }
     }
 
@@ -400,7 +445,7 @@ impl Brain {
             && t.min_level <= level
             && level - t.min_level <= LEVEL_FIT
             && (t.max_level == 0 || level <= t.max_level)
-            && t.requires.iter().all(|r| world.is_completed(*r))
+            && startable(world, t)
             && !world.is_completed(quest)
             && world.quest(quest).is_none_or(|q| q.status == quest_status::NONE || q.status == quest_status::LOCKED)
             && !self.shelved(quest)
@@ -688,6 +733,7 @@ impl Brain {
     /// Picks the next thing to do: hand in finished quests, advance started ones (campaign
     /// first when both are wanted), else pick up an available quest on this map.
     pub fn next_task(&mut self, world: &World) -> Option<Task> {
+        self.note_offers(world);
         let now = Instant::now();
         self.shelved.retain(|_, until| *until > now);
         if self.focus == QuestFocus::CampaignFirst {
@@ -796,12 +842,12 @@ impl Brain {
                 continue;
             }
             let Some(t) = self.data.quests.get(id).filter(|t| self.wanted(t) && allowed(t)) else { continue };
-            if !t.requires.iter().all(|r| world.is_completed(*r)) {
+            if !startable(world, t) {
                 continue;
             }
             let tried = self.attempts.get(&id).map(|a| a.tried_npcs.as_slice()).unwrap_or(&[]);
             let gap = level - p.min_level;
-            for &(npc, map) in p.starters.iter().filter(|(n, m)| *m != world.world_id && !tried.contains(n)) {
+            for &(npc, map) in p.starters.iter().filter(|(n, m)| *m != world.world_id && !tried.contains(n) && !self.not_offered.contains_key(&(id, *m))) {
                 let Some(n) = *hops.entry(map).or_insert_with(|| self.hops_to(world, map)) else { continue };
                 let key = (gap > LEVEL_FIT, n, gap, id);
                 if best.as_ref().is_none_or(|(k, _, _)| key < *k) {
@@ -890,6 +936,12 @@ impl Brain {
                     }
                     objectives_done = false;
                     let count = count as u64 - world.item_count(item);
+                    // clearly can't afford it: the shop asks the template price × the trade list's
+                    // rate (80-135 %) × PricesService's race/siege modifier; half of it is a floor
+                    let price = data.items.get(item).map_or(0, |t| t.price);
+                    if price.saturating_mul(count) / 2 > world.item_count(KINAH) {
+                        continue;
+                    }
                     if self.nearest_npc(world, &[&sellers], &tried).is_some() {
                         return Some(Task::Buy { quest, item, count, npcs: sellers });
                     }
@@ -1012,6 +1064,26 @@ impl Brain {
 
 const KINAH: u32 = 182_400_001;
 
+/// What we have of `quest`, for start conditions.
+fn progress(world: &World, quest: u32) -> QuestProgress {
+    if world.is_completed(quest) {
+        return QuestProgress::Complete;
+    }
+    match world.quest(quest).map(|q| q.status) {
+        None => QuestProgress::Unknown,
+        Some(quest_status::START | quest_status::REWARD) => QuestProgress::Active,
+        Some(quest_status::COMPLETE) => QuestProgress::Complete,
+        Some(quest_status::LOCKED) => QuestProgress::Locked,
+        Some(_) => QuestProgress::Seen,
+    }
+}
+
+/// The template's `<start_conditions>` let us start it (prerequisites done, and none of the
+/// quests it must come without: 24016 is only for players who skipped 2200 and 2022).
+fn startable(world: &World, t: &QuestTemplate) -> bool {
+    t.start_conditions_met(|q| progress(world, q))
+}
+
 /// Non-campaign quests that campaign quests of `race` require (and what those require in turn).
 fn campaign_prereqs(data: &GameData, race: QuestRace) -> std::collections::HashSet<u32> {
     let ours = |t: &&QuestTemplate| t.race == QuestRace::All || t.race == race;
@@ -1085,8 +1157,20 @@ fn starters(t: &QuestTemplate) -> Vec<u32> {
     if !s.start_npcs.is_empty() {
         return s.start_npcs.clone();
     }
+    if auto_started(t) {
+        return Vec::new();
+    }
     let hinted: Vec<u32> = s.npc_vars.iter().filter(|(_, v)| v.contains(&0)).map(|(n, _)| *n).collect();
     if hinted.is_empty() { s.talk_npcs.clone() } else { hinted }
+}
+
+/// A Java quest that no NPC starts (no `addOnQuestStart`) but the server hands out itself when a
+/// level or a quest is reached (`defaultOnLevelChangedEvent`/`defaultOnQuestCompletedEvent`, as
+/// 24016 after 24011-24015): its talk NPCs aren't starters, and the server never lists it in
+/// SM_NEARBY_QUESTS.
+fn auto_started(t: &QuestTemplate) -> bool {
+    let s = &t.script;
+    s.kind == "java" && s.start_npcs.is_empty() && s.events.iter().any(|e| e == "OnLevelChanged" || e == "OnQuestCompleted")
 }
 
 /// Campaign and side quests of `race` the bot can do (`audit::needs`), with where their starters
@@ -1511,6 +1595,23 @@ mod tests {
         assert_eq!(brain.route(&world, &[3]), None);
     }
 
+    /// Against the server data: missions the server hands out itself have no starter to fetch.
+    #[test]
+    fn auto_started_missions_are_not_pickups() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let t = data.quests.get(24016).unwrap();
+        assert!(auto_started(t), "{:?}", t.script.events);
+        assert!(starters(t).is_empty());
+        // 2302 is started at Frenai
+        assert_eq!(starters(data.quests.get(2302).unwrap()), vec![204324]);
+        let brain = Brain::new(data.clone(), QuestFocus::CampaignFirst, Race::Asmodian, 11);
+        assert!(!brain.pickups.iter().any(|p| p.quest == 24016));
+        let auto = data.quests.quests.values().filter(|t| auto_started(t)).count();
+        let dropped = data.quests.quests.values().filter(|t| auto_started(t) && (t.is_campaign() || t.is_side())).count();
+        eprintln!("auto-started java quests: {auto} ({dropped} campaign/side)");
+    }
+
     #[test]
     fn no_open_map_needs_an_instance_on_the_way() {
         let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
@@ -1601,6 +1702,7 @@ mod tests {
             t.category = "QUEST".into();
             t.min_level = min_level;
             t.requires.extend(requires);
+            t.start_conditions.extend(requires.map(|r| aion_data::StartCondition { finished: vec![r], ..Default::default() }));
             t.script.kind = "report_to".into();
             t.script.start_npcs = vec![npc];
             t.script.talk_npcs = vec![npc];
@@ -1710,6 +1812,38 @@ mod tests {
             assert!(map != start && t.min_level >= 10 - LEVEL_FIT, "{race:?}: {task:?} on {map}");
             assert!(matches!(brain.next_task(&world), Some(Task::Talk { accept: true, .. })));
         }
+    }
+
+    #[test]
+    fn quests_the_server_does_not_offer_are_not_fetched() {
+        let far = |b: &Brain, w: &World| b.world_offer(w, |_| true).map(|(t, map, _)| (t.quest(), map));
+        let (mut brain, mut world) = world_quests();
+        assert_eq!(far(&brain, &world), Some((20, 2)));
+        // on map 2 the server's list leaves 20 out: not worth coming back for
+        world.world_id = 2;
+        world.nearby_quests = Vec::new();
+        world.nearby_quests_map = Some(2);
+        brain.note_offers(&world);
+        world.world_id = 1;
+        world.nearby_quests_map = Some(1);
+        assert_ne!(far(&brain, &world).map(|(q, _)| q), Some(20));
+
+        // the list from before a map change proves nothing
+        let (mut brain, mut world) = world_quests();
+        world.world_id = 2;
+        world.nearby_quests_map = Some(1);
+        brain.note_offers(&world);
+        world.world_id = 1;
+        assert_eq!(far(&brain, &world), Some((20, 2)));
+
+        // `<unfinished>`: 20 only for those who never did 10 (like 24016 with 2200 and 2022)
+        let (mut brain, mut world) = world_quests();
+        let data = Arc::get_mut(&mut brain.data).expect("only the brain holds the data");
+        data.quests.quests.get_mut(&20).unwrap().start_conditions.push(aion_data::StartCondition { unfinished: vec![10], ..Default::default() });
+        assert_eq!(far(&brain, &world), Some((20, 2)));
+        world.completed.insert(10, 1);
+        assert_ne!(far(&brain, &world).map(|(q, _)| q), Some(20));
+        assert!(!brain.would_take(&world, 20));
     }
 
     #[test]

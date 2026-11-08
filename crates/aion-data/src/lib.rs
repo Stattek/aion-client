@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub use motion::{weapon_key, BodyType, MotionData, Times};
-pub use quests::{NpcTemplate, QuestData, QuestDrop, QuestKill, QuestRace, QuestScript, QuestTemplate, Spot, ZoneCenter};
+pub use quests::{NpcTemplate, QuestData, QuestDrop, QuestKill, QuestProgress, QuestRace, QuestScript, QuestTemplate, Spot, StartCondition, ZoneCenter};
 pub use travel::{FlyPath, FlyRing, MapInfo, Point, PortalPath, Prism, TeleLocation, TeleportKind, TravelData, WindstreamPoint};
 pub use siege::{Fortress, SiegeData, SiegeRace, SiegeSet, SiegeSpawn};
 pub use decompose::{Decomposable, DecomposableData};

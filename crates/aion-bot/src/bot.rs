@@ -129,6 +129,8 @@ const SPOT_MEMORY: Duration = Duration::from_secs(300);
 const BAD_FLIGHT_FOR: Duration = Duration::from_secs(20 * 60);
 /// `STR_GATHER_INCORRECT_SKILL`, `STR_GATHER_LEARN_SKILL`, `STR_GATHER_OUT_OF_SKILL_POINT`.
 const GATHER_REFUSALS: [u32; 3] = [1330066, 1330054, 1330001];
+/// `STR_MSG_NOT_ENOUGH_MONEY` (`TradeService.buyFromShop`; not the stigma one, 1300413).
+const MSG_BUY_NOT_ENOUGH_KINAH: u32 = 1300759;
 
 pub async fn run(
     args: Arc<Args>,
@@ -695,6 +697,7 @@ async fn play(
                         bot.on_stigma_packet(s, &packet)?;
                         if let ServerPacket::SystemMessage { msg_id, .. } = &packet {
                             bot.on_gear_message(*msg_id);
+                            bot.on_shop_message(s, *msg_id)?;
                         }
                         if let Some(ev) = bot.world.apply(&packet) {
                             bot.on_event(s, ev)?;
@@ -776,6 +779,28 @@ impl Bot<'_> {
                 *since = Instant::now();
             }
         }
+        Ok(())
+    }
+
+    /// The merchant refused a quest purchase (`TradeService.buyFromShop`): not enough kinah, or
+    /// no free cube slot. Asking again changes nothing, so the quest waits (shelved) while the
+    /// bag errand makes room or loot brings kinah.
+    fn on_shop_message(&mut self, s: &Session, msg_id: u32) -> Result<(), ClientError> {
+        if msg_id == bags::MSG_FULL_INVENTORY {
+            self.on_cube_full();
+        }
+        let State::Shopping { object_id, quest, item, stage: ShopStage::Bought, .. } = self.state else { return Ok(()) };
+        let why = match msg_id {
+            MSG_BUY_NOT_ENOUGH_KINAH => "not enough kinah",
+            bags::MSG_FULL_INVENTORY => "cube full",
+            _ => return Ok(()),
+        };
+        warn!(quest, item, kinah = self.world.item_count(bags::KINAH), why, "merchant refused the purchase");
+        if let Some(b) = self.brain.as_mut() {
+            b.shelve(quest, why);
+        }
+        s.send(cm::close_dialog(object_id))?;
+        self.state = State::Idle { until: Instant::now() + Duration::from_millis(700) };
         Ok(())
     }
 

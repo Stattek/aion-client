@@ -141,6 +141,20 @@ fn quest_prerequisites() {
     // quests after Ascension need it finished
     assert!(q.quests.values().any(|t| t.requires.contains(&1006)));
     assert!(q.get(1001).unwrap().requires.is_empty() || !q.get(1001).unwrap().requires.contains(&1001));
+
+    // 24016 (Altgard, custom): only for players who did neither 2200 nor 2022
+    use aion_data::QuestProgress::*;
+    let t = q.get(24016).unwrap();
+    assert_eq!(t.start_conditions.len(), 2);
+    assert_eq!(t.start_conditions[0].unfinished, vec![2200]);
+    assert_eq!(t.start_conditions[0].noacquired, vec![2200]);
+    assert!(t.start_conditions_met(|_| Unknown));
+    assert!(!t.start_conditions_met(|id| if id == 2022 { Complete } else { Unknown }));
+    assert!(!t.start_conditions_met(|id| if id == 2200 { Active } else { Unknown }));
+    // 2922 needs 2921 done
+    let t = q.get(2922).unwrap();
+    assert!(!t.start_conditions_met(|_| Unknown));
+    assert!(t.start_conditions_met(|id| if id == 2921 { Complete } else { Unknown }));
 }
 
 #[test]

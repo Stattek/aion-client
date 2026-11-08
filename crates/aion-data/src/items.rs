@@ -153,6 +153,9 @@ pub struct ItemTemplate {
     pub use_delay_id: u32,
     /// `<stigma>`: the skill groups the stigma gives (`Stigma.getGainSkillGroups`).
     pub stigma: Option<StigmaInfo>,
+    /// `<inventory id>`: 1 and 2 go to the special (quest) cube, which doesn't take the 27
+    /// cube slots (`ItemStorage.getSpecialCubeItems`: extra inventory id > 0).
+    pub extra_inventory: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,6 +218,11 @@ pub fn is_magical_class(class_id: u32) -> bool {
 }
 
 impl ItemTemplate {
+    /// Kept in the special cube, not one of the cube's slots.
+    pub fn special_cube(&self) -> bool {
+        self.extra_inventory.is_some_and(|i| i > 0)
+    }
+
     pub fn sellable(&self) -> bool {
         self.mask & mask::SELLABLE != 0
     }
@@ -349,6 +357,7 @@ impl ItemData {
                             use_delay_ms: 0,
                             use_delay_id: 0,
                             stigma: None,
+                            extra_inventory: None,
                         });
                     }
                     b"stigma" => {
@@ -360,6 +369,11 @@ impl ItemData {
                     b"skilluse" => {
                         if let (Some(t), Some(skill)) = (cur.as_mut(), attr(&e, b"skillid").and_then(|v| v.parse().ok())) {
                             t.use_skill = Some((skill, attr(&e, b"level").and_then(|v| v.parse().ok()).unwrap_or(1)));
+                        }
+                    }
+                    b"inventory" => {
+                        if let Some(t) = cur.as_mut() {
+                            t.extra_inventory = attr(&e, b"id").and_then(|v| v.parse().ok());
                         }
                     }
                     b"uselimits" => {
@@ -447,6 +461,7 @@ mod tests {
             use_delay_ms: 0,
             use_delay_id: 0,
             stigma: None,
+            extra_inventory: None,
         };
         assert!(t.wearable_by(0, 10, false) && !t.wearable_by(0, 9, false) && !t.wearable_by(0, 10, true));
         t.restrict[0] = 0;

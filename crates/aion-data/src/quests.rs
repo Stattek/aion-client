@@ -25,6 +25,50 @@ pub struct QuestKill {
     pub npc_ids: Vec<u32>,
 }
 
+/// One `<start_conditions>` block of a quest template (`XMLStartCondition`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartCondition {
+    /// `<finished quest_id>`: these quests completed (a block with any is optional: one such
+    /// block passing is enough).
+    pub finished: Vec<u32>,
+    /// `<unfinished>`: none of these completed.
+    pub unfinished: Vec<u32>,
+    /// `<noacquired>`: none of these active (START or REWARD).
+    pub noacquired: Vec<u32>,
+    /// `<acquired>`: all of these known to the server (any state but locked: active or done).
+    pub acquired: Vec<u32>,
+    /// `<required_title>`: the title shown (bots show none, so such a block never passes).
+    pub required_title: u32,
+}
+
+/// What a player has of a quest, as far as start conditions care.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuestProgress {
+    /// No quest state at all.
+    Unknown,
+    Locked,
+    /// A state without being started (NONE).
+    Seen,
+    /// START or REWARD.
+    Active,
+    Complete,
+}
+
+impl StartCondition {
+    pub fn is_optional(&self) -> bool {
+        !self.finished.is_empty()
+    }
+
+    /// `XMLStartCondition.check` (without the equipped item and title checks).
+    pub fn check(&self, progress: &impl Fn(u32) -> QuestProgress) -> bool {
+        self.finished.iter().all(|&q| progress(q) == QuestProgress::Complete)
+            && self.unfinished.iter().all(|&q| progress(q) != QuestProgress::Complete)
+            && self.noacquired.iter().all(|&q| progress(q) != QuestProgress::Active)
+            && self.acquired.iter().all(|&q| !matches!(progress(q), QuestProgress::Unknown | QuestProgress::Locked))
+            && self.required_title == 0
+    }
+}
+
 /// `quest_drop`: `npc` drops `item` (only while quest var 0 equals `step`, if set).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuestDrop {
@@ -129,8 +173,10 @@ pub struct QuestTemplate {
     /// Selectable rewards for everyone, and per class group (`fighter`, `knight`, `wizard`, …).
     pub selectable_rewards: u8,
     pub class_rewards: Vec<(String, u8)>,
-    /// Quests that must be finished before this one can start (`<start_conditions><finished>`).
+    /// Quests named in any `<start_conditions><finished>` (prerequisites, for planning; whether the
+    /// quest can start is `start_conditions_met`).
     pub requires: Vec<u32>,
+    pub start_conditions: Vec<StartCondition>,
     /// Selectable reward items per `<rewards>` block (the server picks the block, usually the
     /// first; the reward index is a position in its list).
     pub reward_items: Vec<Vec<u32>>,
@@ -159,8 +205,19 @@ impl QuestTemplate {
             class_rewards: Vec::new(),
             reward_items: Vec::new(),
             requires: Vec::new(),
+            start_conditions: Vec::new(),
             script: QuestScript::default(),
         }
+    }
+
+    /// Whether the `<start_conditions>` let the quest start (`QuestService.checkStartConditions`:
+    /// at least `getRequiredConditionCount` blocks pass, i.e. every block without `<finished>`
+    /// plus one with, if there are any).
+    pub fn start_conditions_met(&self, progress: impl Fn(u32) -> QuestProgress) -> bool {
+        let optional = self.start_conditions.iter().filter(|c| c.is_optional()).count();
+        let mandatory = self.start_conditions.len() - optional;
+        let required = optional.min(1) + mandatory;
+        self.start_conditions.iter().filter(|c| c.check(&progress)).count() >= required
     }
 
     pub fn is_campaign(&self) -> bool {
@@ -326,6 +383,8 @@ fn load_templates(path: &Path) -> Result<HashMap<u32, QuestTemplate>> {
     let mut cur: Option<QuestTemplate> = None;
     let mut in_class_permitted = false;
     let mut in_start_conditions = false;
+    // `<unfinished>`/`<noacquired>`/`<acquired>`: an id list in the element text
+    let mut id_list: Option<u8> = None;
     loop {
         match reader.read_event().map_err(|e| xml_error(path, e))? {
             Event::Eof => break,
@@ -359,8 +418,22 @@ fn load_templates(path: &Path) -> Result<HashMap<u32, QuestTemplate>> {
                 let tag = e.name().as_ref().to_vec();
                 match tag.as_slice() {
                     b"class_permitted" => in_class_permitted = true,
-                    b"start_conditions" => in_start_conditions = true,
-                    b"finished" if in_start_conditions => q.requires.extend(attr(&e, b"quest_id").and_then(|v| v.parse::<u32>().ok())),
+                    b"start_conditions" => {
+                        in_start_conditions = true;
+                        q.start_conditions.push(StartCondition::default());
+                    }
+                    b"finished" if in_start_conditions => {
+                        if let Some(id) = attr(&e, b"quest_id").and_then(|v| v.parse::<u32>().ok()) {
+                            q.requires.push(id);
+                            if let Some(c) = q.start_conditions.last_mut() {
+                                c.finished.push(id);
+                            }
+                        }
+                    }
+                    b"unfinished" if in_start_conditions => id_list = Some(0),
+                    b"noacquired" if in_start_conditions => id_list = Some(1),
+                    b"acquired" if in_start_conditions => id_list = Some(2),
+                    b"required_title" if in_start_conditions => id_list = Some(3),
                     b"quest_kill" => q.kills.push(QuestKill {
                         var: attr(&e, b"var").and_then(|v| v.parse().ok()).unwrap_or(0),
                         count: attr(&e, b"count").and_then(|v| v.parse().ok()).unwrap_or(1),
@@ -397,6 +470,17 @@ fn load_templates(path: &Path) -> Result<HashMap<u32, QuestTemplate>> {
                     _ => {}
                 }
             }
+            Event::Text(t) if id_list.is_some() => {
+                if let Some(c) = cur.as_mut().and_then(|q| q.start_conditions.last_mut()) {
+                    let text = t.unescape().map_err(|e| xml_error(path, e))?;
+                    match id_list {
+                        Some(0) => c.unfinished.extend(ids(&text)),
+                        Some(1) => c.noacquired.extend(ids(&text)),
+                        Some(2) => c.acquired.extend(ids(&text)),
+                        _ => c.required_title = text.trim().parse().unwrap_or(0),
+                    }
+                }
+            }
             Event::Text(t) if in_class_permitted => {
                 if let Some(q) = cur.as_mut() {
                     let text = t.unescape().map_err(|e| xml_error(path, e))?;
@@ -406,6 +490,7 @@ fn load_templates(path: &Path) -> Result<HashMap<u32, QuestTemplate>> {
             Event::End(e) => match e.name().as_ref() {
                 b"class_permitted" => in_class_permitted = false,
                 b"start_conditions" => in_start_conditions = false,
+                b"unfinished" | b"noacquired" | b"acquired" | b"required_title" => id_list = None,
                 _ => {}
             },
             _ => {}
@@ -984,6 +1069,31 @@ fn load_zones(dir: &Path) -> Result<HashMap<String, ZoneCenter>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn start_conditions_count_like_the_server() {
+        use QuestProgress::*;
+        let mut t = QuestTemplate::new(1);
+        assert!(t.start_conditions_met(|_| Unknown));
+        // two optional blocks (either prerequisite) and one mandatory block
+        t.start_conditions.push(StartCondition { finished: vec![10], ..Default::default() });
+        t.start_conditions.push(StartCondition { finished: vec![11], ..Default::default() });
+        t.start_conditions.push(StartCondition { unfinished: vec![12], noacquired: vec![12], ..Default::default() });
+        let p = |done: &'static [u32], active: &'static [u32]| {
+            move |id: u32| if done.contains(&id) { Complete } else if active.contains(&id) { Active } else { Unknown }
+        };
+        assert!(t.start_conditions_met(p(&[10], &[])));
+        assert!(t.start_conditions_met(p(&[11], &[])));
+        assert!(!t.start_conditions_met(p(&[], &[])));
+        assert!(!t.start_conditions_met(p(&[10, 12], &[])));
+        assert!(!t.start_conditions_met(p(&[10], &[12])));
+        // the server only counts passing blocks: both optional ones make up for the mandatory one
+        assert!(t.start_conditions_met(p(&[10, 11, 12], &[])));
+        let acquired = StartCondition { acquired: vec![5], ..Default::default() };
+        assert!(!acquired.check(&|_| Locked));
+        assert!(acquired.check(&|_| Seen));
+        assert!(!StartCondition { required_title: 7, ..Default::default() }.check(&|_| Unknown));
+    }
+
     use super::*;
 
     #[test]

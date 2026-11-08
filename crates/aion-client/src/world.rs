@@ -104,6 +104,8 @@ pub struct World {
     pub completed: HashMap<u32, u8>,
     /// Quests startable on this map `(id, level reached)` (SM_NEARBY_QUESTS).
     pub nearby_quests: Vec<(u32, bool)>,
+    /// The map `nearby_quests` was sent for (`None` after a map change until the new list comes).
+    pub nearby_quests_map: Option<u32>,
     /// Last SM_DIALOG_WINDOW, if a window is open.
     pub dialog: Option<Dialog>,
     /// Inventory: object id → (item id, count).
@@ -359,7 +361,10 @@ impl World {
                 self.quests.remove(&quest.quest_id);
                 return Some(WorldEvent::QuestChanged(*quest));
             }
-            ServerPacket::NearbyQuests { quests } => self.nearby_quests = quests.clone(),
+            ServerPacket::NearbyQuests { quests } => {
+                self.nearby_quests = quests.clone();
+                self.nearby_quests_map = Some(self.world_id);
+            }
             ServerPacket::DialogWindow { object_id, page, quest_id } => {
                 let d = Dialog { object_id: *object_id, page: *page, quest_id: *quest_id };
                 self.dialog = (*page != 0).then_some(d);
@@ -599,6 +604,11 @@ impl World {
             ServerPacket::AttackResponse { message, .. } => return Some(WorldEvent::AttackRejected(*message)),
             ServerPacket::PlayMovie(movie) => return Some(WorldEvent::MovieStarted(*movie)),
             ServerPacket::PlayerSpawn { client_world_id, world_id, position } => {
+                if self.world_id != *world_id {
+                    // the old map's list; the server sends this map's after CM_LEVEL_READY
+                    self.nearby_quests.clear();
+                    self.nearby_quests_map = None;
+                }
                 self.world_id = *world_id;
                 self.client_world_id = *client_world_id;
                 self.gatherables.clear();
