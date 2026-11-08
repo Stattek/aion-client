@@ -133,6 +133,10 @@ pub struct Args {
     /// Broker listings of items nobody else lists: the merchant price times this.
     #[arg(long, default_value_t = 3.0)]
     pub broker_price_factor: f32,
+    /// Small talk: bots say early-2000s MMO things now and then, on level ups and deaths, and
+    /// answer what bots and players of their race say nearby.
+    #[arg(long)]
+    pub chat: bool,
     /// Stop the whole run when the process uses more memory than this (MB), instead of letting a
     /// runaway allocation freeze the machine.
     #[arg(long, default_value_t = 4096)]

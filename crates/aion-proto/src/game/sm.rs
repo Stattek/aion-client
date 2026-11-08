@@ -233,6 +233,9 @@ pub enum ServerPacket {
     SelectDecomposableResult { object_id: u32, granted: bool },
     /// `(skill id, remaining seconds)`.
     SkillCooldown { cooldowns: Vec<(u16, u32)> },
+    /// SM_MESSAGE (handler 0x10369020): someone talks. `race` = sender race + 1 while cross-faction chat
+    /// is off (0 for staff); `sender` is 0 for hidden players. SHOUT adds the sender position (dropped).
+    Message { chat_type: u8, race: u8, sender: u32, name: String, text: String },
     /// System message by id (`SM_SYSTEM_MESSAGE` static factories in the server name them).
     SystemMessage { chat_type: u8, sender: u32, msg_id: u32 },
     /// NPC dialog page to show (0 closes the window, 10 is the NPC's quest/function list).
@@ -624,6 +627,13 @@ impl ServerPacket {
                 }
                 ServerPacket::SkillCooldown { cooldowns }
             }
+            sm::MESSAGE => ServerPacket::Message {
+                chat_type: r.u8()?,
+                race: r.u8()?,
+                sender: r.u32()?,
+                name: r.str_z()?,
+                text: r.str_z()?,
+            },
             sm::SYSTEM_MESSAGE => {
                 let chat_type = r.u8()?;
                 r.skip(1)?;
@@ -1027,6 +1037,19 @@ fn character_info(r: &mut Reader) -> Result<CharacterInfo> {
 mod tests {
     use super::*;
     use crate::codec::Writer;
+
+    #[test]
+    fn chat_message() {
+        let mut w = Writer::new();
+        w.u8(0).u8(1).u32(42).str_z("Bob").str_z("lol");
+        let p = ServerPacket::decode(sm::MESSAGE, &w.into_inner()).unwrap();
+        assert!(matches!(p, ServerPacket::Message { chat_type: 0, race: 1, sender: 42, ref name, ref text } if name == "Bob" && text == "lol"));
+        // SHOUT carries the sender position after the text
+        let mut w = Writer::new();
+        w.u8(3).u8(2).u32(7).str_z("Al").str_z("wts").f32(1.0).f32(2.0).f32(3.0);
+        let p = ServerPacket::decode(sm::MESSAGE, &w.into_inner()).unwrap();
+        assert!(matches!(p, ServerPacket::Message { chat_type: 3, race: 2, sender: 7, ref text, .. } if text == "wts"));
+    }
 
     #[test]
     fn decomposable_choices() {

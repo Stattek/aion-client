@@ -63,6 +63,78 @@ pub struct Coordinator {
     groups: Mutex<HashMap<u32, GroupCoord>>,
     /// Character names of this process's bots (everyone else is a player).
     bot_names: Mutex<std::collections::HashSet<String>>,
+    chat: Mutex<ChatBoard>,
+}
+
+/// How long the chat board remembers a line (said or claimed).
+const CHAT_MEMORY: Duration = Duration::from_secs(60);
+/// Unprompted lines the whole process may say per minute.
+pub const CHAT_IDLE_PER_MIN: usize = 6;
+/// Lines no bot repeats while they are among the last few said.
+const CHAT_RECENT: usize = 16;
+
+/// What the bots of this process said lately, so they talk like different people: one answer per
+/// line heard, conversations that end, few unprompted lines a minute, no line twice in a row.
+#[derive(Debug, Default)]
+pub struct ChatBoard {
+    /// (speaker, text) → how deep in a conversation that line was (0 = started it), when said.
+    said: HashMap<(String, String), (u8, Instant)>,
+    /// (speaker, text) a bot has taken to answer.
+    claimed: HashMap<(String, String), Instant>,
+    /// When the last unprompted lines went out.
+    idle: std::collections::VecDeque<Instant>,
+    /// The last lines said (table entries, before placeholders).
+    recent: std::collections::VecDeque<&'static str>,
+}
+
+impl ChatBoard {
+    fn forget_old(&mut self, now: Instant) {
+        self.said.retain(|_, (_, t)| now.duration_since(*t) < CHAT_MEMORY);
+        self.claimed.retain(|_, t| now.duration_since(*t) < CHAT_MEMORY);
+        while self.idle.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60)) {
+            self.idle.pop_front();
+        }
+    }
+
+    pub fn note_said(&mut self, speaker: &str, text: &str, depth: u8, line: &'static str, now: Instant) {
+        self.forget_old(now);
+        self.said.insert((speaker.to_string(), text.to_string()), (depth, now));
+        self.recent.retain(|l| *l != line);
+        self.recent.push_back(line);
+        while self.recent.len() > CHAT_RECENT {
+            self.recent.pop_front();
+        }
+    }
+
+    /// The conversation depth of a line one of our bots said; 0 for anything else.
+    pub fn depth(&self, speaker: &str, text: &str) -> u8 {
+        self.said.get(&(speaker.to_string(), text.to_string())).map_or(0, |(d, _)| *d)
+    }
+
+    /// The first bot to ask answers the line; everyone after it gets false.
+    pub fn claim(&mut self, speaker: &str, text: &str, now: Instant) -> bool {
+        self.forget_old(now);
+        let key = (speaker.to_string(), text.to_string());
+        if self.claimed.contains_key(&key) {
+            return false;
+        }
+        self.claimed.insert(key, now);
+        true
+    }
+
+    /// Takes a slot for an unprompted line if the process hasn't used them all this minute.
+    pub fn idle_slot(&mut self, now: Instant) -> bool {
+        self.forget_old(now);
+        if self.idle.len() >= CHAT_IDLE_PER_MIN {
+            return false;
+        }
+        self.idle.push_back(now);
+        true
+    }
+
+    pub fn is_recent(&self, line: &str) -> bool {
+        self.recent.iter().any(|l| *l == line)
+    }
 }
 
 /// Shared by every bot of the process.
@@ -76,6 +148,16 @@ impl Coordinator {
     /// Whether a character is one of our bots.
     pub fn is_bot_name(&self, name: &str) -> bool {
         self.bot_names.lock().unwrap().contains(name)
+    }
+
+    /// Whether `text` names one of our bots other than `me` (that bot answers it, not us).
+    pub fn names_other_bot(&self, text_lower: &str, me: &str) -> bool {
+        self.bot_names.lock().unwrap().iter().any(|n| n != me && n.len() >= 3 && text_lower.contains(&n.to_lowercase()))
+    }
+
+    /// The process-wide chat board (`ChatBoard`).
+    pub fn chat(&self) -> std::sync::MutexGuard<'_, ChatBoard> {
+        self.chat.lock().unwrap()
     }
 
     /// Posts `me`'s goal for group `group`.
@@ -191,6 +273,24 @@ mod tests {
 
     fn solo(quest: u32) -> Option<Want> {
         want(quest, 5, 0.0).map(|w| Want { solo: true, ..w })
+    }
+
+    #[test]
+    fn chat_board() {
+        let mut b = ChatBoard::default();
+        let t = Instant::now();
+        // one bot answers a line, later ones don't; after a minute the line is forgotten
+        assert!(b.claim("Bob", "hi", t));
+        assert!(!b.claim("Bob", "hi", t + Duration::from_secs(5)));
+        assert!(b.claim("Bob", "hi", t + Duration::from_secs(61)));
+        // depth of what our bots said
+        b.note_said("Al", "sup", 2, "sup", t);
+        assert_eq!((b.depth("Al", "sup"), b.depth("Al", "yo"), b.depth("Zed", "sup")), (2, 0, 0));
+        assert!(b.is_recent("sup") && !b.is_recent("yo"));
+        // the per-minute cap on unprompted lines
+        let n = (0..10).filter(|i| b.idle_slot(t + Duration::from_secs(*i))).count();
+        assert_eq!(n, CHAT_IDLE_PER_MIN);
+        assert!(b.idle_slot(t + Duration::from_secs(61)));
     }
 
     #[test]

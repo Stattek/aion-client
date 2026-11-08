@@ -18,6 +18,8 @@ DURATION    ?= 0
 STAGGER_MS  ?= 2100
 # broker listings of items nobody else lists: the merchant price times this
 BROKER_PRICE_FACTOR ?= 3
+# bot small talk (--chat): 1 on, 0 off
+CHAT        ?= 1
 # async runtime worker threads (TOKIO_WORKER_THREADS); bots are tasks shared by all workers,
 # and path queries run on them, so more threads than cores adds no CPU
 THREADS     ?= $(shell nproc)
@@ -29,6 +31,7 @@ AS_LIMIT    ?= 12000000000
 LOG         ?= aion-bots-$(shell date +%Y%m%d-%H%M%S).log
 
 LOG_DIR := logs
+CHAT_FLAG := $(if $(filter 1,$(CHAT)),--chat,)
 BOT = ./target/release/aion-bot
 export AION_STATIC_DATA = $(STATIC_DATA)
 
@@ -37,7 +40,7 @@ export AION_STATIC_DATA = $(STATIC_DATA)
 help:
 	@echo "make build      release build of the bot"
 	@echo "make test       unit tests + server-data tests (AION_STATIC_DATA=$(STATIC_DATA))"
-	@echo "make run        run BOTS=$(BOTS) for DURATION=$(DURATION) s, log to aion-bots-<time>.log"
+	@echo "make run        run BOTS=$(BOTS) for DURATION=$(DURATION) s, log to aion-bots-<time>.log (CHAT=0: no small talk)"
 	@echo "make run-group  same, with --recruit-first (the first bot recruits a group at once)"
 	@echo "make run-broker same, with --broker-first (the first bot goes to a broker at once, travelling to a map with one)"
 	@echo "make run-escape same, with --escape-first (the first bot casts Return, or Escape, to its obelisk at once)"
@@ -65,7 +68,7 @@ run: build $(LOG_DIR)
 	RUST_LOG=$(RUST_LOG) TOKIO_WORKER_THREADS=$(THREADS) prlimit --as=$(AS_LIMIT) $(BOT) --login $(LOGIN) --bots $(BOTS) \
 		--behavior $(BEHAVIOR) --quests $(QUESTS) --nav $(NAV) --data $(STATIC_DATA) \
 		--duration $(DURATION) --max-rss-mb $(MAX_RSS_MB) --stagger-ms $(STAGGER_MS) \
-		--broker-price-factor $(BROKER_PRICE_FACTOR) $(EXTRA) 2>&1 | tee "$(LOG_DIR)/$(LOG)"
+		--broker-price-factor $(BROKER_PRICE_FACTOR) $(CHAT_FLAG) $(EXTRA) 2>&1 | tee "$(LOG_DIR)/$(LOG)"
 
 run-group:
 	$(MAKE) run EXTRA="--recruit-first $(EXTRA)"

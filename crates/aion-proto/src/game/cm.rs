@@ -143,6 +143,33 @@ pub fn invite_to_group(name: &str) -> Vec<u8> {
     w.into_inner()
 }
 
+/// `ChatType` ids for CM_CHAT_MESSAGE_PUBLIC / SM_MESSAGE (server `model/ChatType.java`).
+pub mod chat {
+    /// Normal (white) chat: players in sight.
+    pub const SAY: u8 = 0;
+    /// Shout (orange): on this server the same range as SAY.
+    pub const SHOUT: u8 = 3;
+    pub const WHISPER: u8 = 4;
+    /// Group chat (blue); the server drops it when we aren't in a group.
+    pub const GROUP: u8 = 5;
+}
+
+/// CM_CHAT_MESSAGE_PUBLIC (builder 0x1033d790): u8 chat type, wstr message. Text starting with `//` or
+/// `.` is taken as a command by the server.
+pub fn chat_public(chat_type: u8, text: &str) -> Vec<u8> {
+    let mut w = client_packet(cm::CHAT_MESSAGE_PUBLIC);
+    w.u8(chat_type).str_z(text);
+    w.into_inner()
+}
+
+/// CM_CHAT_MESSAGE_WHISPER (builder 0x1033d9a0): wstr target name, wstr message. The server refuses
+/// it below `gameserver.chat.whisper.level` (10) and to the other race.
+pub fn chat_whisper(name: &str, text: &str) -> Vec<u8> {
+    let mut w = client_packet(cm::CHAT_MESSAGE_WHISPER);
+    w.str_z(name).str_z(text);
+    w.into_inner()
+}
+
 /// CM_QUESTION_RESPONSE: u32 question code, u8 answer (1 yes), u8 0, u16 0, u32 sender, u32 0, u16 0.
 pub fn question_response(code: u32, yes: bool, sender_id: u32) -> Vec<u8> {
     let mut w = client_packet(cm::QUESTION_RESPONSE);
@@ -587,6 +614,16 @@ mod tests {
         assert_eq!((r.u32().unwrap(), r.u32().unwrap(), r.remaining()), (100, 200, 0));
         let many: Vec<u32> = (0..1000).collect();
         assert_eq!(broker_search(7, 6, 0, &many).len() - 5, 11 + 4 * BROKER_SEARCH_MAX_IDS);
+    }
+
+    #[test]
+    fn chat_public_layout() {
+        let body = chat_public(chat::GROUP, "hi");
+        let mut r = Reader::new(&body[5..]);
+        assert_eq!((r.u8().unwrap(), r.str_z().unwrap().as_str(), r.remaining()), (5, "hi", 0));
+        let body = chat_whisper("Bob", "yo");
+        let mut r = Reader::new(&body[5..]);
+        assert_eq!((r.str_z().unwrap().as_str(), r.str_z().unwrap().as_str(), r.remaining()), ("Bob", "yo", 0));
     }
 
     #[test]

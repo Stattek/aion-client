@@ -29,6 +29,8 @@ use group::{GroupPlan, GroupTurn};
 
 mod bags;
 mod bind;
+mod chat;
+mod chat_lines;
 mod consumables;
 mod escape;
 mod siege;
@@ -597,6 +599,8 @@ struct Bot<'a> {
     siege: siege::SiegePlan,
     /// Where the last walk to a quest goal led (logged once per target).
     quest_walk: Option<Position>,
+    /// Small talk (`--chat`).
+    chat: Option<chat::ChatPlan>,
 }
 
 async fn play(
@@ -671,6 +675,7 @@ async fn play(
         gear: GearPlan::default(),
         stigma: StigmaPlan::default(),
         guide: None,
+        chat: args.chat.then(|| chat::ChatPlan::new(name.clone())),
         stats,
     };
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -682,6 +687,7 @@ async fn play(
                 match p.decode() {
                     Ok(packet) => {
                         bot.on_skill_packet(&packet);
+                        bot.on_chat_packet(&packet);
                         bot.on_flight(&packet);
                         bot.on_trade_list(s, &packet)?;
                         bot.on_bag_packet(s, &packet)?;
@@ -1644,6 +1650,7 @@ impl Bot<'_> {
                 self.siege.died();
                 self.bind.died(self.world.world_id, self.world.position);
                 self.state = State::Dead { since: Instant::now(), revive_sent: None };
+                self.chat_died();
             }
             WorldEvent::NpcDied(id) => {
                 self.on_siege_npc_died(id);
@@ -2311,6 +2318,8 @@ impl Bot<'_> {
             }
             return Ok(());
         }
+        // chat goes on whatever we do (dead players talk too)
+        self.chat_step(s)?;
         // flying: keep the flight time for the way down (a fight up there ends early for it)
         if self.world.flying
             && !matches!(self.state, State::TakingOff { .. } | State::Leaping { .. } | State::Moving { goal: Goal::FlyTo { .. }, .. })
