@@ -141,6 +141,9 @@ pub struct World {
     pub equipped: HashMap<u32, u64>,
     /// Every skill we know (SM_SKILL_LIST), passives included (masteries decide what we may equip).
     pub known_skills: std::collections::HashSet<u16>,
+    /// Skill id → its level (SM_SKILL_LIST): gathering skills (30002 essencetapping, 30003
+    /// aethertapping, …) count up to the hundreds.
+    pub skill_levels: HashMap<u16, u16>,
 }
 
 /// An open NPC dialog page.
@@ -417,9 +420,11 @@ impl World {
             }
             ServerPacket::SkillList { skills } => {
                 self.known_skills.extend(skills.iter().map(|(id, _)| *id));
+                self.skill_levels.extend(skills.iter().copied());
             }
             ServerPacket::SkillRemove { skill_id, .. } => {
                 self.known_skills.remove(skill_id);
+                self.skill_levels.remove(skill_id);
             }
             ServerPacket::TeleportLoc { .. } => return Some(WorldEvent::TeleportStarted),
             ServerPacket::TeleportMap { npc, .. } => return Some(WorldEvent::TeleportMap { npc: *npc }),

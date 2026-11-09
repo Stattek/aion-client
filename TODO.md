@@ -112,3 +112,15 @@ Bot behaviour still to build, in order.
      another plant; a kind the server refuses (no skill, too low) is left alone from then on.
    - Not live-tested: the last two; no bot met them in the final test.
 
+10. **Gathering skills, aethertapping and crafting** (next)
+    - Why: [Gather] quests want a gathering skill level (2301 "Teleporter Troubles": aethertapping
+      100 on airborne vortexes; 2453 "Firewood for Cooking": essencetapping 110). The server refuses
+      below it (`GatherableController`), so bots now skip those quests (`can_gather`,
+      `gather_skill` from `gatherable_templates.xml`, levels from SM_SKILL_LIST).
+    - Essencetapping: level the skill by gathering what we can along the way (nodes at or below our
+      level), so higher-level gather quests open up.
+    - Aethertapping: learn it, then gather aether in the air (take off, reach the vortex within
+      flight time, gather while flying, land before flight time runs out).
+    - Crafting: learn a craft at its master, craft the items quests ask for (crafting quests are
+      skipped today, `QuestTemplate::crafting`) from `recipe_templates.xml`, and level it with
+      gathered materials.

@@ -78,6 +78,17 @@ fn poeta_quests() {
     assert!(asmo.contains(&(10006, "GLADIATOR".into())) && asmo.contains(&(10012, "CHANTER".into())), "{asmo:?}");
     // shops, gathering and crafting
     assert!(!q.sold_by.is_empty() && !q.gather_sources.is_empty() && !q.crafted.is_empty());
+    // gathering skill: Big Vortex wants aethertapping 100
+    assert_eq!(q.gather_skill.get(&401007), Some(&(30003, 100)));
+
+    // every button a handler takes per NPC: 24015's SELECT1_1_1 at Taora, 2493's SET_SUCCEED
+    assert!(q.get(24015).unwrap().script.npc_actions.contains(&(203669, 1013)), "{:?}", q.get(24015).unwrap().script.npc_actions);
+    assert!(q.get(2493).unwrap().script.npc_actions.contains(&(204435, 10255)), "{:?}", q.get(2493).unwrap().script.npc_actions);
+    // 24014 at 203668: the item check at 5, and SETPRO3 at 1 and 5 (into 6, which nothing handles)
+    let plot = &q.get(24014).unwrap().script;
+    assert!(plot.button_vars.contains(&(203668, 39, vec![5])), "{:?}", plot.button_vars);
+    assert!(plot.button_vars.contains(&(203668, 10002, vec![1, 5])), "{:?}", plot.button_vars);
+    assert_eq!(plot.max_step, Some(5));
 
     // side quests: XML scripts
     let hunt = q.get(1102).unwrap();

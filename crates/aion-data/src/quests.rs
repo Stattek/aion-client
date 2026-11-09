@@ -108,6 +108,14 @@ pub struct QuestScript {
     /// `(npc, SETPROn action, quest var values)`: the var(s) at which the handler acts on that
     /// button of that NPC (`defaultCloseDialog(env, var, …)`, `var == n`; Java handlers only).
     pub button_vars: Vec<(u32, u16, Vec<u8>)>,
+    /// `(npc, action)`: every `SETPROn`, `SET_SUCCEED`, `CHECK_USER_HAS_QUEST_ITEM` and `SELECTn_…`
+    /// sub-page the handler acts on for that NPC, at any var (24015's `SELECT1_1_1` at Taora, 2493's
+    /// `SET_SUCCEED`; Java handlers only).
+    pub npc_actions: Vec<(u32, u16)>,
+    /// The highest quest var step the handler compares a var with or sets anywhere in its file
+    /// (`var <= n` counts as n + 1); `None` when it compares none or uses whole-var values past 63.
+    /// A started quest past it has nothing left the handler acts on (Java handlers only).
+    pub max_step: Option<u8>,
     /// Buttons that pick the advanced class (the Ascension quests: `case SETPROn: … setPlayerClass(…,
     /// PlayerClass.X)`): (action, class name as in `PlayerClass`).
     pub class_buttons: Vec<(u16, String)>,
@@ -317,6 +325,9 @@ pub struct QuestData {
     pub gatherables: std::collections::HashSet<u32>,
     /// Item → gatherable templates it comes from (`gatherables/gatherable_templates.xml`).
     pub gather_sources: HashMap<u32, Vec<u32>>,
+    /// Gatherable template → (`harvestSkill`, `skillLevel`): the gathering skill and the level of
+    /// it the server wants (`GatherableController`: below it the gathering is refused).
+    pub gather_skill: HashMap<u32, (u16, u16)>,
     /// Item → NPCs that sell it for kinah (`npc_trade_list.xml` lists without an `npc_type`,
     /// contents in `goodslists/goodslists.xml`).
     pub sold_by: HashMap<u32, Vec<u32>>,
@@ -343,11 +354,13 @@ impl QuestData {
         for (id, spots) in gather {
             spawns.entry(id).or_default().extend(spots);
         }
+        let (gather_sources, gather_skill) = load_gather_sources(&static_data.join("gatherables/gatherable_templates.xml"))?;
         Ok(Self {
             quests,
             spawns,
             gatherables,
-            gather_sources: load_gather_sources(&static_data.join("gatherables/gatherable_templates.xml"))?,
+            gather_sources,
+            gather_skill,
             sold_by: load_shops(static_data)?,
             crafted: load_crafted(&static_data.join("recipe/recipe_templates.xml"))?,
             npcs: load_npcs(&static_data.join("npcs/npc_templates.xml"))?,
@@ -611,12 +624,74 @@ static RE_KILL_VARS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"defaultOnKillEvent\(env,\s*(?:new\s+int\[\]\s*)?(?:\{[^}]*\}|\w+),\s*(\d+),\s*(\d+|true|false)(?:,\s*(\d+))?\s*\)").unwrap()
 });
 
+/// Tokens of `onDialogEvent` for the button scan: `case X:` (an action or an NPC), a dialog action
+/// comparison, an NPC comparison, a var check.
 static RE_BUTTON_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?:case\s+SETPRO(\d+)\s*:|case\s+(\w+)\s*:|(?:targetId|npcId|getNpcId\(\))\s*==\s*(\w+)|\bvar\w*\s*==\s*(\d+)|(?:defaultCloseDialog|checkQuestItems|changeQuestStep|checkItemExistence)\(env,\s*(\d+))",
+        r"(?:case\s+(\w+)\s*:|(?:dialogActionId|getDialogActionId\(\))\s*==\s*(\w+)|(?:targetId|npcId|getNpcId\(\))\s*==\s*(\w+)|\bvar\w*\s*==\s*(\d+)|(?:defaultCloseDialog|checkQuestItems|changeQuestStep|checkItemExistence)\(env,\s*(\d+))",
     )
     .unwrap()
 });
+
+/// See `QuestScript::max_step`.
+fn max_step(text: &str) -> Option<u8> {
+    static RE_VAR_CMP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bvar\w*\s*(==|>=|<=|!=|>|<)\s*(\d+)").unwrap());
+    static RE_VAR_SET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:setQuestVarById\(\s*0\s*,\s*|setQuestVar\(\s*|(?:changeQuestStep|defaultCloseDialog|checkQuestItems|useQuestObject|defaultOnKillEvent|checkItemExistence)\(env,\s*(?:new\s+int\[\]\s*)?(?:\{[^}]*\},\s*|\w+,\s*)?)(\d+)(?:\s*,\s*(\d+))?").unwrap()
+    });
+    let mut all: Vec<u32> = Vec::new();
+    // no var checks at all (1131 just counts SETPRO1 presses up): no steps to be past
+    RE_VAR_CMP.find(text)?;
+    for c in RE_VAR_CMP.captures_iter(text) {
+        let Ok(n) = c[2].parse::<u32>() else { continue };
+        all.push(if &c[1] == "<=" { n + 1 } else { n });
+    }
+    for c in RE_VAR_SET.captures_iter(text) {
+        all.extend([c.get(1), c.get(2)].into_iter().flatten().filter_map(|m| m.as_str().parse::<u32>().ok()));
+    }
+    let max = all.into_iter().max()?;
+    (1..=0x3f).contains(&max).then_some(max as u8)
+}
+
+/// `SET_SUCCEED` (`DialogAction`, aka SET_REWARD).
+const SET_SUCCEED: u16 = 10255;
+const CHECK_USER_HAS_QUEST_ITEM: u16 = 39;
+
+/// The value of a `DialogAction` constant a handler may act on, of the kinds the bot can't guess
+/// without the client's dialog files: `SETPROn`, `SET_SUCCEED`, `CHECK_USER_HAS_QUEST_ITEM` and the
+/// `SELECTn_…` sub-pages. Others (`QUEST_SELECT`, rewards, accepts) give `None`.
+fn dialog_action(name: &str) -> Option<u16> {
+    match name {
+        "SET_SUCCEED" => return Some(SET_SUCCEED),
+        "CHECK_USER_HAS_QUEST_ITEM" => return Some(CHECK_USER_HAS_QUEST_ITEM),
+        _ => {}
+    }
+    if let Some(n) = name.strip_prefix("SETPRO").and_then(|n| n.parse::<u16>().ok()) {
+        return (1..=255).contains(&n).then(|| 10000 + n - 1);
+    }
+    select_action(name).filter(|_| name.contains('_'))
+}
+
+/// `SELECTn` and its sub-pages `SELECTn_d…` (`DialogAction`): `SELECTn` = 1011 + 341 (n − 1); under
+/// it each page has four children, and path digit d at depth k (1-based) adds 1 + (d − 1) × the
+/// size of a depth-k subtree (85, 21, 5, 1).
+pub fn select_action(name: &str) -> Option<u16> {
+    const SIZES: [u16; 4] = [85, 21, 5, 1];
+    let mut parts = name.strip_prefix("SELECT")?.split('_');
+    let n: u16 = parts.next()?.parse().ok()?;
+    if !(1..=10).contains(&n) {
+        return None;
+    }
+    let mut v = 1011 + 341 * (n - 1);
+    for (k, d) in parts.enumerate() {
+        let d: u16 = d.parse().ok()?;
+        if !(1..=4).contains(&d) || k >= SIZES.len() {
+            return None;
+        }
+        v += 1 + (d - 1) * SIZES[k];
+    }
+    Some(v)
+}
 
 static RE_STEP_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:case\s+(\w+)\s*:|(?:targetId|npcId|getNpcId\(\))\s*==\s*(\w+)|\bvar\w*\s*(?:==|>=|>)\s*(\d+)|(?:defaultCloseDialog|checkQuestItems|changeQuestStep|checkItemExistence|useQuestObject)\(env,\s*(\d+))").unwrap()
@@ -679,6 +754,7 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
         if s.kind.is_empty() {
             s.kind = "java".into();
         }
+        s.max_step = max_step(&text);
         for c in RE_NPC_EVENT.captures_iter(&text) {
             let npcs = resolve(&c[1], &consts, &arrays, &loops);
             match &c[2] {
@@ -815,14 +891,19 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
             hints.sort();
             s.npc_vars = hints;
 
-            // which var each SETPRO button of each NPC is for
+            // which var each button of each NPC is for, and every button each NPC takes
             let mut buttons: std::collections::BTreeMap<(u32, u16), BTreeSet<u8>> = Default::default();
+            let mut actions: BTreeSet<(u32, u16)> = BTreeSet::new();
             let mut npcs: Vec<u32> = Vec::new();
             let mut button: Option<u16> = None;
             for c in RE_BUTTON_TOKEN.captures_iter(&text[start..]) {
-                if let Some(n) = c.get(1).and_then(|n| n.as_str().parse::<u16>().ok()) {
-                    button = Some(10000 + n - 1);
-                } else if let Some(t) = c.get(2).or(c.get(3)) {
+                let action = c.get(1).or(c.get(2)).map(|n| n.as_str());
+                if let Some(a) = action.and_then(dialog_action) {
+                    button = Some(a);
+                    actions.extend(npcs.iter().map(|n| (*n, a)));
+                } else if c.get(2).is_some() {
+                    button = None; // another action (QUEST_SELECT, …)
+                } else if let Some(t) = c.get(1).or(c.get(3)) {
                     let found: Vec<u32> = resolve(t.as_str(), &consts, &arrays, &loops).into_iter().filter(|n| talk.contains(n)).collect();
                     if !found.is_empty() {
                         npcs = found;
@@ -837,6 +918,7 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
                 }
             }
             s.button_vars = buttons.into_iter().map(|((n, b), v)| (n, b, v.into_iter().collect())).collect();
+            s.npc_actions = actions.into_iter().collect();
 
             // hand-in NPCs: the ones the REWARD branch names (from `== QuestStatus.REWARD` up to
             // the next status check; `setStatus(QuestStatus.REWARD)` in other branches isn't one)
@@ -953,16 +1035,25 @@ fn load_shops(static_data: &Path) -> Result<HashMap<u32, Vec<u32>>> {
     Ok(sold_by)
 }
 
-fn load_gather_sources(path: &Path) -> Result<HashMap<u32, Vec<u32>>> {
+/// Item → gatherables it comes from, and each gatherable's (skill, skill level).
+#[allow(clippy::type_complexity)]
+fn load_gather_sources(path: &Path) -> Result<(HashMap<u32, Vec<u32>>, HashMap<u32, (u16, u16)>)> {
     let text = read(path)?;
     let mut reader = Reader::from_str(&text);
     let mut sources: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut skills: HashMap<u32, (u16, u16)> = HashMap::new();
     let mut current = None;
     loop {
         match reader.read_event().map_err(|e| xml_error(path, e))? {
             Event::Eof => break,
             Event::Start(e) | Event::Empty(e) => match e.name().as_ref() {
-                b"gatherable_template" => current = attr(&e, b"id").and_then(|v| v.parse::<u32>().ok()),
+                b"gatherable_template" => {
+                    current = attr(&e, b"id").and_then(|v| v.parse::<u32>().ok());
+                    let skill = attr(&e, b"harvestSkill").and_then(|v| v.parse::<u16>().ok());
+                    if let (Some(g), Some(skill)) = (current, skill) {
+                        skills.insert(g, (skill, attr(&e, b"skillLevel").and_then(|v| v.parse().ok()).unwrap_or(0)));
+                    }
+                }
                 b"material" => {
                     if let (Some(g), Some(item)) = (current, attr(&e, b"itemid").and_then(|v| v.parse().ok())) {
                         push_unique(sources.entry(item).or_default(), [g]);
@@ -973,7 +1064,7 @@ fn load_gather_sources(path: &Path) -> Result<HashMap<u32, Vec<u32>>> {
             _ => {}
         }
     }
-    Ok(sources)
+    Ok((sources, skills))
 }
 
 fn load_npcs(path: &Path) -> Result<HashMap<u32, NpcTemplate>> {
@@ -1095,6 +1186,44 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn dialog_action_numbers() {
+        // DialogAction.java
+        for (name, v) in [
+            ("SELECT1_1", 1012),
+            ("SELECT1_1_1", 1013),
+            ("SELECT1_1_1_1", 1014),
+            ("SELECT1_1_1_2", 1019),
+            ("SELECT1_1_2", 1034),
+            ("SELECT1_2", 1097),
+            ("SELECT2_1", 1353),
+            ("SELECT2_1_1", 1354),
+            ("SELECT10", 4080),
+        ] {
+            assert_eq!(select_action(name), Some(v), "{name}");
+        }
+        assert_eq!(dialog_action("SETPRO3"), Some(10002));
+        assert_eq!(dialog_action("SET_SUCCEED"), Some(10255));
+        assert_eq!(dialog_action("CHECK_USER_HAS_QUEST_ITEM"), Some(39));
+        assert_eq!(dialog_action("SELECT1_1_1"), Some(1013));
+        // pages themselves and the buttons the bot knows anyway
+        assert_eq!(dialog_action("SELECT2"), None);
+        assert_eq!(dialog_action("QUEST_SELECT"), None);
+        assert_eq!(dialog_action("SELECT_QUEST_REWARD"), None);
+    }
+
+    #[test]
+    fn max_steps() {
+        assert_eq!(max_step("if (var == 5) x; if (var >= 2 && var < 5) qs.setQuestVarById(0, var + 1);"), Some(5));
+        assert_eq!(max_step("if (var <= 4) defaultCloseDialog(env, 4, 5);"), Some(5));
+        assert_eq!(max_step("if (var <= 6) y;"), Some(7));
+        // no var checks: counts up without steps
+        assert_eq!(max_step("qs.setQuestVarById(0, qs.getQuestVarById(0) + 1); qs.setQuestVar(2);"), None);
+        // whole-var values (Ascension)
+        assert_eq!(max_step("if (var == 54) changeQuestStep(env, 54, 55, false, -1)"), Some(55));
+        assert_eq!(max_step("if (var == 1) qs.setQuestVar(160)"), None);
+    }
 
     #[test]
     fn handler_extraction() {

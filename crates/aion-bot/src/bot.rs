@@ -909,7 +909,15 @@ impl Bot<'_> {
             has_items: b.collect_done(&self.world, quest),
             reward_index: self.best_reward(quest),
             avoid: Vec::new(),
+            actions: b.npc_actions(quest, npc),
         };
+        // the step's items still to loot: its buttons are for after (24014 at 5 takes SETPRO3
+        // without them, into a step nothing handles)
+        if b.step_items_missing(&self.world, quest) {
+            let var = t.var;
+            t.avoid.extend(t.buttons.iter().filter(|(a, v)| (cm::dialog_action::SETPRO1..=cm::dialog_action::SETPRO1 + 255).contains(a) && v.contains(&var)).map(|(a, _)| *a));
+            debug!(quest, var, avoid = ?t.avoid, "items of this step still to loot");
+        }
         if let Some(target) = self.advanced_class {
             let classes = b.class_buttons(quest);
             if let Some(&(mine, _)) = classes.iter().find(|(_, c)| c == target) {

@@ -38,6 +38,9 @@ pub enum QuestFocus {
 
 /// How long a quest the bot can't make progress on is left alone.
 const SHELVE_FOR: Duration = Duration::from_secs(600);
+/// Quests we can't do at all as things stand (stuck past their last step, gathering beyond our
+/// skill) are left alone this long.
+const SHELVE_LONG: Duration = Duration::from_secs(3600);
 /// The Ascension quests (Elyos, Asmodian): the server holds non-Daevas at level 9 with a full
 /// experience bar (`PlayerCommonData.setExp`) until one is done (`updateDaeva`), so from level 9
 /// nothing else gains anything.
@@ -416,6 +419,38 @@ impl Brain {
         t.script.button_vars.iter().filter(|(n, _, _)| *n == npc).map(|(_, b, v)| (*b, v.clone())).collect()
     }
 
+    /// Every button the quest handler acts on for `npc`, at any var.
+    pub fn npc_actions(&self, quest: u32, npc: u32) -> Vec<u16> {
+        let Some(t) = self.data.quests.get(quest) else { return Vec::new() };
+        t.script.npc_actions.iter().filter(|(n, _)| *n == npc).map(|(_, a)| *a).collect()
+    }
+
+    /// The quest is at a step whose items drop from monsters (`quest_drop collecting_step`) and we
+    /// don't hold them yet: its buttons for this step are for after the looting.
+    pub fn step_items_missing(&self, world: &World, quest: u32) -> bool {
+        let (Some(t), Some(q)) = (self.data.quests.get(quest), world.quest(quest)) else { return false };
+        let var0 = q.var(0);
+        t.collect.iter().any(|&(item, n)| world.item_count(item) < n as u64 && t.drops.iter().any(|d| d.item == item && d.step == Some(var0)))
+    }
+
+    /// We may gather `template`: our level of its gathering skill is at least what it needs
+    /// (unknown templates: yes).
+    pub fn can_gather(&self, world: &World, template: u32) -> bool {
+        self.data.quests.gather_skill.get(&template).is_none_or(|&(skill, level)| world.skill_levels.get(&skill).copied().unwrap_or(0) >= level)
+    }
+
+    /// An item of the quest still to bring is only gathered (no quest drop, no shop), from
+    /// gatherables all beyond our gathering skill.
+    fn gathering_beyond_us(&self, world: &World, t: &QuestTemplate) -> bool {
+        let q = &self.data.quests;
+        t.collect.iter().any(|&(item, n)| {
+            world.item_count(item) < n as u64
+                && t.drops.iter().all(|d| d.item != item)
+                && !q.sold_by.contains_key(&item)
+                && q.gather_sources.get(&item).is_some_and(|g| !g.is_empty() && g.iter().all(|&g| !self.can_gather(world, g)))
+        })
+    }
+
     pub fn reward_choices(&self, quest: u32) -> u8 {
         self.data.quests.get(quest).map(|t| t.reward_choices(self.reward_group)).unwrap_or(0)
     }
@@ -450,6 +485,7 @@ impl Brain {
             && world.quest(quest).is_none_or(|q| q.status == quest_status::NONE || q.status == quest_status::LOCKED)
             && !self.shelved(quest)
             && !self.data.solo(quest)
+            && !self.gathering_beyond_us(world, t)
     }
 
     /// Worth doing now at our level: Ascension, or a quest at most `LEVEL_FIT` levels below us.
@@ -464,8 +500,15 @@ impl Brain {
     }
 
     pub fn shelve(&mut self, quest: u32, why: &str) {
+        self.shelve_for(quest, why, SHELVE_FOR);
+    }
+
+    /// Shelves `quest` for `d` (never shortening a longer shelving).
+    fn shelve_for(&mut self, quest: u32, why: &str, d: Duration) {
         debug!(quest, name = self.name(quest), why, "shelving quest");
-        self.shelved.insert(quest, Instant::now() + SHELVE_FOR);
+        let until = Instant::now() + d;
+        let e = self.shelved.entry(quest).or_insert(until);
+        *e = (*e).max(until);
         self.failures.remove(&quest);
     }
 
@@ -842,7 +885,7 @@ impl Brain {
                 continue;
             }
             let Some(t) = self.data.quests.get(id).filter(|t| self.wanted(t) && allowed(t)) else { continue };
-            if !startable(world, t) {
+            if !startable(world, t) || self.gathering_beyond_us(world, t) {
                 continue;
             }
             let tried = self.attempts.get(&id).map(|a| a.tried_npcs.as_slice()).unwrap_or(&[]);
@@ -868,7 +911,7 @@ impl Brain {
             if world.quest(id).is_some_and(|q| q.status != quest_status::NONE && q.status != quest_status::LOCKED) {
                 continue;
             }
-            let Some(t) = self.data.quests.get(id).filter(|t| self.wanted(t) && allowed(t)) else { continue };
+            let Some(t) = self.data.quests.get(id).filter(|t| self.wanted(t) && allowed(t) && !self.gathering_beyond_us(world, t)) else { continue };
             let starters = starters(t);
             let tried = self.attempts.get(&id).map(|a| a.tried_npcs.clone()).unwrap_or_default();
             if let Some(npc) = self.nearest_npc(world, &[&starters], &tried) {
@@ -891,6 +934,21 @@ impl Brain {
         let var0 = q.var(0);
         let hinted: Vec<u32> = s.npc_vars.iter().filter(|(_, v)| v.contains(&var0)).map(|(n, _)| *n).collect();
         let quest = q.quest_id;
+
+        if q.status == quest_status::START {
+            // past every step the handler knows (24014 at 6, after a SETPRO3 at 5): nothing moves
+            // it on but a GM
+            if let Some(last) = t.script.max_step.filter(|&last| var0 > last) {
+                tracing::warn!(quest, name = %t.name, var = var0, last, "quest stuck past its last step: needs a GM (//quest <name> <id> set START <step> 0)");
+                self.shelve_for(quest, "stuck past its last step", SHELVE_LONG);
+                return None;
+            }
+            if self.gathering_beyond_us(world, t) {
+                info!(quest, name = %t.name, "gathering beyond our skill: leaving the quest alone");
+                self.shelve_for(quest, "gathering beyond our skill", SHELVE_LONG);
+                return None;
+            }
+        }
 
         // the step that waits for an item to be equipped (`onEquipItemEvent`); steps past 63
         // are the whole var value (`changeQuestStep` with varNum -1)
@@ -929,6 +987,7 @@ impl Brain {
             if gathered {
                 // not a quest drop: gathered (ore, plants) when something yields it, else bought
                 droppers = data.quests.gather_sources.get(&item).cloned().unwrap_or_default();
+                droppers.retain(|&g| self.can_gather(world, g));
                 if droppers.is_empty() {
                     let sellers: Vec<u32> = data.quests.sold_by.get(&item).into_iter().flatten().copied().filter(|n| serves(&data, *n, self.race)).collect();
                     if sellers.is_empty() {
@@ -1330,6 +1389,9 @@ pub struct TalkRun {
     pub reward_index: u16,
     /// Buttons never to press (the other classes at Ascension).
     pub avoid: Vec<u16>,
+    /// Every button the handler takes for this NPC at any var (`QuestScript::npc_actions`): tried
+    /// right after the ones for our var, before guesses.
+    pub actions: Vec<u16>,
 }
 
 /// What a talk needs to know about its quest (the caller works it out from game data and our
@@ -1342,6 +1404,7 @@ pub struct QuestTalk {
     pub has_items: bool,
     pub reward_index: u16,
     pub avoid: Vec<u16>,
+    pub actions: Vec<u16>,
 }
 
 impl TalkRun {
@@ -1366,6 +1429,7 @@ impl TalkRun {
             has_items: false,
             reward_index: 0,
             avoid: Vec::new(),
+            actions: Vec::new(),
         };
         (run, cm::show_dialog(object_id))
     }
@@ -1378,6 +1442,7 @@ impl TalkRun {
         self.has_items = t.has_items;
         self.reward_index = t.reward_index;
         self.avoid = t.avoid;
+        self.actions = t.actions;
     }
 
     /// Whether page `d` is about another of our quests than the one we came for (the NPC shows
@@ -1407,12 +1472,10 @@ impl TalkRun {
             return TalkStep::Done;
         }
         let mut order = candidates(self.page, status);
-        if status == quest_status::START && self.has_items {
-            order.retain(|a| *a != act::CHECK_USER_HAS_QUEST_ITEM);
-            order.insert(0, act::CHECK_USER_HAS_QUEST_ITEM);
-        }
         if status == quest_status::START {
-            // buttons the handler takes at this var first, those it takes only at other vars last
+            // buttons the handler takes at this var first, then the others it takes for this NPC
+            // (sub-pages like SELECT1_1_1, SET_SUCCEED), then guesses; those it takes only at
+            // other vars last
             let at = |a: &u16, now: bool| self.buttons.iter().any(|(b, v)| b == a && v.contains(&self.var) == now);
             let (mut first, rest): (Vec<u16>, Vec<u16>) = order.into_iter().partition(|a| at(a, true));
             let (mut last, rest): (Vec<u16>, Vec<u16>) = rest.into_iter().partition(|a| at(a, false));
@@ -1421,9 +1484,25 @@ impl TalkRun {
                     first.push(*b);
                 }
             }
+            // (a SELECTn_… sub-page only from a page of its own step, as the client could)
+            let page_step = step_of(self.page);
+            let actions: Vec<u16> = self.actions.iter().copied().filter(|a| step_of(*a).is_none_or(|k| Some(k) == page_step)).collect();
+            for a in &actions {
+                if !at(a, false) && !first.contains(a) && !rest.contains(a) {
+                    first.push(*a);
+                }
+            }
+            let (mut handled, rest): (Vec<u16>, Vec<u16>) = rest.into_iter().partition(|a| actions.contains(a));
+            first.append(&mut handled);
             first.extend(rest);
             first.append(&mut last);
             order = first;
+            // holding everything to bring: the item check before anything else (24014's handler
+            // also takes SETPRO3 at that var, into a step nothing handles)
+            if self.has_items {
+                order.retain(|a| *a != act::CHECK_USER_HAS_QUEST_ITEM);
+                order.insert(0, act::CHECK_USER_HAS_QUEST_ITEM);
+            }
         }
         order.retain(|a| !self.avoid.contains(a));
         match order.into_iter().find(|a| !self.sent.contains(a)) {
@@ -1593,6 +1672,61 @@ mod tests {
         world.world_id = 1;
         brain.hop_failed(teleporter.0, teleporter.1);
         assert_eq!(brain.route(&world, &[3]), None);
+    }
+
+    #[test]
+    fn quests_we_cant_do_are_left_alone() {
+        use aion_data::Spot;
+        let mut data = GameData {
+            skills: Default::default(),
+            motions: Default::default(),
+            quests: Default::default(),
+            travel: Default::default(),
+            items: Default::default(),
+            decomposables: Default::default(),
+            solo_quests: Default::default(),
+            siege: Default::default(),
+        };
+        // 50: bring a log only a 110 essencetapper may gather
+        let mut gather = QuestTemplate::new(50);
+        gather.category = "QUEST".into();
+        gather.collect = vec![(7000, 1)];
+        gather.min_level = 20;
+        data.quests.quests.insert(50, gather);
+        data.quests.gather_sources.insert(7000, vec![400453]);
+        data.quests.gather_skill.insert(400453, (30002, 110));
+        data.quests.gatherables.insert(400453);
+        data.quests.spawns.insert(400453, vec![Spot { map_id: 1, x: 5.0, y: 0.0, z: 0.0 }]);
+        // 51: a handler whose last step is 5, talking at 203668 then
+        let mut mission = QuestTemplate::new(51);
+        mission.category = "MISSION".into();
+        mission.script.kind = "java".into();
+        mission.script.talk_npcs = vec![203668];
+        mission.script.npc_vars = vec![(203668, vec![1, 5])];
+        mission.script.max_step = Some(5);
+        data.quests.quests.insert(51, mission);
+        data.quests.spawns.insert(203668, vec![Spot { map_id: 1, x: 9.0, y: 0.0, z: 0.0 }]);
+
+        let mut brain = Brain::new(Arc::new(data), QuestFocus::All, Race::Elyos, 0);
+        let mut world = World::new(1, 1, Position::default());
+        world.stats.level = 20;
+        assert!(!brain.would_take(&world, 50));
+        world.quests.insert(50, QuestEntry { quest_id: 50, status: quest_status::START, vars: 0 });
+        assert_eq!(brain.next_task(&world), None);
+        assert!(brain.shelved(50));
+        // with the skill it is a gathering errand again
+        world.skill_levels.insert(30002, 110);
+        brain.shelved.clear();
+        assert_eq!(brain.next_task(&world), Some(Task::Gather { quest: 50, npcs: vec![400453] }));
+        world.quests.remove(&50);
+        assert!(brain.would_take(&world, 50));
+
+        // at its last step: talk; past it: nothing to do, for a long while
+        world.quests.insert(51, QuestEntry { quest_id: 51, status: quest_status::START, vars: 5 });
+        assert_eq!(brain.next_task(&world), Some(Task::Talk { quest: 51, npc: 203668, accept: false }));
+        world.quests.insert(51, QuestEntry { quest_id: 51, status: quest_status::START, vars: 6 });
+        assert_eq!(brain.next_task(&world), None);
+        assert!(brain.shelved.get(&51).is_some_and(|t| *t > Instant::now() + SHELVE_FOR));
     }
 
     /// Against the server data: missions the server hands out itself have no starter to fetch.
@@ -1936,6 +2070,56 @@ mod tests {
         run.on_quest(&QuestEntry { quest_id: 1102, status: quest_status::START, vars: 0 });
         assert!(run.progressed);
         assert_eq!(run.on_page(Dialog { object_id: 77, page: 1003, quest_id: 1102 }, &st), TalkStep::Done);
+    }
+
+    #[test]
+    fn item_check_before_the_handlers_other_buttons() {
+        // 24014 at var 5, Hadur (203668): the handler takes SETPRO3 at 1 and 5 (into 6, which
+        // nothing handles) and the item check at 5
+        let st = |_| quest_status::START;
+        let talk = |has_items: bool, avoid: Vec<u16>| QuestTalk {
+            buttons: vec![(act::CHECK_USER_HAS_QUEST_ITEM, vec![5]), (act::SETPRO1 + 1, vec![1, 5]), (act::SETPRO1 + 2, vec![1, 5])],
+            var: 5,
+            has_items,
+            avoid,
+            actions: vec![act::CHECK_USER_HAS_QUEST_ITEM, act::SETPRO1 + 1, act::SETPRO1 + 2],
+            ..Default::default()
+        };
+        let (mut run, _) = TalkRun::start(9, 203668, 24014, 0, vec![], 0);
+        run.set_quest_talk(talk(true, vec![]));
+        let s = run.on_page(Dialog { object_id: 9, page: 2716, quest_id: 24014 }, &st);
+        assert_eq!(action_of(&s), act::CHECK_USER_HAS_QUEST_ITEM);
+        // without the item (the caller avoids the step's SETPROs): never SETPRO2/3
+        let (mut run, _) = TalkRun::start(9, 203668, 24014, 0, vec![], 0);
+        run.set_quest_talk(talk(false, vec![act::SETPRO1 + 1, act::SETPRO1 + 2]));
+        let mut page = 2716;
+        for _ in 0..MAX_ACTIONS {
+            let s = run.on_page(Dialog { object_id: 9, page, quest_id: 24014 }, &st);
+            if s == TalkStep::Done {
+                break;
+            }
+            let a = action_of(&s);
+            assert!(a != act::SETPRO1 + 1 && a != act::SETPRO1 + 2, "pressed {a}");
+            page = a; // echoed: nothing took it
+        }
+    }
+
+    #[test]
+    fn handler_sub_page_before_guesses() {
+        // 24015 at Taora: SELECT1_1_1 starts the quest's movie and sets var 1; SETPRO1 only closes
+        let st = |_| quest_status::START;
+        let (mut run, _) = TalkRun::start(4, 203669, 24015, 0, vec![], 0);
+        run.set_quest_talk(QuestTalk { actions: vec![1013, act::SETPRO1, 2034 + 1], ..Default::default() });
+        let s = run.on_page(Dialog { object_id: 4, page: 1011, quest_id: 24015 }, &st);
+        assert_eq!(action_of(&s), 1013);
+        // echoed: next the handler's SETPRO1; another step's sub-page (SELECT4_1) never from here
+        let s = run.on_page(Dialog { object_id: 4, page: 1013, quest_id: 24015 }, &st);
+        assert_eq!(action_of(&s), act::SETPRO1);
+        // 2493: SET_SUCCEED at the first spot
+        let (mut run, _) = TalkRun::start(4, 204435, 2493, 0, vec![], 0);
+        run.set_quest_talk(QuestTalk { actions: vec![act::SETPRO1 + 255], ..Default::default() });
+        let s = run.on_page(Dialog { object_id: 4, page: 1011, quest_id: 2493 }, &st);
+        assert_eq!(action_of(&s), act::SETPRO1 + 255);
     }
 
     #[test]
