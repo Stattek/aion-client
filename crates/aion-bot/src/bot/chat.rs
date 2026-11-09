@@ -359,6 +359,13 @@ mod tests {
         assert_eq!(name("*hugs*"), Some("cute"));
         assert_eq!(name("aww ur so cute ^_^"), Some("cute"));
         assert_eq!(name("<3"), Some("cute"));
+        assert_eq!(name("hi how r u"), Some("howareyou"));
+        assert_eq!(name("can any1 help me?"), Some("help"));
+        assert_eq!(name("where do i turn in this quest"), Some("quest"));
+        assert_eq!(name("my dog is so cute"), Some("pets"));
+        assert_eq!(name("oops sry"), Some("sorry"));
+        assert_eq!(name("omg"), Some("surprise"));
+        assert_eq!(name("ya same"), Some("agree"));
     }
 
     #[test]
@@ -407,7 +414,7 @@ mod tests {
         // laughs and goodbyes are mostly answered with lines that start nothing new
         for t in TOPICS.iter().filter(|t| matches!(t.name, "laugh" | "bye")) {
             for r in t.replies {
-                assert!(topic_for(r).map_or(true, |n| n.name == t.name), "{r}");
+                assert!(topic_for(r).is_none_or(|n| n.name == t.name), "{r}");
             }
         }
     }
