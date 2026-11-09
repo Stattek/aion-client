@@ -13,7 +13,15 @@
 //! It leaves after `AWAY_LIMIT`. A member also leaves a group that stopped helping
 //! (`leave_reason`): outleveled, stuck on another map than the leader, or its own quests standing
 //! still. It then keeps out of groups of bots for `REJOIN_AFTER`. Groups led by players are only
-//! left when the player goes offline, and players' invites are always accepted.
+//! left when the player goes offline (or a member whispers `!leaveparty`, see `commands`), and
+//! players' invites are always accepted.
+//!
+//! Parties led by a player: the bot stays with the player. It runs no errands (sieges, broker,
+//! merchants, binding), follows them to other maps and into group instances (the server puts a
+//! member taking the same portal into the group's instance, `PortalService`), leaves an instance
+//! when the player has left it (CM_INSTANCE_LEAVE), and when it can't get to them (no route, no
+//! path, they fly, they are in a solo instance) it waits where it is, fighting what attacks, and
+//! tries again every turn instead of going off on its own quests.
 //!
 //! Quest sharing (retail's quest journal "share"): while grouped with another of our bots, a bot
 //! shares its active quests one at a time (CM_QUEST_SHARE); a member that would take one answers
@@ -68,6 +76,11 @@ const HEAL_URGENT: u32 = 35;
 const FIGHT_FRESH: Duration = Duration::from_secs(8);
 /// Leave a group whose leader has been offline this long.
 const LEADER_GONE: Duration = Duration::from_secs(180);
+/// CM_INSTANCE_LEAVE again after this long if we are still in the instance.
+const LEAVE_INSTANCE_AGAIN: Duration = Duration::from_secs(30);
+/// Waiting for a player we can't get to: whisper them after this long, then at most this often.
+const CANT_FOLLOW_AFTER: Duration = Duration::from_secs(20);
+const CANT_FOLLOW_EVERY: Duration = Duration::from_secs(5 * 60);
 
 /// A member's own goal this close to it is done while the group stands nearby.
 const OWN_GOAL_NEARBY: f32 = 25.0;
@@ -139,6 +152,31 @@ pub(super) enum GroupTurn {
     Free,
 }
 
+/// How a member gets to the leader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Follow {
+    /// Same map: walk.
+    Walk,
+    /// Another map: teleporters and portals (into a group instance too).
+    Travel,
+    /// We are in an instance the leader isn't in: leave it first.
+    LeaveInstance,
+    /// The leader is in a solo instance: entering would give us our own copy.
+    Wait,
+}
+
+fn follow_action(my_map: u32, leader_map: u32, leader_in_solo_instance: bool, i_am_in_instance: bool) -> Follow {
+    if my_map == leader_map {
+        Follow::Walk
+    } else if leader_in_solo_instance {
+        Follow::Wait
+    } else if i_am_in_instance {
+        Follow::LeaveInstance
+    } else {
+        Follow::Travel
+    }
+}
+
 /// What a member did on its turn.
 pub(super) enum FollowerTurn {
     /// Fighting, or on the way to the leader.
@@ -186,6 +224,12 @@ pub(super) struct GroupPlan {
     next_share: Instant,
     /// Members of the group last time (a new one gets our quests offered again).
     members_seen: usize,
+    /// Waiting for a player leader we can't get to, since.
+    held_since: Option<Instant>,
+    /// Last whisper to them about it.
+    cant_follow_said: Option<Instant>,
+    /// Last CM_INSTANCE_LEAVE to follow the leader out.
+    left_instance_at: Option<Instant>,
 }
 
 impl GroupPlan {
@@ -217,6 +261,9 @@ impl GroupPlan {
             shared: HashSet::new(),
             next_share: now,
             members_seen: 0,
+            held_since: None,
+            cant_follow_said: None,
+            left_instance_at: None,
             name,
         }
     }
@@ -259,6 +306,18 @@ fn applicant_fits(a: &Application, me: u32, level: i32, map: u32) -> bool {
 }
 
 impl Bot<'_> {
+    /// In a party a player leads (not us, not one of our bots).
+    pub(super) fn player_led(&self) -> bool {
+        let Some(g) = self.world.group.as_ref() else { return false };
+        g.leader != self.world.me && !g.members.get(&g.leader).and_then(|m| m.info.name.as_deref()).is_some_and(|n| COORD.is_bot_name(n))
+    }
+
+    /// Refuse bots' invites and keep off the group board for `d` (players may still invite us).
+    pub(super) fn keep_out_of_bot_groups(&mut self, d: Duration) {
+        let p = &mut self.group_plan;
+        p.no_group_until = p.no_group_until.max(Instant::now() + d);
+    }
+
     fn grouping_allowed(&self) -> bool {
         matches!(self.behavior, Behavior::Quest | Behavior::Hunt)
     }
@@ -372,7 +431,7 @@ impl Bot<'_> {
             debug!(driver = ?driver, "following the group's driver");
         }
         self.guide = driver;
-        Ok(match self.follower_step(s)? {
+        let turn = match self.follower_step(s)? {
             FollowerTurn::Busy => GroupTurn::Busy,
             FollowerTurn::WithLeader => {
                 // the group is here: do our own goal if it is close (a hand-in, an object nearby)
@@ -383,8 +442,34 @@ impl Bot<'_> {
                     GroupTurn::Busy
                 }
             }
+            // a player's party: wait for a way to them rather than wander off on our own
+            FollowerTurn::LeaderOutOfReach if self.player_led() => {
+                self.hold_for_leader();
+                return Ok(GroupTurn::Busy);
+            }
             FollowerTurn::LeaderOutOfReach => GroupTurn::Free,
-        })
+        };
+        self.group_plan.held_since = None;
+        Ok(turn)
+    }
+
+    /// We can't get to the player leading us: wait here (fighting what attacks us, see
+    /// `choose_next`) and try again next turn; after a while tell them.
+    fn hold_for_leader(&mut self) {
+        let now = Instant::now();
+        let leader = self.world.group.as_ref().and_then(|g| g.members.get(&g.leader)).map(|m| (m.info.name.clone().unwrap_or_default(), m.info.map_id, m.online));
+        let (name, map, online) = leader.unwrap_or_default();
+        let p = &mut self.group_plan;
+        let since = *p.held_since.get_or_insert_with(|| {
+            info!(leader = %name, map, online, "can't reach the leader: waiting");
+            now
+        });
+        let tell = online && !name.is_empty() && now.duration_since(since) > CANT_FOLLOW_AFTER && p.cant_follow_said.is_none_or(|t| now.duration_since(t) > CANT_FOLLOW_EVERY);
+        if tell {
+            p.cant_follow_said = Some(now);
+            self.chat_whisper_line(&name, super::chat_lines::CANT_FOLLOW);
+        }
+        self.state = State::Idle { until: now + Duration::from_secs(2) };
     }
 
     fn group_size(&self) -> usize {
@@ -669,7 +754,7 @@ impl Bot<'_> {
         let g = self.world.group.as_ref()?;
         let me = self.world.me;
         // a player's group is theirs to run: we leave it only when they go offline (`LEADER_GONE`)
-        if g.leader != me && !g.members.get(&g.leader).and_then(|m| m.info.name.as_deref()).is_some_and(|n| COORD.is_bot_name(n)) {
+        if self.player_led() {
             return None;
         }
         let leader = (g.leader != me).then(|| g.members.get(&g.leader)).flatten().filter(|m| m.online).map(|m| (m.info.level as i32, m.info.map_id));
@@ -804,6 +889,23 @@ impl Bot<'_> {
         let Some(leader) = guide.and_then(|d| self.world.group.as_ref()?.members.get(&d)).filter(|m| m.online).map(|m| m.info.clone()) else {
             return Ok(FollowerTurn::LeaderOutOfReach);
         };
+        let travel = self.brain.as_ref().map(|b| &b.data().travel);
+        let leader_solo = travel.is_some_and(|t| t.solo_instance(leader.map_id));
+        let in_instance = travel.is_some_and(|t| t.is_instance(self.world.world_id));
+        match follow_action(self.world.world_id, leader.map_id, leader_solo, in_instance) {
+            Follow::Walk | Follow::Travel => {}
+            Follow::Wait => return Ok(FollowerTurn::LeaderOutOfReach),
+            Follow::LeaveInstance => {
+                let now = Instant::now();
+                if self.group_plan.left_instance_at.is_none_or(|t| now.duration_since(t) > LEAVE_INSTANCE_AGAIN) {
+                    info!(map = self.world.world_id, leader_map = leader.map_id, "the leader is out of this instance: leaving it");
+                    s.send(cm::instance_leave())?;
+                    self.group_plan.left_instance_at = Some(now);
+                }
+                self.state = State::Idle { until: now + Duration::from_secs(1) };
+                return Ok(FollowerTurn::Busy);
+            }
+        }
         if leader.map_id != self.world.world_id {
             let Some(brain) = self.brain.take() else { return Ok(FollowerTurn::LeaderOutOfReach) };
             let r = match brain.route(&self.world, &[leader.map_id]) {
@@ -848,6 +950,18 @@ mod tests {
         assert_eq!(leave_reason(&st(None, Some(14), None, None)), Some(LeaveReason::Outleveled));
         assert_eq!(leave_reason(&st(None, Some(13), min(11), None)), Some(LeaveReason::Separated));
         assert_eq!(leave_reason(&st(None, None, None, min(31))), Some(LeaveReason::Stalled));
+    }
+
+    #[test]
+    fn following() {
+        let (town, field, inst) = (110010000, 210010000, 300010000);
+        assert_eq!(follow_action(field, field, false, false), Follow::Walk);
+        assert_eq!(follow_action(inst, inst, false, true), Follow::Walk);
+        assert_eq!(follow_action(town, field, false, false), Follow::Travel);
+        assert_eq!(follow_action(field, inst, false, false), Follow::Travel);
+        assert_eq!(follow_action(field, inst, true, false), Follow::Wait);
+        assert_eq!(follow_action(inst, field, false, true), Follow::LeaveInstance);
+        assert_eq!(follow_action(inst, 300020000, true, true), Follow::Wait);
     }
 
     #[test]

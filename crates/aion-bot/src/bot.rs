@@ -31,6 +31,7 @@ mod bags;
 mod bind;
 mod chat;
 mod chat_lines;
+mod commands;
 mod consumables;
 mod escape;
 mod siege;
@@ -603,6 +604,10 @@ struct Bot<'a> {
     quest_walk: Option<Position>,
     /// Small talk (`--chat`).
     chat: Option<chat::ChatPlan>,
+    /// Commands players whispered (`commands`), to carry out on the next step.
+    commands: std::collections::VecDeque<(String, commands::Command)>,
+    /// When we last answered one.
+    command_answered: Option<Instant>,
 }
 
 async fn play(
@@ -678,6 +683,8 @@ async fn play(
         stigma: StigmaPlan::default(),
         guide: None,
         chat: args.chat.then(|| chat::ChatPlan::new(name.clone())),
+        commands: std::collections::VecDeque::new(),
+        command_answered: None,
         stats,
     };
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -2345,6 +2352,7 @@ impl Bot<'_> {
         }
         // chat goes on whatever we do (dead players talk too)
         self.chat_step(s)?;
+        self.command_step(s)?;
         // flying: keep the flight time for the way down (a fight up there ends early for it)
         if self.world.flying
             && !matches!(self.state, State::TakingOff { .. } | State::Leaping { .. } | State::Moving { goal: Goal::FlyTo { .. }, .. })
@@ -2897,20 +2905,23 @@ impl Bot<'_> {
             if self.escape_step(s)? {
                 return Ok(());
             }
+            // errands, not while a player leads our party (we stay with them: a siege they go to
+            // we follow them into, a full cube only stops looting)
+            let errands = !self.player_led();
             // a fortress siege to join or go on with (before errands and quests)
-            if self.siege_step(s)? {
+            if errands && self.siege_step(s)? {
                 return Ok(());
             }
             // the broker first (it takes what is worth more there), then merchants
-            if self.market_step(s)? {
+            if errands && self.market_step(s)? {
                 return Ok(());
             }
             // sell loot before the cube fills up
-            if self.bag_step(s)? {
+            if errands && self.bag_step(s)? {
                 return Ok(());
             }
             // bind near where we keep dying, before going back to it
-            if self.bind_step(s)? {
+            if errands && self.bind_step(s)? {
                 return Ok(());
             }
             // in a group: help members that are being hit first, then either drive the group's

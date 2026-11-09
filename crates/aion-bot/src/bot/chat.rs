@@ -9,6 +9,7 @@
 //! Conversations stay short: the first bot free to answer a line claims it and rolls once
 //! (`ChatBoard::claim`), so each line gets at most one answer however many bots hear it; the chance
 //! halves with every line of a conversation, and a bot answers at most once per `REPLY_EVERY`.
+//! Whispers starting with `!` are commands (`commands`), handled with or without `--chat`.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -20,6 +21,7 @@ use rand::Rng;
 use tracing::{debug, info};
 
 use super::chat_lines::{Topic, DIED, DING, GROUP_HI, IDLE, MENTIONED, TOPICS, WHISPERED};
+use super::commands::{self, WHISPER_LEVEL};
 use super::Bot;
 use crate::coord::COORD;
 use crate::stats::Stats;
@@ -51,9 +53,6 @@ const ADDRESSED_BY_BOT: f32 = 0.9;
 const DING_CHANCE: f64 = 0.8;
 const DIED_CHANCE: f64 = 0.5;
 const GROUP_HI_CHANCE: f64 = 0.7;
-/// The server's `gameserver.chat.whisper.level`: below it our whispers are refused
-/// (STR_CANT_WHISPER_LEVEL).
-const WHISPER_LEVEL: u8 = 10;
 /// Unprompted lines on the group channel this often while grouped.
 const IDLE_IN_GROUP: f64 = 1.0 / 3.0;
 
@@ -180,6 +179,13 @@ impl Bot<'_> {
     /// SM_MESSAGE: log what we hear and maybe answer it.
     pub(super) fn on_chat_packet(&mut self, packet: &ServerPacket) {
         let ServerPacket::Message { chat_type, race, sender, name, text } = packet else { return };
+        // a player's whispered command (`commands`), with or without small talk
+        if *chat_type == chat::WHISPER && *sender != self.world.me && !COORD.is_bot_name(name) {
+            if let Some(command) = commands::parse(text) {
+                self.commands.push_back((name.clone(), command));
+                return;
+            }
+        }
         let level = self.my_level();
         let own_race = self.race as u8;
         let me_id = self.world.me;
@@ -277,6 +283,19 @@ impl Bot<'_> {
         plan.queue(chat_type, line, text, 0, wait, &mut rng);
     }
 
+    /// Whispers a line from `pool` to `to` (a player), when we may whisper.
+    pub(super) fn chat_whisper_line(&mut self, to: &str, pool: &'static [&'static str]) {
+        let level = self.my_level();
+        if level < WHISPER_LEVEL {
+            return;
+        }
+        let Some(plan) = self.chat.as_mut() else { return };
+        let mut rng = rand::thread_rng();
+        let line = pick(pool, &mut rng, |l| COORD.chat().is_recent(l));
+        let text = fill(line, to, &plan.me, level);
+        plan.queue_to(chat::WHISPER, Some(to.to_string()), line, text, 1, Duration::ZERO, &mut rng);
+    }
+
     pub(super) fn chat_died(&mut self) {
         self.chat_event(DIED, DIED_CHANCE, chat::SAY, Duration::ZERO);
     }
@@ -343,7 +362,7 @@ mod tests {
     use rand::SeedableRng;
 
     fn all_lines() -> impl Iterator<Item = &'static str> {
-        [IDLE, DING, DIED, GROUP_HI, MENTIONED, WHISPERED].into_iter().chain(TOPICS.iter().map(|t| t.replies)).flatten().copied()
+        [IDLE, DING, DIED, GROUP_HI, MENTIONED, WHISPERED, crate::bot::chat_lines::CANT_FOLLOW].into_iter().chain(TOPICS.iter().map(|t| t.replies)).flatten().copied()
     }
 
     #[test]

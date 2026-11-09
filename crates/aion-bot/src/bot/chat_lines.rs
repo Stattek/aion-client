@@ -549,6 +549,16 @@ pub(super) const MENTIONED: &[&str] = &[
     "present!",
 ];
 
+/// Whispered to the player leading our party when we can't find a way to them.
+pub(super) const CANT_FOLLOW: &[&str] = &[
+    "cant find a way to u :(",
+    "where r u? i cant get there",
+    "um im lost, cant get to u",
+    "i cant follow u there sry",
+    "wait 4 me!! i dont kno how to get there",
+    "how did u get there lol, i cant",
+];
+
 /// Answers to a whisper nothing else matches.
 pub(super) const WHISPERED: &[&str] = &[
     "hey",
