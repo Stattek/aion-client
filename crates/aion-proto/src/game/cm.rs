@@ -576,6 +576,8 @@ pub fn gather(start: bool) -> Vec<u8> {
 /// Revive types (server `ReviveType`).
 pub mod revive_type {
     pub const BIND_POINT: u8 = 0;
+    /// Accept a resurrection someone cast on us (SM_RESURRECT).
+    pub const SKILL: u8 = 3;
     pub const OBELISK: u8 = 8;
 }
 

@@ -160,6 +160,11 @@ pub enum WorldEvent {
     LootListOpened(u32),
     IDied,
     Respawned,
+    /// Someone cast a resurrection on us (SM_RESURRECT): answer CM_REVIVE `SKILL` to take it.
+    ResurrectOffered { by: String },
+    /// Alive again where we died (SM_EMOTION RESURRECT): a skill resurrection we took. A revive at
+    /// the bind point sends it too, then the teleport (`Respawned`).
+    Resurrected,
     AttackRejected(u8),
     HpChanged,
     /// A quest was added, advanced, completed or abandoned.
@@ -508,6 +513,15 @@ impl World {
             ServerPacket::Emotion { sender, emotion: emotion::START_FLYTELEPORT, .. } if *sender == self.me => self.on_transport = true,
             // (the echo may come before a delayed landing, still at the transport's speed)
             ServerPacket::Emotion { sender, emotion: emotion::LAND_FLYTELEPORT, .. } if *sender == self.me => self.on_transport = false,
+            ServerPacket::Emotion { sender, emotion: emotion::RESURRECT, speed, .. } if *sender == self.me => {
+                // (the speed is the revived one: soul sickness slows)
+                if *speed > 0.0 {
+                    self.ground_speed = Some(*speed);
+                }
+                self.dead = false;
+                self.flying = false;
+                return Some(WorldEvent::Resurrected);
+            }
             ServerPacket::Emotion { sender, speed, .. } if *sender == self.me && !self.on_transport && *speed > 0.0 => {
                 if self.flying {
                     self.fly_speed = Some(*speed);
@@ -556,6 +570,7 @@ impl World {
                     }
                 }
             }
+            ServerPacket::Resurrect { name, .. } if self.dead => return Some(WorldEvent::ResurrectOffered { by: name.clone() }),
             ServerPacket::Emotion { sender, emotion: emotion::DIE, .. } => {
                 if *sender == self.me {
                     self.dead = true;

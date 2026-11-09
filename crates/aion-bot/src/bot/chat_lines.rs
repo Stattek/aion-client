@@ -549,6 +549,20 @@ pub(super) const MENTIONED: &[&str] = &[
     "present!",
 ];
 
+/// Said (to everyone around, or the group) after taking someone's resurrection.
+pub(super) const RESSED: &[&str] = &[
+    "ty for the res!!",
+    "ty {name} <3",
+    "omg ty {name}",
+    "thx 4 the rez :D",
+    "ur a lifesaver {name} lol",
+    "ty ty ty",
+    "yay im alive, ty {name} ^_^",
+    "rez ftw, ty!",
+    "thank u {name}!! *hugs*",
+    "back from the dead lol ty",
+];
+
 /// Whispered to the player leading our party when we can't find a way to them.
 pub(super) const CANT_FOLLOW: &[&str] = &[
     "cant find a way to u :(",

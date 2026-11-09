@@ -236,6 +236,10 @@ pub enum ServerPacket {
     /// SM_MESSAGE (handler 0x10369020): someone talks. `race` = sender race + 1 while cross-faction chat
     /// is off (0 for staff); `sender` is 0 for hidden players. SHOUT adds the sender position (dropped).
     Message { chat_type: u8, race: u8, sender: u32, name: String, text: String },
+    /// SM_RESURRECT (handler 0x1037a960): `name` casts a resurrection on us (dead); the client
+    /// offers it, and accepting is CM_REVIVE `SKILL`. The client keeps the name (26 chars), the
+    /// skill and the u32 after it.
+    Resurrect { name: String, skill_id: u16 },
     /// System message by id (`SM_SYSTEM_MESSAGE` static factories in the server name them).
     SystemMessage { chat_type: u8, sender: u32, msg_id: u32 },
     /// NPC dialog page to show (0 closes the window, 10 is the NPC's quest/function list).
@@ -302,6 +306,8 @@ pub mod emotion {
     /// Landed: CM_EMOTION LAND, or the server ended the flight (flight time used up, left the fly zone).
     pub const LAND: u8 = 14;
     pub const DIE: u8 = 18;
+    /// Revived (any way: bind point, skill, item); a revive at a bind point teleports after it.
+    pub const RESURRECT: u8 = 19;
     /// Weapon drawn / sheathed, running or standing (echoes of our CM_EMOTION).
     pub const ATTACKMODE_IN_MOVE: u8 = 24;
     pub const NEUTRALMODE_IN_MOVE: u8 = 25;
@@ -634,6 +640,10 @@ impl ServerPacket {
                 name: r.str_z()?,
                 text: r.str_z()?,
             },
+            sm::RESURRECT => {
+                let name = r.str_z()?;
+                ServerPacket::Resurrect { name, skill_id: r.u16()? }
+            }
             sm::SYSTEM_MESSAGE => {
                 let chat_type = r.u8()?;
                 r.skip(1)?;
@@ -1049,6 +1059,14 @@ mod tests {
         w.u8(3).u8(2).u32(7).str_z("Al").str_z("wts").f32(1.0).f32(2.0).f32(3.0);
         let p = ServerPacket::decode(sm::MESSAGE, &w.into_inner()).unwrap();
         assert!(matches!(p, ServerPacket::Message { chat_type: 3, race: 2, sender: 7, ref text, .. } if text == "wts"));
+    }
+
+    #[test]
+    fn resurrect_offer() {
+        let mut w = Writer::new();
+        w.str_z("Healy").u16(1606).u32(0);
+        let p = ServerPacket::decode(sm::RESURRECT, &w.into_inner()).unwrap();
+        assert!(matches!(p, ServerPacket::Resurrect { ref name, skill_id: 1606 } if name == "Healy"));
     }
 
     #[test]

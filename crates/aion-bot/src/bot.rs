@@ -61,6 +61,10 @@ const QUEST_TARGET_RETRY: Duration = Duration::from_secs(15);
 const QUEST_TARGET_RETRIES: u8 = 3;
 /// Run time before a bot gives up waiting for the server to answer a revive.
 const REVIVE_RETRY: Duration = Duration::from_secs(30);
+/// Dead: wait this long for someone (a cleric) to resurrect us before reviving at the bind point.
+const RES_WAIT: Duration = Duration::from_secs(30);
+/// A resurrection we took that didn't bring us back within this long: go on waiting / revive.
+const RES_ANSWER_WAIT: Duration = Duration::from_secs(10);
 /// Minimum time between re-paths while chasing a moving target.
 const REPATH_EVERY: Duration = Duration::from_secs(1);
 /// Time without attacking or casting before the bot sheathes its weapon.
@@ -441,7 +445,8 @@ enum State {
     Moving { mover: Mover, goal: Goal },
     Attacking { target: u32, since: Instant, next_hit: Instant },
     Looting { corpse: u32, since: Instant },
-    Dead { since: Instant, revive_sent: Option<Instant> },
+    /// `res_taken`: when we accepted someone's resurrection (CM_REVIVE `SKILL`).
+    Dead { since: Instant, revive_sent: Option<Instant>, res_taken: Option<Instant> },
     Talking(TalkRun),
     /// Waiting for a quest object's use bar; done early when the quest or the inventory changes.
     Using { quest: u32, until: Instant, items: u64 },
@@ -1681,7 +1686,7 @@ impl Bot<'_> {
                 self.group_plan.died();
                 self.siege.died();
                 self.bind.died(self.world.world_id, self.world.position);
-                self.state = State::Dead { since: Instant::now(), revive_sent: None };
+                self.state = State::Dead { since: Instant::now(), revive_sent: None, res_taken: None };
                 self.chat_died();
             }
             WorldEvent::NpcDied(id) => {
@@ -1797,6 +1802,29 @@ impl Bot<'_> {
                     self.fly_ready_at = Instant::now() + FLY_REUSE;
                     self.drop_to_ground(s)?;
                     self.state = State::Idle { until: Instant::now() + Duration::from_secs(2) };
+                }
+            }
+            WorldEvent::ResurrectOffered { by } => {
+                if let State::Dead { res_taken, revive_sent, .. } = &mut self.state {
+                    // (not after asking for the bind point: the server may have moved us already)
+                    let take = revive_sent.is_none();
+                    info!(%by, take, "resurrection offered");
+                    if take {
+                        s.send(cm::revive(cm::revive_type::SKILL))?;
+                        *res_taken = Some(Instant::now());
+                        self.chat_thank_res(&by);
+                    }
+                }
+            }
+            WorldEvent::Resurrected => {
+                // alive where we died; a bind point revive teleports next (`Respawned`)
+                if matches!(self.state, State::Dead { res_taken: Some(_), revive_sent: None, .. }) {
+                    info!("resurrected where we died");
+                    Stats::inc(&self.stats.resurrected);
+                    self.after_revive();
+                    self.weapon_drawn = false;
+                    self.home = self.world.position;
+                    self.state = State::Idle { until: Instant::now() + Duration::from_secs(1) };
                 }
             }
             WorldEvent::Respawned => {
@@ -2393,8 +2421,10 @@ impl Bot<'_> {
         let flying = self.world.flying;
         let fly_speed = self.world.fly_speed.filter(|v| (1.0..=30.0).contains(v));
         match &mut self.state {
-            State::Dead { since, revive_sent } => {
-                if since.elapsed() > Duration::from_secs(5) && revive_sent.is_none_or(|t| t.elapsed() > REVIVE_RETRY) {
+            State::Dead { since, revive_sent, res_taken } => {
+                // give a cleric time to resurrect us first (and a resurrection we took time to land)
+                let res_pending = res_taken.is_some_and(|t| t.elapsed() < RES_ANSWER_WAIT);
+                if since.elapsed() > RES_WAIT && !res_pending && revive_sent.is_none_or(|t| t.elapsed() > REVIVE_RETRY) {
                     s.send(cm::revive(cm::revive_type::BIND_POINT))?;
                     *revive_sent = Some(now);
                 }

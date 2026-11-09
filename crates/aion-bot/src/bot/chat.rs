@@ -20,7 +20,7 @@ use aion_proto::game::sm::ServerPacket;
 use rand::Rng;
 use tracing::{debug, info};
 
-use super::chat_lines::{Topic, DIED, DING, GROUP_HI, IDLE, MENTIONED, TOPICS, WHISPERED};
+use super::chat_lines::{Topic, DIED, DING, GROUP_HI, IDLE, MENTIONED, RESSED, TOPICS, WHISPERED};
 use super::commands::{self, WHISPER_LEVEL};
 use super::Bot;
 use crate::coord::COORD;
@@ -53,6 +53,7 @@ const ADDRESSED_BY_BOT: f32 = 0.9;
 const DING_CHANCE: f64 = 0.8;
 const DIED_CHANCE: f64 = 0.5;
 const GROUP_HI_CHANCE: f64 = 0.7;
+const RESSED_CHANCE: f64 = 0.8;
 /// Unprompted lines on the group channel this often while grouped.
 const IDLE_IN_GROUP: f64 = 1.0 / 3.0;
 
@@ -296,6 +297,21 @@ impl Bot<'_> {
         plan.queue_to(chat::WHISPER, Some(to.to_string()), line, text, 1, Duration::ZERO, &mut rng);
     }
 
+    /// Thanks `by` for the resurrection we took (on the group channel when grouped).
+    pub(super) fn chat_thank_res(&mut self, by: &str) {
+        let level = self.my_level();
+        let channel = if self.world.group.is_some() { chat::GROUP } else { chat::SAY };
+        let Some(plan) = self.chat.as_mut() else { return };
+        let mut rng = rand::thread_rng();
+        if !rng.gen_bool(RESSED_CHANCE) {
+            return;
+        }
+        let line = pick(RESSED, &mut rng, |l| COORD.chat().is_recent(l));
+        let text = fill(line, by, &plan.me, level);
+        // (typed once we are back on our feet)
+        plan.queue(channel, line, text, 0, Duration::from_secs(2), &mut rng);
+    }
+
     pub(super) fn chat_died(&mut self) {
         self.chat_event(DIED, DIED_CHANCE, chat::SAY, Duration::ZERO);
     }
@@ -362,7 +378,7 @@ mod tests {
     use rand::SeedableRng;
 
     fn all_lines() -> impl Iterator<Item = &'static str> {
-        [IDLE, DING, DIED, GROUP_HI, MENTIONED, WHISPERED, crate::bot::chat_lines::CANT_FOLLOW].into_iter().chain(TOPICS.iter().map(|t| t.replies)).flatten().copied()
+        [IDLE, DING, DIED, GROUP_HI, MENTIONED, WHISPERED, crate::bot::chat_lines::CANT_FOLLOW, RESSED].into_iter().chain(TOPICS.iter().map(|t| t.replies)).flatten().copied()
     }
 
     #[test]
