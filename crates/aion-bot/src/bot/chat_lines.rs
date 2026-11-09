@@ -421,7 +421,9 @@ pub(super) const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "greeting",
-        triggers: &["hi", "hey", "sup", "yo", "hello", "heya", "hiya", "o/", "wassup", "hai", "howdy"],
+        triggers: &[
+            "hi", "hey", "sup", "yo", "hello", "heya", "hiya", "o/", "wassup", "hai", "howdy",
+        ],
         replies: &[
             "sup",
             "heya {name}",
@@ -449,25 +451,67 @@ pub(super) const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "laugh",
-        triggers: &["lol", "rofl", "lmao", "haha", "hehe", "xd", "roflmao", "lolz", "lawl"],
-        replies: &["lol", "XD", "rofl", "haha", "lmao", "hehe", "lolz", "rofl lol", "hahaha", "lol lol", "roflmao", "lawl", "XD XD"],
+        triggers: &[
+            "lol", "rofl", "lmao", "haha", "hehe", "xd", "roflmao", "lolz", "lawl",
+        ],
+        replies: &[
+            "lol", "XD", "rofl", "haha", "lmao", "hehe", "lolz", "rofl lol", "hahaha", "lol lol",
+            "roflmao", "lawl", "XD XD",
+        ],
         chance: 0.3,
     },
     Topic {
         name: "bye",
-        triggers: &["brb", "afk", "bye", "gtg", "g2g", "cya", "night", "gn", "later", "l8r"],
-        replies: &["kk", "cya", "l8r", "bye!", "k", "nite", "cya l8r", "bye bye", "kk cya", "nite nite", "bai", "l8rz", "bai bai *waves*", "nite nite sleep tight", "cya ^_^"],
+        triggers: &[
+            "brb", "afk", "bye", "gtg", "g2g", "cya", "night", "gn", "later", "l8r",
+        ],
+        replies: &[
+            "kk",
+            "cya",
+            "l8r",
+            "bye!",
+            "k",
+            "nite",
+            "cya l8r",
+            "bye bye",
+            "kk cya",
+            "nite nite",
+            "bai",
+            "l8rz",
+            "bai bai *waves*",
+            "nite nite sleep tight",
+            "cya ^_^",
+        ],
         chance: 0.5,
     },
     Topic {
         name: "wb",
         triggers: &["back", "bak", "wb"],
-        replies: &["wb", "wb {name}", "wb :)", "welcome back", "wb wb", "yay ur back", "wb, u missed nothing", "wb!! ^_^", "yay wb *hugs*"],
+        replies: &[
+            "wb",
+            "wb {name}",
+            "wb :)",
+            "welcome back",
+            "wb wb",
+            "yay ur back",
+            "wb, u missed nothing",
+            "wb!! ^_^",
+            "yay wb *hugs*",
+        ],
         chance: 0.5,
     },
     Topic {
         name: "lag",
-        triggers: &["lag", "laggy", "lagging", "server", "ping", "dc", "disconnect", "disconnected"],
+        triggers: &[
+            "lag",
+            "laggy",
+            "lagging",
+            "server",
+            "ping",
+            "dc",
+            "disconnect",
+            "disconnected",
+        ],
         replies: &[
             "ya lag is teh suck",
             "my ping is like 900 lol",
@@ -504,7 +548,9 @@ pub(super) const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "trade",
-        triggers: &["wts", "wtb", "wtt", "kinah", "sell", "buy", "selling", "buying"],
+        triggers: &[
+            "wts", "wtb", "wtt", "kinah", "sell", "buy", "selling", "buying",
+        ],
         replies: &[
             "how much?",
             "no kinah sry",
@@ -521,7 +567,9 @@ pub(super) const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "insult",
-        triggers: &["noob", "n00b", "newb", "nub", "pwned", "owned", "pwnd", "pwn"],
+        triggers: &[
+            "noob", "n00b", "newb", "nub", "pwned", "owned", "pwnd", "pwn",
+        ],
         replies: &[
             "u r teh n00b",
             ":P",
@@ -555,7 +603,9 @@ pub(super) const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "pvp",
-        triggers: &["pvp", "gank", "ganked", "asmo", "asmos", "elyos", "ely", "abyss", "balaur"],
+        triggers: &[
+            "pvp", "gank", "ganked", "asmo", "asmos", "elyos", "ely", "abyss", "balaur",
+        ],
         replies: &[
             "pvp scares me lol",
             "i just run away",
@@ -570,7 +620,9 @@ pub(super) const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "music",
-        triggers: &["music", "song", "songs", "winamp", "napster", "mp3", "cd", "band"],
+        triggers: &[
+            "music", "song", "songs", "winamp", "napster", "mp3", "cd", "band",
+        ],
         replies: &[
             "linkin park ftw",
             "im listening to blink 182",
@@ -586,7 +638,9 @@ pub(super) const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "food",
-        triggers: &["eat", "eating", "food", "pizza", "hungry", "dinner", "lunch", "snack"],
+        triggers: &[
+            "eat", "eating", "food", "pizza", "hungry", "dinner", "lunch", "snack",
+        ],
         replies: &[
             "mmm pizza",
             "now im hungry lol",
@@ -596,6 +650,16 @@ pub(super) const TOPICS: &[Topic] = &[
             "im eating chips rn",
             "ramen 4 life",
             "save me a slice lol",
+        ],
+        chance: 0.4,
+    },
+    Topic {
+        name: "meow",
+        triggers: &[
+            "meow", ":3", "mrow", "mrrow", "meooow", "meoow", "meow :3", "nya", "nya~", "nya :3",
+        ],
+        replies: &[
+            "meow", ":3", "mrow", "mrrow", "meooow", "meoow", "meow :3", "nya", "nya~", "nya :3",
         ],
         chance: 0.4,
     },
@@ -610,12 +674,16 @@ pub(super) const TOPICS: &[Topic] = &[
             "summer cant come soon enough",
             "my teacher hates me",
             "i got an A in gym lol",
+            "i cant wait to be done with school",
         ],
         chance: 0.4,
     },
     Topic {
         name: "cute",
-        triggers: &["hug", "hugs", "<3", "cute", "aww", "awww", "kawaii", "^_^", "^^", "^-^", ":3", "n_n", "x3", "=^.^=", "friend", "friends", "pretty", "adorable"],
+        triggers: &[
+            "hug", "hugs", "<3", "cute", "aww", "awww", "kawaii", "^_^", "^^", "^-^", ":3", "n_n",
+            "x3", "=^.^=", "friend", "friends", "pretty", "adorable",
+        ],
         replies: &[
             "*hugs*",
             "aww ^_^",
@@ -641,7 +709,19 @@ pub(super) const TOPICS: &[Topic] = &[
     Topic {
         name: "thanks",
         triggers: &["ty", "thx", "thanks", "tyvm", "thankyou", "tyty"],
-        replies: &["np", "np :)", "anytime", "yw", "no prob", "np np", "anytime :D", "glad to help", "np ^_^", "aww np <3", "anytime friend :3"],
+        replies: &[
+            "np",
+            "np :)",
+            "anytime",
+            "yw",
+            "no prob",
+            "np np",
+            "anytime :D",
+            "glad to help",
+            "np ^_^",
+            "aww np <3",
+            "anytime friend :3",
+        ],
         chance: 0.5,
     },
     Topic {
