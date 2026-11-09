@@ -592,7 +592,21 @@ pub(super) const WHISPERED: &[&str] = &[
     "hey, i was just thinking about u lol jk",
 ];
 
-/// Checked in order: the first topic with a trigger in the text answers.
+/// Checked in order: the first topic with a trigger in the text answers, and only that one. A line
+/// matching several topics ("hi how r u", "my dog is so cute") gets one reply, from whichever comes
+/// first here, so the order is the priority:
+/// - specific topics go before the ones they overlap with: `doing` and `howareyou` before
+///   `greeting`/`bye`, `quest` and `help` before `question`, `pets` before `cute`;
+/// - catch-alls (`question`, `cool`, `surprise`, `agree`) go last, with low chances, so they only
+///   answer when nothing better matched;
+/// - `laugh` sits early, so a "lol" anywhere wins ("lol where is the bank?" gets "XD"). Moving it
+///   down would let the real topic answer, but `conversations_end` needs every `laugh`/`bye` reply
+///   to match nothing or its own topic, which only holds while they come before any topic their
+///   replies would hit;
+/// - `topics` in `chat.rs` pins a few of these, rerun it after reordering.
+///
+/// A line matching no topic gets no answer, unless it is said to us (our name, or the player we
+/// are talking with): then a `MENTIONED` line.
 pub(super) const TOPICS: &[Topic] = &[
     Topic {
         name: "asl",
