@@ -17,7 +17,7 @@ DURATION    ?= 0
 # (network.properties flood.long.warn) and refuses above 60, so stay over 2000
 STAGGER_MS  ?= 2100
 # broker listings of items nobody else lists: the merchant price times this
-BROKER_PRICE_FACTOR ?= 3
+BROKER_PRICE_FACTOR ?= 0.5
 # bot small talk (--chat): 1 on, 0 off
 CHAT        ?= 1
 # async runtime worker threads (TOKIO_WORKER_THREADS); bots are tasks shared by all workers,
