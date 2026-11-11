@@ -9,6 +9,7 @@
 pub mod decompose;
 pub mod items;
 pub mod motion;
+pub mod professions;
 pub mod quests;
 pub mod siege;
 pub mod skills;
@@ -20,7 +21,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub use motion::{weapon_key, BodyType, MotionData, Times};
-pub use quests::{NpcTemplate, QuestData, QuestDrop, QuestKill, QuestProgress, QuestRace, QuestScript, QuestTemplate, Spot, StartCondition, ZoneCenter};
+pub use quests::{GatherLimits, NpcTemplate, QuestData, QuestDrop, QuestKill, QuestProgress, QuestRace, QuestScript, QuestTemplate, Spot, StartCondition, ZoneCenter};
 pub use travel::{FlyPath, FlyRing, MapInfo, Point, PortalPath, Prism, TeleLocation, TeleportKind, TravelData, WindstreamPoint};
 pub use siege::{Fortress, SiegeData, SiegeRace, SiegeSet, SiegeSpawn};
 pub use decompose::{Decomposable, DecomposableData};
@@ -38,7 +39,7 @@ pub enum DataError {
 pub type Result<T> = std::result::Result<T, DataError>;
 
 /// Everything loaded from one static_data directory.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct GameData {
     pub skills: SkillData,
     pub motions: MotionData,

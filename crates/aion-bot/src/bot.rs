@@ -22,6 +22,7 @@ use crate::quests::{Brain, Flight, Hop, Location, QuestTalk, TalkRun, TalkStep, 
 use bags::{BagPlan, SellStage};
 use bind::BindPlan;
 use consumables::ConsumablePlan;
+use gathering::{GatherPlan, TrainStage};
 use gear::GearPlan;
 use market::{MarketPlan, MarketStage};
 use stigma::StigmaPlan;
@@ -34,6 +35,7 @@ mod chat_lines;
 mod commands;
 mod consumables;
 mod escape;
+mod gathering;
 mod siege;
 mod gear;
 mod market;
@@ -292,7 +294,8 @@ async fn session(
     let broker_now = args.broker_first && index == first;
     let escape_now = args.escape_first && index == first;
     let siege_now = args.siege_first && index == first;
-    let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, character.race, recruit_now, bind_now, sell_now, broker_now, escape_now, siege_now, character.name.clone(), advanced_class).await;
+    let gathering = GatherPlan::new(args.gather, args.aethertap, None, args.train_first && index == first);
+    let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, character.race, recruit_now, bind_now, sell_now, broker_now, escape_now, siege_now, gathering, character.name.clone(), advanced_class).await;
     drop(in_world);
     match result {
         Ok(()) => {
@@ -340,8 +343,10 @@ enum Goal {
     Reach { quest: u32, npc: Option<u32> },
     /// Walk to a teleporter or portal NPC and use it.
     Hop { object_id: u32, hop: Hop, quest: u32 },
-    /// Gather from a gatherable.
+    /// Gather from a gatherable (`quest` 0: for the gathering skill, see `gathering`).
     Gather { object_id: u32, quest: u32 },
+    /// A master to buy a skill's next grade from (0: only its spawn spot).
+    Train { object_id: u32 },
     /// Walk up to an NPC (at-distance quest event).
     Approach { quest: u32, npc: u32 },
     /// Fly through flying rings, then land.
@@ -408,7 +413,7 @@ impl Goal {
     /// (`escape`). Not wandering, fights or loot: those fail on open maps too (cliffs).
     fn way_out(&self) -> bool {
         self.fly_quest().is_some()
-            || matches!(self, Goal::Follow | Goal::Bind { .. } | Goal::Sell { .. } | Goal::Broker { .. } | Goal::Buy { .. } | Goal::Flight { .. } | Goal::Siege { .. })
+            || matches!(self, Goal::Follow | Goal::Bind { .. } | Goal::Sell { .. } | Goal::Broker { .. } | Goal::Train { .. } | Goal::Buy { .. } | Goal::Flight { .. } | Goal::Siege { .. })
     }
 
     /// The quest a walk is for, when a flight transport may shorten it.
@@ -475,6 +480,8 @@ enum State {
     Selling { object_id: u32, stage: SellStage, since: Instant, free_before: usize, kinah_before: u64 },
     /// At a broker: settle, relist, list, buy, see `market`.
     Brokering { object_id: u32, stage: MarketStage, since: Instant },
+    /// At a master buying the next grade of `skill` (at level `before`), see `gathering`.
+    Training { object_id: u32, skill: u16, before: u16, stage: TrainStage, since: Instant },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -594,6 +601,8 @@ struct Bot<'a> {
     gear: GearPlan,
     /// Stigma bundles opened, waiting for kinah to equip stigmas.
     stigma: StigmaPlan,
+    /// Gathering skills and their masters (`--gather`, `--aethertap`).
+    gathering: GatherPlan,
     /// In a group: the member we follow now (the quest driver, or a player leading); none when we
     /// drive or play alone.
     guide: Option<u32>,
@@ -632,6 +641,7 @@ async fn play(
     broker_now: bool,
     escape_now: bool,
     siege_now: bool,
+    gathering: GatherPlan,
     name: String,
     advanced_class: Option<&'static str>,
 ) -> Result<(), ClientError> {
@@ -686,6 +696,7 @@ async fn play(
         class_logged: false,
         gear: GearPlan::default(),
         stigma: StigmaPlan::default(),
+        gathering,
         guide: None,
         chat: args.chat.then(|| chat::ChatPlan::new(name.clone())),
         commands: std::collections::VecDeque::new(),
@@ -860,6 +871,12 @@ impl Bot<'_> {
                         }
                         self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
                     }
+                }
+                // (the cube filled up on the way to the node: selling comes first; too far or
+                // something in the way: the node stays in `used` for a while)
+                if (*msg_id == gathering::MSG_GATHER_CUBE_FULL || gathering::GATHER_MISSES.contains(msg_id)) && matches!(self.state, State::Gathering { .. }) {
+                    debug!(msg_id, "gathering refused from here");
+                    self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
                 }
                 if let Some(reason) = book.on_system_message(*msg_id) {
                     self.refusal = Some(reason);
@@ -1264,7 +1281,16 @@ impl Bot<'_> {
             .or_else(|| path_threat(&self.world, &self.blacklist, 0, &[]));
         match target {
             Some((id, pos)) => self.engage(s, id, pos),
-            None => self.descend(s),
+            None => {
+                // a node up here: our gather task's, or one for the skill
+                if let Some((object_id, node, quest)) = self.node_in_the_air() {
+                    if self.fly_to_node(s, object_id, node, quest)? {
+                        return Ok(());
+                    }
+                    self.used.insert(object_id, Instant::now());
+                }
+                self.descend(s)
+            }
         }
     }
 
@@ -1606,6 +1632,7 @@ impl Bot<'_> {
                         Goal::Follow | Goal::Bind { .. } => {}
                         Goal::Sell { .. } => self.merchant_failed(),
                         Goal::Broker { .. } => self.broker_failed(),
+                        Goal::Train { .. } => self.train_failed(),
                         Goal::Siege { loc, .. } => self.siege_unreachable(loc),
                         Goal::Leap { quest, .. } => {
                             if let (Some(b), Some(q)) = (self.brain.as_mut(), quest) {
@@ -1779,6 +1806,7 @@ impl Bot<'_> {
                 self.on_group_event(s, ev)?;
             }
             WorldEvent::Question { code: gear::SOUL_BIND_QUESTION, sender_id } => self.on_soul_bind_question(s, sender_id)?,
+            WorldEvent::Question { code: aion_data::professions::LEARN_QUESTION, sender_id } => self.on_learn_question(s, sender_id)?,
             ev @ (WorldEvent::Question { .. } | WorldEvent::BindPointChanged) => self.on_bind_event(s, &ev)?,
             WorldEvent::TookOff => {
                 // the flying speed without the slows on us now, for planning later flights (only
@@ -1858,6 +1886,7 @@ impl Bot<'_> {
             }
             WorldEvent::DialogPage(d) if matches!(self.state, State::Selling { .. }) => self.on_merchant_page(s, d.object_id, d.page)?,
             WorldEvent::DialogPage(d) if matches!(self.state, State::Brokering { .. }) => self.on_broker_page(s, d.object_id, d.page)?,
+            WorldEvent::DialogPage(d) if matches!(self.state, State::Training { .. }) => self.on_master_page(s, d.object_id)?,
             WorldEvent::DialogPage(d) if matches!(self.state, State::Shopping { stage: ShopStage::Dialog, .. }) => {
                 if let State::Shopping { object_id, stage, since, .. } = &mut self.state {
                     if d.object_id == *object_id && d.page != 0 {
@@ -1900,6 +1929,10 @@ impl Bot<'_> {
                     match action {
                         6 => {
                             debug!(quest, "gathered");
+                            Stats::inc(&self.stats.gathers);
+                            if quest == 0 {
+                                self.skill_gather_over(object_id);
+                            }
                             self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
                         }
                         // someone else is gathering it (groups go for the same plant): another one
@@ -1909,7 +1942,7 @@ impl Bot<'_> {
                         }
                         5 | 7 => {
                             debug!(action, quest, "gathering over without an item");
-                            if let Some(b) = self.brain.as_mut() {
+                            if let Some(b) = self.brain.as_mut().filter(|_| quest != 0) {
                                 b.failed(quest, "gathering failed");
                             }
                             self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
@@ -2197,6 +2230,14 @@ impl Bot<'_> {
                     .map(|(id, (_, p))| (*id, *p))
                     .min_by(|a, b| a.1.distance(&me).total_cmp(&b.1.distance(&me)));
                 if let Some((object_id, pos)) = object {
+                    // a node in the air (aether): Daevas fly up to it
+                    if self.is_daeva() && self.in_the_air(pos) {
+                        if self.fly_up_to_node(s, object_id, pos, quest)? {
+                            return Ok(true);
+                        }
+                        self.used.insert(object_id, now);
+                        return Ok(false);
+                    }
                     self.move_to(s, pos, 1.0, Goal::Gather { object_id, quest })?;
                     if !self.on_the_way() {
                         self.used.insert(object_id, now);
@@ -2394,6 +2435,10 @@ impl Bot<'_> {
             && !matches!(self.state, State::TakingOff { .. } | State::Leaping { .. } | State::Moving { goal: Goal::FlyTo { .. }, .. })
             && self.flight_time_low()
         {
+            if matches!(self.state, State::Gathering { .. }) {
+                debug!(fp = self.world.fp, "flight time low: leaving the node");
+                s.send(cm::gather(false))?;
+            }
             return self.descend(s);
         }
         // time out unanswered casts in every state, not only while fighting
@@ -2406,6 +2451,7 @@ impl Bot<'_> {
             self.check_class();
             self.group_tick(s)?;
             self.gear_tick(s)?;
+            self.profession_tick();
         }
         // identifying or soul-binding an item: stand still (moving, attacking or casting cancels it)
         if self.gear.busy() {
@@ -2424,6 +2470,16 @@ impl Bot<'_> {
                 s.send(cm::target_select(enemy, false))?;
                 self.world.target = Some(enemy);
             }
+        }
+        // a node by the way that raises a gathering skill: gather it, the walk resumes afterwards
+        if let Some((object_id, pos)) = self.node_on_the_way() {
+            debug!(object_id, "a node on the way: gathering for the skill");
+            self.stop_moving(s)?;
+            self.move_to(s, pos, 1.0, Goal::Gather { object_id, quest: 0 })?;
+            if !self.on_the_way() {
+                self.used.insert(object_id, now);
+            }
+            return Ok(());
         }
         let ground_factor = self.speed_factor();
         let flying = self.world.flying;
@@ -2563,6 +2619,9 @@ impl Bot<'_> {
                             }
                         },
                         Goal::Gather { object_id, quest } => {
+                            if quest == 0 {
+                                self.skill_gather_started(object_id);
+                            }
                             self.used.insert(object_id, now);
                             s.send(cm::target_select(object_id, false))?;
                             s.send(cm::gather(true))?;
@@ -2583,6 +2642,7 @@ impl Bot<'_> {
                         Goal::Bind { object_id } => self.arrive_at_obelisk(s, object_id)?,
                         Goal::Sell { object_id } => self.arrive_at_merchant(s, object_id)?,
                         Goal::Broker { object_id } => self.arrive_at_broker(s, object_id)?,
+                        Goal::Train { object_id } => self.arrive_at_master(s, object_id)?,
                         Goal::Siege { .. } => State::Idle { until: now },
                         Goal::Leap { leap, .. } => self.start_leap(s, leap)?,
                         Goal::TakeOff { quest, to } => match self.air_route(self.world.position, to) {
@@ -2796,6 +2856,7 @@ impl Bot<'_> {
             }
             State::Selling { .. } => self.selling_tick(s)?,
             State::Brokering { .. } => self.market_tick(s)?,
+            State::Training { .. } => self.training_tick(s)?,
             State::Shopping { object_id, quest, item, had, stage, since, .. } => {
                 let (object_id, quest) = (*object_id, *quest);
                 let got = self.world.item_count(*item) > *had;
@@ -2960,6 +3021,13 @@ impl Bot<'_> {
             }
             // bind near where we keep dying, before going back to it
             if errands && self.bind_step(s)? {
+                return Ok(());
+            }
+            // a skill's next grade from its master, and nodes close by that raise a gathering skill
+            if errands && self.train_step(s)? {
+                return Ok(());
+            }
+            if errands && self.gather_step(s)? {
                 return Ok(());
             }
             // in a group: help members that are being hit first, then either drive the group's

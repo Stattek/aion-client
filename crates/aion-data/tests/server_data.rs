@@ -80,6 +80,20 @@ fn poeta_quests() {
     assert!(!q.sold_by.is_empty() && !q.gather_sources.is_empty() && !q.crafted.is_empty());
     // gathering skill: Big Vortex wants aethertapping 100
     assert_eq!(q.gather_skill.get(&401007), Some(&(30003, 100)));
+    // level limits: Zeyla wants character level 30, Kukuru none
+    assert_eq!(q.gather_limits.get(&400007).map(|l| l.level), Some(30));
+    assert_eq!(q.gather_limits.get(&400001), Some(&aion_data::GatherLimits::default()));
+    // masters: each is an NPC of its side offering its dialog action, and stands somewhere
+    for m in aion_data::professions::MASTERS {
+        let t = q.npc(m.npc).unwrap_or_else(|| panic!("master {} has no template", m.npc));
+        assert!(t.func_dialogs.contains(&m.action()), "master {} lacks action {}: {:?}", m.npc, m.action(), t.func_dialogs);
+        assert!(t.serves(m.race), "master {} doesn't serve {:?}", m.npc, m.race);
+    }
+    for skill in [aion_data::professions::ESSENCETAPPING, aion_data::professions::AETHERTAPPING, aion_data::professions::ALCHEMY] {
+        for race in [aion_data::QuestRace::Elyos, aion_data::QuestRace::Asmodians] {
+            assert!(aion_data::professions::masters(skill, race).any(|m| q.spawns.contains_key(&m.npc)), "no spawned master of {skill} for {race:?}");
+        }
+    }
 
     // every button a handler takes per NPC: 24015's SELECT1_1_1 at Taora, 2493's SET_SUCCEED
     assert!(q.get(24015).unwrap().script.npc_actions.contains(&(203669, 1013)), "{:?}", q.get(24015).unwrap().script.npc_actions);

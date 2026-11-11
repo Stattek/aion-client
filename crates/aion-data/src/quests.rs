@@ -317,6 +317,16 @@ pub struct ZoneCenter {
     pub top: f32,
 }
 
+/// What a gatherable wants besides the gathering skill (`GatherableController.startGathering`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GatherLimits {
+    /// `lvlLimit`: the character level it takes (0: any).
+    pub level: u8,
+    /// `reqItem`: an item that changes what it yields, or that it uses up (0: none). Nodes with
+    /// one are event and quest nodes, not ore and plants.
+    pub req_item: u32,
+}
+
 #[derive(Debug, Default)]
 pub struct QuestData {
     pub quests: HashMap<u32, QuestTemplate>,
@@ -328,6 +338,8 @@ pub struct QuestData {
     /// Gatherable template → (`harvestSkill`, `skillLevel`): the gathering skill and the level of
     /// it the server wants (`GatherableController`: below it the gathering is refused).
     pub gather_skill: HashMap<u32, (u16, u16)>,
+    /// Gatherable template → what else the server checks before a gathering starts.
+    pub gather_limits: HashMap<u32, GatherLimits>,
     /// Item → NPCs that sell it for kinah (`npc_trade_list.xml` lists without an `npc_type`,
     /// contents in `goodslists/goodslists.xml`).
     pub sold_by: HashMap<u32, Vec<u32>>,
@@ -354,13 +366,14 @@ impl QuestData {
         for (id, spots) in gather {
             spawns.entry(id).or_default().extend(spots);
         }
-        let (gather_sources, gather_skill) = load_gather_sources(&static_data.join("gatherables/gatherable_templates.xml"))?;
+        let (gather_sources, gather_skill, gather_limits) = load_gather_sources(&static_data.join("gatherables/gatherable_templates.xml"))?;
         Ok(Self {
             quests,
             spawns,
             gatherables,
             gather_sources,
             gather_skill,
+            gather_limits,
             sold_by: load_shops(static_data)?,
             crafted: load_crafted(&static_data.join("recipe/recipe_templates.xml"))?,
             npcs: load_npcs(&static_data.join("npcs/npc_templates.xml"))?,
@@ -1035,13 +1048,14 @@ fn load_shops(static_data: &Path) -> Result<HashMap<u32, Vec<u32>>> {
     Ok(sold_by)
 }
 
-/// Item → gatherables it comes from, and each gatherable's (skill, skill level).
+/// Item → gatherables it comes from, each gatherable's (skill, skill level), and its other limits.
 #[allow(clippy::type_complexity)]
-fn load_gather_sources(path: &Path) -> Result<(HashMap<u32, Vec<u32>>, HashMap<u32, (u16, u16)>)> {
+fn load_gather_sources(path: &Path) -> Result<(HashMap<u32, Vec<u32>>, HashMap<u32, (u16, u16)>, HashMap<u32, GatherLimits>)> {
     let text = read(path)?;
     let mut reader = Reader::from_str(&text);
     let mut sources: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut skills: HashMap<u32, (u16, u16)> = HashMap::new();
+    let mut limits: HashMap<u32, GatherLimits> = HashMap::new();
     let mut current = None;
     loop {
         match reader.read_event().map_err(|e| xml_error(path, e))? {
@@ -1052,6 +1066,10 @@ fn load_gather_sources(path: &Path) -> Result<(HashMap<u32, Vec<u32>>, HashMap<u
                     let skill = attr(&e, b"harvestSkill").and_then(|v| v.parse::<u16>().ok());
                     if let (Some(g), Some(skill)) = (current, skill) {
                         skills.insert(g, (skill, attr(&e, b"skillLevel").and_then(|v| v.parse().ok()).unwrap_or(0)));
+                    }
+                    if let Some(g) = current {
+                        let num = |name: &[u8]| attr(&e, name).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+                        limits.insert(g, GatherLimits { level: num(b"lvlLimit") as u8, req_item: num(b"reqItem") });
                     }
                 }
                 b"material" => {
@@ -1064,7 +1082,7 @@ fn load_gather_sources(path: &Path) -> Result<(HashMap<u32, Vec<u32>>, HashMap<u
             _ => {}
         }
     }
-    Ok((sources, skills))
+    Ok((sources, skills, limits))
 }
 
 fn load_npcs(path: &Path) -> Result<HashMap<u32, NpcTemplate>> {

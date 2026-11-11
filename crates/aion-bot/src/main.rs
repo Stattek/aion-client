@@ -133,6 +133,24 @@ pub struct Args {
     /// Broker listings of items nobody else lists: the merchant price times this.
     #[arg(long, default_value_t = 3.0)]
     pub broker_price_factor: f32,
+    /// Essencetapping: bots gather ore and plants close to their way while that raises the
+    /// skill, and buy its next grades from the master (so [Gather] quests above their skill open up).
+    #[arg(long)]
+    pub gather: bool,
+    /// Aethertapping: Daevas learn it from the master and gather aether in the air.
+    #[arg(long)]
+    pub aethertap: bool,
+    /// Crafting: each bot learns one craft, crafts what its quests ask for and levels the craft
+    /// with work orders.
+    #[arg(long)]
+    pub craft: bool,
+    /// Testing masters: the first bot of the run goes to a master for the next grade of a
+    /// gathering skill or its craft right away, wherever the master is.
+    #[arg(long)]
+    pub train_first: bool,
+    /// Testing crafting: the first bot of the run goes to its craft's master for work orders right away.
+    #[arg(long)]
+    pub craft_first: bool,
     /// Small talk: bots say early-2000s MMO things now and then, on level ups and deaths, and
     /// answer what bots and players of their race say nearby.
     #[arg(long)]

@@ -20,6 +20,12 @@ STAGGER_MS  ?= 2100
 BROKER_PRICE_FACTOR ?= 0.5
 # bot small talk (--chat): 1 on, 0 off
 CHAT        ?= 1
+# gathering and crafting, each 1 on, 0 off: essencetapping along the way (--gather), learning
+# aethertapping and gathering aether in the air (--aethertap), a craft with its quests and work
+# orders (--craft)
+GATHER      ?= 1
+AETHERTAP   ?= 1
+CRAFT       ?= 1
 # async runtime worker threads (TOKIO_WORKER_THREADS); bots are tasks shared by all workers,
 # and path queries run on them, so more threads than cores adds no CPU
 THREADS     ?= $(shell nproc)
@@ -32,10 +38,11 @@ LOG         ?= aion-bots-$(shell date +%Y%m%d-%H%M%S).log
 
 LOG_DIR := logs
 CHAT_FLAG := $(if $(filter 1,$(CHAT)),--chat,)
+PROFESSION_FLAGS := $(if $(filter 1,$(GATHER)),--gather,) $(if $(filter 1,$(AETHERTAP)),--aethertap,) $(if $(filter 1,$(CRAFT)),--craft,)
 BOT = ./target/release/aion-bot
 export AION_STATIC_DATA = $(STATIC_DATA)
 
-.PHONY: help build test run run-group run-broker run-escape run-siege audit nav
+.PHONY: help build test run run-group run-broker run-escape run-siege run-train run-craft audit nav
 
 help:
 	@echo "make build      release build of the bot"
@@ -45,9 +52,12 @@ help:
 	@echo "make run-broker same, with --broker-first (the first bot goes to a broker at once, travelling to a map with one)"
 	@echo "make run-escape same, with --escape-first (the first bot casts Return, or Escape, to its obelisk at once)"
 	@echo "make run-siege  same, with --siege-first (the first bot and its group join any siege going on: //siege start <id>)"
+	@echo "make run-train  same, with --train-first (the first bot goes to a master for a gathering skill or its craft at once)"
+	@echo "make run-craft  same, with --craft-first (the first bot goes to its craft's master for work orders at once)"
 	@echo "make audit      per-race quest coverage report"
 	@echo "make nav        build missing navmeshes into $(NAV)/ (all maps: ~20 min, 1.3 GB)"
-	@echo "Test flags for the first bot via EXTRA, e.g. EXTRA=--sell-first (sell now), --bind-first, --recruit-first, --broker-first, --escape-first, --siege-first."
+	@echo "Test flags for the first bot via EXTRA, e.g. EXTRA=--sell-first (sell now), --bind-first, --recruit-first, --broker-first, --escape-first, --siege-first, --train-first, --craft-first."
+	@echo "Gathering and crafting: GATHER=$(GATHER) (essencetapping along the way), AETHERTAP=$(AETHERTAP) (aether in the air), CRAFT=$(CRAFT) (a craft, its quests, work orders); 0 turns one off."
 	@echo "Logins are STAGGER_MS=$(STAGGER_MS) ms apart; broker listings nobody undercuts: merchant price x BROKER_PRICE_FACTOR=$(BROKER_PRICE_FACTOR)."
 	@echo "Runtime worker threads: THREADS=$(THREADS) (default: CPU cores)."
 	@echo "Run one bot process at a time; RUST_LOG=info,aion_client=trace logs every packet."
@@ -68,7 +78,7 @@ run: build $(LOG_DIR)
 	RUST_LOG=$(RUST_LOG) TOKIO_WORKER_THREADS=$(THREADS) prlimit --as=$(AS_LIMIT) $(BOT) --login $(LOGIN) --bots $(BOTS) \
 		--behavior $(BEHAVIOR) --quests $(QUESTS) --nav $(NAV) --data $(STATIC_DATA) \
 		--duration $(DURATION) --max-rss-mb $(MAX_RSS_MB) --stagger-ms $(STAGGER_MS) \
-		--broker-price-factor $(BROKER_PRICE_FACTOR) $(CHAT_FLAG) $(EXTRA) 2>&1 | tee "$(LOG_DIR)/$(LOG)"
+		--broker-price-factor $(BROKER_PRICE_FACTOR) $(CHAT_FLAG) $(PROFESSION_FLAGS) $(EXTRA) 2>&1 | tee "$(LOG_DIR)/$(LOG)"
 
 run-group:
 	$(MAKE) run EXTRA="--recruit-first $(EXTRA)"
@@ -81,6 +91,12 @@ run-escape:
 
 run-siege:
 	$(MAKE) run EXTRA="--siege-first $(EXTRA)"
+
+run-train:
+	$(MAKE) run EXTRA="--train-first $(EXTRA)"
+
+run-craft:
+	$(MAKE) run EXTRA="--craft-first $(EXTRA)"
 
 audit: build
 	$(BOT) --audit-quests --nav $(NAV) --data $(STATIC_DATA)

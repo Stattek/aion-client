@@ -39,6 +39,10 @@ pub struct Stats {
     pub chat_replies: AtomicU64,
     /// Deaths ended by someone's resurrection (instead of the bind point).
     pub resurrected: AtomicU64,
+    /// Gatherings that gave an item, gathering/crafting skill levels gained, grades bought from masters.
+    pub gathers: AtomicU64,
+    pub skill_ups: AtomicU64,
+    pub trained: AtomicU64,
     pub packets_in: AtomicU64,
 }
 
@@ -49,7 +53,7 @@ impl Stats {
 
     pub fn summary(&self) -> String {
         format!(
-            "in_world={} logins={} login_failures={} disconnects={} kills={} deaths={} resurrected={} attacks={} attack_rejects={} casts={} skill_hits={} loots={} moves={} no_path={} quest_updates={} quests_done={} consumables={} sold={} listed={} relisted={} bought={} escapes={} siege_joins={} siege_kills={} chat_said={} chat_replies={} packets_in={}",
+            "in_world={} logins={} login_failures={} disconnects={} kills={} deaths={} resurrected={} attacks={} attack_rejects={} casts={} skill_hits={} loots={} moves={} no_path={} quest_updates={} quests_done={} consumables={} sold={} listed={} relisted={} bought={} escapes={} siege_joins={} siege_kills={} chat_said={} chat_replies={} gathers={} skill_ups={} trained={} packets_in={}",
             self.in_world.load(Relaxed),
             self.logins.load(Relaxed),
             self.login_failures.load(Relaxed),
@@ -76,6 +80,9 @@ impl Stats {
             self.siege_kills.load(Relaxed),
             self.chat_said.load(Relaxed),
             self.chat_replies.load(Relaxed),
+            self.gathers.load(Relaxed),
+            self.skill_ups.load(Relaxed),
+            self.trained.load(Relaxed),
             self.packets_in.load(Relaxed),
         )
     }
