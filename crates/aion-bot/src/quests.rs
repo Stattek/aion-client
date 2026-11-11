@@ -383,7 +383,14 @@ impl Brain {
         let quest = self.work_order?;
         match world.quest(quest).copied().filter(|q| matches!(q.status, quest_status::START | quest_status::REWARD)) {
             Some(q) => {
-                let task = self.active_task(world, &q);
+                // items still to craft: only the craft or its components' errands will do (the
+                // general quest logic would go on to use the order's materials or try a hand-in)
+                let data = self.data.clone();
+                let missing = data.quests.get(quest).and_then(|t| t.collect.iter().find(|&&(item, n)| world.item_count(item) < n as u64).copied());
+                let task = match missing {
+                    Some((item, n)) if q.status == quest_status::START => self.craft_task(world, quest, item, n as u64 - world.item_count(item), 0),
+                    _ => self.active_task(world, &q),
+                };
                 if task.is_none() {
                     self.stuck_order = Some(quest);
                     self.work_order = None;
@@ -1871,6 +1878,7 @@ mod tests {
         order.collect = vec![(9500, 2)];
         order.script.start_npcs = vec![801];
         order.script.end_npcs = vec![801];
+        order.work_items = vec![9600, 9700];
         data.quests.quests.insert(70, order);
         data.recipes.recipes.insert(2, Recipe { id: 2, skill: ALCHEMY, skillpoint: 1, product: 9500, quantity: 1, components: vec![vec![(9600, 1)]], ..Default::default() });
         data.recipes.by_product.insert(9500, vec![2]);
@@ -1918,6 +1926,11 @@ mod tests {
         // failed crafts used the material up: stuck, to be given up
         world.inventory.insert(14, (9500, 1));
         world.inventory.remove(&13);
+        assert_ne!(brain.next_task(&world).map(|t| t.quest()), Some(70));
+        assert_eq!(brain.take_stuck_order(), Some(70));
+        // (also when the order has other materials left that the general logic would "use")
+        world.inventory.insert(15, (9700, 1));
+        brain.set_work_order(Some(70));
         assert_ne!(brain.next_task(&world).map(|t| t.quest()), Some(70));
         assert_eq!(brain.take_stuck_order(), Some(70));
         assert_eq!(brain.work_order(), None);

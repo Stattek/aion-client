@@ -112,8 +112,10 @@ Bot behaviour still to build, in order.
      another plant; a kind the server refuses (no skill, too low) is left alone from then on.
    - Not live-tested: the last two; no bot met them in the final test.
 
-10. **Gathering skills, aethertapping and crafting** (built, unit/data-tested; not live-tested:
-    the login server was unreachable on 2026-11-10). Three switches, each on its own: `--gather`,
+10. **Gathering skills, aethertapping and crafting** (built; live-tested 2026-11-10: gathering
+    for the skill, learning a craft at the master, work orders with bought materials. Not yet
+    seen live: aether in the air, buying a grade at 99, a [Craft] quest, an order given up).
+    Three switches, each on its own: `--gather`,
     `--aethertap`, `--craft` (Makefile `GATHER`, `AETHERTAP`, `CRAFT`, default 1).
     - Why: [Gather] quests want a gathering skill level (2301 "Teleporter Troubles": aethertapping
       100 on airborne vortexes; 2453 "Firewood for Cooking": essencetapping 110), and about 200
@@ -137,6 +139,8 @@ Bot behaviour still to build, in order.
       On the master's map it takes work orders, the highest its skill allows, up to 5 a visit: the
       order hands out the recipe and the special materials, the vendor sells the rest. An order
       that failed crafts left without materials is given up and taken again after 10 minutes.
+      Handing an order in takes it again in the same talk; untouched, it is given back when a
+      higher order is due or the visit's 5 are done.
       `--craft-first` (`make run-craft`) sends the first bot to its master's map at once.
     - Not done: the expert/master grade quests (skill 399+), the bonus item (craft type 1),
       morphing, crafting gear or potions for own use or the broker, gathering runs when a quest

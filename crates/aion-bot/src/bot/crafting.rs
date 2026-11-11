@@ -109,6 +109,11 @@ impl Bot<'_> {
             .collect()
     }
 
+    /// We hold some of what the order wants crafted.
+    fn order_begun(&self, quest: u32) -> bool {
+        self.travel.as_ref().and_then(|t| t.data.quests.get(quest)).is_some_and(|t| t.collect.iter().any(|(item, _)| self.world.item_count(*item) > 0))
+    }
+
     /// A work order of our craft we have started.
     fn active_order(&self, craft: u16) -> Option<u32> {
         let data = &self.travel.as_ref()?.data;
@@ -161,12 +166,27 @@ impl Bot<'_> {
                 0
             }
         };
-        let order = self.active_order(craft).or_else(|| {
-            if done >= ORDERS_PER_VISIT || professions::capped(level) {
-                return None;
-            }
+        let pick = if done >= ORDERS_PER_VISIT || professions::capped(level) {
+            None
+        } else {
             pick_order(self.orders_here(craft).into_iter(), level, self.world.item_count(KINAH))
-        });
+        };
+        // handing an order in takes it again in the same talk (the master offers it at once):
+        // one we haven't crafted for yet makes way for a higher one, or for the end of the visit
+        let mut active = self.active_order(craft);
+        if let Some(quest) = active.filter(|q| Some(*q) != pick && !self.order_begun(*q)) {
+            debug!(quest, ?pick, done, "giving the taken-again work order back");
+            s.send(cm::delete_quest(quest))?;
+            self.crafting.bad_orders.insert(quest, Instant::now());
+            active = None;
+            if pick.is_none() {
+                if let Some(b) = self.brain.as_mut() {
+                    b.set_work_order(None);
+                }
+                return Ok(false);
+            }
+        }
+        let order = active.or(pick);
         if let Some(b) = self.brain.as_mut() {
             if b.work_order() != order {
                 match order {
