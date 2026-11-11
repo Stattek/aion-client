@@ -84,6 +84,8 @@ pub enum Task {
     Travel { quest: u32, npc: u32, hop: Hop },
     /// Buy `count` of `item` from one of the merchants `npcs`.
     Buy { quest: u32, item: u32, count: u64, npcs: Vec<u32> },
+    /// Craft with `recipe` at the craft's tool (the components are in the cube).
+    Craft { quest: u32, recipe: u32 },
 }
 
 impl Task {
@@ -102,6 +104,7 @@ impl Task {
             | Task::CastSkill { quest, .. }
             | Task::Travel { quest, .. }
             | Task::Buy { quest, .. }
+            | Task::Craft { quest, .. }
             | Task::Report { quest } => *quest,
         }
     }
@@ -301,6 +304,13 @@ pub struct Brain {
     not_offered: HashMap<(u32, u32), Instant>,
     /// Map and time of the last `note_offers` pass.
     offers_checked: Option<(u32, Instant)>,
+    /// The craft we practise (`--craft`): collect items it can make are crafted.
+    craft: Option<u16>,
+    /// The work order to take or go on with (set by the bot while at the craft's master, see
+    /// `bot/crafting.rs`): it comes before every other quest.
+    work_order: Option<u32>,
+    /// A started work order with nothing left to do (materials used up by failed crafts).
+    stuck_order: Option<u32>,
 }
 
 /// A quest the server didn't offer on its map isn't fetched from other maps for this long.
@@ -345,7 +355,96 @@ impl Brain {
             bad_hops: Vec::new(),
             not_offered: HashMap::new(),
             offers_checked: None,
+            craft: None,
+            work_order: None,
+            stuck_order: None,
         }
+    }
+
+    pub fn set_craft(&mut self, craft: Option<u16>) {
+        self.craft = craft;
+    }
+
+    pub fn set_work_order(&mut self, quest: Option<u32>) {
+        self.work_order = quest;
+    }
+
+    pub fn work_order(&self) -> Option<u32> {
+        self.work_order
+    }
+
+    /// A started work order that can't be finished, once.
+    pub fn take_stuck_order(&mut self) -> Option<u32> {
+        self.stuck_order.take()
+    }
+
+    /// The work order's next step: take it from its master, else go on with it.
+    fn work_order_task(&mut self, world: &World) -> Option<Task> {
+        let quest = self.work_order?;
+        match world.quest(quest).copied().filter(|q| matches!(q.status, quest_status::START | quest_status::REWARD)) {
+            Some(q) => {
+                let task = self.active_task(world, &q);
+                if task.is_none() {
+                    self.stuck_order = Some(quest);
+                    self.work_order = None;
+                }
+                task
+            }
+            None => {
+                let data = self.data.clone();
+                let order = data.recipes.work_orders.get(&quest)?;
+                let npc = self.nearest_npc(world, &[&order.start_npcs], &[])?;
+                Some(Task::Talk { quest, npc, accept: true })
+            }
+        }
+    }
+
+    /// The recipe of our craft that makes `item` and that we can use now: our race's, at our
+    /// skill level or below, known (or learned by itself at its level), nothing rare.
+    pub fn recipe_for(&self, world: &World, item: u32) -> Option<&aion_data::Recipe> {
+        let craft = self.craft?;
+        let level = world.skill_levels.get(&craft).copied()?;
+        self.data
+            .recipes
+            .making(item)
+            .filter(|r| r.skill == craft && r.for_race(self.race) && r.skillpoint <= level && !r.limited && r.dp == 0)
+            .filter(|r| (r.autolearn || world.recipes.contains(&r.id)) && r.components.first().is_some_and(|c| !c.is_empty()))
+            .min_by_key(|r| (!world.recipes.contains(&r.id), r.skillpoint, r.id))
+    }
+
+    /// How to get `missing` more of `item` by crafting: the craft itself when the components are
+    /// all here, else the first missing component's errand (bought, gathered, or crafted in turn).
+    /// `None`: not something our craft makes, or a component has no source we can use.
+    fn craft_task(&self, world: &World, quest: u32, item: u32, missing: u64, depth: u8) -> Option<Task> {
+        let data = self.data.clone();
+        let recipe = self.recipe_for(world, item)?;
+        let crafts = missing.div_ceil(recipe.quantity as u64);
+        for &(component, per_craft) in &recipe.components[0] {
+            let need = per_craft as u64 * crafts;
+            let have = world.item_count(component);
+            if have >= need {
+                continue;
+            }
+            let lack = need - have;
+            let sellers: Vec<u32> = data.quests.sold_by.get(&component).into_iter().flatten().copied().filter(|n| serves(&data, *n, self.race)).collect();
+            if !sellers.is_empty() {
+                let price = data.items.get(component).map_or(0, |t| t.price);
+                if price.saturating_mul(lack) / 2 > world.item_count(KINAH) || self.nearest_npc(world, &[&sellers], &[]).is_none() {
+                    return None;
+                }
+                return Some(Task::Buy { quest, item: component, count: lack, npcs: sellers });
+            }
+            let mut nodes = data.quests.gather_sources.get(&component).cloned().unwrap_or_default();
+            nodes.retain(|&g| self.can_gather(world, g));
+            if !nodes.is_empty() {
+                return self.located(world, &nodes).then(|| collect_task(&data.quests, quest, nodes, true));
+            }
+            if depth == 0 {
+                return self.craft_task(world, quest, component, lack, 1);
+            }
+            return None;
+        }
+        Some(Task::Craft { quest, recipe: recipe.id })
     }
 
     /// Compares the server's list of quests startable on this map with the pickups that start
@@ -779,6 +878,9 @@ impl Brain {
         self.note_offers(world);
         let now = Instant::now();
         self.shelved.retain(|_, until| *until > now);
+        if let Some(task) = self.work_order_task(world) {
+            return Some(task);
+        }
         if self.focus == QuestFocus::CampaignFirst {
             return self.campaign_first_task(world);
         }
@@ -991,6 +1093,14 @@ impl Brain {
                 if droppers.is_empty() {
                     let sellers: Vec<u32> = data.quests.sold_by.get(&item).into_iter().flatten().copied().filter(|n| serves(&data, *n, self.race)).collect();
                     if sellers.is_empty() {
+                        // something our craft makes: its components first, then the craft
+                        if self.recipe_for(world, item).is_some() {
+                            objectives_done = false;
+                            match self.craft_task(world, quest, item, count as u64 - world.item_count(item), 0) {
+                                Some(task) => return Some(task),
+                                None => continue,
+                            }
+                        }
                         continue; // handed out by the quest itself, or a reward of another quest
                     }
                     objectives_done = false;
@@ -1633,6 +1743,7 @@ mod tests {
             decomposables: Default::default(),
             solo_quests: Default::default(),
             siege: Default::default(),
+            recipes: Default::default(),
         };
         let map = |instance, max_members| MapInfo { name: String::new(), instance, fly: false, max_members };
         data.travel.maps.insert(1, map(false, None));
@@ -1686,6 +1797,7 @@ mod tests {
             decomposables: Default::default(),
             solo_quests: Default::default(),
             siege: Default::default(),
+            recipes: Default::default(),
         };
         // 50: bring a log only a 110 essencetapper may gather
         let mut gather = QuestTemplate::new(50);
@@ -1727,6 +1839,88 @@ mod tests {
         world.quests.insert(51, QuestEntry { quest_id: 51, status: quest_status::START, vars: 6 });
         assert_eq!(brain.next_task(&world), None);
         assert!(brain.shelved.get(&51).is_some_and(|t| *t > Instant::now() + SHELVE_FOR));
+    }
+
+    #[test]
+    fn crafted_quest_items_and_work_orders() {
+        use aion_data::professions::{ALCHEMY, ESSENCETAPPING};
+        use aion_data::{Recipe, Spot, WorkOrder};
+        let mut data = GameData::default();
+        let spot = |x: f32| vec![Spot { map_id: 1, x, y: 0.0, z: 0.0 }];
+        // 60: bring 3 potions (9000), made by alchemy from a vial (9100, sold by 800) and 2 herbs
+        // (9200, gathered from 400001)
+        let mut quest = QuestTemplate::new(60);
+        quest.category = "QUEST".into();
+        quest.collect = vec![(9000, 3)];
+        quest.script.end_npcs = vec![802];
+        data.quests.quests.insert(60, quest);
+        data.recipes.recipes.insert(1, Recipe { id: 1, skill: ALCHEMY, skillpoint: 1, product: 9000, quantity: 1, autolearn: true, components: vec![vec![(9100, 1), (9200, 2)]], ..Default::default() });
+        data.recipes.by_product.insert(9000, vec![1]);
+        data.quests.sold_by.insert(9100, vec![800]);
+        data.quests.gather_sources.insert(9200, vec![400001]);
+        data.quests.gather_skill.insert(400001, (ESSENCETAPPING, 1));
+        data.quests.gatherables.insert(400001);
+        for (npc, x) in [(800, 5.0), (801, 6.0), (802, 7.0), (400001, 8.0), (150000013, 9.0)] {
+            data.quests.spawns.insert(npc, spot(x));
+        }
+        // 70: a work order from master 801; recipe 2 (learned on accept) makes its item from the
+        // material the order hands out
+        let mut order = QuestTemplate::new(70);
+        order.category = "TASK".into();
+        order.max_repeat = 255;
+        order.collect = vec![(9500, 2)];
+        order.script.start_npcs = vec![801];
+        order.script.end_npcs = vec![801];
+        data.quests.quests.insert(70, order);
+        data.recipes.recipes.insert(2, Recipe { id: 2, skill: ALCHEMY, skillpoint: 1, product: 9500, quantity: 1, components: vec![vec![(9600, 1)]], ..Default::default() });
+        data.recipes.by_product.insert(9500, vec![2]);
+        data.recipes.work_orders.insert(70, WorkOrder { quest: 70, start_npcs: vec![801], recipe: 2, given: vec![(9600, 3)] });
+
+        let mut brain = Brain::new(Arc::new(data), QuestFocus::All, Race::Elyos, 0);
+        let mut world = World::new(1, 1, Position::default());
+        world.stats.level = 12;
+        world.skill_levels.insert(ESSENCETAPPING, 5);
+        world.quests.insert(60, QuestEntry { quest_id: 60, status: quest_status::START, vars: 0 });
+        // no craft: the items come from nowhere we know (as before)
+        assert!(!matches!(brain.next_task(&world), Some(Task::Buy { .. } | Task::Craft { .. } | Task::Gather { .. })));
+        brain.shelved.clear();
+        brain.failures.clear();
+        // our craft, but not learned yet: the same
+        brain.set_craft(Some(ALCHEMY));
+        assert!(brain.recipe_for(&world, 9000).is_none());
+        // learned: buy the vials, gather the herbs, then craft
+        world.skill_levels.insert(ALCHEMY, 1);
+        assert_eq!(brain.next_task(&world), Some(Task::Buy { quest: 60, item: 9100, count: 3, npcs: vec![800] }));
+        world.inventory.insert(10, (9100, 3));
+        assert_eq!(brain.next_task(&world), Some(Task::Gather { quest: 60, npcs: vec![400001] }));
+        world.inventory.insert(11, (9200, 6));
+        assert_eq!(brain.next_task(&world), Some(Task::Craft { quest: 60, recipe: 1 }));
+        // two made: one more craft's worth of components is enough
+        world.inventory.insert(12, (9000, 2));
+        world.inventory.insert(10, (9100, 1));
+        world.inventory.insert(11, (9200, 2));
+        assert_eq!(brain.next_task(&world), Some(Task::Craft { quest: 60, recipe: 1 }));
+        // all three: hand in
+        world.inventory.insert(12, (9000, 3));
+        assert_eq!(brain.next_task(&world), Some(Task::Talk { quest: 60, npc: 802, accept: false }));
+
+        // a work order comes before other quests: take it from the master
+        brain.set_work_order(Some(70));
+        assert_eq!(brain.next_task(&world), Some(Task::Talk { quest: 70, npc: 801, accept: true }));
+        // accepted: the recipe is ours with the order (not before), the material is in the cube
+        world.quests.insert(70, QuestEntry { quest_id: 70, status: quest_status::START, vars: 0 });
+        world.inventory.insert(13, (9600, 3));
+        assert!(brain.recipe_for(&world, 9500).is_none());
+        world.recipes.insert(2);
+        assert_eq!(brain.next_task(&world), Some(Task::Craft { quest: 70, recipe: 2 }));
+        world.inventory.insert(14, (9500, 2));
+        assert_eq!(brain.next_task(&world), Some(Task::Talk { quest: 70, npc: 801, accept: false }));
+        // failed crafts used the material up: stuck, to be given up
+        world.inventory.insert(14, (9500, 1));
+        world.inventory.remove(&13);
+        assert_ne!(brain.next_task(&world).map(|t| t.quest()), Some(70));
+        assert_eq!(brain.take_stuck_order(), Some(70));
+        assert_eq!(brain.work_order(), None);
     }
 
     /// Against the server data: missions the server hands out itself have no starter to fetch.
@@ -1803,6 +1997,7 @@ mod tests {
             decomposables: Default::default(),
             solo_quests: Default::default(),
             siege: Default::default(),
+            recipes: Default::default(),
         };
         let loc = TeleLocation { loc_id: 4, kind: TeleportKind::Regular, teleport_id: 0, price: 800, required_quest: None };
         for npc in [203194, 900] {
@@ -1830,6 +2025,7 @@ mod tests {
             decomposables: Default::default(),
             solo_quests: Default::default(),
             siege: Default::default(),
+            recipes: Default::default(),
         };
         for (id, min_level, npc, map, requires) in [(10, 3, 100, 1, None), (20, 10, 200, 2, None), (30, 11, 300, 3, None), (40, 11, 400, 2, Some(99))] {
             let mut t = QuestTemplate::new(id);

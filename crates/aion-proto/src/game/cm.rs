@@ -573,6 +573,32 @@ pub fn gather(start: bool) -> Vec<u8> {
     w.into_inner()
 }
 
+/// CM_CRAFT (builder inlined at 0x100094fb; body 16 + 12 per material): u8 flag (129 = morphing,
+/// which needs no tool; the server looks at nothing else in it), u32 tool template id, u32
+/// recipe id, u32 tool object id, u16 material count, u8 craft type (1 = with the craft's
+/// bonus item), then per material u32 item id and u64 count: the recipe's component set in use
+/// (the server picks the set by its first item).
+pub fn craft(tool_template: u32, recipe: u32, tool_object: u32, materials: &[(u32, u64)]) -> Vec<u8> {
+    let mut w = client_packet(cm::CRAFT);
+    w.u8(0).u32(tool_template).u32(recipe).u32(tool_object).u16(materials.len() as u16).u8(0);
+    for &(item, count) in materials {
+        w.u32(item).u64(count);
+    }
+    w.into_inner()
+}
+
+/// CM_RECIPE_LIST (builder 0x103396d0): no fields; the server answers SM_RECIPE_LIST.
+pub fn recipe_list() -> Vec<u8> {
+    client_packet(cm::RECIPE_LIST).into_inner()
+}
+
+/// CM_DELETE_QUEST (`Send_CM_DELETE_QUEST` 0x1033b180): u32 quest id. Gives a quest up.
+pub fn delete_quest(quest_id: u32) -> Vec<u8> {
+    let mut w = client_packet(cm::DELETE_QUEST);
+    w.u32(quest_id);
+    w.into_inner()
+}
+
 /// Revive types (server `ReviveType`).
 pub mod revive_type {
     pub const BIND_POINT: u8 = 0;
@@ -616,6 +642,19 @@ mod tests {
         assert_eq!((r.u32().unwrap(), r.u32().unwrap(), r.remaining()), (100, 200, 0));
         let many: Vec<u32> = (0..1000).collect();
         assert_eq!(broker_search(7, 6, 0, &many).len() - 5, 11 + 4 * BROKER_SEARCH_MAX_IDS);
+    }
+
+    /// CM_CRAFT as the client builds it (0x100094fb): 16 bytes, then 12 per material.
+    #[test]
+    fn craft_layout() {
+        assert_eq!(craft(150000013, 155001262, 77, &[]).len() - 5, 16);
+        let body = craft(150000013, 155001262, 77, &[(152010314, 1), (169400010, 2)]);
+        assert_eq!(body.len() - 5, 16 + 2 * 12);
+        let mut r = Reader::new(&body[5..]);
+        assert_eq!((r.u8().unwrap(), r.u32().unwrap(), r.u32().unwrap(), r.u32().unwrap(), r.u16().unwrap(), r.u8().unwrap()), (0, 150000013, 155001262, 77, 2, 0));
+        assert_eq!((r.u32().unwrap(), r.u64().unwrap(), r.u32().unwrap(), r.u64().unwrap(), r.remaining()), (152010314, 1, 169400010, 2, 0));
+        assert_eq!(recipe_list().len() - 5, 0);
+        assert_eq!(delete_quest(5000).len() - 5, 4);
     }
 
     #[test]

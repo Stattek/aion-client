@@ -277,6 +277,14 @@ pub enum ServerPacket {
     GatherableInfo { object_id: u32, template_id: u32, position: Position },
     /// Gathering progress: action 0 start, 1-3 progress, 5 cancelled, 6 success, 7 failure, 8 taken by someone else.
     GatherUpdate { action: u8, item_id: u32 },
+    /// Crafting progress (SM_CRAFT_UPDATE): action 0 start (and 3: a critical, starting over for
+    /// the better product), 1-2 progress, 4 cancelled or refused, 5 success, 6 failure.
+    CraftUpdate { skill: u16, action: u8, item_id: u32 },
+    /// SM_RECIPE_LIST: every recipe we know (the answer to CM_RECIPE_LIST).
+    RecipeList { recipes: Vec<u32> },
+    /// SM_LEARN_RECIPE / SM_RECIPE_DELETE.
+    LearnRecipe { recipe: u32 },
+    RecipeDelete { recipe: u32 },
     /// An item use cast (`cast_ms` 0 = done).
     ItemUsageAnimation { player: u32, item_id: u32, cast_ms: u32 },
     Broker(BrokerPacket),
@@ -754,6 +762,18 @@ impl ServerPacket {
                 r.skip(2)?;
                 ServerPacket::GatherUpdate { action: r.u8()?, item_id: r.u32()? }
             }
+            sm::CRAFT_UPDATE => ServerPacket::CraftUpdate { skill: r.u16()?, action: r.u8()?, item_id: r.u32()? },
+            sm::RECIPE_LIST => {
+                let n = r.u16()?;
+                let mut recipes = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    recipes.push(r.u32()?);
+                    r.skip(1)?;
+                }
+                ServerPacket::RecipeList { recipes }
+            }
+            sm::LEARN_RECIPE => ServerPacket::LearnRecipe { recipe: r.u32()? },
+            sm::RECIPE_DELETE => ServerPacket::RecipeDelete { recipe: r.u32()? },
             sm::ITEM_USAGE_ANIMATION => {
                 let player = r.u32()?;
                 r.skip(4 + 4)?;
@@ -1296,6 +1316,23 @@ mod tests {
         assert!(!replace);
         assert_eq!(items[0], InventoryItem { object_id: 10, item_id: 182200001, count: 3, equipped: 0, state: None });
         assert_eq!(items[1].count, 1);
+    }
+
+    #[test]
+    fn craft_and_recipe_packets() {
+        // SM_CRAFT_UPDATE: skill, action, item, success, failure, speed, delay, message id, text
+        let mut w = Writer::new();
+        w.u16(40007).u8(5).u32(152020112).u32(1000).u32(0).u32(0).u32(0).u32(0).u16(0);
+        assert!(matches!(ServerPacket::decode(sm::CRAFT_UPDATE, &w.into_inner()).unwrap(), ServerPacket::CraftUpdate { skill: 40007, action: 5, item_id: 152020112 }));
+        let mut w = Writer::new();
+        w.u16(2).u32(155001262).u8(0).u32(155004001).u8(3);
+        assert!(matches!(ServerPacket::decode(sm::RECIPE_LIST, &w.into_inner()).unwrap(), ServerPacket::RecipeList { recipes } if recipes == [155001262, 155004001]));
+        let mut w = Writer::new();
+        w.u32(155004001).u8(0);
+        assert!(matches!(ServerPacket::decode(sm::LEARN_RECIPE, &w.into_inner()).unwrap(), ServerPacket::LearnRecipe { recipe: 155004001 }));
+        let mut w = Writer::new();
+        w.u32(155004001);
+        assert!(matches!(ServerPacket::decode(sm::RECIPE_DELETE, &w.into_inner()).unwrap(), ServerPacket::RecipeDelete { recipe: 155004001 }));
     }
 
     #[test]

@@ -184,6 +184,8 @@ impl Bot<'_> {
             .flat_map(|t| {
                 t.collect.iter().map(|(i, _)| *i).chain(t.work_items.iter().copied()).chain(t.drops.iter().map(|d| d.item)).chain(t.script.use_items.iter().copied()).chain(t.script.get_items.iter().copied()).chain(t.script.equip_items.iter().copied())
             })
+            // (and what those items are crafted from)
+            .chain(self.craft_materials())
             .collect()
     }
 

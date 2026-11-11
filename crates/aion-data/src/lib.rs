@@ -11,6 +11,7 @@ pub mod items;
 pub mod motion;
 pub mod professions;
 pub mod quests;
+pub mod recipes;
 pub mod siege;
 pub mod skills;
 pub mod travel;
@@ -25,6 +26,7 @@ pub use quests::{GatherLimits, NpcTemplate, QuestData, QuestDrop, QuestKill, Que
 pub use travel::{FlyPath, FlyRing, MapInfo, Point, PortalPath, Prism, TeleLocation, TeleportKind, TravelData, WindstreamPoint};
 pub use siege::{Fortress, SiegeData, SiegeRace, SiegeSet, SiegeSpawn};
 pub use decompose::{Decomposable, DecomposableData};
+pub use recipes::{Recipe, RecipeData, WorkOrder};
 pub use items::{group_gear, is_magical_class, mask, slot, Buff, Consumable, Gear, ItemData, ItemTemplate, StigmaInfo, WeaponStats};
 pub use skills::{Activation, Chain, Counter, Mastery, SkillData, SkillMotion, SkillTemplate};
 
@@ -53,6 +55,8 @@ pub struct GameData {
     pub solo_quests: HashSet<u32>,
     /// Fortresses and what spawns in them during a siege.
     pub siege: SiegeData,
+    /// Crafting recipes and work orders.
+    pub recipes: RecipeData,
 }
 
 impl GameData {
@@ -70,6 +74,7 @@ impl GameData {
             decomposables: DecomposableData::load(&static_data.join("decomposable_items/decomposable_items.xml"))?,
             solo_quests,
             siege,
+            recipes: RecipeData::load(static_data)?,
         })
     }
 

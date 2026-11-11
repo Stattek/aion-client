@@ -112,15 +112,32 @@ Bot behaviour still to build, in order.
      another plant; a kind the server refuses (no skill, too low) is left alone from then on.
    - Not live-tested: the last two; no bot met them in the final test.
 
-10. **Gathering skills, aethertapping and crafting** (next)
+10. **Gathering skills, aethertapping and crafting** (built, unit/data-tested; not live-tested:
+    the login server was unreachable on 2026-11-10). Three switches, each on its own: `--gather`,
+    `--aethertap`, `--craft` (Makefile `GATHER`, `AETHERTAP`, `CRAFT`, default 1).
     - Why: [Gather] quests want a gathering skill level (2301 "Teleporter Troubles": aethertapping
-      100 on airborne vortexes; 2453 "Firewood for Cooking": essencetapping 110). The server refuses
-      below it (`GatherableController`), so bots now skip those quests (`can_gather`,
-      `gather_skill` from `gatherable_templates.xml`, levels from SM_SKILL_LIST).
-    - Essencetapping: level the skill by gathering what we can along the way (nodes at or below our
-      level), so higher-level gather quests open up.
-    - Aethertapping: learn it, then gather aether in the air (take off, reach the vortex within
-      flight time, gather while flying, land before flight time runs out).
-    - Crafting: learn a craft at its master, craft the items quests ask for (crafting quests are
-      skipped today, `QuestTemplate::crafting`) from `recipe_templates.xml`, and level it with
-      gathered materials.
+      100 on airborne vortexes; 2453 "Firewood for Cooking": essencetapping 110), and about 200
+      quest items are only crafted. Without the skill the bots skip those quests.
+    - Essencetapping (`--gather`): a node within 25 m of where the bot stands or walks to a quest
+      goal is gathered while that still raises the skill (node level at most 40 below the skill,
+      skill not waiting for its next grade, character level, 4 cube slots free, no pack on it),
+      one node (its 3 gatherings) per 3 minutes. Group followers don't.
+    - Masters: at 99/199/299 the next grade is bought (17 000 / 115 000 / 460 000 kinah, with
+      twice the price on hand) from the master in Sanctum or Pandaemonium: when the bot is on that
+      map anyway, else one trip per 2 hours. The same errand learns aethertapping and the bot's
+      craft (3 500 each, Daevas from level 10). `--train-first` (`make run-train`) sends the first
+      bot at once.
+    - Aethertapping (`--aethertap`): aether hangs in the air. For the skill and for [Gather]
+      quests the bot takes off inside a fly area when its flight time covers the flight, the
+      gathering (about 30 s at the node's level, less above) and the way down, hovers 1.5 m from
+      the node, and flies down when the flight time runs low.
+    - Crafting (`--craft`): every bot has one craft by its account number (alchemy twice in eight).
+      A quest item its craft makes (a recipe it knows, or one that comes with the skill level) is
+      crafted at the tool (forge, loom, …) in the capital, the components bought or gathered first.
+      On the master's map it takes work orders, the highest its skill allows, up to 5 a visit: the
+      order hands out the recipe and the special materials, the vendor sells the rest. An order
+      that failed crafts left without materials is given up and taken again after 10 minutes.
+      `--craft-first` (`make run-craft`) sends the first bot to its master's map at once.
+    - Not done: the expert/master grade quests (skill 399+), the bonus item (craft type 1),
+      morphing, crafting gear or potions for own use or the broker, gathering runs when a quest
+      needs more skill than the bot has, node spots remembered across the map.

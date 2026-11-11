@@ -185,7 +185,7 @@ fn node_gives_skill(data: &GameData, world: &World, levelled: impl Fn(u16) -> bo
 }
 
 impl Bot<'_> {
-    fn quest_race(&self) -> QuestRace {
+    pub(super) fn quest_race(&self) -> QuestRace {
         if self.race == Race::Asmodian {
             QuestRace::Asmodians
         } else {
@@ -424,7 +424,7 @@ impl Bot<'_> {
     }
 
     /// Masters of `skill` for our race that haven't failed us lately, with their spawn spots.
-    fn masters_of(&mut self, skill: u16) -> Vec<(Master, u32, Position)> {
+    pub(super) fn masters_of(&mut self, skill: u16) -> Vec<(Master, u32, Position)> {
         let Some(travel) = self.travel.as_ref() else { return Vec::new() };
         let data = travel.data.clone();
         let race = self.quest_race();
@@ -491,7 +491,7 @@ impl Bot<'_> {
     }
 
     /// No master on this map: towards a map with one, when a trip is due.
-    fn travel_to_master(&mut self, s: &Session, skill: u16, masters: &[(Master, u32, Position)]) -> Result<bool, ClientError> {
+    pub(super) fn travel_to_master(&mut self, s: &Session, skill: u16, masters: &[(Master, u32, Position)]) -> Result<bool, ClientError> {
         let now = Instant::now();
         let plan = &mut self.gathering;
         if plan.trip.is_none() {

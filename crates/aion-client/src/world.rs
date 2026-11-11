@@ -144,6 +144,8 @@ pub struct World {
     /// Skill id → its level (SM_SKILL_LIST): gathering skills (30002 essencetapping, 30003
     /// aethertapping, …) count up to the hundreds.
     pub skill_levels: HashMap<u16, u16>,
+    /// Recipes we know: SM_RECIPE_LIST (asked for with CM_RECIPE_LIST), SM_LEARN_RECIPE, SM_RECIPE_DELETE.
+    pub recipes: std::collections::HashSet<u32>,
 }
 
 /// An open NPC dialog page.
@@ -186,6 +188,8 @@ pub enum WorldEvent {
     Windstream { state: u32, success: bool },
     /// Own gathering progress (SM_GATHER_UPDATE action).
     Gather(u8),
+    /// Own crafting progress (SM_CRAFT_UPDATE action).
+    Craft(u8),
     /// Own item use cast started (`Some(ms)`) or done.
     ItemUse { item_id: u32, cast_ms: u32 },
     /// Any other yes/no question (e.g. 160012: bind at this obelisk for `params[0]` kinah).
@@ -433,6 +437,14 @@ impl World {
                 self.gatherables.insert(*object_id, (*template_id, *position));
             }
             ServerPacket::GatherUpdate { action, .. } => return Some(WorldEvent::Gather(*action)),
+            ServerPacket::CraftUpdate { action, .. } => return Some(WorldEvent::Craft(*action)),
+            ServerPacket::RecipeList { recipes } => self.recipes = recipes.iter().copied().collect(),
+            ServerPacket::LearnRecipe { recipe } => {
+                self.recipes.insert(*recipe);
+            }
+            ServerPacket::RecipeDelete { recipe } => {
+                self.recipes.remove(recipe);
+            }
             ServerPacket::ItemUsageAnimation { player, item_id, cast_ms } if *player == self.me => {
                 return Some(WorldEvent::ItemUse { item_id: *item_id, cast_ms: *cast_ms });
             }

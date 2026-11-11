@@ -95,6 +95,14 @@ fn poeta_quests() {
         }
     }
 
+    // craft tools stand in the capitals (static objects)
+    for skill in aion_data::professions::CRAFTS {
+        let tool = aion_data::recipes::tool(skill).unwrap();
+        assert!(q.spots(tool, 110010000).next().is_some() && q.spots(tool, 120010000).next().is_some(), "tool {tool} of {skill}");
+    }
+    let alchemy_quest = q.get(1972).unwrap();
+    assert_eq!((alchemy_quest.combine_skill, alchemy_quest.combine_skillpoint), (Some(40002), 399));
+
     // every button a handler takes per NPC: 24015's SELECT1_1_1 at Taora, 2493's SET_SUCCEED
     assert!(q.get(24015).unwrap().script.npc_actions.contains(&(203669, 1013)), "{:?}", q.get(24015).unwrap().script.npc_actions);
     assert!(q.get(2493).unwrap().script.npc_actions.contains(&(204435, 10255)), "{:?}", q.get(2493).unwrap().script.npc_actions);
@@ -428,4 +436,40 @@ fn lower_abyss_fortresses() {
     let mut lower: Vec<u32> = forts.values().filter(|f| f.world == 400010000 && f.boss_level > 0 && f.boss_level <= 45).map(|f| f.id).collect();
     lower.sort();
     assert_eq!(lower, [1131, 1132, 1141]);
+}
+
+#[test]
+fn recipes_and_work_orders() {
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        return;
+    };
+    use aion_data::professions::{ALCHEMY, WEAPONSMITHING};
+    let recipes = aion_data::RecipeData::load(&dir).unwrap();
+    let quests = aion_data::QuestData::load(&dir).unwrap();
+    assert!(recipes.recipes.len() > 12000, "{}", recipes.recipes.len());
+    // [Craft] The Basics of Alchemy (2909) wants 152025112: an alchemy recipe every Asmodian
+    // alchemist knows from skill 1, made from something a merchant sells
+    let item = quests.get(2909).unwrap().collect[0].0;
+    let r = recipes.making(item).find(|r| r.autolearn).unwrap();
+    assert_eq!((r.skill, r.skillpoint), (ALCHEMY, 1));
+    assert!(r.for_race(aion_data::QuestRace::Asmodians) && !r.for_race(aion_data::QuestRace::Elyos));
+    assert!(r.components[0].iter().all(|(i, _)| quests.sold_by.contains_key(i)), "{:?}", r.components);
+    // work order 5000 (Steel Chisel Supplies): weaponsmithing 1, its recipe makes what the quest
+    // collects from the material it hands out
+    let order = recipes.work_orders.get(&5000).unwrap();
+    assert_eq!((order.recipe, order.given.clone()), (155004001, vec![(182290000, 4)]));
+    assert!(order.start_npcs.contains(&203788));
+    let t = quests.get(5000).unwrap();
+    assert_eq!((t.combine_skill, t.combine_skillpoint), (Some(WEAPONSMITHING as i32), 1));
+    let r = recipes.get(order.recipe).unwrap();
+    assert_eq!(t.collect[0].0, r.product);
+    assert!(!r.autolearn && r.skill == WEAPONSMITHING);
+    // every work order's recipe exists, and what it doesn't hand out is sold
+    assert_eq!(recipes.work_orders.len(), 574);
+    for o in recipes.work_orders.values() {
+        let r = recipes.get(o.recipe).unwrap_or_else(|| panic!("order {} recipe {}", o.quest, o.recipe));
+        for (item, _) in &r.components[0] {
+            assert!(o.given.iter().any(|(g, _)| g == item) || quests.sold_by.contains_key(item), "order {} component {item}", o.quest);
+        }
+    }
 }

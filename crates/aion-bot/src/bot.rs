@@ -22,6 +22,7 @@ use crate::quests::{Brain, Flight, Hop, Location, QuestTalk, TalkRun, TalkStep, 
 use bags::{BagPlan, SellStage};
 use bind::BindPlan;
 use consumables::ConsumablePlan;
+use crafting::CraftPlan;
 use gathering::{GatherPlan, TrainStage};
 use gear::GearPlan;
 use market::{MarketPlan, MarketStage};
@@ -34,6 +35,7 @@ mod chat;
 mod chat_lines;
 mod commands;
 mod consumables;
+mod crafting;
 mod escape;
 mod gathering;
 mod siege;
@@ -280,7 +282,11 @@ async fn session(
     let advanced_class = crate::quests::planned_advanced_class(&args.advanced_class, character.class_id, class_slot(args.race, args.class, index));
     info!(%account, name = %character.name, object_id = character.object_id, level = character.level, race = ?character.race, class = character.class_id, ascend_as = ?advanced_class, map = character.map_id, "character");
     let brain = match (&data, args.behavior) {
-        (Some(d), Behavior::Quest) => Some(Brain::new(d.clone(), args.quests, character.race, character.class_id)),
+        (Some(d), Behavior::Quest) => {
+            let mut brain = Brain::new(d.clone(), args.quests, character.race, character.class_id);
+            brain.set_craft(args.craft.then(|| crafting::craft_of(index)));
+            Some(brain)
+        }
         _ => None,
     };
     let skills = data.map(|d| SkillBook::new(d, character.race == Race::Asmodian, character.gender == 1, character.class_id));
@@ -294,8 +300,10 @@ async fn session(
     let broker_now = args.broker_first && index == first;
     let escape_now = args.escape_first && index == first;
     let siege_now = args.siege_first && index == first;
-    let gathering = GatherPlan::new(args.gather, args.aethertap, None, args.train_first && index == first);
-    let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, character.race, recruit_now, bind_now, sell_now, broker_now, escape_now, siege_now, gathering, character.name.clone(), advanced_class).await;
+    let craft = args.craft.then(|| crafting::craft_of(index));
+    let gathering = GatherPlan::new(args.gather, args.aethertap, craft, args.train_first && index == first);
+    let crafting = CraftPlan::new(args.craft_first && index == first);
+    let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, character.race, recruit_now, bind_now, sell_now, broker_now, escape_now, siege_now, gathering, crafting, character.name.clone(), advanced_class).await;
     drop(in_world);
     match result {
         Ok(()) => {
@@ -347,6 +355,8 @@ enum Goal {
     Gather { object_id: u32, quest: u32 },
     /// A master to buy a skill's next grade from (0: only its spawn spot).
     Train { object_id: u32 },
+    /// The craft's tool (forge, loom, …) to craft `recipe` at.
+    Craft { object_id: u32, quest: u32, recipe: u32 },
     /// Walk up to an NPC (at-distance quest event).
     Approach { quest: u32, npc: u32 },
     /// Fly through flying rings, then land.
@@ -419,7 +429,7 @@ impl Goal {
     /// The quest a walk is for, when a flight transport may shorten it.
     fn detour_quest(&self) -> Option<u32> {
         match self {
-            Goal::Talk { quest, .. } | Goal::Use { quest, .. } | Goal::Reach { quest, .. } | Goal::Gather { quest, .. } | Goal::Approach { quest, .. } => Some(*quest),
+            Goal::Talk { quest, .. } | Goal::Use { quest, .. } | Goal::Reach { quest, .. } | Goal::Gather { quest, .. } | Goal::Craft { quest, .. } | Goal::Approach { quest, .. } => Some(*quest),
             _ => None,
         }
     }
@@ -480,6 +490,8 @@ enum State {
     Selling { object_id: u32, stage: SellStage, since: Instant, free_before: usize, kinah_before: u64 },
     /// At a broker: settle, relist, list, buy, see `market`.
     Brokering { object_id: u32, stage: MarketStage, since: Instant },
+    /// Crafting (CM_CRAFT) until SM_CRAFT_UPDATE says made or failed, see `crafting`.
+    Crafting { quest: u32, recipe: u32, since: Instant },
     /// At a master buying the next grade of `skill` (at level `before`), see `gathering`.
     Training { object_id: u32, skill: u16, before: u16, stage: TrainStage, since: Instant },
 }
@@ -603,6 +615,8 @@ struct Bot<'a> {
     stigma: StigmaPlan,
     /// Gathering skills and their masters (`--gather`, `--aethertap`).
     gathering: GatherPlan,
+    /// Work orders (`--craft`).
+    crafting: CraftPlan,
     /// In a group: the member we follow now (the quest driver, or a player leading); none when we
     /// drive or play alone.
     guide: Option<u32>,
@@ -642,6 +656,7 @@ async fn play(
     escape_now: bool,
     siege_now: bool,
     gathering: GatherPlan,
+    crafting: CraftPlan,
     name: String,
     advanced_class: Option<&'static str>,
 ) -> Result<(), ClientError> {
@@ -697,6 +712,7 @@ async fn play(
         gear: GearPlan::default(),
         stigma: StigmaPlan::default(),
         gathering,
+        crafting,
         guide: None,
         chat: args.chat.then(|| chat::ChatPlan::new(name.clone())),
         commands: std::collections::VecDeque::new(),
@@ -1614,6 +1630,7 @@ impl Bot<'_> {
                         | Goal::Reach { quest, npc: None }
                         | Goal::Hop { quest, .. }
                         | Goal::Gather { quest, .. }
+                        | Goal::Craft { quest, .. }
                         | Goal::Rings { quest }
                         | Goal::WindEntry { quest, .. }
                         | Goal::Flight { quest, .. }
@@ -1924,6 +1941,7 @@ impl Bot<'_> {
                 // retail answers when the animation has played (`FUN_1014d100` case 1)
                 self.state = State::Teleporting { until: Instant::now() + Duration::from_millis(2500) };
             }
+            WorldEvent::Craft(action) => self.on_craft(action),
             WorldEvent::Gather(action) => {
                 if let State::Gathering { object_id, quest, .. } = self.state {
                     match action {
@@ -1993,6 +2011,7 @@ impl Bot<'_> {
                 Stats::inc(&self.stats.quest_updates);
                 if q.status == quest_status::COMPLETE {
                     Stats::inc(&self.stats.quests_done);
+                    self.on_quest_done(q.quest_id);
                 }
                 if let Some(b) = self.brain.as_mut() {
                     b.progressed(&q);
@@ -2245,6 +2264,16 @@ impl Bot<'_> {
                     }
                 } else {
                     return self.go_to_spawns(s, brain, quest, &npcs);
+                }
+            }
+            Task::Craft { quest, recipe } => {
+                let Some(tool) = crafting::tool_of(brain.data(), recipe) else { return Ok(false) };
+                let started = match brain.locate(&self.world, tool) {
+                    Some(loc) => self.go(s, brain, quest, tool, loc, |object_id| (Goal::Craft { object_id, quest, recipe }, 2.0))?,
+                    None => false,
+                };
+                if !started {
+                    return Ok(false);
                 }
             }
             Task::UseItem { quest, item } => {
@@ -2643,6 +2672,7 @@ impl Bot<'_> {
                         Goal::Sell { object_id } => self.arrive_at_merchant(s, object_id)?,
                         Goal::Broker { object_id } => self.arrive_at_broker(s, object_id)?,
                         Goal::Train { object_id } => self.arrive_at_master(s, object_id)?,
+                        Goal::Craft { object_id, quest, recipe } => self.arrive_at_tool(s, object_id, quest, recipe)?,
                         Goal::Siege { .. } => State::Idle { until: now },
                         Goal::Leap { leap, .. } => self.start_leap(s, leap)?,
                         Goal::TakeOff { quest, to } => match self.air_route(self.world.position, to) {
@@ -2857,6 +2887,7 @@ impl Bot<'_> {
             State::Selling { .. } => self.selling_tick(s)?,
             State::Brokering { .. } => self.market_tick(s)?,
             State::Training { .. } => self.training_tick(s)?,
+            State::Crafting { .. } => self.crafting_tick(),
             State::Shopping { object_id, quest, item, had, stage, since, .. } => {
                 let (object_id, quest) = (*object_id, *quest);
                 let got = self.world.item_count(*item) > *had;
@@ -3028,6 +3059,10 @@ impl Bot<'_> {
                 return Ok(());
             }
             if errands && self.gather_step(s)? {
+                return Ok(());
+            }
+            // work orders while at our craft's master (the quest loop below carries them out)
+            if errands && self.craft_step(s)? {
                 return Ok(());
             }
             // in a group: help members that are being hit first, then either drive the group's

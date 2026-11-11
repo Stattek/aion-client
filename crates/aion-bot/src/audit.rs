@@ -43,7 +43,8 @@ pub enum Need {
     Skill,
     /// Buy an item from a merchant.
     Buy,
-    /// Craft an item.
+    /// Craft an item: one of the crafts a master teaches makes it (the bots whose craft that
+    /// is do these quests, `--craft`).
     Craft,
     /// Get an item some other way: handed out by the quest's Java handler during a dialog (not
     /// parsed), or the reward of another quest.
@@ -62,7 +63,7 @@ pub enum Need {
 impl Need {
     /// Whether the bot does this.
     pub fn supported(self) -> bool {
-        !matches!(self, Need::NoLogic | Need::GetItem | Need::PvpKill | Need::Craft)
+        !matches!(self, Need::NoLogic | Need::GetItem | Need::PvpKill)
     }
 }
 
@@ -119,7 +120,7 @@ pub fn needs(data: &GameData, t: &QuestTemplate, race: QuestRace) -> BTreeSet<Ne
             Need::Gather
         } else if sold {
             Need::Buy
-        } else if q.crafted.contains(item) {
+        } else if data.recipes.making(*item).any(|r| aion_data::professions::CRAFTS.contains(&r.skill) && r.for_race(race) && !r.limited && r.dp == 0 && r.skillpoint <= 399) {
             Need::Craft
         } else {
             Need::GetItem

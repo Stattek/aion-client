@@ -169,6 +169,10 @@ pub struct QuestTemplate {
     pub can_report: bool,
     /// Crafting quest.
     pub crafting: bool,
+    /// `combineskill` / `combine_skillpoint`: the craft (or gathering skill; -1: any) and the
+    /// level of it the quest wants (`QuestService.checkCombineSkill`).
+    pub combine_skill: Option<i32>,
+    pub combine_skillpoint: u16,
     /// `cannot_share`: group members can't be given it (CM_QUEST_SHARE).
     pub cannot_share: bool,
     pub kills: Vec<QuestKill>,
@@ -204,6 +208,8 @@ impl QuestTemplate {
             max_repeat: 1,
             can_report: false,
             crafting: false,
+            combine_skill: None,
+            combine_skillpoint: 0,
             cannot_share: false,
             kills: Vec::new(),
             collect: Vec::new(),
@@ -360,7 +366,8 @@ impl QuestData {
                 load_handlers(&handlers, &mut quests)?;
             }
         }
-        let mut spawns = load_spawns(&[static_data.join("spawns/Npcs"), static_data.join("spawns/Instances")])?;
+        // (`Statics`: the capitals' craft tools, which arrive like gatherables)
+        let mut spawns = load_spawns(&[static_data.join("spawns/Npcs"), static_data.join("spawns/Instances"), static_data.join("spawns/Statics")])?;
         let gather = load_spawns(&[static_data.join("spawns/Gather")])?;
         let gatherables = gather.keys().copied().collect();
         for (id, spots) in gather {
@@ -428,7 +435,9 @@ fn load_templates(path: &Path) -> Result<HashMap<u32, QuestTemplate>> {
                 q.max_level = attr(&e, b"maxlevel_permitted").and_then(|v| v.parse().ok()).unwrap_or(0);
                 q.max_repeat = attr(&e, b"max_repeat_count").and_then(|v| v.parse().ok()).unwrap_or(1);
                 q.can_report = attr(&e, b"can_report").as_deref() == Some("true");
-                q.crafting = attr(&e, b"combineskill").is_some();
+                q.combine_skill = attr(&e, b"combineskill").and_then(|v| v.parse().ok());
+                q.combine_skillpoint = attr(&e, b"combine_skillpoint").and_then(|v| v.parse().ok()).unwrap_or(0);
+                q.crafting = q.combine_skill.is_some();
                 q.cannot_share = attr(&e, b"cannot_share").as_deref() == Some("true");
                 if let Some(old) = cur.replace(q) {
                     quests.insert(old.id, old);
