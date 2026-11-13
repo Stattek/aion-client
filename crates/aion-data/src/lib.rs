@@ -7,6 +7,7 @@
 //! animation files' hit events); the server data mirrors them.
 
 pub mod decompose;
+pub mod doors;
 pub mod items;
 pub mod motion;
 pub mod professions;
@@ -26,6 +27,7 @@ pub use quests::{GatherLimits, NpcTemplate, QuestData, QuestDrop, QuestKill, Que
 pub use travel::{FlyPath, FlyRing, MapInfo, Point, PortalPath, Prism, TeleLocation, TeleportKind, TravelData, WindstreamPoint};
 pub use siege::{Fortress, SiegeData, SiegeRace, SiegeSet, SiegeSpawn};
 pub use decompose::{Decomposable, DecomposableData};
+pub use doors::{DoorData, DoorTemplate};
 pub use recipes::{Recipe, RecipeData, WorkOrder};
 pub use items::{group_gear, is_magical_class, mask, slot, Buff, Consumable, Gear, ItemData, ItemTemplate, StigmaInfo, WeaponStats};
 pub use skills::{Activation, Chain, Counter, Mastery, SkillData, SkillMotion, SkillTemplate};
@@ -63,6 +65,8 @@ pub struct GameData {
     pub items: ItemData,
     /// Bundles and sacks: what they open into.
     pub decomposables: DecomposableData,
+    /// Doors by map and static id.
+    pub doors: DoorData,
     /// Quests done alone: they send the player into an instance of their own, or need NPCs
     /// found only in instances one player may enter (`solo`).
     pub solo_quests: HashSet<u32>,
@@ -89,6 +93,7 @@ impl GameData {
             travel,
             items: ItemData::load(&static_data.join("items/item_templates.xml"))?,
             decomposables: DecomposableData::load(&static_data.join("decomposable_items/decomposable_items.xml"))?,
+            doors: DoorData::load(&static_data.join("staticdoors/staticdoor_templates.xml")).unwrap_or_default(),
             solo_quests,
             group_quests,
             siege,

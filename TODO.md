@@ -110,8 +110,8 @@ Bot behaviour still to build, in order.
      outside and whisper, trying again when the player changes map or after 5 minutes.
    - `--instance-first` (`make run-instance`): the first bot gets a party for the nearest group
      instance of its level and leads it in without a quest, hunts there up to 10 minutes.
-   - Not done: alliances; doors, keys and levers inside instances (the navmesh leaves doors
-     out); boss mechanics; elite packs (pulled like any monster); the daily entry counts and
+   - Not done: alliances; getting keys and pulling levers inside instances (doors themselves:
+     item 11); boss mechanics; elite packs (pulled like any monster); the daily entry counts and
      cooldowns aren't known before the door says so; loot rolls; instances entered through a
      fortress or by registration (Abyss chambers, Dredgion: no portal route in the data).
 7. **Getting out of places with no way out** (done)
@@ -178,3 +178,23 @@ Bot behaviour still to build, in order.
     - Not done: the expert/master grade quests (skill 399+), the bonus item (craft type 1),
       morphing, crafting gear or potions for own use or the broker, gathering runs when a quest
       needs more skill than the bot has, node spots remembered across the map.
+
+11. **Doors** (built, unit/data-tested; not seen live: of the maps with doors only instances from
+    level 30 up are on the bots' way, Nochsana and Fire Temple have none)
+    - Why: the navmesh is built without door meshes (they can despawn), and the server lets a
+      character walk through a closed door, so bots walked through doors no player could pass.
+    - `make doors` (part of `make nav`) writes `nav/doors.txt`: the box of every door mesh in the
+      geodata, 858 of the 889 doors in `staticdoor_templates.xml` (63 maps, all but one
+      instances). Without the file the bots ignore doors and say so once.
+    - Door states come as the doors come into sight (SM_GATHERABLE_INFO: 9 open, 10 closed) and
+      change with SM_EMOTION OPEN_DOOR/CLOSE_DOOR; they are remembered until the map changes.
+    - A closed door on the bot's way that players can open (clickable, and no key or its key in
+      the cube) is opened from within 4 m: CM_OPEN_STATICDOOR. The server takes the key.
+    - A closed door they can't open (570 of 889 are clickable, 248 want a key; the others only
+      open by script: a boss dies, a lever is pulled) is a wall: a path through it counts as no
+      path, and a walk that comes up to one stops and plans again. A door not seen yet has no
+      say: the bot walks up and looks.
+    - Not done: getting keys (drops of named monsters) or doing what opens a script's door;
+      another way round a shut door (the path search doesn't know doors, it only refuses the
+      path it found); the 31 doors without a mesh; house doors; fortress gates (they are NPCs,
+      see sieges).

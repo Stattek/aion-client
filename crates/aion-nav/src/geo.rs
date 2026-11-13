@@ -314,6 +314,8 @@ pub struct GeoMap {
     /// Instances skipped because they can despawn (doors, town objects, event objects, …).
     pub despawnable: usize,
     pub missing_models: usize,
+    /// The door meshes among them (`DespawnableType` 6 and 7: a door's closed and open state).
+    pub doors: Vec<crate::doors::GeoDoor>,
 }
 
 impl GeoMap {
@@ -329,6 +331,15 @@ impl GeoMap {
             return Err(NavError::NoGeo(map_id));
         }
         map.index();
+        Ok(map)
+    }
+
+    /// The map's mesh instances and doors only (no terrain, no index).
+    pub fn load_instances(geo_dir: &Path, map_id: u32, models: &Models) -> Result<Self> {
+        let mut map = GeoMap { map_id, ..Default::default() };
+        let geo = geo_dir.join(format!("{map_id}.geo"));
+        let data = read(&geo)?;
+        map.parse_instances(&data, &geo, models)?;
         Ok(map)
     }
 
@@ -352,10 +363,14 @@ impl GeoMap {
             }
             let scale = [c.f32()?, c.f32()?, c.f32()?];
             let kind = c.u8()?;
-            let _id = c.u16()?;
+            let id = c.u16()?;
             let _town_level = c.u8()?;
             if kind > 0 {
                 self.despawnable += 1;
+                if let (6 | 7, Some(model)) = (kind, models.by_name.get(&name)) {
+                    let bounds = Instance::new(model.clone(), r, scale, t).bounds;
+                    self.doors.push(crate::doors::GeoDoor { id: id as u32, open_state: kind == 7, bounds });
+                }
                 continue;
             }
             match models.by_name.get(&name) {

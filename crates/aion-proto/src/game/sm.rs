@@ -274,7 +274,9 @@ pub enum ServerPacket {
     /// Answer to CM_WINDSTREAM.
     Windstream { state: u32, success: bool },
     /// Gatherable (ore, plant) or static object in sight.
-    GatherableInfo { object_id: u32, template_id: u32, position: Position },
+    /// `static_id`: its id in the map's data (doors are opened by it); `state`: 9 an open door,
+    /// 10 a closed one, 1 anything else.
+    GatherableInfo { object_id: u32, static_id: u32, template_id: u32, state: u16, position: Position },
     /// Gathering progress: action 0 start, 1-3 progress, 5 cancelled, 6 success, 7 failure, 8 taken by someone else.
     GatherUpdate { action: u8, item_id: u32 },
     /// Crafting progress (SM_CRAFT_UPDATE): action 0 start (and 3: a critical, starting over for
@@ -302,8 +304,17 @@ pub struct PlayMovie {
     pub no_skip: u8,
 }
 
+/// SM_GATHERABLE_INFO `state` of doors.
+pub mod door_state {
+    pub const OPEN: u16 = 9;
+    pub const CLOSED: u16 = 10;
+}
+
 /// `EmotionType` ids the bot cares about.
 pub mod emotion {
+    /// A door opened or closed (`StaticDoor.setOpen`): the sender is the door's static id.
+    pub const OPEN_DOOR: u8 = 31;
+    pub const CLOSE_DOOR: u8 = 32;
     /// Quest/teleporter flight along a path (value: flight path id); the client flies it and
     /// answers CM_EMOTION LAND_FLYTELEPORT (7) at the end.
     pub const START_FLYTELEPORT: u8 = 6;
@@ -755,8 +766,10 @@ impl ServerPacket {
             sm::GATHERABLE_INFO => {
                 let (x, y, z) = (r.f32()?, r.f32()?, r.f32()?);
                 let object_id = r.u32()?;
-                r.skip(4)?;
-                ServerPacket::GatherableInfo { object_id, template_id: r.u32()?, position: Position { x, y, z, heading: 0 } }
+                let static_id = r.u32()?;
+                let template_id = r.u32()?;
+                let state = if r.remaining() >= 2 { r.u16()? } else { 1 };
+                ServerPacket::GatherableInfo { object_id, static_id, template_id, state, position: Position { x, y, z, heading: 0 } }
             }
             sm::GATHER_UPDATE => {
                 r.skip(2)?;

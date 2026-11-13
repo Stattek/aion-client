@@ -201,11 +201,27 @@ pub fn path_len(from: [f32; 3], corners: &[[f32; 3]]) -> f32 {
 pub struct NavRegistry {
     dir: PathBuf,
     maps: Mutex<HashMap<u32, Option<Arc<NavMap>>>>,
+    /// Door boxes by map (`doors.txt`), read on first use.
+    doors: std::sync::OnceLock<HashMap<u32, Vec<crate::doors::DoorBox>>>,
 }
 
 impl NavRegistry {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, maps: Mutex::new(HashMap::new()) }
+        Self { dir, maps: Mutex::new(HashMap::new()), doors: std::sync::OnceLock::new() }
+    }
+
+    /// The boxes of a map's doors (`aion-nav-build --doors`); none when that file is missing.
+    pub fn doors(&self, map_id: u32) -> &[crate::doors::DoorBox] {
+        let all = self.doors.get_or_init(|| {
+            let doors = crate::doors::read_doors(&self.dir);
+            if doors.is_empty() {
+                warn!(dir = %self.dir.display(), "no doors.txt (aion-nav-build --doors): doors are ignored");
+            } else {
+                info!(maps = doors.len(), doors = doors.values().map(Vec::len).sum::<usize>(), "door boxes loaded");
+            }
+            doors
+        });
+        all.get(&map_id).map_or(&[], Vec::as_slice)
     }
 
     /// The map's navmesh, or `None` if it has no (readable) `.nav` file.

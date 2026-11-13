@@ -47,7 +47,7 @@ INSTANCE_FLAG := $(if $(filter 1,$(INSTANCES)),--instances,--no-instances)
 BOT = ./target/release/aion-bot
 export AION_STATIC_DATA = $(STATIC_DATA)
 
-.PHONY: help build test run run-group run-broker run-escape run-siege run-train run-craft run-instance audit nav
+.PHONY: doors help build test run run-group run-broker run-escape run-siege run-train run-craft run-instance audit nav
 
 help:
 	@echo "make build      release build of the bot"
@@ -61,7 +61,8 @@ help:
 	@echo "make run-craft  same, with --craft-first (the first bot goes to its craft's master for work orders at once)"
 	@echo "make run-instance same, with --instance-first (the first bot gets a party for the nearest group instance of its level and leads it in)"
 	@echo "make audit      per-race quest coverage report"
-	@echo "make nav        build missing navmeshes into $(NAV)/ (all maps: ~20 min, 1.3 GB)"
+	@echo "make nav        build missing navmeshes into $(NAV)/ (all maps: ~20 min, 1.3 GB), and doors.txt"
+	@echo "make doors      only $(NAV)/doors.txt: the boxes of every door in the geodata (a second; bots ignore doors without it)"
 	@echo "Test flags for the first bot via EXTRA, e.g. EXTRA=--sell-first (sell now), --bind-first, --recruit-first, --broker-first, --escape-first, --siege-first, --train-first, --craft-first, --instance-first."
 	@echo "Group instances and [Group] quests: INSTANCES=$(INSTANCES) (parties of 3+ bots; 0 turns it off, bots still follow a player who leads them into an instance)."
 	@echo "Gathering and crafting: GATHER=$(GATHER) (essencetapping along the way), AETHERTAP=$(AETHERTAP) (aether in the air), CRAFT=$(CRAFT) (a craft, its quests, work orders); 0 turns one off."
@@ -111,5 +112,8 @@ run-instance:
 audit: build
 	$(BOT) --audit-quests --nav $(NAV) --data $(STATIC_DATA)
 
-nav:
+nav: doors
 	$(CARGO) run --release -p aion-nav --bin aion-nav-build -- --geo $(SERVER_DATA)/geo --out $(NAV) --all --skip-existing
+
+doors:
+	$(CARGO) run --release -p aion-nav --bin aion-nav-build -- --geo $(SERVER_DATA)/geo --out $(NAV) --doors

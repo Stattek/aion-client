@@ -33,6 +33,10 @@ struct Args {
     /// Skip maps whose `.nav` already exists.
     #[arg(long)]
     skip_existing: bool,
+    /// Only write `doors.txt` (the boxes of every door mesh, by map and door id) for all maps
+    /// with geodata; no navmesh is built.
+    #[arg(long)]
+    doors: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -41,12 +45,26 @@ fn main() -> anyhow::Result<()> {
         .with_target(false)
         .init();
     let args = Args::parse();
-    let maps = if args.all { geo::map_ids(&args.geo)? } else { args.maps.clone() };
+    let maps = if args.all || args.doors { geo::map_ids(&args.geo)? } else { args.maps.clone() };
     anyhow::ensure!(!maps.is_empty(), "nothing to build: pass --map <id> or --all");
 
     let started = Instant::now();
     let models = Models::load(&args.geo).context("loading models.mesh")?;
     info!(models = models.by_name.len(), ms = started.elapsed().as_millis() as u64, "models loaded");
+    if args.doors {
+        let mut out = Vec::new();
+        for map_id in maps {
+            let Ok(map) = GeoMap::load_instances(&args.geo, map_id, &models) else { continue };
+            let boxes = aion_nav::doors::door_boxes(&map.doors);
+            if !boxes.is_empty() {
+                info!(map_id, doors = boxes.len(), meshes = map.doors.len(), "doors");
+                out.push((map_id, boxes));
+            }
+        }
+        let path = aion_nav::doors::write_doors(&args.out, &out)?;
+        info!(maps = out.len(), doors = out.iter().map(|(_, d)| d.len()).sum::<usize>(), "wrote {}", path.display());
+        return Ok(());
+    }
     let params = BuildParams::default();
     for map_id in maps {
         if args.skip_existing && NavFile::path(&args.out, map_id).is_file() {

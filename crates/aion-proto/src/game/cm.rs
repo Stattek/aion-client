@@ -231,6 +231,14 @@ pub mod find_group {
     }
 }
 
+/// CM_OPEN_STATICDOOR: u32 door static id (client builder `0x10337710`, length 11). The server
+/// opens it when we stand within 5 m of the door's mesh and hold its key, if it has one.
+pub fn open_static_door(door_id: u32) -> Vec<u8> {
+    let mut w = client_packet(cm::OPEN_STATICDOOR);
+    w.u32(door_id);
+    w.into_inner()
+}
+
 /// CM_INSTANCE_LEAVE: empty (the "leave instance" button; only some instance handlers act on it).
 pub fn instance_leave() -> Vec<u8> {
     client_packet(cm::INSTANCE_LEAVE).into_inner()

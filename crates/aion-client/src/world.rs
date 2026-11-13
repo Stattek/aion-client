@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use aion_proto::game::sm::{
-    emotion, group_event, loot_status, quest_status, Application, GroupMember, ItemState, NpcInfo, QuestEntry, Recruitment, ServerPacket, SiegeLoc, StatsInfo,
+    door_state, emotion, group_event, loot_status, quest_status, Application, GroupMember, ItemState, NpcInfo, QuestEntry, Recruitment, ServerPacket, SiegeLoc, StatsInfo,
 };
 use aion_proto::game::types::Position;
 
@@ -114,6 +114,9 @@ pub struct World {
     pub item_states: HashMap<u32, ItemState>,
     /// Gatherables and static objects in sight: object id → (template id, position).
     pub gatherables: HashMap<u32, (u32, Position)>,
+    /// Doors of this map seen so far: static id → open. Kept when they go out of sight (their
+    /// last state is the best guess), dropped with the map.
+    pub doors: HashMap<u32, bool>,
     /// Flight time left and maximum, in seconds of flight (SM_FLY_TIME).
     pub fp: u32,
     pub max_fp: u32,
@@ -433,9 +436,15 @@ impl World {
             ServerPacket::TeleportLoc { .. } => return Some(WorldEvent::TeleportStarted),
             ServerPacket::TeleportMap { npc, .. } => return Some(WorldEvent::TeleportMap { npc: *npc }),
             ServerPacket::Windstream { state, success } => return Some(WorldEvent::Windstream { state: *state, success: *success }),
-            ServerPacket::GatherableInfo { object_id, template_id, position } => {
-                self.gatherables.insert(*object_id, (*template_id, *position));
+            ServerPacket::GatherableInfo { object_id, static_id, template_id, state, position } => {
+                match *state {
+                    door_state::OPEN => drop(self.doors.insert(*static_id, true)),
+                    door_state::CLOSED => drop(self.doors.insert(*static_id, false)),
+                    _ => drop(self.gatherables.insert(*object_id, (*template_id, *position))),
+                }
             }
+            ServerPacket::Emotion { sender, emotion: emotion::OPEN_DOOR, .. } => drop(self.doors.insert(*sender, true)),
+            ServerPacket::Emotion { sender, emotion: emotion::CLOSE_DOOR, .. } => drop(self.doors.insert(*sender, false)),
             ServerPacket::GatherUpdate { action, .. } => return Some(WorldEvent::Gather(*action)),
             ServerPacket::CraftUpdate { action, .. } => return Some(WorldEvent::Craft(*action)),
             ServerPacket::RecipeList { recipes } => self.recipes = recipes.iter().copied().collect(),
@@ -644,6 +653,7 @@ impl World {
                 self.world_id = *world_id;
                 self.client_world_id = *client_world_id;
                 self.gatherables.clear();
+                self.doors.clear();
                 self.position = *position;
                 self.dead = false;
                 self.respawned = true;

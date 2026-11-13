@@ -5,6 +5,7 @@
 //! [`NavMap`] answers queries, pulling in the tiles around each query as needed.
 
 pub mod build;
+pub mod doors;
 pub mod geo;
 pub mod links;
 pub mod query;
@@ -18,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use build::{BuildParams, TileGrid};
+pub use doors::DoorBox;
 pub use links::{Leap, LeapKind, LeapLimits};
 pub use query::{NavMap, NavRegistry};
 pub use store::NavFile;

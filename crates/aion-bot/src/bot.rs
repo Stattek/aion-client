@@ -37,6 +37,7 @@ mod chat_lines;
 mod commands;
 mod consumables;
 mod crafting;
+mod doors;
 mod escape;
 mod gathering;
 mod siege;
@@ -622,6 +623,8 @@ struct Bot<'a> {
     crafting: CraftPlan,
     /// Group instances: the door, the run, the way out (`--instances`).
     instance: InstancePlan,
+    /// Doors asked to open, doors that wouldn't.
+    doors: doors::DoorPlan,
     /// In a group: the member we follow now (the quest driver, or a player leading); none when we
     /// drive or play alone.
     guide: Option<u32>,
@@ -720,6 +723,7 @@ async fn play(
         gathering,
         crafting,
         instance,
+        doors: doors::DoorPlan::default(),
         guide: None,
         chat: args.chat.then(|| chat::ChatPlan::new(name.clone())),
         commands: std::collections::VecDeque::new(),
@@ -743,6 +747,7 @@ async fn play(
                         bot.on_stigma_packet(s, &packet)?;
                         if let ServerPacket::SystemMessage { msg_id, .. } = &packet {
                             bot.on_instance_message(*msg_id);
+                            bot.on_door_message(*msg_id);
                             bot.on_gear_message(*msg_id);
                             bot.on_shop_message(s, *msg_id)?;
                         }
@@ -1519,6 +1524,10 @@ impl Bot<'_> {
                             raw = Some(detour);
                         }
                     }
+                }
+                // a door that is shut for us is a wall the navmesh doesn't have
+                if raw.as_ref().is_some_and(|path| self.shut_door_on(from, path).is_some()) {
+                    raw = None;
                 }
                 // can't walk there: fly (Daevas, in fly areas) before looking for a flight transport
                 if raw.is_none() {
@@ -2511,6 +2520,8 @@ impl Bot<'_> {
         if matches!(self.state, State::Attacking { .. } | State::Moving { goal: Goal::Attack(_), .. }) {
             self.consumable_step(s)?;
         }
+        // a closed door on our way: open it, or stop in front of it
+        self.door_step(s)?;
         // heal out: back to the enemy before the next attack or offensive skill
         if self.retarget.is_some() && !self.skills.as_ref().is_some_and(|b| b.busy()) {
             if let Some(enemy) = self.retarget.take().filter(|e| self.world.npcs.get(e).is_some_and(|n| !n.dead)) {
