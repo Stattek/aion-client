@@ -33,6 +33,11 @@ pub enum Need {
     Travel,
     /// Some of it happens in an instance (portal entry).
     Instance,
+    /// It takes a party: a `[Group]` quest, or part of it happens in a group instance (bots get
+    /// three or more together first, `--instances`).
+    Group,
+    /// It takes an alliance or a league (the name says so, or its instance takes more than six).
+    Alliance,
     /// A quest flight (SM_EMOTION START_FLYTELEPORT) whose end advances the quest.
     FlightPath,
     /// Ride a windstream.
@@ -63,7 +68,7 @@ pub enum Need {
 impl Need {
     /// Whether the bot does this.
     pub fn supported(self) -> bool {
-        !matches!(self, Need::NoLogic | Need::GetItem | Need::PvpKill)
+        !matches!(self, Need::NoLogic | Need::GetItem | Need::PvpKill | Need::Alliance)
     }
 }
 
@@ -174,6 +179,9 @@ pub fn needs(data: &GameData, t: &QuestTemplate, race: QuestRace) -> BTreeSet<Ne
     }
     if maps.iter().any(|m| data.travel.is_instance(*m)) {
         n.insert(Need::Instance);
+    }
+    if let Some(need) = data.group_need(t.id) {
+        n.insert(if need.alliance { Need::Alliance } else { Need::Group });
     }
     n
 }

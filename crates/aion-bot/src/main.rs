@@ -151,6 +151,20 @@ pub struct Args {
     /// Testing crafting: the first bot of the run goes to its craft's master for work orders right away.
     #[arg(long)]
     pub craft_first: bool,
+    /// Group instances and group quests (on unless `--no-instances`): bots get a party of three
+    /// or more together for quests named `[Group]` and quests inside group instances, gather at
+    /// the instance's door, go in together and come back to its start after deaths. Without it
+    /// they leave instance quests alone and play `[Group]` quests like any other. Bots in a party
+    /// a player leads follow the player into instances either way.
+    #[arg(long, overrides_with = "no_instances")]
+    pub instances: bool,
+    /// Turns `--instances` off.
+    #[arg(long, overrides_with = "instances")]
+    pub no_instances: bool,
+    /// Testing instances: the first bot of the run gets a party together for the nearest group
+    /// instance of its level and leads it in, with or without a quest there.
+    #[arg(long)]
+    pub instance_first: bool,
     /// Small talk: bots say early-2000s MMO things now and then, on level ups and deaths, and
     /// answer what bots and players of their race say nearby.
     #[arg(long)]

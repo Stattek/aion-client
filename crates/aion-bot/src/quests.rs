@@ -195,17 +195,50 @@ struct Edge {
 }
 
 /// Whether a route may take an edge leading to a map, given what that map is (`instance`), whether
-/// the route ends there and whether we are in a group. An instance is never a way through (each
+/// the route ends there and whether we have the party for it (`party`). An instance is never a way through (each
 /// entry makes a new one, with cooldowns and level limits, and its exit is no shortcut), only a
-/// destination; the server wants a group for one that takes 2-6 players, an alliance beyond that.
-fn enterable(instance: Option<u8>, destination: bool, grouped: bool) -> bool {
+/// destination; the server wants a group for one that takes 3 or 6 players and an alliance or a
+/// league for every other size above one (`PortalService.checkPlayerSize`).
+fn enterable(instance: Option<u8>, destination: bool, party: bool) -> bool {
     match instance {
         None => true,
         Some(_) if !destination => false,
         Some(0 | 1) => true,
-        Some(2..=6) => grouped,
+        Some(3 | 6) => party,
         Some(_) => false,
     }
+}
+
+/// Bots in a group before they take on a group quest or a group instance on their own.
+pub const PARTY_MIN: usize = 3;
+
+/// The group the bot is in, as far as party quests care (`Brain::set_party`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Party {
+    /// Members online, us included (1 when alone).
+    pub size: usize,
+    /// A player leads it: where they go, we go, whatever the size.
+    pub player_led: bool,
+    /// `--instances`: bots form parties for group quests and instances on their own.
+    pub enabled: bool,
+}
+
+impl Party {
+    /// Enough of a party for group quests and group instances.
+    pub fn ready(&self) -> bool {
+        self.player_led || (self.enabled && self.size >= PARTY_MIN)
+    }
+}
+
+/// Who a route is for (`Brain::search`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    /// Our own goals: group instances take a party (`Party::ready`).
+    Own,
+    /// Following a player who leads our party.
+    Following,
+    /// As if we had a party.
+    AnyParty,
 }
 
 /// A quest of our race the bot can do, and where to pick it up: (starter NPC, map) on maps that
@@ -311,6 +344,11 @@ pub struct Brain {
     work_order: Option<u32>,
     /// A started work order with nothing left to do (materials used up by failed crafts).
     stuck_order: Option<u32>,
+    /// Our group (`set_party`): group quests and group instances wait for a party.
+    party: Party,
+    /// Instances the server refused us at the door (cooldown, level, no party): map → until when
+    /// routes leave them out.
+    refused_instances: HashMap<u32, Instant>,
 }
 
 /// A quest the server didn't offer on its map isn't fetched from other maps for this long.
@@ -358,7 +396,122 @@ impl Brain {
             craft: None,
             work_order: None,
             stuck_order: None,
+            party: Party::default(),
+            refused_instances: HashMap::new(),
         }
+    }
+
+    /// The group we are in now (the bot keeps this current).
+    pub fn set_party(&mut self, party: Party) {
+        self.party = party;
+    }
+
+    pub fn party(&self) -> Party {
+        self.party
+    }
+
+    fn elyos(&self) -> bool {
+        self.race != QuestRace::Asmodians
+    }
+
+    /// Whether we could enter this instance now as far as our data goes: level in its range and
+    /// not refused at the door lately.
+    pub fn instance_open(&self, world: &World, map: u32) -> bool {
+        self.data.travel.instance_level_ok(map, self.elyos(), world.stats.level.min(255) as u8) && !self.instance_refused(map)
+    }
+
+    fn instance_refused(&self, map: u32) -> bool {
+        self.refused_instances.get(&map).is_some_and(|until| Instant::now() < *until)
+    }
+
+    /// The server turned us away at an instance's door: routes leave it out for `d`.
+    pub fn refuse_instance(&mut self, map: u32, d: Duration) {
+        self.refused_instances.insert(map, Instant::now() + d);
+    }
+
+    /// The reasons for refusals may be gone (the leader we follow went somewhere else).
+    pub fn forget_refused_instances(&mut self) {
+        self.refused_instances.clear();
+    }
+
+    /// A quest that waits for a party: alliance quests always; quests in a group instance until
+    /// we are in a party (`Party::ready`) whose instance we may enter; `[Group]` quests of the
+    /// open world until we are in a party, when bots form parties at all (`--instances`; without
+    /// it they are played like any other quest).
+    pub fn held(&self, world: &World, quest: u32) -> bool {
+        let Some(need) = self.data.group_need(quest) else { return false };
+        match need.instance {
+            _ if need.alliance => need.instance.is_some() || self.party.enabled,
+            Some(map) => !self.party.ready() || !self.instance_open(world, map),
+            None => self.party.enabled && !self.party.ready(),
+        }
+    }
+
+    /// The quest we want a party for: a held group quest (`held`) that only lacks the party — one
+    /// in progress first (instance quests before open-world ones), then one offered on this map
+    /// that fits our level. With the instance it happens in, if any.
+    pub fn party_quest(&self, world: &World) -> Option<(u32, Option<u32>)> {
+        if !self.party.enabled || self.party.ready() {
+            return None;
+        }
+        let level = world.stats.level.min(255) as u8;
+        let lacks_party = |quest: u32| -> Option<Option<u32>> {
+            let need = self.data.group_need(quest).filter(|n| !n.alliance)?;
+            let t = self.data.quests.get(quest).filter(|t| self.wanted(t))?;
+            let fit = level >= t.min_level && level - t.min_level <= LEVEL_FIT && need.instance.is_none_or(|m| self.instance_open(world, m));
+            (fit && !self.shelved(quest)).then_some(need.instance)
+        };
+        let active = world
+            .quests
+            .values()
+            .filter(|q| matches!(q.status, quest_status::START | quest_status::REWARD))
+            .filter_map(|q| lacks_party(q.quest_id).map(|i| (i.is_none(), q.quest_id, i)))
+            .min();
+        let offered = || {
+            world
+                .nearby_quests
+                .iter()
+                .filter(|(id, available)| *available && !world.is_completed(*id) && world.quest(*id).is_none_or(|q| q.status == quest_status::NONE || q.status == quest_status::LOCKED))
+                .filter_map(|(id, _)| lacks_party(*id).map(|i| (i.is_none(), *id, i)))
+                .min()
+        };
+        active.or_else(offered).map(|(_, quest, instance)| (quest, instance))
+    }
+
+    /// The group instances of our level we could go to, nearest first (map, hops), whether or not
+    /// we have a party yet (`--instance-first`).
+    pub fn instances_in_reach(&self, world: &World) -> Vec<(u32, u32)> {
+        let mut out: Vec<(u32, u32)> = self
+            .data
+            .travel
+            .maps
+            .keys()
+            .copied()
+            .filter(|m| self.data.travel.group_instance(*m) && self.instance_open(world, *m))
+            .filter_map(|m| self.search(world, &[m], Entry::AnyParty).map(|(_, hops)| (m, hops)))
+            .collect();
+        out.sort_by_key(|(m, hops)| (*hops, *m));
+        out
+    }
+
+    /// The way out of an instance: its portal to a map that is none.
+    pub fn exit_of(&self, map: u32) -> Option<(u32, Hop)> {
+        self.edges.get(&map).into_iter().flatten().find(|e| e.instance.is_none() && !self.hop_refused(e.npc, e.hop)).map(|e| (e.npc, e.hop))
+    }
+
+    /// The map a hop from `npc` leads to.
+    pub fn hop_map(&self, npc: u32, hop: Hop) -> Option<u32> {
+        self.edges.values().flatten().find(|e| e.npc == npc && e.hop == hop).map(|e| e.to_map)
+    }
+
+    /// Holds a quest back for `d` without counting it as a failure (a party run given up).
+    pub fn hold(&mut self, quest: u32, why: &str, d: Duration) {
+        self.shelve_for(quest, why, d);
+    }
+
+    /// Our quests in progress that happen in this instance.
+    pub fn quests_in_instance(&self, world: &World, map: u32) -> Vec<u32> {
+        world.quests.keys().copied().filter(|q| self.data.group_need(*q).is_some_and(|n| n.instance == Some(map))).collect()
     }
 
     pub fn set_craft(&mut self, craft: Option<u16>) {
@@ -591,6 +744,7 @@ impl Brain {
             && world.quest(quest).is_none_or(|q| q.status == quest_status::NONE || q.status == quest_status::LOCKED)
             && !self.shelved(quest)
             && !self.data.solo(quest)
+            && !self.held(world, quest)
             && !self.gathering_beyond_us(world, t)
     }
 
@@ -704,7 +858,20 @@ impl Brain {
 
     /// First hop towards any of `maps` (breadth first over teleporters and portals we can pay for).
     pub fn route(&self, world: &World, maps: &[u32]) -> Option<(u32, Hop)> {
-        self.search(world, maps).map(|(hop, _)| hop)
+        self.search(world, maps, Entry::Own).map(|(hop, _)| hop)
+    }
+
+    /// `route` to the map of a player who leads our party: any group gets us into the group
+    /// instance they are in (the server puts us into theirs), and whether our level may enter is
+    /// left to the server.
+    pub fn route_following(&self, world: &World, maps: &[u32]) -> Option<(u32, Hop)> {
+        self.search(world, maps, Entry::Following).map(|(hop, _)| hop)
+    }
+
+    /// `route` to an instance as if we had the party for it (`--instance-first`, and to see how
+    /// far one is).
+    pub fn route_with_party(&self, world: &World, maps: &[u32]) -> Option<(u32, Hop)> {
+        self.search(world, maps, Entry::AnyParty).map(|(hop, _)| hop)
     }
 
     /// Map changes (teleports, portals) from here to `map`; `None` when out of reach.
@@ -712,7 +879,7 @@ impl Brain {
         if map == world.world_id {
             return Some(0);
         }
-        self.search(world, &[map]).map(|(_, n)| n)
+        self.search(world, &[map], Entry::Own).map(|(_, n)| n)
     }
 
     /// A teleporter or portal did nothing when asked: routes avoid that hop for a while.
@@ -727,18 +894,25 @@ impl Brain {
 
     /// Breadth first search: the first hop towards any of `maps`, and how many hops it takes. A
     /// teleport counts only if the kinah we have covers it along with the teleports before it.
-    fn search(&self, world: &World, maps: &[u32]) -> Option<((u32, Hop), u32)> {
+    fn search(&self, world: &World, maps: &[u32], entry: Entry) -> Option<((u32, Hop), u32)> {
         let from = world.world_id;
         if maps.contains(&from) {
             return None;
         }
         let level = world.stats.level.min(255) as u8;
         let kinah = world.item_count(KINAH);
-        let grouped = world.group.is_some();
+        let party = match entry {
+            Entry::Own => self.party.ready(),
+            Entry::Following => world.group.is_some(),
+            Entry::AnyParty => true,
+        };
+        // an instance at the end of the route: its level range and what its door told us lately
+        let open = |e: &Edge| e.instance.is_none() || ((entry == Entry::Following || self.data.travel.instance_level_ok(e.to_map, self.elyos(), level)) && !self.instance_refused(e.to_map));
         let usable = |e: &&Edge| {
             e.required_quest.is_none_or(|q| world.is_completed(q))
                 && level >= e.min_level
-                && enterable(e.instance, maps.contains(&e.to_map), grouped)
+                && enterable(e.instance, maps.contains(&e.to_map), party)
+                && open(e)
                 && !self.hop_refused(e.npc, e.hop)
         };
         // map → (first hop, hops, kinah spent)
@@ -895,7 +1069,7 @@ impl Brain {
             .quests
             .values()
             .filter(|q| matches!(q.status, quest_status::START | quest_status::REWARD))
-            .filter(|q| !self.shelved(q.quest_id))
+            .filter(|q| !self.shelved(q.quest_id) && !self.held(world, q.quest_id))
             .filter_map(|q| self.data.quests.get(q.quest_id).filter(|t| self.wanted(t)).map(|t| (*q, t.is_campaign())))
             .collect();
         active.sort_by_key(|(q, campaign)| (!ASCENSION.contains(&q.quest_id), q.status != quest_status::REWARD, !campaign, q.quest_id));
@@ -932,7 +1106,7 @@ impl Brain {
             .quests
             .values()
             .filter(|q| matches!(q.status, quest_status::START | quest_status::REWARD))
-            .filter(|q| !self.shelved(q.quest_id))
+            .filter(|q| !self.shelved(q.quest_id) && !self.held(world, q.quest_id))
             .filter_map(|q| self.data.quests.get(q.quest_id).filter(|t| self.wanted(t)).map(|t| (*q, t.is_campaign(), unlocks(q.quest_id))))
             .collect();
         active.sort_by_key(|(q, campaign, unlocking)| (!ASCENSION.contains(&q.quest_id), !campaign, !unlocking, q.status != quest_status::REWARD, q.quest_id));
@@ -993,6 +1167,9 @@ impl Brain {
             if self.shelved(id) || world.is_completed(id) || world.quest(id).is_some_and(|q| q.status != quest_status::NONE && q.status != quest_status::LOCKED) {
                 continue;
             }
+            if self.held(world, id) {
+                continue;
+            }
             let Some(t) = self.data.quests.get(id).filter(|t| self.wanted(t) && allowed(t)) else { continue };
             if !startable(world, t) || self.gathering_beyond_us(world, t) {
                 continue;
@@ -1014,7 +1191,7 @@ impl Brain {
     fn offer(&self, world: &World, later: &impl Fn(&QuestTemplate) -> bool, allowed: &impl Fn(&QuestTemplate) -> bool) -> Option<Task> {
         let mut offers: Vec<(bool, f32, u32, u32)> = Vec::new();
         for &(id, available) in &world.nearby_quests {
-            if !available || self.shelved(id) || world.is_completed(id) {
+            if !available || self.shelved(id) || world.is_completed(id) || self.held(world, id) {
                 continue;
             }
             if world.quest(id).is_some_and(|q| q.status != quest_status::NONE && q.status != quest_status::LOCKED) {
@@ -1749,10 +1926,11 @@ mod tests {
             items: Default::default(),
             decomposables: Default::default(),
             solo_quests: Default::default(),
+            group_quests: Default::default(),
             siege: Default::default(),
             recipes: Default::default(),
         };
-        let map = |instance, max_members| MapInfo { name: String::new(), instance, fly: false, max_members };
+        let map = |instance, max_members| MapInfo { instance, max_members, ..Default::default() };
         data.travel.maps.insert(1, map(false, None));
         data.travel.maps.insert(3, map(false, None));
         data.travel.maps.insert(5, map(true, Some(6)));
@@ -1780,9 +1958,29 @@ mod tests {
         assert_eq!(brain.route(&world, &[3]), Some(teleporter));
         // the instance itself: a solo one is open to anyone, a group one takes a group
         assert_eq!(brain.route(&world, &[6]), Some((902, Hop::Portal { dialog: Some(10000) })));
+        let door = Some((900, Hop::Portal { dialog: Some(10000) }));
         assert_eq!(brain.route(&world, &[5]), None);
+        // a group of two is no party; three bots are, when bots run instances at all
         world.group = Some(Default::default());
-        assert_eq!(brain.route(&world, &[5]), Some((900, Hop::Portal { dialog: Some(10000) })));
+        brain.set_party(Party { size: 2, player_led: false, enabled: true });
+        assert_eq!(brain.route(&world, &[5]), None);
+        brain.set_party(Party { size: 3, player_led: false, enabled: false });
+        assert_eq!(brain.route(&world, &[5]), None);
+        brain.set_party(Party { size: 3, player_led: false, enabled: true });
+        assert_eq!(brain.route(&world, &[5]), door);
+        assert_eq!(brain.hop_map(900, Hop::Portal { dialog: Some(10000) }), Some(5));
+        // a player leading us: any group follows them in, with or without `--instances`
+        brain.set_party(Party { size: 2, player_led: true, enabled: false });
+        assert_eq!(brain.route(&world, &[5]), door);
+        brain.set_party(Party { size: 2, player_led: false, enabled: false });
+        assert_eq!(brain.route_following(&world, &[5]), door);
+        // the door said no (cooldown, level): left out until that is forgotten
+        brain.refuse_instance(5, Duration::from_secs(60));
+        assert_eq!(brain.route_following(&world, &[5]), None);
+        assert_eq!(brain.route_with_party(&world, &[5]), None);
+        brain.forget_refused_instances();
+        assert_eq!(brain.route_with_party(&world, &[5]), door);
+        brain.set_party(Party { size: 3, player_led: false, enabled: true });
         // inside it, its exit is a way out
         world.world_id = 5;
         assert_eq!(brain.route(&world, &[3]), Some((901, Hop::Portal { dialog: Some(10000) })));
@@ -1803,6 +2001,7 @@ mod tests {
             items: Default::default(),
             decomposables: Default::default(),
             solo_quests: Default::default(),
+            group_quests: Default::default(),
             siege: Default::default(),
             recipes: Default::default(),
         };
@@ -2009,6 +2208,7 @@ mod tests {
             items: Default::default(),
             decomposables: Default::default(),
             solo_quests: Default::default(),
+            group_quests: Default::default(),
             siege: Default::default(),
             recipes: Default::default(),
         };
@@ -2037,6 +2237,7 @@ mod tests {
             items: Default::default(),
             decomposables: Default::default(),
             solo_quests: Default::default(),
+            group_quests: Default::default(),
             siege: Default::default(),
             recipes: Default::default(),
         };
@@ -2187,6 +2388,121 @@ mod tests {
         world.completed.insert(10, 1);
         assert_ne!(far(&brain, &world).map(|(q, _)| q), Some(20));
         assert!(!brain.would_take(&world, 20));
+    }
+
+    /// `world_quests` with quest 20 made a `[Group]` quest and quest 30 one in group instance 3
+    /// (levels 11-12).
+    fn party_quests() -> (Brain, World) {
+        let (brain, mut world) = world_quests();
+        let mut data = GameData {
+            skills: Default::default(),
+            motions: Default::default(),
+            quests: Default::default(),
+            travel: Default::default(),
+            items: Default::default(),
+            decomposables: Default::default(),
+            solo_quests: Default::default(),
+            group_quests: Default::default(),
+            siege: Default::default(),
+            recipes: Default::default(),
+        };
+        data.quests = aion_data::QuestData { quests: brain.data.quests.quests.clone(), spawns: brain.data.quests.spawns.clone(), ..Default::default() };
+        data.travel.teleporters = brain.data.travel.teleporters.clone();
+        data.travel.teleport_locations = brain.data.travel.teleport_locations.clone();
+        data.travel.maps.insert(3, aion_data::MapInfo { instance: true, max_members: Some(6), enter_levels: [(11, 12); 2], ..Default::default() });
+        data.group_quests.insert(20, aion_data::GroupNeed { instance: None, alliance: false });
+        data.group_quests.insert(30, aion_data::GroupNeed { instance: Some(3), alliance: false });
+        data.group_quests.insert(10, aion_data::GroupNeed { instance: None, alliance: true });
+        world.inventory.insert(7, (KINAH, 100_000));
+        world.nearby_quests = vec![(10, true), (20, true), (30, true)];
+        (Brain::new(Arc::new(data), QuestFocus::All, Race::Elyos, 0), world)
+    }
+
+    #[test]
+    fn group_quests_wait_for_a_party() {
+        let (mut brain, mut world) = party_quests();
+        let party = |size, enabled| Party { size, player_led: false, enabled };
+        // bots don't form parties (`--no-instances`): [Group] quests are played as before, the
+        // instance quest is not, and nobody is asked for
+        brain.set_party(party(1, false));
+        assert!(!brain.held(&world, 20) && brain.held(&world, 30) && !brain.held(&world, 10));
+        assert_eq!(brain.party_quest(&world), None);
+        assert!(brain.would_take(&world, 20) && !brain.would_take(&world, 30));
+        // they do: alone, both wait and one is what we want a party for (the offered instance
+        // quest before the open-world one); alliance quests are never taken
+        brain.set_party(party(1, true));
+        assert!(brain.held(&world, 20) && brain.held(&world, 30) && brain.held(&world, 10));
+        assert_eq!(brain.party_quest(&world), Some((30, Some(3))));
+        assert!(!brain.would_take(&world, 20));
+        assert!(brain.next_task(&world).is_none(), "{:?}", brain.next_task(&world));
+        // one in progress comes first
+        world.quests.insert(20, QuestEntry { quest_id: 20, status: quest_status::START, vars: 0 });
+        assert_eq!(brain.party_quest(&world), Some((20, None)));
+        assert!(brain.next_task(&world).is_none());
+        // a pair is no party; three are, and then nothing is asked for and the quests are on
+        brain.set_party(party(2, true));
+        assert!(brain.held(&world, 20));
+        brain.set_party(party(3, true));
+        assert!(!brain.held(&world, 20) && !brain.held(&world, 30) && brain.held(&world, 10));
+        assert_eq!(brain.party_quest(&world), None);
+        assert!(matches!(brain.next_task(&world), Some(t) if t.quest() == 20));
+        assert!(brain.would_take(&world, 30));
+        // the instance has a level range (11-12) and its door may have said no
+        world.stats.level = 13;
+        assert!(brain.held(&world, 30));
+        world.stats.level = 11;
+        brain.refuse_instance(3, Duration::from_secs(60));
+        assert!(brain.held(&world, 30));
+        brain.set_party(party(1, true));
+        world.quests.clear();
+        assert_eq!(brain.party_quest(&world), Some((20, None)), "a refused instance is not recruited for");
+        // a player's party is one at any size
+        brain.forget_refused_instances();
+        brain.set_party(Party { size: 2, player_led: true, enabled: false });
+        assert!(!brain.held(&world, 20) && !brain.held(&world, 30));
+    }
+
+    /// Every group instance our quests go to can be entered through a portal from an open map and
+    /// left through one.
+    #[test]
+    fn group_instances_have_a_way_in_and_out() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        for (race, start) in [(Race::Asmodian, 220010000), (Race::Elyos, 210010000)] {
+            let mut brain = Brain::new(data.clone(), QuestFocus::CampaignFirst, race, 11);
+            brain.set_party(Party { size: 6, player_led: false, enabled: true });
+            let mut world = World::new(1, start, Position::default());
+            world.inventory.insert(7, (KINAH, 100_000_000));
+            for t in data.quests.quests.values() {
+                world.completed.insert(t.id, 1);
+            }
+            let side = if race == Race::Elyos { QuestRace::Elyos } else { QuestRace::Asmodians };
+            let mut instances: Vec<u32> = data
+                .group_quests
+                .iter()
+                .filter(|(q, n)| !n.alliance && data.quests.get(**q).is_some_and(|t| t.race == QuestRace::All || t.race == side))
+                .filter_map(|(_, n)| n.instance)
+                .collect();
+            instances.sort_unstable();
+            instances.dedup();
+            let (mut no_way_in, mut no_way_out) = (Vec::new(), Vec::new());
+            for &m in &instances {
+                world.world_id = start;
+                world.stats.level = data.travel.instance_levels(m, race == Race::Elyos).0.max(10) as _;
+                if brain.route(&world, &[m]).is_none() {
+                    no_way_in.push(m);
+                }
+                world.world_id = m;
+                if brain.route(&world, &[start]).is_none() {
+                    no_way_out.push(m);
+                }
+            }
+            eprintln!("{race:?}: {} group instances with quests; no way in: {no_way_in:?}; no exit portal: {no_way_out:?}", instances.len());
+            // the first ones the bots meet
+            for m in [300030000, 320100000] {
+                assert!(!no_way_in.contains(&m), "{race:?}: no way into {m}");
+            }
+        }
     }
 
     #[test]

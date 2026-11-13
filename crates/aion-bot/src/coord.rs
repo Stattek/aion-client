@@ -40,6 +40,13 @@ pub struct Want {
     pub quests: Vec<u32>,
     /// A solo quest's goal: the group can't come along.
     pub solo: bool,
+    /// A goal that takes the party: a group quest, or one in a group instance (`instance`).
+    pub party: bool,
+    pub instance: Option<u32>,
+    /// The bot is inside a group instance now …
+    pub inside: bool,
+    /// … and this goal takes it out of there.
+    pub leaves: bool,
     /// How far the bot is from `at` (`f32::MAX` on another map).
     pub distance: f32,
 }
@@ -56,7 +63,17 @@ struct GroupCoord {
     wants: HashMap<u32, (Option<Want>, Instant)>,
     /// Member → when its last turn ended.
     last_turn: HashMap<u32, Instant>,
+    /// The driver waits at an instance's door for the party, as of.
+    rally: Option<Instant>,
+    /// A member found nothing left to do in this instance, which has no exit to walk to: the
+    /// bots leave the group to be moved out (map, when).
+    run_ended: Option<(u32, Instant)>,
 }
+
+/// A rally flag not refreshed for this long is over (the driver went on, or away).
+const RALLY_STALE: Duration = Duration::from_secs(30);
+/// How long the end of an instance run is news to the other members.
+const RUN_ENDED_FOR: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Default)]
 pub struct Coordinator {
@@ -193,8 +210,10 @@ impl Coordinator {
         let g = groups.entry(group).or_default();
         g.wants.retain(|m, (_, t)| members.contains(m) && t.elapsed() < STALE);
         if let Some((d, since)) = g.driver {
-            // a solo goal ends the turn like having none
-            let goal = g.wants.get(&d).and_then(|(w, _)| w.clone()).filter(|w| !w.solo);
+            // a solo goal ends the turn like having none; so does a goal outside the instance
+            // while another member still has one in it
+            let stay = stay_inside(&g.wants);
+            let goal = g.wants.get(&d).and_then(|(w, _)| w.clone()).filter(|w| !w.solo && !(stay && (w.leaves || !w.inside)));
             if let Some(w) = &goal {
                 // progress keeps the turn going
                 let key = (w.quest as u64) << 40 ^ w.progress;
@@ -224,6 +243,30 @@ impl Coordinator {
         next
     }
 
+    /// The group's driver waits at an instance's door (refreshed while it does), or stopped.
+    pub fn set_rally(&self, group: u32, on: bool) {
+        let mut groups = self.groups.lock().unwrap();
+        groups.entry(group).or_default().rally = on.then(Instant::now);
+    }
+
+    /// Whether the group is gathering at an instance's door.
+    pub fn rallying(&self, group: u32) -> bool {
+        let groups = self.groups.lock().unwrap();
+        groups.get(&group).is_some_and(|g| g.rally.is_some_and(|t| t.elapsed() < RALLY_STALE))
+    }
+
+    /// The group's run in instance `map` is over, and the way out is leaving the group.
+    pub fn end_run(&self, group: u32, map: u32) {
+        let mut groups = self.groups.lock().unwrap();
+        groups.entry(group).or_default().run_ended = Some((map, Instant::now()));
+    }
+
+    /// The instance whose run a member ended lately (`end_run`).
+    pub fn run_ended(&self, group: u32) -> Option<u32> {
+        let groups = self.groups.lock().unwrap();
+        groups.get(&group).and_then(|g| g.run_ended).filter(|(_, t)| t.elapsed() < RUN_ENDED_FOR).map(|(m, _)| m)
+    }
+
     /// Forget a group (disbanded).
     pub fn leave(&self, group: u32, me: u32) {
         let mut groups = self.groups.lock().unwrap();
@@ -239,12 +282,21 @@ impl Coordinator {
     }
 }
 
-/// The next driver: a member with a (group) goal other than `previous` (unless it is the only one); the
-/// one whose goal quest most other members also have, then the nearest to the previous driver's
+/// The next driver: a member with a (group) goal other than `previous` (unless it is the only one); one
+/// whose goal takes the party first (a group quest, an instance: what the party is together
+/// for), then the one whose goal quest or instance most other members also have, then the nearest to the previous driver's
 /// goal `from` (100 m bands), then the least recent driver.
+/// A member inside a group instance has a goal in there: the party stays (nobody whose goal
+/// leads out, or who stands outside, drives).
+fn stay_inside(wants: &HashMap<u32, (Option<Want>, Instant)>) -> bool {
+    wants.values().any(|(w, _)| w.as_ref().is_some_and(|w| !w.solo && w.inside && !w.leaves))
+}
+
 fn pick_driver(wants: &HashMap<u32, (Option<Want>, Instant)>, last_turn: &HashMap<u32, Instant>, previous: Option<u32>, from: Option<&Want>) -> Option<u32> {
-    let with_goal: Vec<(u32, Want)> = wants.iter().filter_map(|(m, (w, _))| w.clone().filter(|w| !w.solo).map(|w| (*m, w))).collect();
-    let sharing = |m: u32, w: &Want| wants.iter().filter(|(o, (ow, _))| **o != m && ow.as_ref().is_some_and(|ow| ow.quests.contains(&w.quest))).count();
+    let stay = stay_inside(wants);
+    let with_goal: Vec<(u32, Want)> = wants.iter().filter_map(|(m, (w, _))| w.clone().filter(|w| !w.solo && !(stay && (w.leaves || !w.inside))).map(|w| (*m, w))).collect();
+    let shares = |ow: &Want, w: &Want| ow.quests.contains(&w.quest) || (w.instance.is_some() && ow.instance == w.instance);
+    let sharing = |m: u32, w: &Want| wants.iter().filter(|(o, (ow, _))| **o != m && ow.as_ref().is_some_and(|ow| shares(ow, w))).count();
     let candidates: Vec<&(u32, Want)> = match with_goal.iter().filter(|(m, _)| Some(*m) != previous).collect::<Vec<_>>() {
         others if !others.is_empty() => others,
         _ => with_goal.iter().collect(),
@@ -258,7 +310,7 @@ fn pick_driver(wants: &HashMap<u32, (Option<Want>, Instant)>, last_turn: &HashMa
         .into_iter()
         .min_by_key(|(m, w)| {
             let waited = last_turn.get(m).map_or(u64::MAX, |t| t.elapsed().as_secs());
-            (std::cmp::Reverse(sharing(*m, w)), (distance(w) / 100.0) as u64, std::cmp::Reverse(waited), *m)
+            (!w.party, std::cmp::Reverse(sharing(*m, w)), (distance(w) / 100.0) as u64, std::cmp::Reverse(waited), *m)
         })
         .map(|(m, _)| *m)
 }
@@ -268,7 +320,7 @@ mod tests {
     use super::*;
 
     fn want(quest: u32, map: u32, x: f32) -> Option<Want> {
-        Some(Want { quest, map, at: Position { x, y: 0.0, z: 0.0, heading: 0 }, progress: 0, quests: vec![quest], solo: false, distance: x })
+        Some(Want { quest, map, at: Position { x, y: 0.0, z: 0.0, heading: 0 }, progress: 0, quests: vec![quest], solo: false, party: false, instance: None, inside: false, leaves: false, distance: x })
     }
 
     fn solo(quest: u32) -> Option<Want> {
@@ -291,6 +343,42 @@ mod tests {
         let n = (0..10).filter(|i| b.idle_slot(t + Duration::from_secs(*i))).count();
         assert_eq!(n, CHAT_IDLE_PER_MIN);
         assert!(b.idle_slot(t + Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn party_goals_drive_first_and_the_party_stays_inside() {
+        let c = Coordinator::default();
+        let members = [1, 2, 3];
+        // 1 has a plain quest nearby, 2 a quest in instance 300 that 3 also wants a party for
+        c.post(9, 1, want(1001, 5, 1.0));
+        c.post(9, 2, want(2002, 5, 900.0).map(|w| Want { party: true, instance: Some(300), ..w }));
+        c.post(9, 3, want(3003, 5, 500.0).map(|w| Want { party: true, instance: Some(300), ..w }));
+        let d = c.driver(9, &members).unwrap();
+        assert!(d == 2 || d == 3, "a party goal drives first: {d}");
+        // inside: 2 still has a goal there, 3's next goal leads out, 1 never got in
+        let inside = |w: Want| Want { map: 300, inside: true, ..w };
+        c.post(9, 2, want(2002, 300, 10.0).map(inside));
+        c.post(9, 3, want(1001, 300, 5.0).map(inside).map(|w| Want { leaves: true, ..w }));
+        c.post(9, 1, want(1001, 5, 1.0));
+        let g = |c: &Coordinator| c.groups.lock().unwrap().get(&9).map(|g| stay_inside(&g.wants));
+        assert_eq!(g(&c), Some(true));
+        // whoever drove, the turn goes to (or stays with) the one with the goal inside
+        assert_eq!(c.driver(9, &members), Some(2));
+        c.groups.lock().unwrap().get_mut(&9).unwrap().driver = Some((3, Instant::now()));
+        assert_eq!(c.driver(9, &members), Some(2), "a goal that leaves doesn't keep the turn");
+        // nothing left inside: the one who leads out may drive
+        c.post(9, 2, None);
+        c.groups.lock().unwrap().get_mut(&9).unwrap().driver = None;
+        let d = c.driver(9, &members).unwrap();
+        assert!(d == 3 || d == 1);
+        // door and run flags
+        assert!(!c.rallying(9));
+        c.set_rally(9, true);
+        assert!(c.rallying(9));
+        c.set_rally(9, false);
+        assert!(!c.rallying(9) && c.run_ended(9).is_none());
+        c.end_run(9, 300);
+        assert_eq!(c.run_ended(9), Some(300));
     }
 
     #[test]

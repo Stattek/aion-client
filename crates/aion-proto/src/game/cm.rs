@@ -604,6 +604,9 @@ pub mod revive_type {
     pub const BIND_POINT: u8 = 0;
     /// Accept a resurrection someone cast on us (SM_RESURRECT).
     pub const SKILL: u8 = 3;
+    /// The instance's start point (`PlayerReviveService.instanceRevive`: a quarter of HP and MP;
+    /// the bind point when the instance has no start position).
+    pub const INSTANCE: u8 = 6;
     pub const OBELISK: u8 = 8;
 }
 

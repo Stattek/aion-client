@@ -112,7 +112,7 @@ pub struct FlyRing {
     pub radius: f32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MapInfo {
     pub name: String,
     pub instance: bool,
@@ -121,6 +121,9 @@ pub struct MapInfo {
     /// Instances: how many players may enter one (`instance_cooltimes.xml` `max_member_light/dark`,
     /// the smaller); `None` when not listed.
     pub max_members: Option<u8>,
+    /// Instances: the levels that may enter, Elyos then Asmodians (`enter_min_level_light/dark`,
+    /// `enter_max_level_light/dark`; 0 = no limit).
+    pub enter_levels: [(u8, u8); 2],
 }
 
 /// A polygon zone: inside when `bottom <= z <= top` and (x, y) is in the polygon (`PolyArea`).
@@ -337,7 +340,7 @@ impl TravelData {
                 if let Some(id) = parse(e, b"id") {
                     let name = attr(e, b"name").or_else(|| attr(e, b"cName")).unwrap_or_default();
                     let fly = attr(e, b"flags").is_some_and(|f| f.split_whitespace().any(|f| f == "FLY"));
-                    d.maps.insert(id, MapInfo { name, instance: attr(e, b"instance").as_deref() == Some("true"), fly, max_members: None });
+                    d.maps.insert(id, MapInfo { name, instance: attr(e, b"instance").as_deref() == Some("true"), fly, max_members: None, enter_levels: [(0, 0); 2] });
                 }
             }
         })?;
@@ -363,8 +366,16 @@ impl TravelData {
         for c in RE.captures_iter(&text) {
             let Ok(id) = c[1].parse::<u32>() else { continue };
             let cap = RE_MAX.captures_iter(&c[0]).filter_map(|m| m[1].parse::<u32>().ok()).min();
+            let level = |tag: &str| -> u8 {
+                let open = format!("<{tag}>");
+                c[0].split_once(&open).and_then(|(_, rest)| rest.split('<').next()).and_then(|v| v.trim().parse::<u32>().ok()).map_or(0, |v| v.min(255) as u8)
+            };
             if let (Some(m), Some(cap)) = (self.maps.get_mut(&id), cap) {
                 m.max_members = Some(cap.min(255) as u8);
+                m.enter_levels = [
+                    (level("enter_min_level_light"), level("enter_max_level_light")),
+                    (level("enter_min_level_dark"), level("enter_max_level_dark")),
+                ];
             }
         }
     }
@@ -434,6 +445,29 @@ impl TravelData {
         self.maps.get(&map_id).is_some_and(|m| m.instance && m.max_members.is_some_and(|n| n <= 1))
     }
 
+    /// An instance a group (not an alliance) enters: the server's `PortalService` takes exactly
+    /// 3 and 6 players as group instances, anything else above one wants an alliance or league.
+    pub fn group_instance(&self, map_id: u32) -> bool {
+        self.maps.get(&map_id).is_some_and(|m| m.instance && matches!(m.max_members, Some(3 | 6)))
+    }
+
+    /// An instance that takes an alliance or a league (no group gets in).
+    pub fn alliance_instance(&self, map_id: u32) -> bool {
+        self.maps.get(&map_id).is_some_and(|m| m.instance && m.max_members.is_some_and(|n| n > 1 && n != 3 && n != 6))
+    }
+
+    /// The levels that may enter an instance (min, max; 0 = no limit), `(0, 0)` for other maps.
+    pub fn instance_levels(&self, map_id: u32, elyos: bool) -> (u8, u8) {
+        self.maps.get(&map_id).filter(|m| m.instance).map_or((0, 0), |m| m.enter_levels[if elyos { 0 } else { 1 }])
+    }
+
+    /// Whether a character of this level may enter the instance (`PortalService.checkEnterLevel`,
+    /// without the portal path's own minimum).
+    pub fn instance_level_ok(&self, map_id: u32, elyos: bool, level: u8) -> bool {
+        let (min, max) = self.instance_levels(map_id, elyos);
+        level >= min && (max == 0 || level <= max)
+    }
+
     /// The flight path of a flight teleport id (`FlyPathEntry` = id / 1000).
     pub fn flypath(&self, teleport_id: u32) -> Option<&FlyPath> {
         self.flypaths.get(&(teleport_id / 1000))
@@ -451,7 +485,7 @@ mod tests {
         assert!(!p.contains(5.0, 5.0, 99.0));
         assert!(!p.contains(11.0, 5.0, 150.0));
         let mut d = TravelData::default();
-        d.maps.insert(1, MapInfo { name: String::new(), instance: false, fly: true, max_members: None });
+        d.maps.insert(1, MapInfo { fly: true, ..Default::default() });
         d.no_fly_zones.insert(1, vec![p.clone()]);
         d.fly_zones.insert(2, vec![p]);
         assert!(d.can_fly_at(1, 50.0, 50.0, 150.0) && !d.can_fly_at(1, 5.0, 5.0, 150.0));

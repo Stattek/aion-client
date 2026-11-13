@@ -16,7 +16,7 @@ pub mod siege;
 pub mod skills;
 pub mod travel;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -29,6 +29,19 @@ pub use decompose::{Decomposable, DecomposableData};
 pub use recipes::{Recipe, RecipeData, WorkOrder};
 pub use items::{group_gear, is_magical_class, mask, slot, Buff, Consumable, Gear, ItemData, ItemTemplate, StigmaInfo, WeaponStats};
 pub use skills::{Activation, Chain, Counter, Mastery, SkillData, SkillMotion, SkillTemplate};
+
+#[cfg(test)]
+mod tests {
+    use super::name_tags;
+
+    #[test]
+    fn quest_name_tags() {
+        assert_eq!(name_tags("[Group] Korumonerk in Danger").collect::<Vec<_>>(), ["Group"]);
+        assert_eq!(name_tags("[Spy/Group] A Spy").collect::<Vec<_>>(), ["Spy", "Group"]);
+        assert_eq!(name_tags("Fire Sword [Group]").count(), 0);
+        assert_eq!(name_tags("").count(), 0);
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum DataError {
@@ -53,6 +66,9 @@ pub struct GameData {
     /// Quests done alone: they send the player into an instance of their own, or need NPCs
     /// found only in instances one player may enter (`solo`).
     pub solo_quests: HashSet<u32>,
+    /// Quests that take a party: part of them happens in a group instance, or the name says so
+    /// (`group_need`).
+    pub group_quests: HashMap<u32, GroupNeed>,
     /// Fortresses and what spawns in them during a siege.
     pub siege: SiegeData,
     /// Crafting recipes and work orders.
@@ -64,6 +80,7 @@ impl GameData {
         let quests = QuestData::load(static_data)?;
         let travel = TravelData::load(static_data)?;
         let solo_quests = solo_quests(&quests, &travel);
+        let group_quests = group_quests(&quests, &travel, &solo_quests);
         let siege = SiegeData::load(static_data, &quests.npcs)?;
         Ok(Self {
             skills: SkillData::load(&static_data.join("skills/skill_templates.xml"))?,
@@ -73,6 +90,7 @@ impl GameData {
             items: ItemData::load(&static_data.join("items/item_templates.xml"))?,
             decomposables: DecomposableData::load(&static_data.join("decomposable_items/decomposable_items.xml"))?,
             solo_quests,
+            group_quests,
             siege,
             recipes: RecipeData::load(static_data)?,
         })
@@ -81,6 +99,11 @@ impl GameData {
     /// Whether a quest is played alone: a group can't come along into its instance.
     pub fn solo(&self, quest: u32) -> bool {
         self.solo_quests.contains(&quest)
+    }
+
+    /// What kind of party a quest takes, if any.
+    pub fn group_need(&self, quest: u32) -> Option<GroupNeed> {
+        self.group_quests.get(&quest).copied()
     }
 
     /// `(first hit ms, last hit ms)` for a skill, as `Skill.updateHitTime` / `MotionData` compute
@@ -114,6 +137,52 @@ fn solo_quests(quests: &QuestData, travel: &TravelData) -> HashSet<u32> {
         })
         .map(|q| q.id)
         .collect()
+}
+
+/// A quest a player doesn't do alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GroupNeed {
+    /// The group instance (3 or 6 players) part of it happens in.
+    pub instance: Option<u32>,
+    /// It takes an alliance or a league: the name says so, or its instance takes more than a group.
+    pub alliance: bool,
+}
+
+/// The tags in front of a quest name: `[Group] Korumonerk in Danger` → `Group`,
+/// `[Spy/Group] …` → `Spy`, `Group`.
+pub fn name_tags(name: &str) -> impl Iterator<Item = &str> {
+    name.trim_start().strip_prefix('[').and_then(|rest| rest.split_once(']')).map(|(tags, _)| tags).unwrap_or("").split('/').map(str::trim).filter(|t| !t.is_empty())
+}
+
+/// Quests for a party: an NPC of theirs (to talk to, kill, loot or use) spawns only in instances
+/// that take a group or more, or the name carries a `Group`, `Alliance` or `League` tag. Solo
+/// quests (`solo_quests`) are left out.
+fn group_quests(quests: &QuestData, travel: &TravelData, solo: &HashSet<u32>) -> HashMap<u32, GroupNeed> {
+    // the one kind of instance all of an NPC's spawns are in
+    let instance_of = |npc: &u32, kind: &dyn Fn(u32) -> bool| -> Option<u32> {
+        let spots = quests.spawns.get(npc).filter(|s| !s.is_empty())?;
+        spots.iter().all(|s| kind(s.map_id)).then(|| spots[0].map_id)
+    };
+    let mut out = HashMap::new();
+    for q in quests.quests.values().filter(|q| !solo.contains(&q.id)) {
+        let s = &q.script;
+        let npcs = || {
+            s.talk_npcs
+                .iter()
+                .chain(&s.kill_npcs)
+                .chain(&s.end_npcs)
+                .chain(q.kills.iter().flat_map(|k| &k.npc_ids))
+                .chain(q.drops.iter().map(|d| &d.npc))
+        };
+        let instance = npcs().find_map(|n| instance_of(n, &|m| travel.group_instance(m)));
+        let big = npcs().any(|n| instance_of(n, &|m| travel.alliance_instance(m)).is_some());
+        let tagged = |t: &str| name_tags(&q.name).any(|tag| tag.eq_ignore_ascii_case(t));
+        let alliance = big || tagged("Alliance") || tagged("League");
+        if instance.is_some() || alliance || tagged("Group") {
+            out.insert(q.id, GroupNeed { instance, alliance });
+        }
+    }
+    out
 }
 
 pub(crate) fn read(path: &Path) -> Result<String> {

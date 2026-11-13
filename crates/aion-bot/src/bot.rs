@@ -28,6 +28,7 @@ use gear::GearPlan;
 use market::{MarketPlan, MarketStage};
 use stigma::StigmaPlan;
 use group::{GroupPlan, GroupTurn};
+use instance::{InstancePlan, Rally};
 
 mod bags;
 mod bind;
@@ -43,6 +44,7 @@ mod gear;
 mod market;
 mod stigma;
 mod group;
+mod instance;
 use aion_data::FlyPath;
 use crate::stats::Stats;
 use crate::{Args, Behavior, ClassChoice, RaceChoice};
@@ -303,7 +305,8 @@ async fn session(
     let craft = args.craft.then(|| crafting::craft_of(index));
     let gathering = GatherPlan::new(args.gather, args.aethertap, craft, args.train_first && index == first);
     let crafting = CraftPlan::new(args.craft_first && index == first);
-    let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, character.race, recruit_now, bind_now, sell_now, broker_now, escape_now, siege_now, gathering, crafting, character.name.clone(), advanced_class).await;
+    let instance = InstancePlan::new(!args.no_instances, args.instance_first && index == first);
+    let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, character.race, recruit_now, bind_now, sell_now, broker_now, escape_now, siege_now, gathering, crafting, instance, character.name.clone(), advanced_class).await;
     drop(in_world);
     match result {
         Ok(()) => {
@@ -617,6 +620,8 @@ struct Bot<'a> {
     gathering: GatherPlan,
     /// Work orders (`--craft`).
     crafting: CraftPlan,
+    /// Group instances: the door, the run, the way out (`--instances`).
+    instance: InstancePlan,
     /// In a group: the member we follow now (the quest driver, or a player leading); none when we
     /// drive or play alone.
     guide: Option<u32>,
@@ -657,6 +662,7 @@ async fn play(
     siege_now: bool,
     gathering: GatherPlan,
     crafting: CraftPlan,
+    instance: InstancePlan,
     name: String,
     advanced_class: Option<&'static str>,
 ) -> Result<(), ClientError> {
@@ -713,6 +719,7 @@ async fn play(
         stigma: StigmaPlan::default(),
         gathering,
         crafting,
+        instance,
         guide: None,
         chat: args.chat.then(|| chat::ChatPlan::new(name.clone())),
         commands: std::collections::VecDeque::new(),
@@ -735,6 +742,7 @@ async fn play(
                         bot.on_market_packet(s, &packet)?;
                         bot.on_stigma_packet(s, &packet)?;
                         if let ServerPacket::SystemMessage { msg_id, .. } = &packet {
+                            bot.on_instance_message(*msg_id);
                             bot.on_gear_message(*msg_id);
                             bot.on_shop_message(s, *msg_id)?;
                         }
@@ -752,6 +760,10 @@ async fn play(
                     return Err(ClientError::Timeout("server packets (300 s silence)"));
                 }
                 bot.step(s).await?;
+                // (not while we are in there with someone we follow: a player's party, a driver)
+                if bot.with_guide_in_instance() {
+                    bot.stranded = None;
+                }
                 if bot.stranded.is_some_and(|(since, _)| since.elapsed() > STRANDED_RELOG) {
                     return Err(ClientError::Unexpected(STRANDED.into()));
                 }
@@ -1914,6 +1926,10 @@ impl Bot<'_> {
                 }
             }
             WorldEvent::DialogPage(d) if matches!(self.state, State::Hopping { .. }) => {
+                // the portal's "you may not" (a quest, title or rank it wants)
+                if matches!(self.state, State::Hopping { object_id, hop: Hop::Portal { .. }, .. } if object_id == d.object_id) && d.page == instance::PAGE_NO_RIGHT {
+                    self.door_refused("no right", Duration::from_secs(60 * 60));
+                }
                 if let State::Hopping { object_id, hop, asked, .. } = &mut self.state {
                     if d.object_id == *object_id && d.page != 0 && !*asked {
                         // teleporter: "flight and teleport" opens its map; portal: its button
@@ -2476,6 +2492,8 @@ impl Bot<'_> {
         let bad_target = matches!(refused, Some(Refusal::Obstacle | Refusal::InvalidTarget));
         let range = self.attack_range();
         let engage = self.engage_range();
+        self.sync_party();
+        self.instance_tick(s)?;
         if !matches!(self.state, State::Dead { .. }) {
             self.check_class();
             self.group_tick(s)?;
@@ -2511,6 +2529,7 @@ impl Bot<'_> {
             return Ok(());
         }
         let ground_factor = self.speed_factor();
+        let in_group_instance = self.in_group_instance();
         let flying = self.world.flying;
         let fly_speed = self.world.fly_speed.filter(|v| (1.0..=30.0).contains(v));
         match &mut self.state {
@@ -2518,7 +2537,8 @@ impl Bot<'_> {
                 // give a cleric time to resurrect us first (and a resurrection we took time to land)
                 let res_pending = res_taken.is_some_and(|t| t.elapsed() < RES_ANSWER_WAIT);
                 if since.elapsed() > RES_WAIT && !res_pending && revive_sent.is_none_or(|t| t.elapsed() > REVIVE_RETRY) {
-                    s.send(cm::revive(cm::revive_type::BIND_POINT))?;
+                    // in a group's instance: back at its start, where the party gathers again
+                    s.send(cm::revive(if in_group_instance { cm::revive_type::INSTANCE } else { cm::revive_type::BIND_POINT }))?;
                     *revive_sent = Some(now);
                 }
             }
@@ -2623,10 +2643,15 @@ impl Bot<'_> {
                             }
                             State::Using { quest, until: now + USE_WAIT, items: self.inventory_total() }
                         }
-                        Goal::Hop { object_id, hop, quest } => {
-                            s.send(cm::show_dialog(object_id))?;
-                            State::Hopping { object_id, hop, quest, since: now, asked: false }
-                        }
+                        // (the driver of a party waits at an instance's door for its members)
+                        Goal::Hop { object_id, hop, quest } => match self.rally(object_id, hop, quest) {
+                            Rally::Enter => {
+                                s.send(cm::show_dialog(object_id))?;
+                                State::Hopping { object_id, hop, quest, since: now, asked: false }
+                            }
+                            Rally::Wait => State::Idle { until: now + Duration::from_secs(2) },
+                            Rally::GiveUp => State::Idle { until: now },
+                        },
                         Goal::Buy { object_id, quest, item, count } => {
                             s.send(cm::show_dialog(object_id))?;
                             let had = self.world.item_count(item);
@@ -3075,6 +3100,10 @@ impl Bot<'_> {
                     return Ok(());
                 }
             }
+            // `--instance-first`: with a party, to the instance
+            if self.instance_first_step(s)? {
+                return Ok(());
+            }
             if let Some(mut brain) = self.brain.take() {
                 // quests first; grind when none can be advanced right now
                 let mut started = false;
@@ -3096,7 +3125,8 @@ impl Bot<'_> {
                 }
                 let in_instance = brain.data().travel.is_instance(self.world.world_id);
                 self.brain = Some(brain);
-                if started || !in_instance {
+                // (`--instance-first` stays a while in an instance it has no quest in)
+                if started || !in_instance || self.staying_in_instance() {
                     self.stranded = None;
                 }
                 if started {
@@ -3105,7 +3135,11 @@ impl Bot<'_> {
                 if self.quest_task.take().is_some() {
                     info!("no quest to advance here: hunting");
                 }
-                if in_instance {
+                // a group's instance: out through its exit, or by leaving the group
+                if in_instance && self.stranded.is_some_and(|(since, _)| since.elapsed() > STRANDED_LEAVE) && self.leave_group_instance(s)? {
+                    return Ok(());
+                }
+                if in_instance && !self.staying_in_instance() {
                     let (since, left) = self.stranded.get_or_insert((Instant::now(), false));
                     if !*left && since.elapsed() > STRANDED_LEAVE {
                         info!(map = self.world.world_id, "no quest to advance in this instance: leaving");
@@ -3429,7 +3463,7 @@ mod tests {
         let mut t = TravelData::default();
         // map 1: a fly zone from z 100 to 160 over x, y 0..200; map 2: fly map with a no-fly hole
         t.fly_zones.insert(1, vec![Prism { points: vec![[0.0, 0.0], [200.0, 0.0], [200.0, 200.0], [0.0, 200.0]], bottom: 100.0, top: 160.0 }]);
-        t.maps.insert(2, MapInfo { name: String::new(), instance: false, fly: true, max_members: None });
+        t.maps.insert(2, MapInfo { fly: true, ..Default::default() });
         t.no_fly_zones.insert(2, vec![Prism { points: vec![[90.0, 0.0], [110.0, 0.0], [110.0, 200.0], [90.0, 200.0]], bottom: 0.0, top: 1000.0 }]);
 
         // climbing straight towards the point over the target, then down

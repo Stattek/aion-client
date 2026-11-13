@@ -473,3 +473,42 @@ fn recipes_and_work_orders() {
         }
     }
 }
+
+#[test]
+fn group_quests() {
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        eprintln!("AION_STATIC_DATA not set, skipping");
+        return;
+    };
+    let data = GameData::load(&dir).unwrap();
+    let t = &data.travel;
+    // Fire Temple and Nochsana take a group of six from 27 and 25; Karamatis is solo, Poeta open
+    assert!(t.group_instance(320100000) && t.group_instance(300030000));
+    assert!(!t.group_instance(310010000) && !t.group_instance(210010000));
+    assert_eq!(t.instance_levels(320100000, true), (27, 0));
+    assert_eq!(t.instance_levels(300030000, false), (25, 0));
+    assert!(t.instance_level_ok(320100000, true, 27) && !t.instance_level_ok(320100000, true, 26));
+    // the Dredgion has an upper limit too
+    assert_eq!(t.instance_levels(300110000, true), (46, 50));
+    assert!(!t.instance_level_ok(300110000, true, 51));
+    // quests inside them, and ones only the name gives away
+    let need = |q: u32| data.group_need(q);
+    assert_eq!(need(1469).and_then(|n| n.instance), Some(320100000), "{:?}", data.quests.get(1469).map(|q| &q.name));
+    assert_eq!(need(3702).and_then(|n| n.instance), Some(300030000));
+    assert!(need(1491).is_some_and(|n| !n.alliance), "[Group] Korumonerk in Danger");
+    assert!(need(1736).is_some_and(|n| n.alliance), "an [Alliance] quest");
+    assert!(need(1101).is_none() && need(1001).is_none());
+    // never both solo and group
+    assert!(data.group_quests.keys().all(|q| !data.solo(*q)));
+    let (inst, alliance) = (data.group_quests.values().filter(|n| n.instance.is_some()).count(), data.group_quests.values().filter(|n| n.alliance).count());
+    eprintln!("group quests: {} ({inst} in a group instance, {alliance} for an alliance)", data.group_quests.len());
+    let mut per: std::collections::BTreeMap<u32, usize> = Default::default();
+    for n in data.group_quests.values().filter(|n| !n.alliance) {
+        if let Some(m) = n.instance {
+            *per.entry(m).or_default() += 1;
+        }
+    }
+    for (m, n) in per {
+        eprintln!("  {m} {:<28} {n:>3} quests, levels {:?}", t.maps[&m].name, t.instance_levels(m, true));
+    }
+}

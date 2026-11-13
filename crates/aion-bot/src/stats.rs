@@ -47,6 +47,9 @@ pub struct Stats {
     pub crafts: AtomicU64,
     pub craft_fails: AtomicU64,
     pub work_orders: AtomicU64,
+    /// Group instances a party's driver led its party into, and party wipes inside.
+    pub instance_runs: AtomicU64,
+    pub instance_wipes: AtomicU64,
     pub packets_in: AtomicU64,
 }
 
@@ -57,7 +60,7 @@ impl Stats {
 
     pub fn summary(&self) -> String {
         format!(
-            "in_world={} logins={} login_failures={} disconnects={} kills={} deaths={} resurrected={} attacks={} attack_rejects={} casts={} skill_hits={} loots={} moves={} no_path={} quest_updates={} quests_done={} consumables={} sold={} listed={} relisted={} bought={} escapes={} siege_joins={} siege_kills={} chat_said={} chat_replies={} gathers={} skill_ups={} trained={} crafts={} craft_fails={} work_orders={} packets_in={}",
+            "in_world={} logins={} login_failures={} disconnects={} kills={} deaths={} resurrected={} attacks={} attack_rejects={} casts={} skill_hits={} loots={} moves={} no_path={} quest_updates={} quests_done={} consumables={} sold={} listed={} relisted={} bought={} escapes={} siege_joins={} siege_kills={} chat_said={} chat_replies={} gathers={} skill_ups={} trained={} crafts={} craft_fails={} work_orders={} instance_runs={} instance_wipes={} packets_in={}",
             self.in_world.load(Relaxed),
             self.logins.load(Relaxed),
             self.login_failures.load(Relaxed),
@@ -90,6 +93,8 @@ impl Stats {
             self.crafts.load(Relaxed),
             self.craft_fails.load(Relaxed),
             self.work_orders.load(Relaxed),
+            self.instance_runs.load(Relaxed),
+            self.instance_wipes.load(Relaxed),
             self.packets_in.load(Relaxed),
         )
     }

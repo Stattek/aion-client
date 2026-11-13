@@ -78,9 +78,42 @@ Bot behaviour still to build, in order.
      (`gameserver.siege.health.multiplier.fortress` scales only LEGENDARY bosses): `//damage` a
      gate to test.
    - Not done: defending our race's fortresses, artifacts, alliances, siege weapons, kisks.
-6. **Group instances**: form groups for quests that send the player into a group instance.
-   Open-world quests carry no group flag; a later hint could be kill targets rated
-   `ELITE`/`HERO`/`LEGENDARY` in `npc_templates.xml`.
+6. **Group instances and `[Group]` quests** (built, unit/data-tested; live test pending: the first
+   group instance, Nochsana Training Camp, takes level 25, Fire Temple 27, so it needs 4-6 bots
+   of one race at 27-28). Switch `--instances` (on by default, `--no-instances` turns it off;
+   Makefile `INSTANCES`, default 1).
+   - Which quests: one with an NPC (to talk to, kill, loot, use) found only in instances for 3
+     or 6 players (354 quests, 38 instances), and every quest whose name starts with a `Group`
+     tag (`[Group]`, `[Spy/Group]`, …: the open world's group flag). `[Alliance]`/`[League]`
+     quests and instances of other sizes (233) are never taken: no alliances.
+   - Waiting for a party: such a quest is neither picked up, played nor taken when shared until
+     the bot is in a group of 3 or more (members online) and its level is inside the instance's
+     range (`instance_cooltimes.xml`). It isn't shelved, it just waits; everything else goes on.
+   - Recruiting: the bot looks at the group board at once and posts or joins
+     `LFG <instance or quest> #<instance map> @<map>`. Bots after the same instance apply from
+     other maps too and travel to the leader. In a party, goals that take the party drive first.
+   - The door: the driver waits at the instance's portal until every member who may enter is
+     within 30 m, at most 3 minutes; then in with 3 or more, else the quest waits 10 minutes.
+     The server puts the others into the same instance as they take the portal. Refusals are
+     read (group needed, entry cooldown, level, alliance only, the portal's "no right" page)
+     and keep the instance out of routes for 5 minutes to an hour.
+   - Inside: the party stays while a member has a goal there (a goal leading out, or a member
+     who didn't get in, doesn't drive). The dead wait 30 s for a resurrection, then revive at
+     the instance's start (CM_REVIVE 6) instead of the bind point. Three wipes or 45 minutes:
+     the run is given up and the instance's quests wait an hour. The leave rules (other map,
+     no progress, levels) rest during a run.
+   - Out: through the exit portal when the data has one; else the bots leave the group and the
+     server moves them to the instance's exit 30 s later (16 of the 38 have no exit portal).
+   - A player's party (always, whatever the switch): bots follow the player into a group
+     instance with any group size, fight and heal there, revive at the start, and leave when
+     the player does (exit portal, else the leave button). A refusal at the door: they wait
+     outside and whisper, trying again when the player changes map or after 5 minutes.
+   - `--instance-first` (`make run-instance`): the first bot gets a party for the nearest group
+     instance of its level and leads it in without a quest, hunts there up to 10 minutes.
+   - Not done: alliances; doors, keys and levers inside instances (the navmesh leaves doors
+     out); boss mechanics; elite packs (pulled like any monster); the daily entry counts and
+     cooldowns aren't known before the door says so; loot rolls; instances entered through a
+     fortress or by registration (Abyss chambers, Dredgion: no portal route in the data).
 7. **Getting out of places with no way out** (done)
    - A bot whose goals that lead elsewhere (quest goals, teleporters and flights, the group
      leader, merchants, brokers, obelisks) have all found no path for 5 minutes, or that keeps
