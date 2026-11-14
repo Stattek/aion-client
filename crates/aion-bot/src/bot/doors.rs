@@ -10,6 +10,12 @@
 //!   locked one whose key we don't have) is a wall: paths through it count as no path, and a
 //!   walk that comes up to one stops there.
 //!
+//! A shut door that stood in our way is worked on before the quests go on (`unlock_step`): the
+//! monster that drops its key is hunted (the key is looted like anything else, and the door then
+//! opens for us), or what makes the instance's script open it is done — a monster killed, a
+//! lever used (`DoorData::unlocks`). When that can't be reached or isn't known, the door stays a
+//! wall and the quests behind it give up as before.
+//!
 //! Door states come with SM_GATHERABLE_INFO as doors come into sight (`World::doors`); a door
 //! not seen yet has no say, the bot walks up and looks. The boxes of the doors' meshes are in
 //! `nav/doors.txt` (`aion-nav-build --doors`); without that file doors are ignored.
@@ -18,13 +24,14 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use aion_client::{ClientError, Session};
-use aion_data::DoorTemplate;
+use aion_data::{DoorTemplate, Unlock};
 use aion_nav::DoorBox;
 use aion_proto::game::cm;
 use aion_proto::game::types::Position;
 use tracing::{debug, info};
 
 use super::{Bot, State};
+use crate::quests::{Brain, Task};
 
 /// `STR_CANNOT_OPEN_DOOR_NEED_KEY_ITEM`.
 pub(super) const MSG_NEED_KEY: u32 = 1300723;
@@ -38,6 +45,11 @@ const LOOK_AHEAD: [f32; 4] = [1.5, 3.0, 4.5, 6.0];
 const ASK_AGAIN: Duration = Duration::from_secs(3);
 /// A door the server wouldn't open for us counts as shut for this long.
 const REFUSED_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// A shut door that stood in our way is worked on for this long after we last ran into it.
+const BLOCKING_FOR: Duration = Duration::from_secs(2 * 60);
+/// A door whose opener we couldn't get at is left alone for this long.
+const UNLOCK_RETRY: Duration = Duration::from_secs(10 * 60);
 
 /// What a door is to us.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +95,24 @@ pub(super) struct DoorPlan {
     last_asked: Option<u32>,
     /// The shut door last logged as in our way.
     logged: Option<u32>,
+    /// The shut door a path of ours last ran into, and when.
+    blocking: Option<(u32, Instant)>,
+    /// The door we are getting open (logged once).
+    unlocking: Option<u32>,
+    /// Doors whose key or opener we couldn't get at, and when.
+    unlock_failed: HashMap<u32, Instant>,
+}
+
+/// What to do for a shut door: use a lever when there is one, else kill what opens it or drops
+/// its key. `here` says whether an NPC is to be found on this map.
+fn unlock_task(unlocks: &[Unlock], here: impl Fn(u32) -> bool) -> Option<Task> {
+    let pick = |want: fn(&Unlock) -> bool| -> Vec<u32> { unlocks.iter().filter(|u| want(u) && here(u.npc())).map(|u| u.npc()).collect() };
+    let uses = pick(|u| matches!(u, Unlock::Use(_)));
+    if !uses.is_empty() {
+        return Some(Task::Use { quest: 0, npcs: uses });
+    }
+    let kills = pick(|u| matches!(u, Unlock::Kill(_)));
+    (!kills.is_empty()).then_some(Task::Kill { quest: 0, npcs: kills })
 }
 
 fn xyz(p: &Position) -> [f32; 3] {
@@ -98,7 +128,8 @@ impl Bot<'_> {
     }
 
     fn door_standing(&self, id: u32) -> Standing {
-        let template = self.brain.as_ref().and_then(|b| b.data().doors.get(self.world.world_id, id));
+        // (not through the brain: it is taken out of the bot while a quest task runs)
+        let template = self.travel.as_ref().and_then(|t| t.data.doors.get(self.world.world_id, id));
         let refused = self.doors.map == self.world.world_id && self.doors.refused.get(&id).is_some_and(|t| t.elapsed() < REFUSED_FOR);
         standing(template, self.world.doors.get(&id).copied(), |key| self.world.item_count(key) > 0, refused)
     }
@@ -125,7 +156,51 @@ impl Bot<'_> {
         if notes.logged.replace(door.id) != Some(door.id) {
             info!(map, door = door.id, "a shut door on the way: no path through it");
         }
+        notes.blocking = Some((door.id, Instant::now()));
         Some(door.id)
+    }
+
+    /// Before the quests: the shut door our way last ran into, when we know what opens it —
+    /// hunt the monster with its key, kill what the instance opens it for, or use its lever.
+    pub(super) fn unlock_step(&mut self, s: &Session, brain: &mut Brain) -> Result<bool, ClientError> {
+        let map = self.world.world_id;
+        if self.doors.map != map {
+            return Ok(false);
+        }
+        let Some((door, seen)) = self.doors.blocking else { return Ok(false) };
+        if seen.elapsed() > BLOCKING_FOR || self.door_standing(door) != Standing::Shut {
+            if self.doors.unlocking.take() == Some(door) && self.door_standing(door) != Standing::Shut {
+                info!(map, door, "the door is no longer shut for us");
+            }
+            self.doors.blocking = None;
+            return Ok(false);
+        }
+        if self.doors.unlock_failed.get(&door).is_some_and(|t| t.elapsed() < UNLOCK_RETRY) {
+            return Ok(false);
+        }
+        let data = brain.data();
+        let unlocks = data.doors.unlocks(map, door);
+        let key = data.doors.get(map, door).and_then(|t| t.key_item());
+        let here = |npc: u32| data.quests.spots(npc, map).next().is_some() || self.world.npcs.values().any(|n| n.info.template_id == npc);
+        let Some(task) = unlock_task(&unlocks, here) else {
+            debug!(map, door, ?key, known = unlocks.len(), "nothing we know opens this door");
+            self.doors.unlock_failed.insert(door, Instant::now());
+            return Ok(false);
+        };
+        if self.doors.unlocking.replace(door) != Some(door) {
+            info!(map, door, ?key, ?task, "getting the shut door open");
+        }
+        // (a path to it through the same door is refused like any other, and the try ends)
+        let started = self.do_task(s, brain, task)?;
+        // this door stays the goal while we are at it (our walk may have met another shut one)
+        self.doors.blocking = Some((door, if started { Instant::now() } else { seen }));
+        if !started {
+            info!(map, door, ?key, "can't get at what opens the door");
+            self.doors.unlock_failed.insert(door, Instant::now());
+            self.doors.unlocking = None;
+            self.quest_task = None;
+        }
+        Ok(started)
     }
 
     /// While walking: opens the closed door our way leads through once we are close, or stops in
@@ -143,7 +218,7 @@ impl Bot<'_> {
         let map = self.world.world_id;
         match self.door_standing(door.id) {
             Standing::Opens => {
-                let key = self.brain.as_ref().and_then(|b| b.data().doors.get(map, door.id)).and_then(|t| t.key_item());
+                let key = self.travel.as_ref().and_then(|t| t.data.doors.get(map, door.id)).and_then(|t| t.key_item());
                 let notes = self.door_notes();
                 if notes.asked.get(&door.id).is_none_or(|t| t.elapsed() > ASK_AGAIN) {
                     info!(map, door = door.id, ?key, "opening the door on the way");
@@ -242,6 +317,16 @@ mod tests {
         let rake = data.get(300100000, 39).unwrap();
         assert!(rake.clickable() && rake.key_item() == Some(185000044));
         assert!(boxes[&300100000].iter().any(|b| b.id == 39 && b.near([rake.x, rake.y, rake.z], 1.0)));
+    }
+
+    #[test]
+    fn what_to_do_for_a_shut_door() {
+        let all = |_: u32| true;
+        // a lever before a kill; only what is on this map
+        assert_eq!(unlock_task(&[Unlock::Kill(5), Unlock::Use(7)], all), Some(Task::Use { quest: 0, npcs: vec![7] }));
+        assert_eq!(unlock_task(&[Unlock::Kill(5), Unlock::Kill(6), Unlock::Use(7)], |n| n != 7), Some(Task::Kill { quest: 0, npcs: vec![5, 6] }));
+        assert_eq!(unlock_task(&[Unlock::Kill(5)], |_| false), None);
+        assert_eq!(unlock_task(&[], all), None);
     }
 
     #[test]

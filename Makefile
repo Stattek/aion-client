@@ -36,6 +36,9 @@ CRAFT       ?= 1
 # for them, gather at the instance's door and go in together (--instances / --no-instances).
 # Bots in a party a player leads follow the player into instances either way.
 INSTANCES   ?= 1
+# loot rolls in a party a player leads (--player-loot): pass (players get every rolled item),
+# wanted (bots roll on what they would use themselves), roll (on everything, as among bots)
+PLAYER_LOOT ?= pass
 # async runtime worker threads (TOKIO_WORKER_THREADS); bots are tasks shared by all workers,
 # and path queries run on them, so more threads than cores adds no CPU
 THREADS     ?= $(shell nproc)
@@ -71,6 +74,7 @@ help:
 	@echo "make doors      only $(NAV)/doors.txt: the boxes of every door in the geodata (a second; bots ignore doors without it)"
 	@echo "Test flags for the first bot via EXTRA, e.g. EXTRA=--sell-first (sell now), --bind-first, --recruit-first, --broker-first, --escape-first, --siege-first, --train-first, --craft-first, --instance-first."
 	@echo "Group instances and [Group] quests: INSTANCES=$(INSTANCES) (parties of 3+ bots; 0 turns it off, bots still follow a player who leads them into an instance)."
+	@echo "Loot rolls in a player's party: PLAYER_LOOT=$(PLAYER_LOOT) (pass, wanted or roll)."
 	@echo "Gathering and crafting: GATHER=$(GATHER) (essencetapping along the way), AETHERTAP=$(AETHERTAP) (aether in the air), CRAFT=$(CRAFT) (a craft, its quests, work orders); 0 turns one off."
 	@echo "Logins are STAGGER_MS=$(STAGGER_MS) ms apart; broker listings nobody undercuts: merchant price x BROKER_PRICE_FACTOR=$(BROKER_PRICE_FACTOR)."
 	@echo "Runtime worker threads: THREADS=$(THREADS) (default: CPU cores)."
@@ -92,7 +96,7 @@ run: build $(LOG_DIR)
 	RUST_LOG=$(RUST_LOG) TOKIO_WORKER_THREADS=$(THREADS) prlimit --as=$(AS_LIMIT) $(BOT) --login $(LOGIN) --bots $(BOTS) \
 		--behavior $(BEHAVIOR) --quests $(QUESTS) --nav $(NAV) --data $(STATIC_DATA) \
 		--duration $(DURATION) --max-rss-mb $(MAX_RSS_MB) --stagger-ms $(STAGGER_MS) \
-		--broker-price-factor $(BROKER_PRICE_FACTOR) --broker-relist-hours $(BROKER_RELIST_HOURS) --broker-relist-percent $(BROKER_RELIST_PERCENT) $(CHAT_FLAG) $(PROFESSION_FLAGS) $(INSTANCE_FLAG) $(EXTRA) 2>&1 | tee "$(LOG_DIR)/$(LOG)"
+		--broker-price-factor $(BROKER_PRICE_FACTOR) --broker-relist-hours $(BROKER_RELIST_HOURS) --broker-relist-percent $(BROKER_RELIST_PERCENT) $(CHAT_FLAG) $(PROFESSION_FLAGS) $(INSTANCE_FLAG) --player-loot $(PLAYER_LOOT) $(EXTRA) 2>&1 | tee "$(LOG_DIR)/$(LOG)"
 
 run-group:
 	$(MAKE) run EXTRA="--recruit-first $(EXTRA)"

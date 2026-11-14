@@ -47,6 +47,7 @@ mod stigma;
 mod group;
 mod instance;
 mod pace;
+mod rolls;
 use aion_data::FlyPath;
 use crate::stats::Stats;
 use crate::{Args, Behavior, ClassChoice, RaceChoice};
@@ -546,6 +547,8 @@ struct Bot<'a> {
     state: State,
     attack_no: u8,
     blacklist: HashMap<u32, Instant>,
+    /// Group loot rolls to answer (`rolls`).
+    rolls: rolls::RollPlan,
     /// Quest kill targets taken off the blacklist early, and how often.
     quest_target_retries: HashMap<u32, u8>,
     /// SM_ATTACK_RESPONSE rejections per target.
@@ -682,6 +685,7 @@ async fn play(
         state: State::Idle { until: Instant::now() + Duration::from_secs(2) },
         attack_no: 0,
         blacklist: HashMap::new(),
+        rolls: rolls::RollPlan::new(args.player_loot),
         quest_target_retries: HashMap::new(),
         cant_gather: Default::default(),
         bad_flights: HashMap::new(),
@@ -753,11 +757,15 @@ async fn play(
                         bot.on_market_packet(s, &packet)?;
                         bot.on_stigma_packet(s, &packet)?;
                         if let ServerPacket::SystemMessage { msg_id, .. } = &packet {
-                            bot.on_instance_message(*msg_id);
+                            bot.on_instance_message(s, *msg_id)?;
+                            if *msg_id == rolls::MSG_WON_CUBE_FULL {
+                                bot.on_won_cube_full();
+                            }
                             bot.on_door_message(*msg_id);
                             bot.on_gear_message(*msg_id);
                             bot.on_shop_message(s, *msg_id)?;
                         }
+                        bot.on_instance_info(&packet);
                         if let Some(ev) = bot.world.apply(&packet) {
                             bot.on_event(s, ev)?;
                         }
@@ -1945,7 +1953,7 @@ impl Bot<'_> {
             WorldEvent::DialogPage(d) if matches!(self.state, State::Hopping { .. }) => {
                 // the portal's "you may not" (a quest, title or rank it wants)
                 if matches!(self.state, State::Hopping { object_id, hop: Hop::Portal { .. }, .. } if object_id == d.object_id) && d.page == instance::PAGE_NO_RIGHT {
-                    self.door_refused("no right", Duration::from_secs(60 * 60));
+                    self.door_refused("no right", Duration::from_secs(60 * 60), false);
                 }
                 if let State::Hopping { object_id, hop, asked, .. } = &mut self.state {
                     if d.object_id == *object_id && d.page != 0 && !*asked {
@@ -2085,6 +2093,8 @@ impl Bot<'_> {
                 }
             }
             WorldEvent::LootAvailable(_) | WorldEvent::HpChanged => {}
+            WorldEvent::RollOffered(offer) => self.on_roll_offered(offer),
+            WorldEvent::RollEnded { corpse, item_id, won, passed } => self.on_roll_ended(corpse, item_id, won, passed),
             WorldEvent::SiegeChanged(id) => {
                 if let Some(l) = self.world.sieges.get(&id) {
                     debug!(id, race = l.race, vulnerable = l.vulnerable, "siege location changed");
@@ -2515,6 +2525,8 @@ impl Bot<'_> {
         // chat goes on whatever we do (dead players talk too)
         self.chat_step(s)?;
         self.command_step(s)?;
+        // loot rolls have 17 s: answered whatever we do
+        self.roll_step(s)?;
         // flying: keep the flight time for the way down (a fight up there ends early for it)
         if self.world.flying
             && !matches!(self.state, State::TakingOff { .. } | State::Leaping { .. } | State::Moving { goal: Goal::FlyTo { .. }, .. })
@@ -3147,6 +3159,18 @@ impl Bot<'_> {
                 return Ok(());
             }
             if let Some(mut brain) = self.brain.take() {
+                // a shut door in the way of what we were after: its key, its lever, its guardian
+                match self.unlock_step(s, &mut brain) {
+                    Ok(true) => {
+                        self.brain = Some(brain);
+                        return Ok(());
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        self.brain = Some(brain);
+                        return Err(e);
+                    }
+                }
                 // quests first; grind when none can be advanced right now
                 let mut started = false;
                 for _ in 0..3 {

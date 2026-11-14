@@ -68,6 +68,44 @@ pub struct StatsInfo {
     pub class_id: Option<u32>,
 }
 
+/// One instance in SM_INSTANCE_INFO: the cooldown id (`instance_cooltimes.xml` `id`), seconds
+/// until the entry count resets (0 or less: no cooldown running), entries allowed per reset
+/// and entries used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstanceEntry {
+    pub cooltime_id: u32,
+    pub seconds_left: i32,
+    pub max: u32,
+    pub used: u32,
+}
+
+/// One player's instance entries in SM_INSTANCE_INFO (we or a team member).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceEntries {
+    pub object_id: u32,
+    pub name: String,
+    pub entries: Vec<InstanceEntry>,
+}
+
+/// SM_GROUP_LOOT: a roll or bid for a drop. `player` 0 opens it (answer with CM_GROUP_LOOT);
+/// otherwise it reports `player`'s `value` (0 passed), or with `value` [`GROUP_LOOT_RESULT`]
+/// the winner (`player` 1: everyone passed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupLoot {
+    pub group: u32,
+    pub index: u32,
+    pub count: u32,
+    pub item_id: u32,
+    pub corpse: u32,
+    /// 2 roll, 3 bid.
+    pub mode: u8,
+    pub player: u32,
+    pub value: u32,
+}
+
+/// `SM_GROUP_LOOT.value` of the packet that ends a roll.
+pub const GROUP_LOOT_RESULT: u32 = 0xFFFF_FFFF;
+
 #[derive(Debug, Clone)]
 pub struct LootItem {
     pub index: u8,
@@ -213,6 +251,12 @@ pub enum ServerPacket {
     FlyTime { current: u32, max: u32 },
     LootStatus { object_id: u32, status: u8 },
     LootItemList { corpse: u32, items: Vec<LootItem> },
+    GroupLoot(GroupLoot),
+    /// SM_INSTANCE_INFO: instance entry counts and cooldowns. `update` 0 replaces what we know
+    /// of the players listed, 1 and 2 overwrite the instances listed. Our own full list comes at
+    /// login; a team member's entry into an instance is sent to the whole team; CM_INSTANCE_INFO
+    /// asks for more.
+    InstanceInfo { update: u8, players: Vec<InstanceEntries> },
     /// Cutscene start. The server ignores CM_MOVE until the client answers CM_PLAY_MOVIE_END.
     PlayMovie(PlayMovie),
     StatUpdateMp { mp: u32, max_mp: u32 },
@@ -586,6 +630,37 @@ impl ServerPacket {
                     items.push(LootItem { index, item_id, count, needs_confirmation });
                 }
                 ServerPacket::LootItemList { corpse, items }
+            }
+            sm::GROUP_LOOT => {
+                let group = r.u32()?;
+                let index = r.u32()?;
+                let count = r.u32()?;
+                let item_id = r.u32()?;
+                r.skip(3)?;
+                ServerPacket::GroupLoot(GroupLoot { group, index, count, item_id, corpse: r.u32()?, mode: r.u8()?, player: r.u32()?, value: r.u32()? })
+            }
+            sm::INSTANCE_INFO => {
+                let update = r.u8()?;
+                r.skip(5)?; // u32 cooldown id when only one instance is listed, u8 0
+                let n = r.u16()?;
+                let mut players = Vec::with_capacity(n.min(8) as usize);
+                for _ in 0..n {
+                    let object_id = r.u32()?;
+                    let count = r.u16()?;
+                    let mut entries = Vec::with_capacity(count.min(256) as usize);
+                    for _ in 0..count {
+                        let cooltime_id = r.u32()?;
+                        r.skip(4)?;
+                        let seconds_left = r.i32()?;
+                        let max = r.u32()?;
+                        // the server writes the entries used as an offset from the maximum: -used
+                        let used = r.i32()?.unsigned_abs();
+                        r.skip(1)?; // 0 hides the instance in the client's list (other race)
+                        entries.push(InstanceEntry { cooltime_id, seconds_left, max, used });
+                    }
+                    players.push(InstanceEntries { object_id, name: r.str_z()?, entries });
+                }
+                ServerPacket::InstanceInfo { update, players }
             }
             sm::PLAY_MOVIE => ServerPacket::PlayMovie(PlayMovie {
                 is_movie: r.u8()?,
@@ -1096,6 +1171,36 @@ mod tests {
         w.u8(3).u8(2).u32(7).str_z("Al").str_z("wts").f32(1.0).f32(2.0).f32(3.0);
         let p = ServerPacket::decode(sm::MESSAGE, &w.into_inner()).unwrap();
         assert!(matches!(p, ServerPacket::Message { chat_type: 3, race: 2, sender: 7, ref text, .. } if text == "wts"));
+    }
+
+    #[test]
+    fn group_loot_roll() {
+        // SM_GROUP_LOOT.writeImpl: group, index, count, item, 3 bytes, corpse, mode, player, value
+        let mut w = Writer::new();
+        w.u32(77).u32(3).u32(1).u32(100000094).zeros(3).u32(0x4000_0001).u8(2).u32(0).u32(1);
+        let p = ServerPacket::decode(sm::GROUP_LOOT, &w.into_inner()).unwrap();
+        let ServerPacket::GroupLoot(g) = p else { panic!("{p:?}") };
+        assert_eq!(g, GroupLoot { group: 77, index: 3, count: 1, item_id: 100000094, corpse: 0x4000_0001, mode: 2, player: 0, value: 1 });
+    }
+
+    #[test]
+    fn instance_info_entries() {
+        // SM_INSTANCE_INFO.writeImpl: one player, two instances (one with 2 of 5 entries used
+        // and 3600 s to the reset, one untouched)
+        let mut w = Writer::new();
+        w.u8(2).u32(0).u8(0).u16(1);
+        w.u32(42).u16(2);
+        w.u32(1).u32(0).i32(3600).u32(5).i32(-2).u8(1);
+        w.u32(3).u32(0).i32(0).u32(0).i32(0).u8(1);
+        w.str_z("Botty");
+        let p = ServerPacket::decode(sm::INSTANCE_INFO, &w.into_inner()).unwrap();
+        let ServerPacket::InstanceInfo { update: 2, players } = p else { panic!("{p:?}") };
+        assert_eq!(players.len(), 1);
+        assert_eq!((players[0].object_id, players[0].name.as_str()), (42, "Botty"));
+        assert_eq!(
+            players[0].entries,
+            [InstanceEntry { cooltime_id: 1, seconds_left: 3600, max: 5, used: 2 }, InstanceEntry { cooltime_id: 3, seconds_left: 0, max: 0, used: 0 }]
+        );
     }
 
     #[test]

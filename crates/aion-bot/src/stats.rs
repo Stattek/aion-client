@@ -50,6 +50,9 @@ pub struct Stats {
     /// Group instances a party's driver led its party into, and party wipes inside.
     pub instance_runs: AtomicU64,
     pub instance_wipes: AtomicU64,
+    /// Group loot rolls we took part in (not passes), and the ones we won.
+    pub rolls: AtomicU64,
+    pub rolls_won: AtomicU64,
     /// Experience all bots gained.
     pub xp: AtomicU64,
     pub packets_in: AtomicU64,
@@ -62,7 +65,7 @@ impl Stats {
 
     pub fn summary(&self) -> String {
         format!(
-            "in_world={} logins={} login_failures={} disconnects={} kills={} deaths={} resurrected={} attacks={} attack_rejects={} casts={} skill_hits={} loots={} moves={} no_path={} quest_updates={} quests_done={} consumables={} sold={} listed={} relisted={} bought={} escapes={} siege_joins={} siege_kills={} chat_said={} chat_replies={} gathers={} skill_ups={} trained={} crafts={} craft_fails={} work_orders={} instance_runs={} instance_wipes={} xp={} packets_in={}",
+            "in_world={} logins={} login_failures={} disconnects={} kills={} deaths={} resurrected={} attacks={} attack_rejects={} casts={} skill_hits={} loots={} moves={} no_path={} quest_updates={} quests_done={} consumables={} sold={} listed={} relisted={} bought={} escapes={} siege_joins={} siege_kills={} chat_said={} chat_replies={} gathers={} skill_ups={} trained={} crafts={} craft_fails={} work_orders={} instance_runs={} instance_wipes={} rolls={} rolls_won={} xp={} packets_in={}",
             self.in_world.load(Relaxed),
             self.logins.load(Relaxed),
             self.login_failures.load(Relaxed),
@@ -97,6 +100,8 @@ impl Stats {
             self.work_orders.load(Relaxed),
             self.instance_runs.load(Relaxed),
             self.instance_wipes.load(Relaxed),
+            self.rolls.load(Relaxed),
+            self.rolls_won.load(Relaxed),
             self.xp.load(Relaxed),
             self.packets_in.load(Relaxed),
         )

@@ -121,10 +121,24 @@ Bot behaviour still to build, in order.
      outside and whisper, trying again when the player changes map or after 5 minutes.
    - `--instance-first` (`make run-instance`): the first bot gets a party for the nearest group
      instance of its level and leads it in without a quest, hunts there up to 10 minutes.
-   - Not done: alliances; getting keys and pulling levers inside instances (doors themselves:
-     item 11); boss mechanics; elite packs (pulled like any monster); the daily entry counts and
-     cooldowns aren't known before the door says so; loot rolls; instances entered through a
-     fortress or by registration (Abyss chambers, Dredgion: no portal route in the data).
+   - Entries: the server tells each player how many entries of every instance are used and
+     when the count resets (SM_INSTANCE_INFO: all at login, a member's when they go in, the whole
+     group's when asked with CM_INSTANCE_INFO). An instance with no entry left is closed to the
+     bot until the reset: its quests wait, it isn't recruited for or routed to. At the door the
+     driver doesn't wait for members who have none left, and gives up at once when the rest is
+     fewer than three. Coming back into the group's own instance is no entry. A cooldown
+     refusal at the door now holds until the reset (15 minutes when the count wasn't known).
+   - Loot rolls (all groups, not only instances): a group rolls for every RARE or better drop
+     by default, and the server waits 17 s for each member's answer. Bots answer after 1-3 s
+     (CM_GROUP_LOOT): with room in the cube they roll on what they want (gear upgrade, stigma
+     of their class, an active quest's item) and, among bots, on everything else; in a player's
+     party `--player-loot` decides (item 13); bids are passed. An item won with a full cube waits
+     on the corpse: the bot sells and comes back within 5 minutes. Stats `rolls`, `rolls_won`.
+     Rolls among bots seen live (run of 2026-11-14: 104 rolls won); entry counts only as far
+     as the login list (no bot has used an instance up yet).
+   - Not done: alliances; keys and levers inside instances (item 14); elite packs and bosses
+     (item 15); changing the group's loot rules; bidding; instances entered through a fortress
+     or by registration (Abyss chambers, Dredgion: no portal route in the data).
 7. **Getting out of places with no way out** (done)
    - A bot whose goals that lead elsewhere (quest goals, teleporters and flights, the group
      leader, merchants, brokers, obelisks) have all found no path for 5 minutes, or that keeps
@@ -233,3 +247,39 @@ Bot behaviour still to build, in order.
     - Not done: repeatable quests; hunting in instances; spots on other maps than the bot's;
       bots sharing a spot (nothing spreads them out); the experience split in groups (the
       driver's choice leads, as for all quests); repose energy; real respawn times (90 s guessed).
+13. **CLI argument for loot rolling** (built, unit-tested; not yet tried with a player)
+    - If a bot is in a player-led party, the bots should tell the server that they pass on
+      to allow players to obtain loot.
+    - `--player-loot pass|wanted|roll` (Makefile `PLAYER_LOOT`, default `pass`): in a party a
+      player leads, `pass` answers every roll with a pass 1-3 s after it opens (no 17 s wait
+      for the players), `wanted` rolls only on a gear upgrade, a stigma of the bot's class or
+      an active quest's item, `roll` rolls on everything as among bots.
+    - Not done: items that aren't rolled for (below RARE, or the leader changed the rules) are
+      still looted by the bot that gets to the corpse.
+14. **Keys and levers in instances** (built, unit/data-tested; not seen live: the first instance
+    with such doors on the bots' way takes level 40+)
+    - Where keys drop: the drop rules (`global_drops/rules` rules that name their monsters,
+      `custom_drop.xml`) give the monsters for 231 of the 248 locked doors on their own map.
+    - What scripts open: the instance handlers are read for `setDoorState(id, true)` /
+      `openDoor(id)` under a monster's death (`onDie`) or an object's use
+      (`handleUseItemFinish`, dialogs): 52 of 305 script doors. The rest open on timers, waves,
+      at the instance's start, or are arena gates (144): nothing a bot can bring about.
+    - The bot: a shut door that stood in the way of a walk is worked on before the quests go on
+      (for 2 minutes after it last blocked a path): use its lever, else hunt the monster that
+      drops its key or whose death opens it, at its spawn points on the map. The key is looted
+      like any drop and item 11 then opens the door. What can't be reached or found (the way
+      there leads through the same door, the monster is 3+ levels above the bot) is left alone
+      for 10 minutes and the door stays a wall.
+    - Fixed on the way: door data was read through the quest planner, which is taken out of
+      the bot while a quest task runs, so during quest walks every closed door counted as shut,
+      plain clickable ones included (item 11). It is read through the shared data now.
+    - Not done: another way round a shut door (the path search doesn't know doors); keys from
+      quest rewards or NPC shops; rules that name no monsters (17 keys); doors opened after
+      several kills are worked on one kill at a time; in a party only the driver does it.
+15. **Elite packs and bosses** (next)
+    - ELITE/HERO/LEGENDARY monsters are pulled like any other today. To do: the party fights
+      them together (tank first, the others assist, healers stay back), pulls one pack at a time
+      and rests to full between pulls; nobody pulls alone.
+    - Bosses: wait for the whole party and full HP/MP before the pull, keep out of ground
+      effects and frontal attacks where the skill data tells, and after a wipe come back
+      together instead of one by one.

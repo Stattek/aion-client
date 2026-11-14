@@ -2,10 +2,10 @@
 //! the open NPC dialog, the inventory and the group.
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use aion_proto::game::sm::{
-    door_state, emotion, group_event, loot_status, quest_status, Application, GroupMember, ItemState, NpcInfo, QuestEntry, Recruitment, ServerPacket, SiegeLoc, StatsInfo,
+    door_state, emotion, group_event, loot_status, quest_status, Application, GroupLoot, GroupMember, ItemState, NpcInfo, QuestEntry, Recruitment, ServerPacket, SiegeLoc, StatsInfo,
 };
 use aion_proto::game::types::Position;
 
@@ -154,6 +154,29 @@ pub struct World {
     pub skill_levels: HashMap<u16, u16>,
     /// Recipes we know: SM_RECIPE_LIST (asked for with CM_RECIPE_LIST), SM_LEARN_RECIPE, SM_RECIPE_DELETE.
     pub recipes: std::collections::HashSet<u32>,
+    /// Instance entries used and their cooldowns (SM_INSTANCE_INFO): player (we and team members
+    /// the server told us about) → cooldown id (`instance_cooltimes.xml`) → state.
+    pub instance_entries: HashMap<u32, HashMap<u32, InstanceEntryState>>,
+}
+
+/// One instance's entry count of a player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstanceEntryState {
+    /// When the count resets; `None`: no cooldown running.
+    pub reset_at: Option<Instant>,
+    pub used: u32,
+    /// Entries allowed until the reset (0 = no limit).
+    pub max: u32,
+}
+
+impl InstanceEntryState {
+    /// How long the instance stays shut for the player: every entry is used and the reset is
+    /// still ahead (`PortalCooldownList.isPortalUseDisabled`). Coming back into the group's own
+    /// instance is not an entry.
+    pub fn blocked_for(&self, now: Instant) -> Option<Duration> {
+        let left = self.reset_at?.checked_duration_since(now).filter(|d| !d.is_zero())?;
+        (self.max > 0 && self.used >= self.max).then_some(left)
+    }
 }
 
 /// An open NPC dialog page.
@@ -171,6 +194,13 @@ pub enum WorldEvent {
     NpcRemoved(u32),
     LootAvailable(u32),
     LootListOpened(u32),
+    /// A roll or bid for a drop opened (SM_GROUP_LOOT with no player): answer with CM_GROUP_LOOT
+    /// within 17 s (roll) or 32 s (bid), else the server takes it as a pass.
+    RollOffered(GroupLoot),
+    /// A roll or bid ended: we won the item (the server puts it in the cube, or leaves it on the
+    /// corpse for us when the cube is full), someone else did, or everyone passed (the item is
+    /// free for all on the corpse again).
+    RollEnded { corpse: u32, item_id: u32, won: bool, passed: bool },
     IDied,
     Respawned,
     /// Someone cast a resurrection on us (SM_RESURRECT): answer CM_REVIVE `SKILL` to take it.
@@ -246,6 +276,18 @@ impl World {
         self.inventory.values().filter(|(id, _)| *id == item_id).map(|(_, n)| n).sum()
     }
 
+    /// How long an instance (by its cooldown id) stays shut for a player, as far as the server
+    /// told us: ourselves always (the full list comes at login), team members once they entered
+    /// something or we asked (CM_INSTANCE_INFO). `None`: open, or not known.
+    pub fn entry_blocked(&self, player: u32, cooltime_id: u32) -> Option<Duration> {
+        self.instance_entries.get(&player)?.get(&cooltime_id)?.blocked_for(Instant::now())
+    }
+
+    /// `entry_blocked` for ourselves.
+    pub fn my_entry_blocked(&self, cooltime_id: u32) -> Option<Duration> {
+        self.entry_blocked(self.me, cooltime_id)
+    }
+
     pub fn is_leader(&self) -> bool {
         self.group.as_ref().is_some_and(|g| g.leader == self.me)
     }
@@ -298,6 +340,7 @@ impl World {
                 let g = self.group.as_mut()?;
                 if m.event == group_event::LEAVE {
                     g.members.remove(&m.object_id);
+                    self.instance_entries.remove(&m.object_id);
                     return Some(WorldEvent::GroupChanged);
                 }
                 let new = !g.members.contains_key(&m.object_id);
@@ -322,6 +365,8 @@ impl World {
             }
             ServerPacket::LeftGroup => {
                 self.group = None;
+                let me = self.me;
+                self.instance_entries.retain(|player, _| *player == me);
                 Some(WorldEvent::GroupChanged)
             }
             ServerPacket::QuestionWindow { code: 60000, params, sender_id } => {
@@ -651,6 +696,29 @@ impl World {
                 self.open_loot = Some((*corpse, take));
                 return Some(WorldEvent::LootListOpened(*corpse));
             }
+            ServerPacket::GroupLoot(g) => {
+                if g.player == 0 {
+                    return Some(WorldEvent::RollOffered(*g));
+                }
+                if g.value == aion_proto::game::sm::GROUP_LOOT_RESULT {
+                    // the winner's object id, or 1 when everyone passed
+                    let passed = g.player == 1;
+                    return Some(WorldEvent::RollEnded { corpse: g.corpse, item_id: g.item_id, won: !passed && g.player == self.me, passed });
+                }
+            }
+            ServerPacket::InstanceInfo { update, players } => {
+                let now = Instant::now();
+                for p in players {
+                    let known = self.instance_entries.entry(p.object_id).or_default();
+                    if *update == 0 {
+                        known.clear();
+                    }
+                    for e in &p.entries {
+                        let reset_at = (e.seconds_left > 0).then(|| now + Duration::from_secs(e.seconds_left as u64));
+                        known.insert(e.cooltime_id, InstanceEntryState { reset_at, used: e.used, max: e.max });
+                    }
+                }
+            }
             ServerPacket::AttackResponse { message, .. } => return Some(WorldEvent::AttackRejected(*message)),
             ServerPacket::PlayMovie(movie) => return Some(WorldEvent::MovieStarted(*movie)),
             ServerPacket::PlayerSpawn { client_world_id, world_id, position } => {
@@ -787,6 +855,56 @@ mod tests {
             w.apply(&member(2, event));
             assert!(w.group.is_none());
         }
+    }
+
+    #[test]
+    fn instance_entries_and_cooldowns() {
+        use aion_proto::game::sm::{InstanceEntries, InstanceEntry};
+        let info = |update, object_id, entries: &[(u32, i32, u32, u32)]| ServerPacket::InstanceInfo {
+            update,
+            players: vec![InstanceEntries {
+                object_id,
+                name: "x".into(),
+                entries: entries.iter().map(|&(cooltime_id, seconds_left, max, used)| InstanceEntry { cooltime_id, seconds_left, max, used }).collect(),
+            }],
+        };
+        let mut w = World::new(1, 1, Position::default());
+        // login: every instance; 8 has 4 of 5 entries used, 9 is used up, 3 has no limit
+        w.apply(&info(2, 1, &[(8, 3600, 5, 4), (9, 3600, 2, 2), (3, 0, 0, 0)]));
+        assert_eq!(w.my_entry_blocked(8), None);
+        assert!(w.my_entry_blocked(9).is_some_and(|d| d > Duration::from_secs(3590)));
+        assert_eq!(w.my_entry_blocked(3), None);
+        assert_eq!(w.my_entry_blocked(77), None);
+        // the fifth entry: the server sends just that instance
+        w.apply(&info(2, 1, &[(8, 3600, 5, 5)]));
+        assert!(w.my_entry_blocked(8).is_some());
+        assert!(w.my_entry_blocked(9).is_some(), "other instances are kept");
+        // used up but the reset has passed
+        w.apply(&info(2, 1, &[(9, 0, 2, 2)]));
+        assert_eq!(w.my_entry_blocked(9), None);
+        // a team member's entries, forgotten when they leave
+        w.apply(&ServerPacket::GroupInfo { group_id: 7, leader_id: 2 });
+        w.apply(&member(2, group_event::MOVEMENT));
+        w.apply(&info(2, 2, &[(8, 600, 5, 5)]));
+        assert!(w.entry_blocked(2, 8).is_some());
+        w.apply(&member(2, group_event::LEAVE));
+        assert_eq!(w.entry_blocked(2, 8), None);
+        // update 0 replaces the player's list
+        w.apply(&info(0, 1, &[(3, 0, 0, 0)]));
+        assert_eq!(w.my_entry_blocked(8), None);
+    }
+
+    #[test]
+    fn roll_events() {
+        let mut w = World::new(10, 1, Position::default());
+        let g = GroupLoot { group: 7, index: 2, count: 1, item_id: 100, corpse: 50, mode: 2, player: 0, value: 1 };
+        assert_eq!(w.apply(&ServerPacket::GroupLoot(g)), Some(WorldEvent::RollOffered(g)));
+        // someone's roll: nothing to do
+        assert_eq!(w.apply(&ServerPacket::GroupLoot(GroupLoot { player: 2, value: 55, ..g })), None);
+        let end = |player| ServerPacket::GroupLoot(GroupLoot { player, value: aion_proto::game::sm::GROUP_LOOT_RESULT, ..g });
+        assert_eq!(w.apply(&end(1)), Some(WorldEvent::RollEnded { corpse: 50, item_id: 100, won: false, passed: true }));
+        assert_eq!(w.apply(&end(10)), Some(WorldEvent::RollEnded { corpse: 50, item_id: 100, won: true, passed: false }));
+        assert_eq!(w.apply(&end(2)), Some(WorldEvent::RollEnded { corpse: 50, item_id: 100, won: false, passed: false }));
     }
 
     #[test]

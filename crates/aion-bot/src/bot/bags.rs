@@ -173,7 +173,7 @@ impl Bot<'_> {
     }
 
     /// Items the active quests may still need: what they collect, hand out, use or drop.
-    fn quest_items(&self) -> HashSet<u32> {
+    pub(super) fn quest_items(&self) -> HashSet<u32> {
         let Some(brain) = self.brain.as_ref() else { return HashSet::new() };
         let data = brain.data();
         self.world

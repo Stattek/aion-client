@@ -200,6 +200,12 @@ fn solo_quests() {
     // instance member caps: Karamatis takes one player, Dark Poeta six; Poeta is no instance
     assert!(data.travel.solo_instance(310010000));
     assert_eq!(data.travel.maps[&300040000].max_members, Some(6));
+    // entry cooldowns (`instance_cooltime id` + `maxcount`): Nochsana 5 a day, Fire Temple unlimited
+    assert_eq!((data.travel.maps[&300030000].cooltime_id, data.travel.maps[&300030000].max_entries), (8, 5));
+    assert_eq!(data.travel.instance_cooltime(300030000), Some(8));
+    assert_eq!(data.travel.instance_of_cooltime(8), Some(300030000));
+    assert_eq!((data.travel.maps[&320100000].cooltime_id, data.travel.maps[&320100000].max_entries), (3, 0));
+    assert_eq!(data.travel.instance_cooltime(320100000), None);
     assert!(!data.travel.solo_instance(300040000) && !data.travel.solo_instance(210010000));
     // quests that teleport the player into an instance of their own
     let private = |id: u32| data.quests.get(id).unwrap().script.private_instances.clone();
@@ -511,4 +517,41 @@ fn group_quests() {
     for (m, n) in per {
         eprintln!("  {m} {:<28} {n:>3} quests, levels {:?}", t.maps[&m].name, t.instance_levels(m, true));
     }
+}
+
+/// Doors that don't open by a click: where their keys drop and what the instance scripts open
+/// (`DoorData::load_all`, used by `aion-bot` `doors`).
+#[test]
+fn door_unlocks() {
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        eprintln!("AION_STATIC_DATA not set, skipping");
+        return;
+    };
+    let d = aion_data::DoorData::load_all(&dir).unwrap();
+    let (mut keyed, mut keyed_known, mut script, mut script_known) = (0, 0, 0, 0);
+    let mut maps = std::collections::BTreeMap::<u32, (u32, u32)>::new();
+    for (map, doors) in &d.by_map {
+        for t in doors.iter().filter(|t| !t.starts_open()) {
+            let known = !d.unlocks(*map, t.id).is_empty();
+            if t.key_item().is_some() {
+                keyed += 1;
+                keyed_known += known as u32;
+            } else if !t.clickable() {
+                script += 1;
+                script_known += known as u32;
+            } else {
+                continue;
+            }
+            let e = maps.entry(*map).or_default();
+            e.0 += 1;
+            e.1 += known as u32;
+        }
+    }
+    eprintln!("locked doors: {keyed}, {keyed_known} with a known key drop on their map; script doors: {script}, {script_known} with a known kill or use");
+    eprintln!("per map (doors that don't open by a click, of those with a way known): {maps:?}");
+    // Steel Rake: the tavern key drops from Madame Bovariki
+    assert!(d.key_sources[&185000044].iter().any(|(_, npc)| *npc == 219032));
+    // Taloc's Hollow: Kinquid's death opens doors 48 and 49
+    assert_eq!(d.unlocks(300190000, 48), [aion_data::Unlock::Kill(215467)]);
+    assert!(keyed_known > 0 && script_known > 0);
 }

@@ -330,6 +330,26 @@ pub fn loot_item(corpse: u32, index: u8) -> Vec<u8> {
     w.into_inner()
 }
 
+/// CM_GROUP_LOOT (`Send_CM_GROUP_LOOT` 0x10347370): the answer to an SM_GROUP_LOOT that opened a
+/// roll or bid. u32 group, then the offer's index, count, item and three bytes echoed, u32
+/// corpse, u8 mode (2 roll, 3 bid), u32 roll (1 roll, 0 pass), u64 bid (0 pass). The server
+/// rolls the dice itself; no answer within 17 s (roll) or 32 s (bid) counts as a pass.
+pub fn group_loot(offer: &crate::game::sm::GroupLoot, roll: bool, bid: u64) -> Vec<u8> {
+    let mut w = client_packet(cm::GROUP_LOOT);
+    w.u32(offer.group).u32(offer.index).u32(offer.count).u32(offer.item_id).zeros(3);
+    w.u32(offer.corpse).u8(offer.mode).u32(roll as u32).u64(bid);
+    w.into_inner()
+}
+
+/// CM_INSTANCE_INFO: u32 0, u8 update type. 1 asks for the instance entries of every team
+/// member (the leader's first, then the others three at a time), 0 and 2 for the leader's (our
+/// own when not in a team). Answered with SM_INSTANCE_INFO.
+pub fn instance_info(update: u8) -> Vec<u8> {
+    let mut w = client_packet(cm::INSTANCE_INFO);
+    w.u32(0).u8(update);
+    w.into_inner()
+}
+
 /// CM_PLAY_MOVIE_END: echoes SM_PLAY_MOVIE (u8 type, u32 object, u32 quest, u32 movie, u8, u8 skip flag).
 /// Ends the server's WATCHING_CUTSCENE state and fires quest movie-end triggers.
 pub fn play_movie_end(m: &crate::game::sm::PlayMovie) -> Vec<u8> {
@@ -716,6 +736,21 @@ mod tests {
         assert_eq!(sell_items(1, &many).len() + 2, 15 + 12 * 36);
         assert_eq!(delete_item(0x1000).len() + 2, 11);
         assert_eq!(&quest_share(2202)[5..], &2202u32.to_le_bytes());
+    }
+
+    #[test]
+    fn group_loot_layout() {
+        let offer = crate::game::sm::GroupLoot { group: 77, index: 3, count: 1, item_id: 100000094, corpse: 0x4000_0001, mode: 2, player: 0, value: 1 };
+        let body = group_loot(&offer, true, 0);
+        // CM_GROUP_LOOT.readImpl: 4 × u32, 3 × u8, u32, u8, u32, u64
+        assert_eq!(body.len() - 5, 16 + 3 + 4 + 1 + 4 + 8);
+        let mut r = Reader::new(&body[5..]);
+        assert_eq!((r.u32().unwrap(), r.u32().unwrap(), r.u32().unwrap(), r.u32().unwrap()), (77, 3, 1, 100000094));
+        r.skip(3).unwrap();
+        assert_eq!((r.u32().unwrap(), r.u8().unwrap(), r.u32().unwrap(), r.u64().unwrap()), (0x4000_0001, 2, 1, 0));
+        assert_eq!(group_loot(&offer, false, 0)[5 + 24..5 + 28], [0; 4]);
+        assert_eq!(instance_info(1).len() - 5, 5);
+        assert_eq!(instance_info(1)[5 + 4], 1);
     }
 
     #[test]

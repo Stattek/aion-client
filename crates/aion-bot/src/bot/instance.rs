@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use aion_client::{ClientError, Session};
 use aion_proto::game::cm;
+use aion_proto::game::sm::ServerPacket;
 use tracing::{debug, info, warn};
 
 use super::{Bot, Goal, State};
@@ -58,6 +59,9 @@ const FOLLOW_HOLD: Duration = Duration::from_secs(5 * 60);
 /// `--instance-first`: with nothing to do inside, hunt there this long before walking out.
 const FIRST_STAY: Duration = Duration::from_secs(10 * 60);
 
+/// The members' instance entries (CM_INSTANCE_INFO) are asked for at most this often.
+const ASK_ENTRIES_EVERY: Duration = Duration::from_secs(60);
+
 /// What the driver does at an instance's door.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rally {
@@ -67,10 +71,13 @@ pub(super) enum Rally {
 }
 
 /// Whether to go in, given who is at the door: `present` and `expected` count the members who
-/// could come in with us (not us).
-fn rally_decision(present: usize, expected: usize, waited: Duration) -> Rally {
+/// could come in with us (not us). `shut_out`: members were left out of `expected` for having
+/// no entry left; when the rest is too few there is nobody to wait for.
+fn rally_decision(present: usize, expected: usize, waited: Duration, shut_out: bool) -> Rally {
     if present >= expected && present + 1 >= PARTY_MIN {
         Rally::Enter
+    } else if shut_out && expected + 1 < PARTY_MIN {
+        Rally::GiveUp
     } else if waited < RALLY_WAIT {
         Rally::Wait
     } else if present + 1 >= PARTY_MIN {
@@ -126,11 +133,13 @@ pub(super) struct InstancePlan {
     leader_map: Option<u32>,
     /// We left the group to be moved out of the instance, at.
     left_to_get_out: Option<Instant>,
+    /// When we last asked the server for the group's instance entries.
+    asked_entries: Option<Instant>,
 }
 
 impl InstancePlan {
     pub(super) fn new(enabled: bool, first: bool) -> Self {
-        Self { enabled, first: if first { First::Pick } else { First::No }, rally: None, run: None, leader_map: None, left_to_get_out: None }
+        Self { enabled, first: if first { First::Pick } else { First::No }, rally: None, run: None, leader_map: None, left_to_get_out: None, asked_entries: None }
     }
 
     /// The instance `--instance-first` sends us to, while we aren't in it.
@@ -201,17 +210,22 @@ impl Bot<'_> {
         let elyos = self.race != aion_proto::game::types::Race::Asmodian;
         let here = self.world.position;
         let fits = |level: u8| self.brain.as_ref().is_some_and(|b| b.data().travel.instance_level_ok(map, elyos, level));
-        let expected: Vec<_> = g.members.values().filter(|m| m.online && fits(m.info.level) && !COORD.away(gid, m.info.object_id)).collect();
+        // members with no entry left until the reset (nobody is inside yet, so it is an entry)
+        let cooltime = self.brain.as_ref().and_then(|b| b.data().travel.instance_cooltime(map));
+        let shut = |member: u32| cooltime.is_some_and(|c| self.world.entry_blocked(member, c).is_some());
+        let could: Vec<_> = g.members.values().filter(|m| m.online && fits(m.info.level) && !COORD.away(gid, m.info.object_id)).collect();
+        let shut_out: Vec<u32> = could.iter().map(|m| m.info.object_id).filter(|m| shut(*m)).collect();
+        let expected: Vec<_> = could.into_iter().filter(|m| !shut_out.contains(&m.info.object_id)).collect();
         let present = expected.iter().filter(|m| m.info.hp > 0 && m.info.map_id == self.world.world_id && m.info.position.distance(&here) <= AT_THE_DOOR).count();
         let expected = expected.len();
         let now = Instant::now();
         if self.instance.rally.is_none_or(|(m, _)| m != map) {
-            info!(map, present, expected, "at the instance's door: waiting for the party");
+            info!(map, present, expected, no_entries_left = ?shut_out, "at the instance's door: waiting for the party");
             self.instance.rally = Some((map, now));
         }
         COORD.set_rally(gid, true);
         let waited = self.instance.rally.map_or(Duration::ZERO, |(_, t)| now.duration_since(t));
-        let decision = rally_decision(present, expected, waited);
+        let decision = rally_decision(present, expected, waited, !shut_out.is_empty());
         match decision {
             Rally::Wait => {}
             Rally::Enter => {
@@ -246,21 +260,53 @@ impl Bot<'_> {
     }
 
     /// A system message while we ask a portal to take us: the door's refusals.
-    pub(super) fn on_instance_message(&mut self, msg_id: u32) {
+    pub(super) fn on_instance_message(&mut self, s: &Session, msg_id: u32) -> Result<(), ClientError> {
         if let Some((why, hold)) = refusal(msg_id) {
-            self.door_refused(why, hold);
+            let cooldown = msg_id == MSG_COOLDOWN;
+            if cooldown && matches!(self.state, State::Hopping { .. }) {
+                // our count was off (or never came): ask again
+                self.instance.asked_entries = None;
+                self.ask_entries(s)?;
+            }
+            self.door_refused(why, hold, cooldown);
+        }
+        Ok(())
+    }
+
+    /// Asks the server for the instance entries of everyone in the group (ours come at login,
+    /// a member's only when they enter something while we are grouped).
+    pub(super) fn ask_entries(&mut self, s: &Session) -> Result<(), ClientError> {
+        if self.world.group.is_none() || self.instance.asked_entries.is_some_and(|t| t.elapsed() < ASK_ENTRIES_EVERY) {
+            return Ok(());
+        }
+        self.instance.asked_entries = Some(Instant::now());
+        s.send(cm::instance_info(1))
+    }
+
+    /// SM_INSTANCE_INFO: logs what it says about us (the world keeps it).
+    pub(super) fn on_instance_info(&self, packet: &ServerPacket) {
+        let ServerPacket::InstanceInfo { players, .. } = packet else { return };
+        let Some(travel) = self.brain.as_ref().map(|b| &b.data().travel) else { return };
+        for p in players.iter().filter(|p| p.object_id == self.world.me) {
+            let used: Vec<_> = p.entries.iter().filter(|e| e.used > 0).map(|e| (travel.instance_of_cooltime(e.cooltime_id).unwrap_or(e.cooltime_id), e.used, e.max, e.seconds_left)).collect();
+            debug!(instances = p.entries.len(), ?used, "instance entries (map, used, of, reset in s)");
+            for e in p.entries.iter().filter(|e| e.max > 0 && e.used >= e.max && e.seconds_left > 0) {
+                info!(map = travel.instance_of_cooltime(e.cooltime_id), used = e.used, of = e.max, reset_in_min = e.seconds_left / 60, "no entry left for this instance until the reset");
+            }
         }
     }
 
     /// The portal we asked said no: routes leave its instance out for a while (shorter when we
     /// were following a player), and the bot looks for something else right away.
-    pub(super) fn door_refused(&mut self, why: &str, hold: Duration) {
+    pub(super) fn door_refused(&mut self, why: &str, hold: Duration, cooldown: bool) {
         let State::Hopping { object_id, hop, quest, .. } = self.state else { return };
         let npc = self.world.npcs.get(&object_id).map(|n| n.info.template_id);
         let Some(map) = npc.and_then(|n| self.brain.as_ref()?.hop_map(n, hop)).filter(|m| self.brain.as_ref().is_some_and(|b| b.data().travel.is_instance(*m))) else {
             return;
         };
-        let hold = if self.player_led() { hold.min(FOLLOW_HOLD) } else { hold };
+        // an entry cooldown: until the reset, when the server told us when that is
+        let known = self.brain.as_ref().and_then(|b| b.entry_blocked(&self.world, map)).filter(|_| cooldown);
+        let hold = if self.player_led() { hold.min(FOLLOW_HOLD) } else { known.unwrap_or(hold) };
         warn!(map, quest, why, hold_s = hold.as_secs(), "the instance's door refused us");
         if let Some(b) = self.brain.as_mut() {
             b.refuse_instance(map, hold);
@@ -283,6 +329,10 @@ impl Bot<'_> {
 
     /// Every step: notices entering and leaving a group instance, counts wipes, gives a run up.
     pub(super) fn instance_tick(&mut self, s: &Session) -> Result<(), ClientError> {
+        // a party of bots plans with every member's instance entries: ask for the ones we lack
+        if self.instance.enabled && self.world.group.as_ref().is_some_and(|g| g.members.values().any(|m| m.online && !self.world.instance_entries.contains_key(&m.info.object_id))) {
+            self.ask_entries(s)?;
+        }
         let map = self.world.world_id;
         let inside = self.in_group_instance();
         if !inside {
@@ -444,15 +494,19 @@ mod tests {
     fn rally_at_the_door() {
         let s = Duration::from_secs;
         // everyone there: in (a pair is no party even then: wait for more, then give up)
-        assert_eq!(rally_decision(5, 5, s(0)), Rally::Enter);
-        assert_eq!(rally_decision(2, 2, s(0)), Rally::Enter);
-        assert_eq!(rally_decision(1, 1, s(0)), Rally::Wait);
-        assert_eq!(rally_decision(1, 1, RALLY_WAIT), Rally::GiveUp);
+        assert_eq!(rally_decision(5, 5, s(0), false), Rally::Enter);
+        assert_eq!(rally_decision(2, 2, s(0), false), Rally::Enter);
+        assert_eq!(rally_decision(1, 1, s(0), false), Rally::Wait);
+        assert_eq!(rally_decision(1, 1, RALLY_WAIT, false), Rally::GiveUp);
         // some on their way: wait, then go with three or more of us
-        assert_eq!(rally_decision(2, 5, s(60)), Rally::Wait);
-        assert_eq!(rally_decision(2, 5, RALLY_WAIT), Rally::Enter);
-        assert_eq!(rally_decision(1, 5, RALLY_WAIT), Rally::GiveUp);
-        assert_eq!(rally_decision(0, 0, RALLY_WAIT), Rally::GiveUp);
+        assert_eq!(rally_decision(2, 5, s(60), false), Rally::Wait);
+        assert_eq!(rally_decision(2, 5, RALLY_WAIT, false), Rally::Enter);
+        assert_eq!(rally_decision(1, 5, RALLY_WAIT, false), Rally::GiveUp);
+        assert_eq!(rally_decision(0, 0, RALLY_WAIT, false), Rally::GiveUp);
+        // members without an entry left aren't waited for: with too few others, give up at once
+        assert_eq!(rally_decision(1, 1, s(0), true), Rally::GiveUp);
+        assert_eq!(rally_decision(1, 2, s(0), true), Rally::Wait);
+        assert_eq!(rally_decision(2, 2, s(0), true), Rally::Enter);
     }
 
     #[test]

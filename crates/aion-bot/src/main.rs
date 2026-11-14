@@ -48,6 +48,19 @@ pub enum ClassChoice {
     Mixed,
 }
 
+/// What bots do with loot rolls in a party a player leads (`--player-loot`).
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq, Default)]
+pub enum PlayerLoot {
+    /// Pass every roll: the players get the loot.
+    #[default]
+    Pass,
+    /// Roll only on what the bot has a use for itself (a gear upgrade, a stigma of its class,
+    /// an item of an active quest); pass the rest.
+    Wanted,
+    /// Roll on everything, as among bots.
+    Roll,
+}
+
 #[derive(Debug, Clone, Parser)]
 #[command(about = "Bots that play on a Beyond Aion 4.8 server")]
 pub struct Args {
@@ -183,6 +196,11 @@ pub struct Args {
     /// instance of its level and leads it in, with or without a quest there.
     #[arg(long)]
     pub instance_first: bool,
+    /// Loot rolls in a party a player leads: `pass` (the default) leaves every rolled item to
+    /// the players, `wanted` rolls on what the bot would use itself, `roll` on everything. Among
+    /// bots they always roll (with room in the cube).
+    #[arg(long, value_enum, default_value_t = PlayerLoot::Pass)]
+    pub player_loot: PlayerLoot,
     /// Small talk: bots say early-2000s MMO things now and then, on level ups and deaths, and
     /// answer what bots and players of their race say nearby.
     #[arg(long)]

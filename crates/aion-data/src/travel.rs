@@ -124,6 +124,12 @@ pub struct MapInfo {
     /// Instances: the levels that may enter, Elyos then Asmodians (`enter_min_level_light/dark`,
     /// `enter_max_level_light/dark`; 0 = no limit).
     pub enter_levels: [(u8, u8); 2],
+    /// Instances: the id the server names its entry cooldown by (`instance_cooltime id`, as in
+    /// SM_INSTANCE_INFO); 0 when not listed.
+    pub cooltime_id: u32,
+    /// Instances: entries allowed until the cooldown resets (`maxcount`); 0 = no limit (the
+    /// server keeps no cooldown for them, `calculateInstanceEntranceCooltime`).
+    pub max_entries: u32,
 }
 
 /// A polygon zone: inside when `bottom <= z <= top` and (x, y) is in the polygon (`PolyArea`).
@@ -340,7 +346,7 @@ impl TravelData {
                 if let Some(id) = parse(e, b"id") {
                     let name = attr(e, b"name").or_else(|| attr(e, b"cName")).unwrap_or_default();
                     let fly = attr(e, b"flags").is_some_and(|f| f.split_whitespace().any(|f| f == "FLY"));
-                    d.maps.insert(id, MapInfo { name, instance: attr(e, b"instance").as_deref() == Some("true"), fly, max_members: None, enter_levels: [(0, 0); 2] });
+                    d.maps.insert(id, MapInfo { name, instance: attr(e, b"instance").as_deref() == Some("true"), fly, max_members: None, enter_levels: [(0, 0); 2], cooltime_id: 0, max_entries: 0 });
                 }
             }
         })?;
@@ -356,8 +362,10 @@ impl TravelData {
         Ok(d)
     }
 
-    /// `<instance_cooltime worldId=…>…<max_member_light>n</max_member_light><max_member_dark>m</…>`.
+    /// `<instance_cooltime worldId=… id=…>…<maxcount>c</maxcount><max_member_light>n</max_member_light>
+    /// <max_member_dark>m</…>`.
     fn load_instance_caps(&mut self, path: &Path) {
+        static RE_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^<instance_cooltime [^>]*\sid="(\d+)""#).unwrap());
         static RE: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r#"(?s)<instance_cooltime [^>]*worldId="(\d+)".*?</instance_cooltime>"#).unwrap()
         });
@@ -370,6 +378,15 @@ impl TravelData {
                 let open = format!("<{tag}>");
                 c[0].split_once(&open).and_then(|(_, rest)| rest.split('<').next()).and_then(|v| v.trim().parse::<u32>().ok()).map_or(0, |v| v.min(255) as u8)
             };
+            let cooltime_id = RE_ID.captures(&c[0]).and_then(|m| m[1].parse::<u32>().ok()).unwrap_or(0);
+            let number = |tag: &str| -> u32 {
+                let open = format!("<{tag}>");
+                c[0].split_once(&open).and_then(|(_, rest)| rest.split('<').next()).and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0)
+            };
+            if let Some(m) = self.maps.get_mut(&id) {
+                m.cooltime_id = cooltime_id;
+                m.max_entries = number("maxcount");
+            }
             if let (Some(m), Some(cap)) = (self.maps.get_mut(&id), cap) {
                 m.max_members = Some(cap.min(255) as u8);
                 m.enter_levels = [
@@ -466,6 +483,16 @@ impl TravelData {
     pub fn instance_level_ok(&self, map_id: u32, elyos: bool, level: u8) -> bool {
         let (min, max) = self.instance_levels(map_id, elyos);
         level >= min && (max == 0 || level <= max)
+    }
+
+    /// The id of an instance's entry cooldown (SM_INSTANCE_INFO) when it limits entries at all.
+    pub fn instance_cooltime(&self, map_id: u32) -> Option<u32> {
+        self.maps.get(&map_id).filter(|m| m.instance && m.cooltime_id != 0 && m.max_entries != 0).map(|m| m.cooltime_id)
+    }
+
+    /// The instance an entry cooldown id belongs to.
+    pub fn instance_of_cooltime(&self, cooltime_id: u32) -> Option<u32> {
+        self.maps.iter().find(|(_, m)| m.instance && m.cooltime_id == cooltime_id && cooltime_id != 0).map(|(id, _)| *id)
     }
 
     /// The flight path of a flight teleport id (`FlyPathEntry` = id / 1000).

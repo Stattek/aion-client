@@ -462,10 +462,21 @@ impl Brain {
         self.race != QuestRace::Asmodians
     }
 
-    /// Whether we could enter this instance now as far as our data goes: level in its range and
-    /// not refused at the door lately.
+    /// Whether we could enter this instance now as far as our data goes: level in its range,
+    /// entries left (or their reset passed), and not refused at the door lately.
     pub fn instance_open(&self, world: &World, map: u32) -> bool {
-        self.data.travel.instance_level_ok(map, self.elyos(), world.stats.level.min(255) as u8) && !self.instance_refused(map)
+        self.data.travel.instance_level_ok(map, self.elyos(), world.stats.level.min(255) as u8) && !self.instance_refused(map) && self.entry_blocked(world, map).is_none()
+    }
+
+    /// How long the instance's door stays shut for us because every entry until the reset is
+    /// used (SM_INSTANCE_INFO). Not while we are inside or a member of our group is: coming
+    /// back into the group's own instance is no entry (`PortalService.port`).
+    pub fn entry_blocked(&self, world: &World, map: u32) -> Option<Duration> {
+        let cooltime = self.data.travel.instance_cooltime(map)?;
+        if world.world_id == map || world.group.as_ref().is_some_and(|g| g.members.values().any(|m| m.online && m.info.map_id == map)) {
+            return None;
+        }
+        world.my_entry_blocked(cooltime)
     }
 
     fn instance_refused(&self, map: u32) -> bool {
@@ -967,7 +978,10 @@ impl Brain {
             Entry::AnyParty => true,
         };
         // an instance at the end of the route: its level range and what its door told us lately
-        let open = |e: &Edge| e.instance.is_none() || ((entry == Entry::Following || self.data.travel.instance_level_ok(e.to_map, self.elyos(), level)) && !self.instance_refused(e.to_map));
+        let open = |e: &Edge| {
+            e.instance.is_none()
+                || ((entry == Entry::Following || self.data.travel.instance_level_ok(e.to_map, self.elyos(), level)) && !self.instance_refused(e.to_map) && self.entry_blocked(world, e.to_map).is_none())
+        };
         let usable = |e: &&Edge| {
             e.required_quest.is_none_or(|q| world.is_completed(q))
                 && level >= e.min_level
@@ -2748,6 +2762,45 @@ mod tests {
 
     /// `world_quests` with quest 20 made a `[Group]` quest and quest 30 one in group instance 3
     /// (levels 11-12).
+    /// Instance entries used up (SM_INSTANCE_INFO): the instance's quests wait and nobody is
+    /// recruited for it, until the reset, except while we or a member are inside.
+    #[test]
+    fn instance_with_no_entry_left() {
+        use aion_proto::game::sm::{InstanceEntries, InstanceEntry, ServerPacket};
+        let (brain, mut world) = party_quests();
+        let mut brain = Brain::new(
+            Arc::new({
+                let mut d = Arc::try_unwrap(brain.data).ok().unwrap();
+                let m = d.travel.maps.get_mut(&3).unwrap();
+                (m.cooltime_id, m.max_entries) = (8, 2);
+                d
+            }),
+            QuestFocus::All,
+            Race::Elyos,
+            0,
+        );
+        brain.set_party(Party { size: 3, player_led: false, enabled: true });
+        world.stats.level = 11;
+        let me = world.me;
+        let entries = |used, seconds_left| ServerPacket::InstanceInfo {
+            update: 2,
+            players: vec![InstanceEntries { object_id: me, name: "x".into(), entries: vec![InstanceEntry { cooltime_id: 8, seconds_left, max: 2, used }] }],
+        };
+        world.apply(&entries(1, 3600));
+        assert!(brain.instance_open(&world, 3) && !brain.held(&world, 30));
+        world.apply(&entries(2, 3600));
+        assert!(brain.entry_blocked(&world, 3).is_some_and(|d| d > Duration::from_secs(3500)));
+        assert!(!brain.instance_open(&world, 3) && brain.held(&world, 30));
+        // inside it we stay "open": the quests there go on
+        let outside = world.world_id;
+        world.world_id = 3;
+        assert!(brain.instance_open(&world, 3) && !brain.held(&world, 30));
+        world.world_id = outside;
+        // the reset passed
+        world.apply(&entries(2, 0));
+        assert!(brain.instance_open(&world, 3));
+    }
+
     fn party_quests() -> (Brain, World) {
         let (brain, mut world) = world_quests();
         let mut data = GameData {
