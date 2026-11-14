@@ -45,7 +45,10 @@ Bot behaviour still to build, in order.
    - Listings stay up until they sell or the server expires them (8 days). The server puts an
      expired listing into the seller's settle list at the broker (not the mail) and shows the
      settle icon at login: that sends the bot to a broker on its map, however far, and what comes
-     back unsold goes to a merchant. (Until 2026-11-13 every listing was taken back after a day
+     back unsold goes to a merchant. `--broker-relist-hours N` (Makefile `BROKER_RELIST_HOURS`,
+     default 0 = off): a listing up N hours is taken back and listed again at
+     `--broker-relist-percent` (75) of its price, to the merchant once that is no more than he
+     pays; listings from earlier runs are aged by the server's whole days left. (Until 2026-11-13 every listing was taken back after a day
      and relisted at half price, never under the item's full price: 209 take-backs against 65
      listings in one run, most of it ending at merchants. That emptied the broker.)
    - Stacks of one item are put together before listing (CM_SPLIT_ITEM onto the other stack, up

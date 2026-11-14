@@ -141,6 +141,16 @@ pub struct Args {
     /// Broker listings of items nobody else lists: the merchant price times this.
     #[arg(long, default_value_t = 3.0)]
     pub broker_price_factor: f32,
+    /// Bots take a broker listing back after it has been up this many hours and list it again
+    /// cheaper (`--broker-relist-percent`); 0: listings stay until they sell or expire (8 days).
+    /// The server only tells whole days left, so for listings from earlier runs this counts in
+    /// steps of 24 hours.
+    #[arg(long, default_value_t = 0)]
+    pub broker_relist_hours: u32,
+    /// The price a listing taken back is listed at again, in percent of its old price (the
+    /// merchant gets it once that is no more than he pays).
+    #[arg(long, default_value_t = 75)]
+    pub broker_relist_percent: u32,
     /// Essencetapping: bots gather ore and plants close to their way while that raises the
     /// skill, and buy its next grades from the master (so [Gather] quests above their skill open up).
     #[arg(long)]

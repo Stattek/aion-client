@@ -20,6 +20,10 @@ DURATION    ?= 0
 STAGGER_MS  ?= 2100
 # broker listings of items nobody else lists: the merchant price times this
 BROKER_PRICE_FACTOR ?= 0.5
+# hours a broker listing stays up before the bot takes it back and lists it again at
+# BROKER_RELIST_PERCENT of its price (0 = never: until it sells or the server expires it, 8 days)
+BROKER_RELIST_HOURS ?= 0
+BROKER_RELIST_PERCENT ?= 75
 # bot small talk (--chat): 1 on, 0 off
 CHAT        ?= 1
 # gathering and crafting, each 1 on, 0 off: essencetapping along the way (--gather), learning
@@ -88,7 +92,7 @@ run: build $(LOG_DIR)
 	RUST_LOG=$(RUST_LOG) TOKIO_WORKER_THREADS=$(THREADS) prlimit --as=$(AS_LIMIT) $(BOT) --login $(LOGIN) --bots $(BOTS) \
 		--behavior $(BEHAVIOR) --quests $(QUESTS) --nav $(NAV) --data $(STATIC_DATA) \
 		--duration $(DURATION) --max-rss-mb $(MAX_RSS_MB) --stagger-ms $(STAGGER_MS) \
-		--broker-price-factor $(BROKER_PRICE_FACTOR) $(CHAT_FLAG) $(PROFESSION_FLAGS) $(INSTANCE_FLAG) $(EXTRA) 2>&1 | tee "$(LOG_DIR)/$(LOG)"
+		--broker-price-factor $(BROKER_PRICE_FACTOR) --broker-relist-hours $(BROKER_RELIST_HOURS) --broker-relist-percent $(BROKER_RELIST_PERCENT) $(CHAT_FLAG) $(PROFESSION_FLAGS) $(INSTANCE_FLAG) $(EXTRA) 2>&1 | tee "$(LOG_DIR)/$(LOG)"
 
 run-group:
 	$(MAKE) run EXTRA="--recruit-first $(EXTRA)"

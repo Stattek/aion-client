@@ -719,7 +719,7 @@ async fn play(
         race,
         bind: BindPlan::new(bind_now),
         bags: BagPlan::new(sell_now),
-        market: MarketPlan::new(broker_now, args.broker_price_factor, name.clone()),
+        market: MarketPlan::new(broker_now, args.broker_price_factor, args.broker_relist_hours, args.broker_relist_percent.clamp(1, 100), name.clone()),
         consumables: ConsumablePlan::default(),
         retarget: None,
         advanced_class,
