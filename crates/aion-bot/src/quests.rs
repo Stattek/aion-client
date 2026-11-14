@@ -58,7 +58,8 @@ const LEVEL_FIT: u8 = 4;
 /// This close to an item-use zone's center counts as inside it.
 const USE_ZONE_NEAR: f32 = 8.0;
 /// `fastest`: the next campaign quest goes first once we are this many levels past its level
-/// (it must not fall behind: later missions and what they unlock wait for it) …
+/// (it must not fall behind: later missions and what they unlock wait for it), as long as it
+/// still fits our level (`LEVEL_FIT`) …
 const CAMPAIGN_BEHIND: u8 = 2;
 /// … and until then its experience per hour counts this much more (so do the side quests a
 /// mission needs).
@@ -1232,7 +1233,9 @@ impl Brain {
         }
         if let Some(task) = mission {
             let behind = data.quests.get(task.quest()).map_or(0, |t| level.saturating_sub(t.min_level));
-            if behind >= CAMPAIGN_BEHIND {
+            // (a mission we outleveled altogether, back in a starting zone, isn't worth dropping
+            // everything for: it competes like the rest)
+            if (CAMPAIGN_BEHIND..=LEVEL_FIT).contains(&behind) {
                 return Some(self.choose(world, task, None));
             }
             let e = self.estimate(world, &pace, &task, 0.0);
@@ -2976,6 +2979,11 @@ mod tests {
         brain.set_pace(SLOW);
         assert_eq!(brain.next_task(&world), talk(51, 510));
         // two levels past the mission's level: the campaign goes first
+        world.stats.level = 12;
+        assert_eq!(brain.next_task(&world), talk(60, 520));
+        // far past it (an old mission of the starting zone): it competes like everything else
+        world.stats.level = 15;
+        assert_eq!(brain.next_task(&world), talk(51, 510));
         world.stats.level = 12;
         assert_eq!(brain.next_task(&world), talk(60, 520));
         // with the mission done, back to what pays

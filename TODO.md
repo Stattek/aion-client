@@ -217,7 +217,8 @@ Bot behaviour still to build, in order.
       on it replaces the estimate (`xp-ledger.txt`, shared by the bots of a run and kept between
       runs); quests given up far more often than finished count a quarter.
     - The choice: Ascension first. The campaign keeps its order: only its next step is looked
-      at, it goes first once the bot is 2 levels past it, and counts double until then (so do
+      at, it goes first once the bot is 2 to 4 levels past it (older missions, back in the
+      starting zones, compete like the rest), and counts double (so do
       side quests a mission needs). Against it: side quests in progress, those offered on the
       map, the best-fitting one on another map, and the best hunting spot on the map (4 or more
       spawns of NORMAL monsters from 2 levels below to 1 above within a 40 m square; packs of
