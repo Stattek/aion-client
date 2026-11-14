@@ -6,9 +6,13 @@
 //! broker's page → CM_DIALOG_SELECT OPEN_VENDOR (33) → broker window; every broker packet needs
 //! the broker targeted (`Player.isTargetingNpcWithFunction`). A visit: CM_BROKER_SETTLE_LIST
 //! (sold and expired listings) → CM_BROKER_SETTLE_ACCOUNT → CM_BROKER_REGISTERED (our listings;
-//! the ones listed a day or more are taken back, CM_BROKER_CANCEL_REGISTERED) → per item
-//! CM_BROKER_SELL_WINDOW (lowest price listed) → CM_REGISTER_BROKER_ITEM → CM_BROKER_SEARCH for
-//! what we want → CM_BUY_BROKER_ITEM. Listings last 8 days; the server tells whole days left.
+//! they stay up until they sell or the server expires them) → stacks of one item merged
+//! (CM_SPLIT_ITEM) → per item CM_BROKER_SELL_WINDOW (lowest price listed) →
+//! CM_REGISTER_BROKER_ITEM → CM_BROKER_SEARCH for what we want → CM_BUY_BROKER_ITEM.
+//! Listings last 8 days (`gameserver.broker.registration_expiration_days`). The server puts an
+//! expired one into the seller's settle list at the broker (not into the mail), and shows the
+//! settle icon at login (SM_BROKER_SERVICE 5): that sends a bot to the broker, and what comes
+//! back unsold goes to a merchant.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -27,8 +31,10 @@ use crate::quests::Location;
 
 /// Listings at most (the fee doubles past 10; the server allows 15).
 const MAX_LISTINGS: usize = 10;
-/// A listing with fewer whole days left than this has been up a day or more: relist it.
-const RELIST_DAYS_LEFT: u8 = 7;
+/// What a merchant pays, in percent of an item's price (`gameserver.prices.vendor.sellmod`).
+const MERCHANT_PERCENT: u64 = 20;
+/// The broker's fee, in percent of the listing (4 past 10 listings: we stay at 10).
+const FEE_PERCENT: u64 = 2;
 /// Price under the cheapest listing of the same item, in percent.
 const UNDERCUT_PERCENT: u64 = 95;
 /// Visits at most this often, and the buy check this often.
@@ -70,8 +76,8 @@ pub(super) enum MarketStage {
     Settling,
     /// CM_BROKER_REGISTERED sent.
     Registered,
-    /// Taking back a listing (its id).
-    Cancelling(u32),
+    /// CM_SPLIT_ITEM sent: this stack (object id) goes into another of the same item.
+    Merging(u32),
     /// CM_BROKER_SELL_WINDOW sent for an item (object id).
     Pricing(u32),
     /// CM_REGISTER_BROKER_ITEM sent for an item (object id).
@@ -87,11 +93,14 @@ pub(super) enum MarketStage {
 struct Visit {
     settled: bool,
     registered: bool,
-    to_cancel: Vec<OwnListing>,
     /// Items priced or listed (or refused) this visit.
     tried: HashSet<u32>,
     listed: usize,
-    relisted: usize,
+    merged: usize,
+    /// Stacks a merge was tried for this visit.
+    merge_tried: HashSet<u32>,
+    /// The count of the stack being merged away, before.
+    merge_had: u64,
     bought: usize,
     no_more_listing: bool,
     searched: bool,
@@ -107,10 +116,8 @@ pub(super) struct MarketPlan {
     last_buy_check: Option<Instant>,
     /// Our listings when we last looked.
     own: Vec<OwnListing>,
-    /// Price per piece to relist at (half the old one), by item id.
-    relist_price: HashMap<u32, u64>,
-    /// Items that came back unsold from an expired listing: listed at half price.
-    unsold: HashSet<u32>,
+    /// The server says sold or expired listings wait at the broker (the settle icon).
+    settle_waiting: bool,
     /// Items the broker isn't worth it for (priced below the merchant): the merchant gets them.
     merchant_only: HashSet<u32>,
     visit: Visit,
@@ -143,21 +150,35 @@ pub(super) fn broker_worthy(t: &ItemTemplate, own_buffs: &[Buff]) -> bool {
 }
 
 /// Price per piece for a listing: under the cheapest one listed (`low`, 0 = none), else the
-/// merchant price × `factor`; halved for an item coming back unsold, at most `relist` (half the
-/// old price) for one taken back. `None` below the merchant price: selling there is better.
-fn price_for(low: u64, npc_price: u64, factor: f32, relist: Option<u64>, unsold: bool) -> Option<u64> {
-    let mut price = if low > 0 { low * UNDERCUT_PERCENT / 100 } else { (npc_price as f64 * factor as f64) as u64 };
-    if let Some(r) = relist {
-        price = price.min(r);
-    } else if unsold {
-        price /= 2;
-    }
-    (price >= npc_price.max(1)).then_some(price)
+/// item's price × `factor`. `None` when that, less the broker's fee, isn't more than a merchant
+/// pays (`MERCHANT_PERCENT` of the item's price): selling there is better.
+fn price_for(low: u64, npc_price: u64, factor: f32) -> Option<u64> {
+    let price = if low > 0 { low * UNDERCUT_PERCENT / 100 } else { (npc_price as f64 * factor as f64) as u64 };
+    let merchant = npc_price * MERCHANT_PERCENT / 100;
+    (price > 0 && price - price * FEE_PERCENT / 100 > merchant).then_some(price)
 }
 
-/// Whether one of our listings has been up long enough to relist.
-fn relist_due(l: &OwnListing) -> bool {
-    l.days_left < RELIST_DAYS_LEFT
+/// Two stacks of one item to put together `(from, into, count)`: the smallest into the biggest
+/// that isn't full, as much as fits. `stacks`: (object id, item id, count); `max_stack` by item.
+fn merge_pick(stacks: &[(u32, u32, u64)], max_stack: impl Fn(u32) -> u64, skip: &HashSet<u32>) -> Option<(u32, u32, u64)> {
+    let mut by_item: HashMap<u32, Vec<(u64, u32)>> = HashMap::new();
+    for &(object, item, count) in stacks.iter().filter(|s| !skip.contains(&s.0)) {
+        by_item.entry(item).or_default().push((count, object));
+    }
+    let mut items: Vec<_> = by_item.into_iter().collect();
+    items.sort_by_key(|(item, _)| *item);
+    for (item, mut list) in items {
+        let max = max_stack(item);
+        list.retain(|(count, _)| *count < max);
+        if list.len() < 2 {
+            continue;
+        }
+        list.sort();
+        let (small, from) = list[0];
+        let (big, into) = list[list.len() - 1];
+        return Some((from, into, small.min(max - big)));
+    }
+    None
 }
 
 /// What we would buy: a gear upgrade for a slot (its gain), or a buff scroll of ours.
@@ -254,10 +275,11 @@ impl Bot<'_> {
             let urgent = stacks >= 6 || (stacks > 0 && free <= LOW_FREE);
             let worth = stacks >= LIST_AT
                 || (stacks > 0 && free <= NEAR_FREE)
-                || self.market.own.iter().any(relist_due)
+                || self.market.settle_waiting
                 || (self.market.last_buy_check.is_none_or(|t| t.elapsed() > BUY_EVERY) && self.kinah_now() > KINAH_RESERVE);
             let near = b.spot.distance(&here) <= NEAR_BROKER;
-            if !(test || urgent || (worth && near)) {
+            // what waits at the broker is worth the walk across the map
+            if !(test || urgent || self.market.settle_waiting || (worth && near)) {
                 return Ok(false);
             }
             self.market.test = false;
@@ -371,13 +393,17 @@ impl Bot<'_> {
             self.set_market_stage(MarketStage::Registered);
             return Ok(());
         }
-        if let Some(l) = self.market.visit.to_cancel.pop() {
-            if self.free_slots() > 0 {
-                info!(item = l.item_id, count = l.count, price = l.total_price, days_left = l.days_left, "taking a listing back to relist it");
-                s.send(cm::broker_cancel_registered(object_id, l.id))?;
-                self.set_market_stage(MarketStage::Cancelling(l.id));
-                return Ok(());
-            }
+        // one listing per item where it fits in one stack: listings are few
+        let stacks: Vec<(u32, u32, u64)> = self.broker_stacks().iter().map(|r| (r.0, r.1, r.2)).collect();
+        let max_stack = |item: u32| self.brain.as_ref().and_then(|b| b.data().items.get(item)).map_or(1, |t| t.max_stack);
+        if let Some((from, into, count)) = merge_pick(&stacks, max_stack, &self.market.visit.merge_tried) {
+            debug!(from, into, count, "putting two stacks together");
+            // a merge that does nothing isn't tried again this visit
+            self.market.visit.merge_tried.insert(from);
+            self.market.visit.merge_had = self.world.inventory.get(&from).map_or(0, |(_, n)| *n);
+            s.send(cm::split_item(from, count, 0, into, 0, 0))?;
+            self.set_market_stage(MarketStage::Merging(from));
+            return Ok(());
         }
         // listing comes before buying: never put up what this visit bought
         let listings = self.market.own.len() + self.market.visit.listed;
@@ -418,7 +444,7 @@ impl Bot<'_> {
         s.send(cm::close_dialog(object_id))?;
         if ok {
             let v = &self.market.visit;
-            info!(listed = v.listed, relisted = v.relisted, bought = v.bought, kinah = self.kinah_now(), "broker visit over");
+            info!(listed = v.listed, merged = v.merged, bought = v.bought, listings = self.market.own.len() + v.listed, kinah = self.kinah_now(), "broker visit over");
             self.market.pending = None;
         } else {
             self.broker_failed();
@@ -490,14 +516,22 @@ impl Bot<'_> {
     /// SM_BROKER_SERVICE during a visit (and the settle icon any time).
     pub(super) fn on_market_packet(&mut self, s: &Session, packet: &ServerPacket) -> Result<(), ClientError> {
         let ServerPacket::Broker(p) = packet else { return Ok(()) };
+        if let BrokerPacket::SettledIcon { kinah } = p {
+            if !self.market.settle_waiting {
+                info!(kinah, "sold or expired broker listings are waiting");
+            }
+            self.market.settle_waiting = true;
+        }
         let State::Brokering { object_id, stage, .. } = self.state else { return Ok(()) };
         match (p, stage) {
             (BrokerPacket::Settled { items, kinah }, MarketStage::SettleList) => {
+                self.market.settle_waiting = false;
                 if items.is_empty() {
                     return self.market_next(s);
                 }
+                // unsold after its whole time on the broker: nobody wants it, a merchant gets it
                 for it in items.iter().filter(|it| it.earned == 0) {
-                    self.market.unsold.insert(it.item_id);
+                    self.market.merchant_only.insert(it.item_id);
                 }
                 info!(kinah, sold = items.iter().filter(|it| it.earned > 0).count(), unsold = items.iter().filter(|it| it.earned == 0).count(), "collecting from the broker");
                 s.send(cm::broker_settle_account(object_id))?;
@@ -507,19 +541,9 @@ impl Bot<'_> {
             (BrokerPacket::Registered(list), _) => {
                 self.market.own = list.clone();
                 if stage == MarketStage::Registered {
-                    for l in list.iter().filter(|l| relist_due(l)) {
-                        let unit = l.total_price / l.count.max(1);
-                        self.market.relist_price.insert(l.item_id, unit / 2);
-                    }
-                    self.market.visit.to_cancel = list.iter().filter(|l| relist_due(l)).cloned().collect();
+                    debug!(listings = list.len(), oldest_days_left = list.iter().map(|l| l.days_left).min(), "our broker listings");
                     self.market_next(s)?;
                 }
-            }
-            (BrokerPacket::Cancelled { id }, MarketStage::Cancelling(want)) if *id == want => {
-                self.stats.relisted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.market.visit.relisted += 1;
-                self.market.own.retain(|l| l.id != *id);
-                self.market_next(s)?;
             }
             (BrokerPacket::SellWindow { object_id: item, low, .. }, MarketStage::Pricing(want)) if *item == want => self.list_item(s, object_id, want, *low)?,
             (BrokerPacket::RegisterResult { message, listing }, MarketStage::Listing(_)) => {
@@ -528,8 +552,6 @@ impl Bot<'_> {
                         info!(item = l.item_id, count = l.count, price = l.total_price, "listed on the broker");
                         self.stats.listed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         self.market.visit.listed += 1;
-                        self.market.relist_price.remove(&l.item_id);
-                        self.market.unsold.remove(&l.item_id);
                     }
                     _ => {
                         warn!(message, "the broker refused the listing");
@@ -561,21 +583,19 @@ impl Bot<'_> {
     fn list_item(&mut self, s: &Session, broker: u32, object_id: u32, low: u64) -> Result<(), ClientError> {
         let Some(&(item_id, count)) = self.world.inventory.get(&object_id) else { return self.market_next(s) };
         let npc_price = self.brain.as_ref().and_then(|b| b.data().items.get(item_id)).map_or(0, |t| t.price);
-        let relist = self.market.relist_price.get(&item_id).copied();
-        let unsold = self.market.unsold.contains(&item_id);
-        let Some(unit) = price_for(low, npc_price, self.market.price_factor, relist, unsold) else {
+        let Some(unit) = price_for(low, npc_price, self.market.price_factor) else {
             info!(item = item_id, low, npc_price, "not worth the broker: for the merchant");
             self.market.merchant_only.insert(item_id);
             return self.market_next(s);
         };
         // 2 % fee, at least 10 (the server may add a tax on top)
-        let fee = (unit * count / 50).max(10);
+        let fee = (unit * count * FEE_PERCENT / 100).max(10);
         if self.kinah_now() < fee * 2 {
             debug!(fee, kinah = self.kinah_now(), "no kinah for the broker fee");
             self.market.visit.no_more_listing = true;
             return self.market_next(s);
         }
-        debug!(item = item_id, count, unit, low, npc_price, ?relist, unsold, "listing");
+        debug!(item = item_id, count, unit, low, npc_price, "listing");
         s.send(cm::register_broker_item(broker, object_id, unit, count, true))?;
         self.set_market_stage(MarketStage::Listing(object_id));
         Ok(())
@@ -592,6 +612,12 @@ impl Bot<'_> {
             // the window may come without a new page: the broker is targeted, go on
             MarketStage::Window if since.elapsed() > WINDOW_WAIT => self.market_next(s)?,
             MarketStage::Dialog | MarketStage::Window => {}
+            // the source stack is gone or smaller: merged
+            MarketStage::Merging(from) if self.world.inventory.get(&from).is_none_or(|(_, n)| *n != self.market.visit.merge_had) => {
+                self.market.visit.merged += 1;
+                self.stats.relisted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.market_next(s)?;
+            }
             _ if since.elapsed() > ANSWER_TIMEOUT => {
                 debug!(?stage, "no broker answer: next step");
                 self.market_next(s)?;
@@ -613,26 +639,30 @@ mod tests {
     #[test]
     fn prices() {
         // under the cheapest listing
-        assert_eq!(price_for(1000, 100, 3.0, None, false), Some(950));
-        // nobody lists it: merchant price × factor
-        assert_eq!(price_for(0, 100, 3.0, None, false), Some(300));
-        assert_eq!(price_for(0, 100, 4.5, None, false), Some(450));
-        // taken back after a day: at most half the old price
-        assert_eq!(price_for(1000, 100, 3.0, Some(400), false), Some(400));
-        // came back unsold: half
-        assert_eq!(price_for(0, 100, 3.0, None, true), Some(150));
-        // never under the merchant price
-        assert_eq!(price_for(90, 100, 3.0, None, false), None);
-        assert_eq!(price_for(0, 100, 3.0, Some(60), false), None);
+        assert_eq!(price_for(1000, 100, 3.0), Some(950));
+        // nobody lists it: the item's price × factor
+        assert_eq!(price_for(0, 100, 3.0), Some(300));
+        assert_eq!(price_for(0, 100, 0.5), Some(50));
+        // a merchant pays a fifth of the price: under that, or just over it before the fee, he gets it
+        assert_eq!(price_for(90, 100, 3.0), Some(85));
+        assert_eq!(price_for(21, 100, 3.0), None);
+        assert_eq!(price_for(0, 100, 0.2), None);
+        assert_eq!(price_for(0, 0, 3.0), None);
     }
 
     #[test]
-    fn relisting_after_a_day() {
-        let l = |days_left| OwnListing { id: 1, item_id: 2, total_price: 100, count: 1, days_left };
-        assert!(!relist_due(&l(8)));
-        assert!(!relist_due(&l(7)));
-        assert!(relist_due(&l(6)));
-        assert!(relist_due(&l(0)));
+    fn stacks_put_together() {
+        let max = |item: u32| if item == 7 { 100 } else { 1 };
+        let none = HashSet::new();
+        // two potions and three: the two go into the three
+        assert_eq!(merge_pick(&[(1, 7, 2), (2, 7, 3), (3, 9, 1), (4, 9, 1)], max, &none), Some((1, 2, 2)));
+        // gear doesn't stack; a single stack has nothing to merge with; full stacks are left alone
+        assert_eq!(merge_pick(&[(3, 9, 1), (4, 9, 1), (5, 7, 40)], max, &none), None);
+        assert_eq!(merge_pick(&[(1, 7, 100), (2, 7, 100)], max, &none), None);
+        // only as much as fits
+        assert_eq!(merge_pick(&[(1, 7, 30), (2, 7, 90), (3, 7, 100)], max, &none), Some((1, 2, 10)));
+        // a merge that did nothing isn't picked again
+        assert_eq!(merge_pick(&[(1, 7, 2), (2, 7, 3)], max, &HashSet::from([1])), None);
     }
 
     #[test]

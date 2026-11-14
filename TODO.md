@@ -38,10 +38,18 @@ Bot behaviour still to build, in order.
    - Bots use the broker on maps that have one (none in Poeta/Ishalgen). Loot worth more there
      (tradeable and RARE or better, or buff scrolls for the other class line) is held back from
      merchants, the 6 most valuable stacks; the rest goes to the merchant as before.
-   - A visit collects sold and expired listings, takes back listings up a day or more (fewer than
-     7 of 8 days left) and relists them at half price (expired ones too), and lists up to 10:
-     5 % under the cheapest listing of the item, else the merchant price × `--broker-price-factor`
-     (default 3); never under the merchant price (then the merchant gets it).
+   - A visit collects sold and expired listings and lists up to 10: 5 % under the cheapest
+     listing of the item, else the item's price × `--broker-price-factor` (default 3); when that,
+     less the 2 % fee, isn't more than a merchant pays (20 % of the item's price), the merchant
+     gets it.
+   - Listings stay up until they sell or the server expires them (8 days). The server puts an
+     expired listing into the seller's settle list at the broker (not the mail) and shows the
+     settle icon at login: that sends the bot to a broker on its map, however far, and what comes
+     back unsold goes to a merchant. (Until 2026-11-13 every listing was taken back after a day
+     and relisted at half price, never under the item's full price: 209 take-backs against 65
+     listings in one run, most of it ending at merchants. That emptied the broker.)
+   - Stacks of one item are put together before listing (CM_SPLIT_ITEM onto the other stack, up
+     to `max_stack_count`): one listing instead of several.
    - Buying: gear that beats what the bot wears (best gain per kinah, one per slot) and buff
      scrolls of its class (up to 5), with at most 40 % of the kinah above 2000, never its own
      listings. `--broker-first` sends the first bot to the nearest broker for testing.

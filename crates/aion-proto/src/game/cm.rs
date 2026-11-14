@@ -495,6 +495,16 @@ pub fn buy_broker_item(broker: u32, listing: u32, count: u64) -> Vec<u8> {
     w.into_inner()
 }
 
+/// CM_SPLIT_ITEM (`0x10339330`): u32 source item object id, u64 count, u8 source storage (0 =
+/// cube), u32 destination item object id, u8 destination storage, u16 slot. With a destination
+/// stack of the same item the server merges `count` into it (as much as fits); with 0 it splits
+/// `count` off into `slot`.
+pub fn split_item(source: u32, count: u64, source_storage: u8, destination: u32, destination_storage: u8, slot: u16) -> Vec<u8> {
+    let mut w = client_packet(cm::SPLIT_ITEM);
+    w.u32(source).u64(count).u8(source_storage).u32(destination).u8(destination_storage).u16(slot);
+    w.into_inner()
+}
+
 /// CM_REGISTER_BROKER_ITEM: u32 broker, u32 item object id, u64 price per piece, u64 count, u8
 /// splitting allowed (`0x1033be98`). The fee is 2 % of the total (4 % past 10 listings, at least 10).
 pub fn register_broker_item(broker: u32, object_id: u32, unit_price: u64, count: u64, split: bool) -> Vec<u8> {

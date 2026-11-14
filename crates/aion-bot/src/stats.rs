@@ -25,7 +25,7 @@ pub struct Stats {
     pub consumables: AtomicU64,
     /// Item stacks sold to merchants.
     pub sold: AtomicU64,
-    /// Broker listings made, listings taken back to relist, and purchases.
+    /// Broker listings made, stacks put together for a listing (`relisted`: the name stayed), and purchases.
     pub listed: AtomicU64,
     pub relisted: AtomicU64,
     pub bought: AtomicU64,

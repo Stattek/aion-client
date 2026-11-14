@@ -141,6 +141,8 @@ pub struct ItemTemplate {
     pub modifiers: Vec<(String, f32)>,
     /// Shop price (selling to an NPC gives a share of it).
     pub price: u64,
+    /// `max_stack_count`: how many of it one cube slot holds (1 when not given).
+    pub max_stack: u64,
     /// `ItemMask` bits (`mask::SELLABLE`, …).
     pub mask: u32,
     /// `COMMON`, `RARE`, `JUNK`, …
@@ -350,6 +352,7 @@ impl ItemData {
                             weapon: None,
                             modifiers: Vec::new(),
                             price: attr(&e, b"price").and_then(|v| v.parse().ok()).unwrap_or(0),
+                            max_stack: attr(&e, b"max_stack_count").and_then(|v| v.parse().ok()).unwrap_or(1),
                             mask: attr(&e, b"mask").and_then(|v| v.parse().ok()).unwrap_or(0),
                             quality: attr(&e, b"quality").unwrap_or_default(),
                             cname: attr(&e, b"cName").unwrap_or_default(),
@@ -454,6 +457,7 @@ mod tests {
             weapon: None,
             modifiers: vec![("MAGICAL_RESIST".into(), 34.0)],
             price: 0,
+            max_stack: 1,
             mask: 0,
             quality: String::new(),
             cname: String::new(),
