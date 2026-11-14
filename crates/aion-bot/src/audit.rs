@@ -274,6 +274,37 @@ fn ok_str(v: Option<bool>) -> &'static str {
     }
 }
 
+/// `--audit-xp`: for each race at `level`, the quests and hunting spots that give the most
+/// experience per hour as `--quests fastest` estimates them (before anything is measured; quest
+/// times bots measured, from the ledger, are used when loaded).
+pub fn xp_report(data: &std::sync::Arc<GameData>, level: u8) -> String {
+    use std::fmt::Write;
+    use aion_proto::game::types::Race;
+    let mut out = String::new();
+    let need = data.xp.need(level);
+    for (race, name) in [(Race::Elyos, "Elyos"), (Race::Asmodian, "Asmodians")] {
+        let mut brain = crate::quests::Brain::new(data.clone(), crate::quests::QuestFocus::Fastest, race, 0);
+        brain.set_ledger(crate::xp::LEDGER.clone());
+        let (quests, spots) = brain.xp_table(level);
+        let _ = writeln!(out, "== {name}, level {level} ({need} XP to the next) ==");
+        let _ = writeln!(out, "quests ({} startable within reach of the level), best first:", quests.len());
+        let _ = writeln!(out, "{:>7} {:>10} {:>6} {:>10}  {:<8} name", "quest", "xp", "secs", "xp/hour", "kind");
+        for (quest, e) in quests.iter().take(25) {
+            let t = &data.quests.quests[quest];
+            let kind = if t.is_campaign() { "mission" } else { "side" };
+            let _ = writeln!(out, "{quest:>7} {:>10} {:>6} {:>10}  {kind:<8} {}", e.xp as u64, e.secs as u64, e.per_hour() as u64, t.name);
+        }
+        let _ = writeln!(out, "hunting spots ({}), best first:", spots.len());
+        let _ = writeln!(out, "{:>10} {:>6} {:>6} {:>8} {:>10}  {:<5} monsters", "map", "x", "y", "xp/kill", "xp/hour", "packs");
+        for (map, s, e) in spots.iter().take(15) {
+            let names: Vec<String> = s.npcs.iter().filter_map(|n| data.quests.npc(*n)).map(|n| format!("{} ({})", n.name, n.level)).collect();
+            let _ = writeln!(out, "{map:>10} {:>6} {:>6} {:>8} {:>10}  {:<5} {} spawns: {}", s.at.x as i32, s.at.y as i32, s.xp as u64, e.per_hour() as u64, if s.packed { "yes" } else { "no" }, s.spawns, names.join(", "));
+        }
+        out.push('\n');
+    }
+    out
+}
+
 pub fn report(data: &GameData, nav: Option<&NavRegistry>) -> String {
     let mut out = travel_report(data);
     if let Some(nav) = nav {

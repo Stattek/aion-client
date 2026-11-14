@@ -88,6 +88,11 @@ pub struct World {
     pub stats: StatsInfo,
     /// Divine power (SM_STATUPDATE_DP); 0 until the server says.
     pub dp: u32,
+    /// Experience within the level and what the level takes (SM_STATUPDATE_EXP); `None` until
+    /// the server says.
+    pub exp: Option<(u64, u64)>,
+    /// Experience gained since entering the world (sum of the bar's rises, level-ups included).
+    pub exp_gained: u64,
     pub dead: bool,
     pub npcs: HashMap<u32, Npc>,
     pub target: Option<u32>,
@@ -505,6 +510,10 @@ impl World {
                 self.stats.max_mp = *max_mp;
             }
             ServerPacket::StatUpdateDp { dp } => self.dp = *dp as u32,
+            ServerPacket::StatUpdateExp { shown, need, .. } => {
+                self.exp_gained += exp_gain(self.exp, (*shown, *need));
+                self.exp = Some((*shown, *need));
+            }
             ServerPacket::SiegeLocations { update, locs } => {
                 let mut changed = None;
                 for l in locs {
@@ -727,6 +736,18 @@ impl World {
     }
 }
 
+/// What the experience bar rose by between two SM_STATUPDATE_EXP `(shown, need)`: within a level
+/// the difference, across a level-up the rest of the old bar plus the new one. Falls (a death's
+/// loss) and the first packet count nothing.
+fn exp_gain(old: Option<(u64, u64)>, new: (u64, u64)) -> u64 {
+    match old {
+        None => 0,
+        Some((shown, need)) if need == new.1 => new.0.saturating_sub(shown),
+        Some((shown, need)) if new.1 > need => need.saturating_sub(shown) + new.0,
+        Some(_) => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -766,5 +787,20 @@ mod tests {
             w.apply(&member(2, event));
             assert!(w.group.is_none());
         }
+    }
+
+    #[test]
+    fn experience_gained() {
+        assert_eq!(exp_gain(None, (500, 1000)), 0);
+        assert_eq!(exp_gain(Some((500, 1000)), (800, 1000)), 300);
+        // a death takes some back
+        assert_eq!(exp_gain(Some((800, 1000)), (700, 1000)), 0);
+        // level-up: the rest of the old bar and what is on the new one
+        assert_eq!(exp_gain(Some((800, 1000)), (50, 2500)), 250);
+        let mut w = World::default();
+        w.apply(&ServerPacket::StatUpdateExp { shown: 10, recoverable: 0, need: 400 });
+        w.apply(&ServerPacket::StatUpdateExp { shown: 390, recoverable: 0, need: 400 });
+        w.apply(&ServerPacket::StatUpdateExp { shown: 20, recoverable: 0, need: 1033 });
+        assert_eq!((w.exp_gained, w.exp), (410, Some((20, 1033))));
     }
 }

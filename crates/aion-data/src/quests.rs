@@ -192,6 +192,8 @@ pub struct QuestTemplate {
     /// Selectable reward items per `<rewards>` block (the server picks the block, usually the
     /// first; the reward index is a position in its list).
     pub reward_items: Vec<Vec<u32>>,
+    /// Experience of the first `<rewards>` block, before the server's quest rate.
+    pub reward_exp: u64,
     pub script: QuestScript,
 }
 
@@ -218,6 +220,7 @@ impl QuestTemplate {
             selectable_rewards: 0,
             class_rewards: Vec::new(),
             reward_items: Vec::new(),
+            reward_exp: 0,
             requires: Vec::new(),
             start_conditions: Vec::new(),
             script: QuestScript::default(),
@@ -278,6 +281,12 @@ pub struct NpcTemplate {
     pub abyss_type: String,
     /// `rating`: NORMAL, ELITE, HERO, LEGENDARY.
     pub rating: String,
+    /// `rank` as the server's `NpcRank` ordinal: NOVICE 0 … MASTER 5.
+    pub rank: u8,
+    /// `<stats maxHp>`; 0 when the template has none.
+    pub max_hp: u32,
+    /// `type="MONSTER"`.
+    pub monster: bool,
 }
 
 impl NpcTemplate {
@@ -488,7 +497,12 @@ fn load_templates(path: &Path) -> Result<HashMap<u32, QuestTemplate>> {
                         }
                     }
                     b"quest_work_item" => q.work_items.extend(attr(&e, b"item_id").and_then(|v| v.parse::<u32>().ok())),
-                    b"rewards" => q.reward_items.push(Vec::new()),
+                    b"rewards" => {
+                        if q.reward_items.is_empty() {
+                            q.reward_exp = attr(&e, b"exp").and_then(|v| v.parse().ok()).unwrap_or(0);
+                        }
+                        q.reward_items.push(Vec::new());
+                    }
                     b"selectable_reward_item" => {
                         q.selectable_rewards += 1;
                         if let (Some(list), Some(item)) = (q.reward_items.last_mut(), attr(&e, b"item_id").and_then(|v| v.parse().ok())) {
@@ -1094,6 +1108,9 @@ fn load_gather_sources(path: &Path) -> Result<(HashMap<u32, Vec<u32>>, HashMap<u
     Ok((sources, skills, limits))
 }
 
+/// The server's `NpcRank`, in ordinal order.
+const RANKS: [&str; 6] = ["NOVICE", "DISCIPLINED", "SEASONED", "EXPERT", "VETERAN", "MASTER"];
+
 fn load_npcs(path: &Path) -> Result<HashMap<u32, NpcTemplate>> {
     let text = read(path)?;
     let mut reader = Reader::from_str(&text);
@@ -1115,8 +1132,16 @@ fn load_npcs(path: &Path) -> Result<HashMap<u32, NpcTemplate>> {
                             func_dialogs: Vec::new(),
                             abyss_type: attr(&e, b"abyss_type").unwrap_or_default(),
                             rating: attr(&e, b"rating").unwrap_or_default(),
+                            rank: attr(&e, b"rank").map_or(0, |r| RANKS.iter().position(|n| *n == r).unwrap_or(0) as u8),
+                            max_hp: 0,
+                            monster: attr(&e, b"type").as_deref() == Some("MONSTER"),
                         },
                     );
+                }
+            }
+            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"stats" => {
+                if let (Some(t), Some(hp)) = (current.and_then(|id| npcs.get_mut(&id)), attr(&e, b"maxHp").and_then(|v| v.parse().ok())) {
+                    t.max_hp = hp;
                 }
             }
             Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"talk_info" => {

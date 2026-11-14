@@ -218,6 +218,9 @@ pub enum ServerPacket {
     StatUpdateMp { mp: u32, max_mp: u32 },
     /// SM_STATUPDATE_DP: divine power now (DP skills need it, `<dp value>`).
     StatUpdateDp { dp: u16 },
+    /// SM_STATUPDATE_EXP: experience within the level, the part lost by dying that a soul healer
+    /// gives back, and what the level takes (then repose energy now and at most, not kept).
+    StatUpdateExp { shown: u64, recoverable: u64, need: u64 },
     /// Learned skills `(id, level)`; `append` is false for the full list sent on entering the world.
     SkillList { skills: Vec<(u16, u16)> },
     /// A cast with a cast time started (sent to everyone around the caster).
@@ -594,6 +597,7 @@ impl ServerPacket {
             }),
             sm::STATUPDATE_MP => ServerPacket::StatUpdateMp { mp: r.u32()?, max_mp: r.u32()? },
             sm::STATUPDATE_DP => ServerPacket::StatUpdateDp { dp: r.u16()? },
+            sm::STATUPDATE_EXP => ServerPacket::StatUpdateExp { shown: r.u64()?, recoverable: r.u64()?, need: r.u64()? },
             sm::SKILL_LIST => {
                 let n = r.u16()?;
                 r.skip(1)?;

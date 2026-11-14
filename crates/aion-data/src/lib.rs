@@ -16,6 +16,7 @@ pub mod recipes;
 pub mod siege;
 pub mod skills;
 pub mod travel;
+pub mod xp;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -30,6 +31,7 @@ pub use decompose::{Decomposable, DecomposableData};
 pub use doors::{DoorData, DoorTemplate};
 pub use recipes::{Recipe, RecipeData, WorkOrder};
 pub use items::{group_gear, is_magical_class, mask, slot, Buff, Consumable, Gear, ItemData, ItemTemplate, StigmaInfo, WeaponStats};
+pub use xp::XpTable;
 pub use skills::{Activation, Chain, Counter, Mastery, SkillData, SkillMotion, SkillTemplate};
 
 #[cfg(test)]
@@ -77,6 +79,8 @@ pub struct GameData {
     pub siege: SiegeData,
     /// Crafting recipes and work orders.
     pub recipes: RecipeData,
+    /// Experience per level and what kills give.
+    pub xp: XpTable,
 }
 
 impl GameData {
@@ -98,6 +102,7 @@ impl GameData {
             group_quests,
             siege,
             recipes: RecipeData::load(static_data)?,
+            xp: XpTable::load(&static_data.join("player_experience_table.xml")).unwrap_or_default(),
         })
     }
 

@@ -10,7 +10,9 @@ NAV         ?= nav
 # bot accounts (`bot<index:04>`), e.g. 400-405,500,501
 BOTS        ?= 400-405,500,501,502-580
 BEHAVIOR    ?= quest
-QUESTS      ?= campaign-first
+# campaign-first, or fastest: whatever gives the most experience per hour (quests by reward
+# and time, hunting spots; the campaign stays in order)
+QUESTS      ?= fastest
 # seconds; 0 = until Ctrl-C
 DURATION    ?= 0
 # ms between bot logins: the game server warns above 30 connections a minute from one IP
@@ -47,7 +49,7 @@ INSTANCE_FLAG := $(if $(filter 1,$(INSTANCES)),--instances,--no-instances)
 BOT = ./target/release/aion-bot
 export AION_STATIC_DATA = $(STATIC_DATA)
 
-.PHONY: doors help build test run run-group run-broker run-escape run-siege run-train run-craft run-instance audit nav
+.PHONY: doors help build test run run-group run-broker run-escape run-siege run-train run-craft run-instance audit audit-xp nav
 
 help:
 	@echo "make build      release build of the bot"
@@ -111,6 +113,11 @@ run-instance:
 
 audit: build
 	$(BOT) --audit-quests --nav $(NAV) --data $(STATIC_DATA)
+
+# what `QUESTS=fastest` thinks quests and hunting spots give per hour: `make audit-xp LEVEL=20`
+LEVEL ?= 10
+audit-xp: build
+	$(BOT) --audit-xp --level $(LEVEL) --data $(STATIC_DATA)
 
 nav: doors
 	$(CARGO) run --release -p aion-nav --bin aion-nav-build -- --geo $(SERVER_DATA)/geo --out $(NAV) --all --skip-existing

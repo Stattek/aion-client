@@ -198,3 +198,26 @@ Bot behaviour still to build, in order.
       another way round a shut door (the path search doesn't know doors, it only refuses the
       path it found); the 31 doors without a mesh; house doors; fortress gates (they are NPCs,
       see sieges).
+12. **Leveling as fast as possible** (`--quests fastest`, the Makefile's default `QUESTS`)
+    - What things give: quest rewards (`<rewards exp>`), and kills by the server's formula
+      (`maxHp × (rating 2/2.2/4/5.4/6.4 + 0.2 × rank) × 1.25` on open maps, 100 % from two levels
+      below us to our level, +5 % a level above up to +20 %, 90/60/50/… % further below).
+    - What things take: walks by distance, fights by the bot's own measured damage per second
+      and time between kills (`bot/pace.rs`; a guess until it has fought), 8 s a talk, 90 s a
+      map change, 30 s for each step the data doesn't describe, 10 min for a quest item with no
+      known source. Once bots finished a quest three times, the median of the time they spent
+      on it replaces the estimate (`xp-ledger.txt`, shared by the bots of a run and kept between
+      runs); quests given up far more often than finished count a quarter.
+    - The choice: Ascension first. The campaign keeps its order: only its next step is looked
+      at, it goes first once the bot is 2 levels past it, and counts double until then (so do
+      side quests a mission needs). Against it: side quests in progress, those offered on the
+      map, the best-fitting one on another map, and the best hunting spot on the map (4 or more
+      spawns of NORMAL monsters from 2 levels below to 1 above within a 40 m square; packs of
+      aggressive ones count half; ELITE only in a group). What the bot is doing is kept until
+      something else gives 25 % more; a hunting spot at least 5 minutes or until the level-up.
+    - Bots know their experience now (SM_STATUPDATE_EXP): every 5 minutes each logs its level,
+      experience per hour (run and last 10 minutes), damage per second and what it is doing; the
+      status line has `xp=`. `make audit-xp LEVEL=20` prints the estimates without a run.
+    - Not done: repeatable quests; hunting in instances; spots on other maps than the bot's;
+      bots sharing a spot (nothing spreads them out); the experience split in groups (the
+      driver's choice leads, as for all quests); repose energy; real respawn times (90 s guessed).

@@ -408,7 +408,7 @@ impl Bot<'_> {
         let npcs: Vec<u32> = match task {
             Task::Talk { npc, .. } | Task::Approach { npc, .. } | Task::Travel { npc, .. } => vec![*npc],
             Task::Kill { npcs, .. } | Task::Use { npcs, .. } | Task::Gather { npcs, .. } | Task::Buy { npcs, .. } => npcs.clone(),
-            Task::Visit { at, .. } => return Some((*at, false)),
+            Task::Visit { at, .. } | Task::Grind { at, .. } => return Some((*at, false)),
             _ => return Some((self.world.position, false)),
         };
         let travels = matches!(task, Task::Travel { .. });

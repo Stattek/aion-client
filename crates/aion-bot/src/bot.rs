@@ -46,12 +46,15 @@ mod market;
 mod stigma;
 mod group;
 mod instance;
+mod pace;
 use aion_data::FlyPath;
 use crate::stats::Stats;
 use crate::{Args, Behavior, ClassChoice, RaceChoice};
 
 const MAP_LOAD: Duration = Duration::from_secs(3);
 const HUNT_RADIUS: f32 = 30.0;
+/// Hunting for experience (`Task::Grind`): this far from the spot's middle we walk back to it.
+const GRIND_REACH: f32 = 45.0;
 const WANDER_RADIUS: f32 = 15.0;
 /// This many paths in a row not found while within `STUCK_RADIUS` of where the first failed: we
 /// stand on a bit of navmesh cut off from the rest. Forget the spots and quests given up as out
@@ -288,6 +291,7 @@ async fn session(
         (Some(d), Behavior::Quest) => {
             let mut brain = Brain::new(d.clone(), args.quests, character.race, character.class_id);
             brain.set_craft(args.craft.then(|| crafting::craft_of(index)));
+            brain.set_ledger(crate::xp::LEDGER.clone());
             Some(brain)
         }
         _ => None,
@@ -574,6 +578,8 @@ struct Bot<'a> {
     /// runs), always here.
     travel: Option<Travel>,
     quest_task: Option<Task>,
+    /// Fight pace, experience per hour, time per quest.
+    pace: pace::Pace,
     /// Quest objects used recently.
     used: HashMap<u32, Instant>,
     /// Spawn spots of quest monsters already checked.
@@ -693,6 +699,7 @@ async fn play(
         travel: brain.as_ref().map(|b| b.travel()),
         brain,
         quest_task: None,
+        pace: pace::Pace::default(),
         used: HashMap::new(),
         visited_spots: Vec::new(),
         stranded: None,
@@ -1768,6 +1775,7 @@ impl Bot<'_> {
                     || matches!(self.state, State::Moving { goal: Goal::Attack(t), .. } if t == id)
                 {
                     Stats::inc(&self.stats.kills);
+                    self.pace_kill(id);
                     self.watch_kill();
                     self.stop_moving(s)?;
                     self.state = State::Idle { until: Instant::now() + Duration::from_millis(800) };
@@ -2034,6 +2042,7 @@ impl Bot<'_> {
                 info!(quest = q.quest_id, name, status = q.status, var0 = q.var(0), "quest update");
                 self.trap.cleared(); // getting something done: not trapped
                 Stats::inc(&self.stats.quest_updates);
+                self.pace_quest(q.quest_id, q.status);
                 if q.status == quest_status::COMPLETE {
                     Stats::inc(&self.stats.quests_done);
                     self.on_quest_done(q.quest_id);
@@ -2140,6 +2149,7 @@ impl Bot<'_> {
     /// Targets a monster and walks into fighting range, drawing the weapon on the way.
     fn engage(&mut self, s: &Session, id: u32, pos: Position) -> Result<(), ClientError> {
         debug!(target = id, "hunting");
+        self.pace.fight_started(id, Instant::now());
         self.fight = None;
         s.send(cm::target_select(id, false))?;
         let engage = self.engage_range();
@@ -2244,6 +2254,26 @@ impl Bot<'_> {
                 debug!(quest, target = id, try_no = *tries, "trying a blacklisted quest target again");
                 self.blacklist.remove(&id);
                 self.engage(s, id, pos)?;
+            }
+            Task::Grind { npcs, at } => {
+                // one level above us at most: hunting should be safe
+                let max_level = self.my_level().saturating_add(1);
+                let target = self
+                    .world
+                    .best_target(&npcs, 60.0, &|n| {
+                        n.info.is_attackable() && !n.dead && n.hp_percent > 0 && n.info.level <= max_level && !self.blacklisted(n.info.object_id)
+                    })
+                    .map(|n| (n.info.object_id, n.position));
+                if let Some((id, pos)) = target {
+                    self.engage(s, id, pos)?;
+                    return Ok(true);
+                }
+                if self.world.position.distance_2d(&at) > GRIND_REACH {
+                    self.move_to(s, at, 5.0, Goal::Reach { quest: 0, npc: None })?;
+                    return Ok(self.on_the_way());
+                }
+                // at the spot with nothing in sight: its spawn points, one after the other
+                return self.go_to_spawns(s, brain, 0, &npcs);
             }
             Task::Use { quest, npcs } => {
                 self.used.retain(|_, t| t.elapsed() < Duration::from_secs(60));
@@ -2481,6 +2511,7 @@ impl Bot<'_> {
             }
             return Ok(());
         }
+        self.pace_step();
         // chat goes on whatever we do (dead players talk too)
         self.chat_step(s)?;
         self.command_step(s)?;

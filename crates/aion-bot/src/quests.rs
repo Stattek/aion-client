@@ -20,6 +20,8 @@ use aion_proto::game::sm::{quest_status, QuestEntry};
 use aion_proto::game::types::{Position, Race};
 use tracing::{debug, info};
 
+use crate::xp::{self, Estimate, GrindSpot, PaceView, SharedLedger};
+
 /// Which quests the bot does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum QuestFocus {
@@ -34,6 +36,9 @@ pub enum QuestFocus {
     /// side quests); side quests only when the campaign is blocked (level, a prerequisite), those
     /// that unlock a campaign quest first.
     CampaignFirst,
+    /// Whatever levels the bot fastest: side quests and hunting spots by experience per hour
+    /// (`fastest_task`), the campaign still in its order.
+    Fastest,
 }
 
 /// How long a quest the bot can't make progress on is left alone.
@@ -52,6 +57,18 @@ const MAX_FAILURES: u32 = 6;
 const LEVEL_FIT: u8 = 4;
 /// This close to an item-use zone's center counts as inside it.
 const USE_ZONE_NEAR: f32 = 8.0;
+/// `fastest`: the next campaign quest goes first once we are this many levels past its level
+/// (it must not fall behind: later missions and what they unlock wait for it) …
+const CAMPAIGN_BEHIND: u8 = 2;
+/// … and until then its experience per hour counts this much more (so do the side quests a
+/// mission needs).
+const CAMPAIGN_WEIGHT: f64 = 2.0;
+/// `fastest`: what we are doing is kept until something else pays this much more.
+const SWITCH_GAIN: f64 = 1.25;
+/// `fastest`: a hunting spot is kept at least this long (or until a level-up).
+const GRIND_MIN: Duration = Duration::from_secs(300);
+/// A hunting spot we couldn't hunt at is left alone this long.
+const BAD_GRIND_FOR: Duration = Duration::from_secs(600);
 
 /// One thing to do next.
 #[derive(Debug, Clone, PartialEq)]
@@ -86,6 +103,8 @@ pub enum Task {
     Buy { quest: u32, item: u32, count: u64, npcs: Vec<u32> },
     /// Craft with `recipe` at the craft's tool (the components are in the cube).
     Craft { quest: u32, recipe: u32 },
+    /// Hunt these monsters around `at` for the experience (no quest: `quest()` is 0).
+    Grind { npcs: Vec<u32>, at: Position },
 }
 
 impl Task {
@@ -106,6 +125,7 @@ impl Task {
             | Task::Buy { quest, .. }
             | Task::Craft { quest, .. }
             | Task::Report { quest } => *quest,
+            Task::Grind { .. } => 0,
         }
     }
 }
@@ -349,6 +369,18 @@ pub struct Brain {
     /// Instances the server refused us at the door (cooldown, level, no party): map → until when
     /// routes leave them out.
     refused_instances: HashMap<u32, Instant>,
+    /// How fast the bot fights and walks (`set_pace`), for `fastest`.
+    pace: Option<PaceView>,
+    /// Measured quest times (`set_ledger`: the process-wide one).
+    ledger: SharedLedger,
+    /// `fastest`: what we chose (quest, 0 = hunting), when, and at which level.
+    choice: Option<(u32, Instant, u8)>,
+    /// `fastest`: the hunting spots of (map, level, in a group).
+    grind_spots: Option<((u32, u8, bool), Vec<GrindSpot>)>,
+    /// Hunting spots that didn't work, and when.
+    bad_grind: Vec<(Position, Instant)>,
+    /// The hunting task `fastest_task` last gave out.
+    last_grind: Option<Task>,
 }
 
 /// A quest the server didn't offer on its map isn't fetched from other maps for this long.
@@ -398,7 +430,22 @@ impl Brain {
             stuck_order: None,
             party: Party::default(),
             refused_instances: HashMap::new(),
+            pace: None,
+            ledger: SharedLedger::default(),
+            choice: None,
+            grind_spots: None,
+            bad_grind: Vec::new(),
+            last_grind: None,
         }
+    }
+
+    /// The bot's measured pace, before `next_task`.
+    pub fn set_pace(&mut self, pace: PaceView) {
+        self.pace = Some(pace);
+    }
+
+    pub fn set_ledger(&mut self, ledger: SharedLedger) {
+        self.ledger = ledger;
     }
 
     /// The group we are in now (the bot keeps this current).
@@ -725,7 +772,7 @@ impl Brain {
         let kind_ok = match self.focus {
             QuestFocus::Campaign => t.is_campaign(),
             QuestFocus::Side => t.is_side(),
-            QuestFocus::All | QuestFocus::CampaignFirst => t.is_campaign() || t.is_side(),
+            QuestFocus::All | QuestFocus::CampaignFirst | QuestFocus::Fastest => t.is_campaign() || t.is_side(),
         };
         race_ok && class_ok && kind_ok && !t.is_repeatable()
     }
@@ -765,6 +812,10 @@ impl Brain {
 
     /// Shelves `quest` for `d` (never shortening a longer shelving).
     fn shelve_for(&mut self, quest: u32, why: &str, d: Duration) {
+        if quest == 0 {
+            return;
+        }
+        self.ledger.lock().unwrap().gave_up(quest);
         debug!(quest, name = self.name(quest), why, "shelving quest");
         let until = Instant::now() + d;
         let e = self.shelved.entry(quest).or_insert(until);
@@ -774,6 +825,14 @@ impl Brain {
 
     /// A step went nowhere; shelves the quest after a few.
     pub fn failed(&mut self, quest: u32, why: &str) {
+        if quest == 0 {
+            // hunting (`Task::Grind`): nothing to hunt at that spot, or no way there
+            if let Some(Task::Grind { at, .. }) = self.last_grind.take() {
+                debug!(?at, why, "hunting spot given up");
+                self.bad_grind.push((at, Instant::now()));
+            }
+            return;
+        }
         let n = self.failures.entry(quest).or_insert(0);
         *n += 1;
         if *n >= MAX_FAILURES {
@@ -1065,6 +1124,9 @@ impl Brain {
         if self.focus == QuestFocus::CampaignFirst {
             return self.campaign_first_task(world);
         }
+        if self.focus == QuestFocus::Fastest {
+            return self.fastest_task(world);
+        }
         let mut active: Vec<(QuestEntry, bool)> = world
             .quests
             .values()
@@ -1131,6 +1193,277 @@ impl Brain {
         self.first_active(world, old.iter().map(|(q, _, _)| *q)).or(pick_campaign).or(pick_side)
     }
 
+    /// `--quests fastest`: what gives the most experience per hour. Ascension first (nothing
+    /// else gains anything at the level cap before it). The campaign keeps its order: only its
+    /// next step is looked at (the one `campaign-first` would take), it goes first once we are
+    /// `CAMPAIGN_BEHIND` levels past it, and counts `CAMPAIGN_WEIGHT` times until then. Against
+    /// it: every side quest in progress, every side quest offered on this map, the best-fitting
+    /// one on another map, and the best hunting spot here. What we are doing is kept until
+    /// something pays `SWITCH_GAIN` times more.
+    fn fastest_task(&mut self, world: &World) -> Option<Task> {
+        let data = self.data.clone();
+        let level = world.stats.level.min(255) as u8;
+        let pace = self.pace.unwrap_or_else(|| PaceView::prior(level));
+        let mut active: Vec<(QuestEntry, bool)> = world
+            .quests
+            .values()
+            .filter(|q| matches!(q.status, quest_status::START | quest_status::REWARD))
+            .filter(|q| !self.shelved(q.quest_id) && !self.held(world, q.quest_id))
+            .filter_map(|q| data.quests.get(q.quest_id).filter(|t| self.wanted(t)).map(|t| (*q, t.is_campaign())))
+            .collect();
+        active.sort_by_key(|(q, _)| (q.status != quest_status::REWARD, q.quest_id));
+        let (ascension, active): (Vec<_>, Vec<_>) = active.into_iter().partition(|(q, _)| ASCENSION.contains(&q.quest_id));
+        if let Some(task) = self.first_active(world, ascension.iter().map(|(q, _)| *q)) {
+            return Some(task);
+        }
+        let (campaign, side): (Vec<_>, Vec<_>) = active.into_iter().partition(|(_, c)| *c);
+        // (experience per hour as weighed, the plain estimate, the task)
+        let mut found: Vec<(f64, Estimate, Task)> = Vec::new();
+
+        // the campaign's next step
+        let (fit, old): (Vec<_>, Vec<_>) = campaign.into_iter().partition(|(q, _)| self.fits(world, q.quest_id));
+        let mut mission = self.first_active(world, fit.iter().map(|(q, _)| *q));
+        if mission.is_none() {
+            let pick = self.pick_up(world, |t| !t.is_campaign(), |t| t.is_campaign());
+            mission = match pick {
+                Some(p) if self.fits(world, p.quest()) => Some(p),
+                pick => self.first_active(world, old.iter().map(|(q, _)| *q)).or(pick),
+            };
+        }
+        if let Some(task) = mission {
+            let behind = data.quests.get(task.quest()).map_or(0, |t| level.saturating_sub(t.min_level));
+            if behind >= CAMPAIGN_BEHIND {
+                return Some(self.choose(world, task, None));
+            }
+            let e = self.estimate(world, &pace, &task, 0.0);
+            found.push((e.per_hour() * CAMPAIGN_WEIGHT, e, task));
+        }
+
+        // side quests: in progress, offered here, and the best one elsewhere
+        let weight = |b: &Self, quest: u32| if b.campaign_prereqs.contains(&quest) { CAMPAIGN_WEIGHT } else { 1.0 };
+        for (q, _) in &side {
+            match self.active_task(world, q) {
+                Some(task) => {
+                    let e = self.estimate(world, &pace, &task, 0.0);
+                    found.push((e.per_hour() * weight(self, q.quest_id), e, task));
+                }
+                None => self.shelve(q.quest_id, "nothing left to try"),
+            }
+        }
+        for (_, _, quest, npc) in self.offers(world, &|_| false, &|t| !t.is_campaign()) {
+            let task = Task::Talk { quest, npc, accept: true };
+            let e = self.estimate(world, &pace, &task, 0.0);
+            found.push((e.per_hour() * weight(self, quest), e, task));
+        }
+        if let Some((task, _, hops)) = self.world_offer(world, |t| !t.is_campaign()) {
+            let e = self.estimate(world, &pace, &task, hops as f64 * xp::HOP_SECS);
+            found.push((e.per_hour() * weight(self, task.quest()), e, task));
+        }
+
+        // hunting
+        if let Some((e, task)) = self.grind(world, &pace) {
+            found.push((e.per_hour(), e, task));
+        }
+
+        let best = found.iter().map(|f| f.0).fold(0.0, f64::max);
+        // what we are at, unless something pays that much more
+        if let Some((key, since, at_level)) = self.choice {
+            if let Some((rate, _, task)) = found.iter().find(|(_, _, t)| t.quest() == key) {
+                let settled = key == 0 && at_level == level && since.elapsed() < GRIND_MIN;
+                if settled || rate * SWITCH_GAIN >= best {
+                    let task = task.clone();
+                    self.last_grind = Some(task.clone()).filter(|t| t.quest() == 0);
+                    return Some(task);
+                }
+            }
+        }
+        let i = found.iter().position(|f| f.0 >= best)?;
+        let (_, e, task) = found.swap_remove(i);
+        Some(self.choose(world, task, Some((e, found.len()))))
+    }
+
+    /// For `--audit-xp`: at `level` with the pace of a bot nothing was measured for yet, what
+    /// each quest we could start gives per hour standing at its starter (best first), and the
+    /// hunting spots of the maps our race has quests on (map, spot, estimate; best first).
+    pub fn xp_table(&self, level: u8) -> (Vec<(u32, Estimate)>, Vec<(u32, GrindSpot, Estimate)>) {
+        let pace = PaceView::prior(level);
+        let mut quests = Vec::new();
+        for p in &self.pickups {
+            let Some(t) = self.data.quests.get(p.quest).filter(|t| self.wanted(t)) else { continue };
+            if t.min_level > level || level - t.min_level > LEVEL_FIT || (t.max_level != 0 && level > t.max_level) {
+                continue;
+            }
+            let Some(&(npc, map)) = p.starters.first() else { continue };
+            let Some(spot) = self.data.quests.spots(npc, map).next() else { continue };
+            let mut world = World::new(1, map, Position { x: spot.x, y: spot.y, z: spot.z, heading: 0 });
+            world.stats.level = level as _;
+            quests.push((p.quest, self.estimate(&world, &pace, &Task::Talk { quest: p.quest, npc, accept: true }, 0.0)));
+        }
+        quests.sort_by(|a, b| b.1.per_hour().total_cmp(&a.1.per_hour()));
+        // the maps our race has quests on
+        let mut maps: Vec<u32> = self.pickups.iter().flat_map(|p| p.starters.iter().map(|(_, map)| *map)).collect();
+        maps.sort_unstable();
+        maps.dedup();
+        let mut spots = Vec::new();
+        for map in maps {
+            for s in xp::grind_spots(&self.data, map, level, false) {
+                if let Some(e) = s.estimate(&pace, &s.at) {
+                    spots.push((map, s, e));
+                }
+            }
+        }
+        spots.sort_by(|a, b| b.2.per_hour().total_cmp(&a.2.per_hour()));
+        (quests, spots)
+    }
+
+    /// Notes `task` as what `fastest` goes for now (`rated`: its estimate and how many others
+    /// it beat; `None` for a mission that had to go first).
+    fn choose(&mut self, world: &World, task: Task, rated: Option<(Estimate, usize)>) -> Task {
+        let level = world.stats.level.min(255) as u8;
+        let quest = task.quest();
+        if self.choice.is_none_or(|(key, _, _)| key != quest) {
+            match rated {
+                Some((e, others)) => {
+                    info!(quest, name = self.name(quest), xp = e.xp as u64, secs = e.secs as u64, xp_per_hour = e.per_hour() as u64, others, "fastest: next")
+                }
+                None => info!(quest, name = self.name(quest), "fastest: the campaign fell behind, it goes first"),
+            }
+            self.choice = Some((quest, Instant::now(), level));
+        }
+        self.last_grind = Some(task.clone()).filter(|t| t.quest() == 0);
+        task
+    }
+
+    /// The best hunting spot on this map, as a task; none in instances, with a full experience
+    /// bar (the level cap before Ascension), or when no spot is worth the walk.
+    fn grind(&mut self, world: &World, pace: &PaceView) -> Option<(Estimate, Task)> {
+        if world.exp.is_some_and(|(shown, need)| need > 0 && shown >= need) {
+            return None;
+        }
+        let level = world.stats.level.min(255) as u8;
+        let key = (world.world_id, level, world.group.is_some());
+        if self.grind_spots.as_ref().is_none_or(|(k, _)| *k != key) {
+            self.grind_spots = Some((key, xp::grind_spots(&self.data, key.0, key.1, key.2)));
+        }
+        let now = Instant::now();
+        self.bad_grind.retain(|(_, t)| now.duration_since(*t) < BAD_GRIND_FOR);
+        let (_, spots) = self.grind_spots.as_ref()?;
+        spots
+            .iter()
+            .filter(|s| !self.bad_grind.iter().any(|(at, _)| at.distance_2d(&s.at) < 1.0))
+            .filter_map(|s| s.estimate(pace, &world.position).map(|e| (e, s)))
+            .max_by(|a, b| a.0.per_hour().total_cmp(&b.0.per_hour()))
+            .map(|(e, s)| (e, Task::Grind { npcs: s.npcs.clone(), at: s.at }))
+    }
+
+    /// Seconds to get from `from` to `npc` (moving `from` there): the walk on this map, a fixed
+    /// cost for another map, a step's cost when we don't know where it is.
+    fn leg(&self, world: &World, pace: &PaceView, from: &mut Position, npc: u32) -> f64 {
+        match self.locate(world, npc) {
+            Some(Location::Visible { position, .. } | Location::Spot(position)) => {
+                let secs = pace.walk_secs(position.distance(from));
+                *from = position;
+                secs
+            }
+            Some(Location::Travel { .. }) => 2.0 * xp::HOP_SECS,
+            None => xp::STEP_SECS,
+        }
+    }
+
+    /// What the rest of `first`'s quest gives and takes, starting with `first` (`extra`: seconds
+    /// on top, the way to another map). Experience: the reward and the kills it asks for. Time:
+    /// the walks between its goals, the fights at our pace, talks, and a fixed cost for every
+    /// step the data doesn't describe; for a quest not started yet, the time bots measured
+    /// (`Ledger`) instead, once there is one.
+    fn estimate(&self, world: &World, pace: &PaceView, first: &Task, extra: f64) -> Estimate {
+        let quest = first.quest();
+        let Some(t) = self.data.quests.get(quest) else { return Estimate { xp: 0.0, secs: extra.max(xp::STEP_SECS) } };
+        let entry = world.quest(quest).filter(|q| matches!(q.status, quest_status::START | quest_status::REWARD));
+        let level = world.stats.level.min(255) as u8;
+        let multi = aion_data::xp::map_multiplier(None);
+        let mut from = world.position;
+        let mut gain = t.reward_exp as f64;
+        // the way to the first goal
+        let way = extra
+            + match first {
+                Task::Talk { npc, .. } | Task::Approach { npc, .. } => self.leg(world, pace, &mut from, *npc),
+                Task::Kill { npcs, .. } | Task::Use { npcs, .. } | Task::Gather { npcs, .. } | Task::Buy { npcs, .. } => {
+                    npcs.first().map_or(xp::STEP_SECS, |n| self.leg(world, pace, &mut from, *n))
+                }
+                Task::Visit { at, .. } => {
+                    let secs = pace.walk_secs(at.distance(&from));
+                    from = *at;
+                    secs
+                }
+                Task::Travel { .. } => 2.0 * xp::HOP_SECS,
+                _ => xp::STEP_SECS,
+            };
+        if entry.is_some_and(|q| q.status == quest_status::REWARD) {
+            return Estimate { xp: gain, secs: (way + xp::TALK_SECS).max(xp::TALK_SECS) };
+        }
+        let mut secs = 0.0;
+        let fight = |b: &Self, from: &mut Position, npc: u32, kills: f64| {
+            let Some(n) = b.data.quests.npc(npc) else { return (0.0, kills * xp::STEP_SECS) };
+            let walk = b.leg(world, pace, from, npc);
+            (kills * aion_data::xp::kill_xp(n, level, multi) as f64, walk + kills * pace.kill_secs(n.max_hp as f32))
+        };
+        for k in &t.kills {
+            let left = k.count.saturating_sub(entry.map_or(0, |q| q.var(k.var))) as f64;
+            let Some(&npc) = k.npc_ids.iter().find(|n| self.data.quests.npc(**n).is_some()) else { continue };
+            if left > 0.0 {
+                let (x, s) = fight(self, &mut from, npc, left);
+                gain += x;
+                secs += s;
+            }
+        }
+        for &(item, count) in &t.collect {
+            let have: u64 = world.inventory.values().filter(|(id, _)| *id == item).map(|(_, n)| *n).sum();
+            let missing = (count as u64).saturating_sub(have) as f64;
+            if missing == 0.0 {
+                continue;
+            }
+            match t.drops.iter().find(|d| d.item == item) {
+                Some(d) => {
+                    let (x, s) = fight(self, &mut from, d.npc, missing * xp::KILLS_PER_DROP);
+                    gain += x;
+                    secs += s;
+                }
+                // gathered, bought or crafted: a step each; from nowhere we know (a rare drop, a
+                // boss, another quest): a long search
+                None if q_known_source(&self.data, item) => secs += missing.min(10.0) * xp::STEP_SECS,
+                None => secs += xp::UNKNOWN_ITEM_SECS,
+            }
+        }
+        let s = &t.script;
+        // the NPCs it sends us to: all but the one we go to first and those whose steps are behind us
+        let first_npc = match first {
+            Task::Talk { npc, .. } | Task::Approach { npc, .. } => Some(*npc),
+            _ => None,
+        };
+        let step = entry.map_or(0, |q| q.var(0));
+        let behind = |npc: u32| s.npc_vars.iter().any(|(n, vars)| *n == npc && !vars.is_empty() && vars.iter().all(|v| *v < step));
+        for &npc in s.talk_npcs.iter().filter(|n| Some(**n) != first_npc && !behind(**n)) {
+            secs += self.leg(world, pace, &mut from, npc) + xp::TALK_SECS;
+        }
+        secs += xp::TALK_SECS * (1 + entry.is_none() as usize) as f64;
+        secs += xp::STEP_SECS * (s.use_items.len() + s.zones.len() + s.get_items.len() + s.skills.len() + s.rings.len() + s.windstreams.len()) as f64;
+        // the handler's steps still ahead, whatever they are
+        secs += xp::STEP_SECS * s.max_step.unwrap_or(0).saturating_sub(step) as f64;
+        if let Some(&end) = s.end_npcs.first().or(s.reward_npcs.first()) {
+            secs += self.leg(world, pace, &mut from, end);
+        }
+        let ledger = self.ledger.lock().unwrap();
+        if entry.is_none() {
+            if let Some(measured) = ledger.secs(quest) {
+                secs = measured;
+            }
+        }
+        if ledger.hopeless(quest) {
+            gain *= 0.25;
+        }
+        Estimate { xp: gain, secs: (way + secs).max(20.0) }
+    }
+
     /// A quest to pick up: one offered on this map (`offer`) if it fits our level; else the one
     /// fitting best on another map we can get to (`world_offer`); else whatever this map offers.
     fn pick_up(&self, world: &World, later: impl Fn(&QuestTemplate) -> bool, allowed: impl Fn(&QuestTemplate) -> bool) -> Option<Task> {
@@ -1189,6 +1522,14 @@ impl Brain {
     /// Picks up a quest from the server's list of quests startable on this map: among those
     /// `allowed`, the ones `later` says false for first, then the nearest.
     fn offer(&self, world: &World, later: &impl Fn(&QuestTemplate) -> bool, allowed: &impl Fn(&QuestTemplate) -> bool) -> Option<Task> {
+        let mut offers = self.offers(world, later, allowed);
+        offers.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        offers.first().map(|&(_, _, quest, npc)| Task::Talk { quest, npc, accept: true })
+    }
+
+    /// Every quest of the server's list for this map that we could pick up: `(later, distance to
+    /// its nearest starter, quest, starter)`.
+    fn offers(&self, world: &World, later: &impl Fn(&QuestTemplate) -> bool, allowed: &impl Fn(&QuestTemplate) -> bool) -> Vec<(bool, f32, u32, u32)> {
         let mut offers: Vec<(bool, f32, u32, u32)> = Vec::new();
         for &(id, available) in &world.nearby_quests {
             if !available || self.shelved(id) || world.is_completed(id) || self.held(world, id) {
@@ -1205,8 +1546,7 @@ impl Brain {
                 offers.push((later(t), d, id, npc));
             }
         }
-        offers.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-        offers.first().map(|&(_, _, quest, npc)| Task::Talk { quest, npc, accept: true })
+        offers
     }
 
     fn active_task(&mut self, world: &World, q: &QuestEntry) -> Option<Task> {
@@ -1413,6 +1753,11 @@ impl Brain {
             Some(Task::Visit { quest, zone: zone.clone(), at: Position { x: z.x, y: z.y, z: z.z, heading: 0 } })
         })
     }
+}
+
+/// Whether we know where a quest item comes from other than monsters: gathered, sold or crafted.
+fn q_known_source(data: &GameData, item: u32) -> bool {
+    data.quests.gather_sources.contains_key(&item) || data.quests.sold_by.contains_key(&item) || data.quests.crafted.contains(&item)
 }
 
 const KINAH: u32 = 182_400_001;
@@ -1930,6 +2275,7 @@ mod tests {
             group_quests: Default::default(),
             siege: Default::default(),
             recipes: Default::default(),
+            xp: Default::default(),
         };
         let map = |instance, max_members| MapInfo { instance, max_members, ..Default::default() };
         data.travel.maps.insert(1, map(false, None));
@@ -2006,6 +2352,7 @@ mod tests {
             group_quests: Default::default(),
             siege: Default::default(),
             recipes: Default::default(),
+            xp: Default::default(),
         };
         // 50: bring a log only a 110 essencetapper may gather
         let mut gather = QuestTemplate::new(50);
@@ -2214,6 +2561,7 @@ mod tests {
             group_quests: Default::default(),
             siege: Default::default(),
             recipes: Default::default(),
+            xp: Default::default(),
         };
         let loc = TeleLocation { loc_id: 4, kind: TeleportKind::Regular, teleport_id: 0, price: 800, required_quest: None };
         for npc in [203194, 900] {
@@ -2244,6 +2592,7 @@ mod tests {
             group_quests: Default::default(),
             siege: Default::default(),
             recipes: Default::default(),
+            xp: Default::default(),
         };
         for (id, min_level, npc, map, requires) in [(10, 3, 100, 1, None), (20, 10, 200, 2, None), (30, 11, 300, 3, None), (40, 11, 400, 2, Some(99))] {
             let mut t = QuestTemplate::new(id);
@@ -2410,6 +2759,7 @@ mod tests {
             group_quests: Default::default(),
             siege: Default::default(),
             recipes: Default::default(),
+            xp: Default::default(),
         };
         data.quests = aion_data::QuestData { quests: brain.data.quests.quests.clone(), spawns: brain.data.quests.spawns.clone(), ..Default::default() };
         data.travel.teleporters = brain.data.travel.teleporters.clone();
@@ -2566,6 +2916,150 @@ mod tests {
         world.completed.insert(20, 1);
         world.completed.insert(40, 1);
         assert_eq!(brain.next_task(&world), talk(10, 100));
+    }
+
+    /// Level 10 on map 1 at the origin. Side quests 50 (1000 XP, starter 10 m away) and 51
+    /// (20 000 XP, 300 m away), mission 60 (2000 XP, level 10, 50 m away), kill quest 52 (five of
+    /// monster 700), and five level-10 monsters 700 (3000 HP) around (100, 100).
+    fn leveling() -> (Brain, World) {
+        leveling_with(|_| ())
+    }
+
+    fn leveling_with(change: impl FnOnce(&mut GameData)) -> (Brain, World) {
+        use aion_data::{NpcTemplate, QuestKill, Spot};
+        let mut data = GameData::default();
+        for (id, category, exp, npc, x) in [(50, "QUEST", 1000, 500, 10.0), (51, "QUEST", 20_000, 510, 300.0), (60, "MISSION", 2000, 520, 50.0), (52, "QUEST", 500, 530, 120.0)] {
+            let mut t = QuestTemplate::new(id);
+            t.category = category.into();
+            t.min_level = 10;
+            t.reward_exp = exp;
+            t.script.kind = "report_to".into();
+            t.script.start_npcs = vec![npc];
+            t.script.talk_npcs = vec![npc];
+            data.quests.quests.insert(id, t);
+            data.quests.spawns.insert(npc, vec![Spot { map_id: 1, x, y: 0.0, z: 0.0 }]);
+        }
+        data.quests.quests.get_mut(&52).unwrap().kills = vec![QuestKill { var: 0, count: 5, npc_ids: vec![700] }];
+        data.quests.npcs.insert(
+            700,
+            NpcTemplate {
+                name: "monster".into(),
+                ai: "general".into(),
+                level: 10,
+                tribe: String::new(),
+                func_dialogs: Vec::new(),
+                abyss_type: String::new(),
+                rating: "NORMAL".into(),
+                rank: 1,
+                max_hp: 3000,
+                monster: true,
+            },
+        );
+        data.quests.spawns.insert(700, (0..5).map(|i| Spot { map_id: 1, x: 90.0 + 5.0 * i as f32, y: 100.0, z: 0.0 }).collect());
+        change(&mut data);
+        let brain = Brain::new(Arc::new(data), QuestFocus::Fastest, Race::Elyos, 0);
+        let mut world = World::new(1, 1, Position { x: 0.0, y: 0.0, z: 0.0, heading: 0 });
+        world.stats.level = 10;
+        world.nearby_quests = vec![(50, true), (51, true), (60, true)];
+        (brain, world)
+    }
+
+    const SLOW: PaceView = PaceView { dps: 10.0, overhead: 30.0, speed: 6.0 };
+    const FAST: PaceView = PaceView { dps: 300.0, overhead: 8.0, speed: 6.0 };
+
+    #[test]
+    fn fastest_takes_what_pays_most() {
+        let talk = |quest, npc| Some(Task::Talk { quest, npc, accept: true });
+        let (mut brain, mut world) = leveling();
+        // a slow fighter: the far quest's 20 000 XP beat the near 1000, the mission's doubled
+        // 2000, and hunting
+        brain.set_pace(SLOW);
+        assert_eq!(brain.next_task(&world), talk(51, 510));
+        // two levels past the mission's level: the campaign goes first
+        world.stats.level = 12;
+        assert_eq!(brain.next_task(&world), talk(60, 520));
+        // with the mission done, back to what pays
+        world.completed.insert(60, 1);
+        assert_eq!(brain.next_task(&world), talk(51, 510));
+        // bots took over an hour for 51 every time: it isn't worth that
+        let (mut brain, world) = leveling();
+        brain.set_pace(SLOW);
+        for _ in 0..3 {
+            brain.ledger.lock().unwrap().done(51, 5000);
+        }
+        assert_eq!(brain.next_task(&world), talk(60, 520));
+    }
+
+    #[test]
+    fn fastest_hunts_when_that_pays_more() {
+        let talk = |quest, npc| Some(Task::Talk { quest, npc, accept: true });
+        let (mut brain, mut world) = leveling();
+        // a kill every 18 s at 9000 XP: more than any quest here
+        brain.set_pace(FAST);
+        let Some(Task::Grind { npcs, at }) = brain.next_task(&world) else { panic!("not hunting") };
+        assert_eq!(npcs, vec![700]);
+        assert_eq!((at.x, at.y), (100.0, 100.0));
+        // a hunting spot is kept for a while even when it pays less all of a sudden …
+        brain.set_pace(SLOW);
+        assert!(matches!(brain.next_task(&world), Some(Task::Grind { .. })));
+        // … until the level-up
+        world.stats.level = 11;
+        assert_eq!(brain.next_task(&world), talk(51, 510));
+        // nothing to hunt there, or no way: the spot is left alone
+        let (mut brain, mut world) = leveling();
+        brain.set_pace(FAST);
+        assert!(matches!(brain.next_task(&world), Some(Task::Grind { .. })));
+        brain.failed(0, "no target");
+        assert_eq!(brain.next_task(&world), talk(51, 510));
+        // a full experience bar (the level cap before Ascension): kills give nothing
+        let (mut brain, _) = leveling();
+        brain.set_pace(FAST);
+        world.stats.level = 10;
+        world.exp = Some((400, 400));
+        assert_eq!(brain.next_task(&world), talk(51, 510));
+    }
+
+    #[test]
+    fn fastest_keeps_at_it_and_the_campaign_in_order() {
+        let (mut brain, mut world) = leveling();
+        brain.set_pace(SLOW);
+        // 51 in progress, and we walked off towards the near quest: a little better isn't
+        // enough to switch …
+        world.quests.insert(51, QuestEntry { quest_id: 51, status: quest_status::START, vars: 0 });
+        assert!(matches!(brain.next_task(&world), Some(t) if t.quest() == 51));
+        world.position.x = 250.0;
+        assert!(matches!(brain.next_task(&world), Some(t) if t.quest() == 51));
+        // Ascension before everything
+        let (mut brain, mut world) = leveling_with(|data| {
+            let mut t = QuestTemplate::new(1006);
+            t.category = "MISSION".into();
+            t.script.talk_npcs = vec![510];
+            data.quests.quests.insert(1006, t);
+        });
+        brain.set_pace(FAST);
+        world.quests.insert(1006, QuestEntry { quest_id: 1006, status: quest_status::START, vars: 0 });
+        assert!(matches!(brain.next_task(&world), Some(t) if t.quest() == 1006));
+    }
+
+    #[test]
+    fn quest_estimates() {
+        let (brain, mut world) = leveling();
+        let task = Task::Kill { quest: 52, npcs: vec![700] };
+        // two of the five killed: three kills of 9000 XP and the reward
+        world.quests.insert(52, QuestEntry { quest_id: 52, status: quest_status::START, vars: 2 });
+        let e = brain.estimate(&world, &FAST, &task, 0.0);
+        assert_eq!(e.xp, 500.0 + 3.0 * 9000.0);
+        // three fights of 18 s, the walk there, the talk and the way to the far end NPC not counted twice
+        assert!(e.secs > 54.0 && e.secs < 200.0, "{e:?}");
+        // handing in: only the reward, only the way
+        world.quests.insert(52, QuestEntry { quest_id: 52, status: quest_status::REWARD, vars: 5 });
+        let e = brain.estimate(&world, &FAST, &Task::Talk { quest: 52, npc: 500, accept: false }, 0.0);
+        assert_eq!(e.xp, 500.0);
+        assert!(e.secs < 15.0, "{e:?}");
+        // another map costs
+        let far = brain.estimate(&world, &FAST, &Task::Talk { quest: 50, npc: 500, accept: true }, 3.0 * xp::HOP_SECS);
+        let near = brain.estimate(&world, &FAST, &Task::Talk { quest: 50, npc: 500, accept: true }, 0.0);
+        assert!(far.secs - near.secs > 260.0 && far.secs - near.secs <= 270.0);
     }
 
     fn action_of(step: &TalkStep) -> u16 {

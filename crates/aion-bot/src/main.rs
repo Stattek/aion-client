@@ -7,6 +7,7 @@ mod bot;
 mod coord;
 mod quests;
 mod stats;
+mod xp;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -106,6 +107,13 @@ pub struct Args {
     /// Print what each race's campaign and side quests need and which needs the bot handles, then exit.
     #[arg(long)]
     pub audit_quests: bool,
+    /// Print what `--quests fastest` thinks quests and hunting spots give per hour at `--level`
+    /// for each race, then exit.
+    #[arg(long)]
+    pub audit_xp: bool,
+    /// The level for `--audit-xp`.
+    #[arg(long, default_value_t = 10)]
+    pub level: u8,
     /// Bot indices to run instead of `--first`/`--count`, e.g. `400-405,500,501`.
     #[arg(long, value_parser = parse_indices)]
     pub bots: Option<BotIndices>,
@@ -173,6 +181,9 @@ pub struct Args {
     /// runaway allocation freeze the machine.
     #[arg(long, default_value_t = 4096)]
     pub max_rss_mb: u64,
+    /// Where the time quests took is kept between runs (`--quests fastest` estimates with it).
+    #[arg(long, default_value = "xp-ledger.txt")]
+    pub xp_ledger: std::path::PathBuf,
     /// Seconds between status lines.
     #[arg(long, default_value_t = 30)]
     pub report_every: u64,
@@ -249,10 +260,20 @@ async fn main() -> anyhow::Result<()> {
         print!("{}", audit::report(data, nav.as_deref()));
         return Ok(());
     }
+    if args.audit_xp {
+        let data = data.as_ref().ok_or_else(|| anyhow::anyhow!("--audit-xp needs --data / AION_STATIC_DATA"))?;
+        xp::load_ledger(&args.xp_ledger);
+        print!("{}", audit::xp_report(data, args.level));
+        return Ok(());
+    }
     if args.behavior == Behavior::Quest && data.is_none() {
         anyhow::bail!("--behavior quest needs the server data (--data / AION_STATIC_DATA)");
     }
     let (stop_tx, stop_rx) = watch::channel(false);
+    let known = xp::load_ledger(&args.xp_ledger);
+    if known > 0 {
+        info!(quests = known, file = %args.xp_ledger.display(), "loaded measured quest times");
+    }
 
     spawn_memory_watchdog(args.max_rss_mb);
     let indices: Vec<u32> = args.bots.clone().map(|b| b.0).unwrap_or_else(|| (args.first..args.first + args.count).collect());
@@ -269,13 +290,16 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let reporter = {
-        let (stats, every) = (stats.clone(), args.report_every);
+        let (stats, every, ledger) = (stats.clone(), args.report_every, args.xp_ledger.clone());
         tokio::spawn(async move {
             let mut t = tokio::time::interval(Duration::from_secs(every.max(1)));
             t.tick().await;
             loop {
                 t.tick().await;
                 info!("{}", stats.summary());
+                if let Err(e) = xp::save_ledger(&ledger) {
+                    tracing::warn!(file = %ledger.display(), "saving quest times: {e}");
+                }
             }
         })
     };
@@ -298,6 +322,9 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     reporter.abort();
+    if let Err(e) = xp::save_ledger(&args.xp_ledger) {
+        tracing::warn!(file = %args.xp_ledger.display(), "saving quest times: {e}");
+    }
     info!("final: {}", stats.summary());
     Ok(())
 }
