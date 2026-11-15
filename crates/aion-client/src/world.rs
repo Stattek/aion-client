@@ -21,11 +21,18 @@ const DAMAGE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 /// (`LegionService.invitePlayerToLegion`).
 pub const LEGION_INVITE: u32 = 80001;
 
-/// Our group (SM_GROUP_INFO / SM_GROUP_MEMBER_INFO).
+/// A group invite's question code, and an alliance's (SM_QUESTION_WINDOW).
+pub const GROUP_INVITE: u32 = 60000;
+pub const ALLIANCE_INVITE: u32 = 70000;
+
+/// Our party: a group (SM_GROUP_INFO / SM_GROUP_MEMBER_INFO) or an alliance (SM_ALLIANCE_INFO /
+/// SM_ALLIANCE_MEMBER_INFO), which is all the same to us but for how it is left and its chat
+/// channel.
 #[derive(Debug, Clone, Default)]
 pub struct Group {
     pub id: u32,
     pub leader: u32,
+    pub alliance: bool,
     /// Other members (not us).
     pub members: HashMap<u32, Member>,
 }
@@ -336,10 +343,12 @@ impl World {
 
     fn apply_group(&mut self, packet: &ServerPacket) -> Option<WorldEvent> {
         match packet {
-            ServerPacket::GroupInfo { group_id, leader_id } => {
+            ServerPacket::GroupInfo { group_id, leader_id, alliance } => {
                 match self.group.as_mut() {
                     Some(g) if g.id == *group_id => g.leader = *leader_id,
-                    _ => self.group = Some(Group { id: *group_id, leader: *leader_id, members: HashMap::new() }),
+                    // (a group taken into an alliance: the server takes us out of the group
+                    // first, SM_LEAVE_GROUP_MEMBER, so this is a new party either way)
+                    _ => self.group = Some(Group { id: *group_id, leader: *leader_id, alliance: *alliance, members: HashMap::new() }),
                 }
                 Some(WorldEvent::GroupChanged)
             }
@@ -378,8 +387,8 @@ impl World {
                 self.instance_entries.retain(|player, _| *player == me);
                 Some(WorldEvent::GroupChanged)
             }
-            ServerPacket::QuestionWindow { code: 60000, params, sender_id } => {
-                Some(WorldEvent::GroupInvite { inviter: params.first().cloned().unwrap_or_default(), code: 60000, sender_id: *sender_id })
+            ServerPacket::QuestionWindow { code: code @ (GROUP_INVITE | ALLIANCE_INVITE), params, sender_id } => {
+                Some(WorldEvent::GroupInvite { inviter: params.first().cloned().unwrap_or_default(), code: *code, sender_id: *sender_id })
             }
             ServerPacket::QuestionWindow { code: LEGION_INVITE, params, sender_id } => Some(WorldEvent::LegionInvite {
                 legion: params.first().cloned().unwrap_or_default(),
@@ -864,7 +873,12 @@ mod tests {
             Some(WorldEvent::LegionInvite { legion: "Daevas".into(), inviter: "Stattek".into(), sender_id: 0 })
         );
         assert_eq!(w.apply(&ask(LEGION_INVITE, &[])), Some(WorldEvent::LegionInvite { legion: String::new(), inviter: String::new(), sender_id: 0 }));
-        assert!(matches!(w.apply(&ask(60000, &["Bob"])), Some(WorldEvent::GroupInvite { .. })));
+        assert!(matches!(w.apply(&ask(60000, &["Bob"])), Some(WorldEvent::GroupInvite { code: GROUP_INVITE, .. })));
+        // an alliance invite is a party invite like a group's, answered with its own code
+        assert!(matches!(w.apply(&ask(70000, &["Bob"])), Some(WorldEvent::GroupInvite { code: ALLIANCE_INVITE, .. })));
+        // and an alliance is our party: its members as a group's, the kind kept for leaving it
+        w.apply(&ServerPacket::GroupInfo { group_id: 9, leader_id: 2, alliance: true });
+        assert!(w.group.as_ref().is_some_and(|g| g.alliance && g.leader == 2));
         assert!(matches!(w.apply(&ask(160027, &[])), Some(WorldEvent::Question { code: 160027, .. })));
     }
 
@@ -932,7 +946,7 @@ mod tests {
         assert!(w.apply(&member(2, group_event::MOVEMENT)).is_none());
         assert!(w.group.is_none());
 
-        w.apply(&ServerPacket::GroupInfo { group_id: 7, leader_id: 2 });
+        w.apply(&ServerPacket::GroupInfo { group_id: 7, leader_id: 2, alliance: false });
         w.apply(&member(2, group_event::MOVEMENT));
         assert!(w.group.as_ref().unwrap().members.contains_key(&2));
 
@@ -970,7 +984,7 @@ mod tests {
         w.apply(&info(2, 1, &[(9, 0, 2, 2)]));
         assert_eq!(w.my_entry_blocked(9), None);
         // a team member's entries, forgotten when they leave
-        w.apply(&ServerPacket::GroupInfo { group_id: 7, leader_id: 2 });
+        w.apply(&ServerPacket::GroupInfo { group_id: 7, leader_id: 2, alliance: false });
         w.apply(&member(2, group_event::MOVEMENT));
         w.apply(&info(2, 2, &[(8, 600, 5, 5)]));
         assert!(w.entry_blocked(2, 8).is_some());

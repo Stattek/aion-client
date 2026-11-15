@@ -71,6 +71,20 @@ const MAX_EDGES: usize = 60;
 const MAX_QUERIES: usize = 40;
 const JUMP_DISTANCES: [f32; 4] = [0.8, 1.6, 2.6, 3.5];
 const GLIDE_DISTANCES: [f32; 4] = [5.0, 8.0, 12.0, 16.0];
+/// Longer glides, only for getting off a piece with nowhere to go ([`NavMap::find_way_off`]).
+const LONG_GLIDE_DISTANCES: [f32; 4] = [24.0, 32.0, 45.0, 60.0];
+/// [`NavMap::find_way_off`] looks for landings in bands this high (one tall band would only
+/// find the surface nearest its middle).
+const WAY_OFF_BAND: f32 = 8.0;
+/// Landings [`NavMap::find_way_off`] checks, lowest first, each this far from the others; one
+/// from which ground this far away can be walked to leads somewhere.
+const WAY_OFF_CHECKS: usize = 12;
+const WAY_OFF_APART: f32 = 6.0;
+const WAY_OFF_LEADS: f32 = 100.0;
+/// [`NavMap::confined`]: directions looked in, and how far above and below.
+const CONFINED_DIRECTIONS: usize = 12;
+const CONFINED_UP: f32 = 60.0;
+const CONFINED_DOWN: f32 = 240.0;
 
 /// Edges of a tile that border no other polygon of the tile (seams with the neighbouring tile
 /// included, see the module comment).
@@ -252,6 +266,86 @@ impl NavMap {
             }
         }
         None
+    }
+
+    /// Off the piece `from` stands on, wherever that leads: a path to one of its open edges and
+    /// a jump, drop or glide from there to ground within the limits that doesn't walk back to
+    /// `from`: the lowest that isn't [`Self::confined`] itself (ledges next to a ledge lead
+    /// nowhere, the ground below does), else the lowest.
+    /// For someone with nothing to walk to on their piece; [`Self::find_leap`] wants a goal.
+    pub fn find_way_off(&self, from: [f32; 3], limits: &LeapLimits) -> Option<(Vec<[f32; 3]>, Leap)> {
+        let reach = limits.glide.map_or(limits.gap, |(_, gap)| gap.max(limits.gap));
+        let deepest = limits.glide.map_or(limits.drop, |(drop, _)| drop.max(limits.drop));
+        let distances: Vec<f32> = JUMP_DISTANCES.iter().chain(&GLIDE_DISTANCES).chain(&LONG_GLIDE_DISTANCES).copied().filter(|d| *d <= reach).collect();
+        let mut edges = self.open_edges_near(from, SEARCH_RADIUS);
+        edges.sort_by(|a, b| dist2(mid(a), from).total_cmp(&dist2(mid(b), from)));
+        let mut landings: Vec<(Vec<[f32; 3]>, Leap)> = Vec::new();
+        let (mut ours, mut queries) = (0, 0);
+        for e in edges.iter() {
+            if ours >= MAX_EDGES || queries >= MAX_QUERIES * 2 {
+                break;
+            }
+            queries += 1;
+            let Some(path_to_edge) = self.find_path(from, mid(e)) else { continue };
+            ours += 1;
+            let start = mid(e);
+            for &d in &distances {
+                let (x, y) = (start[0] + e.out[0] * d, start[1] + e.out[1] * d);
+                // every surface under that point, down to the deepest drop
+                let mut top = start[2] + limits.jump_up;
+                while top > start[2] - deepest {
+                    let bottom = (top - WAY_OFF_BAND).max(start[2] - deepest);
+                    if let Some(land) = self.sample_between(x, y, bottom, top) {
+                        if let Some(kind) = leap_kind(start, land, d, limits) {
+                            landings.push((path_to_edge.clone(), Leap { from: start, to: land, kind }));
+                        }
+                    }
+                    top = bottom;
+                }
+            }
+        }
+        landings.sort_by(|a, b| a.1.to[2].total_cmp(&b.1.to[2]));
+        // the lowest landing that leads somewhere; else the lowest on another piece at all
+        let mut checked: Vec<[f32; 3]> = Vec::new();
+        let mut fallback = None;
+        for (path, leap) in landings {
+            if checked.len() >= WAY_OFF_CHECKS {
+                break;
+            }
+            if checked.iter().any(|c| dist2(*c, leap.to) < WAY_OFF_APART * WAY_OFF_APART) {
+                continue;
+            }
+            checked.push(leap.to);
+            if self.find_path(leap.to, from).is_some() {
+                continue;
+            }
+            if !self.confined(leap.to, WAY_OFF_LEADS) {
+                return Some((path, leap));
+            }
+            fallback.get_or_insert((path, leap));
+        }
+        fallback
+    }
+
+    /// Whether `from` stands on a piece of navmesh that leads nowhere: no ground `reach` away,
+    /// in any direction, can be walked to (a ledge, a platform, a roof). False off the navmesh.
+    pub fn confined(&self, from: [f32; 3], reach: f32) -> bool {
+        if self.snap(from).is_none() {
+            return false;
+        }
+        for i in 0..CONFINED_DIRECTIONS {
+            let angle = i as f32 / CONFINED_DIRECTIONS as f32 * std::f32::consts::TAU;
+            let (x, y) = (from[0] + reach * angle.cos(), from[1] + reach * angle.sin());
+            let mut top = from[2] + CONFINED_UP;
+            while top > from[2] - CONFINED_DOWN {
+                let bottom = top - WAY_OFF_BAND;
+                if self.sample_between(x, y, bottom, top).is_some_and(|p| self.find_path(from, p).is_some()) {
+                    return false;
+                }
+                top = bottom;
+            }
+        }
+        true
     }
 }
 

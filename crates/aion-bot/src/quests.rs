@@ -50,6 +50,29 @@ const SHELVE_LONG: Duration = Duration::from_secs(3600);
 /// experience bar (`PlayerCommonData.setExp`) until one is done (`updateDaeva`), so from level 9
 /// nothing else gains anything.
 const ASCENSION: [u32; 2] = [1006, 2008];
+/// The Abyss entry quests (`quest_zone="Abyss Entry Quest"`, all missions the server starts by
+/// itself: the first at level 25, each next one when the one before is done): Elyos 1920 →
+/// 1921 → 1922 → 1044, Asmodians 2945 → 2946 → 2947 → 2042. The last one opens the Abyss gates
+/// (`required_quest` of the portals), and with them sieges and the Reshanta quests.
+const ABYSS_ENTRY: [u32; 8] = [1920, 1921, 1922, 1044, 2945, 2946, 2947, 2042];
+
+/// Quests that go before everything else whenever we have them, however far we have outleveled
+/// them (bots a GM leveled past 25 had the Abyss entry quests last in line, as outleveled, and
+/// never got to the Abyss): Ascension, then the Abyss entry quests.
+fn comes_first(quest: u32) -> bool {
+    ASCENSION.contains(&quest) || ABYSS_ENTRY.contains(&quest)
+}
+
+/// Sort key among those: Ascension, the Abyss entry quests, the rest.
+fn rank(quest: u32) -> u8 {
+    if ASCENSION.contains(&quest) {
+        0
+    } else if ABYSS_ENTRY.contains(&quest) {
+        1
+    } else {
+        2
+    }
+}
 /// Failed attempts (talks that changed nothing, uses without effect) before shelving.
 const MAX_FAILURES: u32 = 6;
 /// A quest this many levels below ours or fewer still fits; older ones give little experience,
@@ -825,7 +848,7 @@ impl Brain {
     /// Outleveled quests (old missions of the starting zone, say) wait until nothing fitting is left.
     fn fits(&self, world: &World, quest: u32) -> bool {
         let level = world.stats.level.min(255) as u8;
-        ASCENSION.contains(&quest) || self.data.quests.get(quest).is_none_or(|t| level.saturating_sub(t.min_level) <= LEVEL_FIT)
+        comes_first(quest) || self.data.quests.get(quest).is_none_or(|t| level.saturating_sub(t.min_level) <= LEVEL_FIT)
     }
 
     fn shelved(&self, quest: u32) -> bool {
@@ -1163,7 +1186,7 @@ impl Brain {
             .filter(|q| !self.shelved(q.quest_id) && !self.held(world, q.quest_id))
             .filter_map(|q| self.data.quests.get(q.quest_id).filter(|t| self.wanted(t)).map(|t| (*q, t.is_campaign())))
             .collect();
-        active.sort_by_key(|(q, campaign)| (!ASCENSION.contains(&q.quest_id), q.status != quest_status::REWARD, !campaign, q.quest_id));
+        active.sort_by_key(|(q, campaign)| (rank(q.quest_id), q.status != quest_status::REWARD, !campaign, q.quest_id));
         // quests fitting our level first (started, then a new one), outleveled ones after
         let (fit, old): (Vec<_>, Vec<_>) = active.into_iter().partition(|(q, _)| self.fits(world, q.quest_id));
         if let Some(task) = self.first_active(world, fit.iter().map(|(q, _)| *q)) {
@@ -1200,7 +1223,7 @@ impl Brain {
             .filter(|q| !self.shelved(q.quest_id) && !self.held(world, q.quest_id))
             .filter_map(|q| self.data.quests.get(q.quest_id).filter(|t| self.wanted(t)).map(|t| (*q, t.is_campaign(), unlocks(q.quest_id))))
             .collect();
-        active.sort_by_key(|(q, campaign, unlocking)| (!ASCENSION.contains(&q.quest_id), !campaign, !unlocking, q.status != quest_status::REWARD, q.quest_id));
+        active.sort_by_key(|(q, campaign, unlocking)| (rank(q.quest_id), !campaign, !unlocking, q.status != quest_status::REWARD, q.quest_id));
         let (fit, old): (Vec<_>, Vec<_>) = active.into_iter().partition(|(q, _, _)| self.fits(world, q.quest_id));
         let (campaign, side): (Vec<_>, Vec<_>) = fit.into_iter().partition(|(_, c, _)| *c);
         if let Some(task) = self.first_active(world, campaign.iter().map(|(q, _, _)| *q)) {
@@ -1240,8 +1263,9 @@ impl Brain {
             .filter(|q| !self.shelved(q.quest_id) && !self.held(world, q.quest_id))
             .filter_map(|q| data.quests.get(q.quest_id).filter(|t| self.wanted(t)).map(|t| (*q, t.is_campaign())))
             .collect();
-        active.sort_by_key(|(q, _)| (q.status != quest_status::REWARD, q.quest_id));
-        let (ascension, active): (Vec<_>, Vec<_>) = active.into_iter().partition(|(q, _)| ASCENSION.contains(&q.quest_id));
+        active.sort_by_key(|(q, _)| (rank(q.quest_id), q.status != quest_status::REWARD, q.quest_id));
+        // (the Abyss entry quests too: they open the Abyss whatever they pay)
+        let (ascension, active): (Vec<_>, Vec<_>) = active.into_iter().partition(|(q, _)| comes_first(q.quest_id));
         if let Some(task) = self.first_active(world, ascension.iter().map(|(q, _)| *q)) {
             return Some(task);
         }
@@ -3213,6 +3237,22 @@ mod tests {
         brain.set_pace(FAST);
         world.quests.insert(1006, QuestEntry { quest_id: 1006, status: quest_status::START, vars: 0 });
         assert!(matches!(brain.next_task(&world), Some(t) if t.quest() == 1006));
+        // the Abyss entry quests too, however far outleveled (a bot a GM leveled), in every order
+        for focus in [QuestFocus::Fastest, QuestFocus::CampaignFirst, QuestFocus::All] {
+            let (mut brain, mut world) = leveling_with(|data| {
+                let mut t = QuestTemplate::new(1920);
+                t.category = "MISSION".into();
+                t.min_level = 25;
+                t.script.talk_npcs = vec![510];
+                data.quests.quests.insert(1920, t);
+            });
+            brain.focus = focus;
+            brain.set_pace(FAST);
+            world.stats.level = 55;
+            world.quests.insert(51, QuestEntry { quest_id: 51, status: quest_status::START, vars: 0 });
+            world.quests.insert(1920, QuestEntry { quest_id: 1920, status: quest_status::START, vars: 0 });
+            assert!(matches!(brain.next_task(&world), Some(t) if t.quest() == 1920), "{focus:?}");
+        }
     }
 
     #[test]

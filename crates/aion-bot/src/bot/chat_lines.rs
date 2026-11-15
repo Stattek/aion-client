@@ -714,7 +714,16 @@ pub(super) const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "howareyou",
-        triggers: &["how r u", "how are you", "how are u", "how r ya", "hows it going", "how is it going", "hru", "hows ur"],
+        triggers: &[
+            "how r u",
+            "how are you",
+            "how are u",
+            "how r ya",
+            "hows it going",
+            "how is it going",
+            "hru",
+            "hows ur",
+        ],
         replies: &[
             "good u?",
             "im good, u?",
@@ -773,12 +782,23 @@ pub(super) const TOPICS: &[Topic] = &[
     Topic {
         name: "laugh",
         triggers: &[
-            "lol", "rofl", "lmao", "haha", "hehe", "xd", "roflmao", "lolz", "lawl", "lmfao", "lololol",
-            "hahaha", "teehee",
+            "lol", "rofl", "lmao", "haha", "hehe", "xd", "roflmao", "lolz", "lawl", "lmfao",
+            "lololol", "hahaha", "teehee",
         ],
         replies: &[
-            "lol", "XD", "rofl", "haha", "lmao", "hehe", "lolz", "rofl lol", "hahaha", "lol lol",
-            "roflmao", "lawl", "XD XD",
+            "lol",
+            "XD",
+            "rofl",
+            "haha",
+            "lmao",
+            "hehe",
+            "lolz",
+            "rofl lol",
+            "hahaha",
+            "lol lol",
+            "roflmao",
+            "lawl",
+            "XD XD",
             "lololol",
             "LOL",
             "hahahaha",
@@ -1062,7 +1082,21 @@ pub(super) const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "tv",
-        triggers: &["tv", "cartoon", "cartoons", "anime", "dbz", "pokemon", "toonami", "spongebob", "simpsons", "movie", "movies", "matrix", "lotr"],
+        triggers: &[
+            "tv",
+            "cartoon",
+            "cartoons",
+            "anime",
+            "dbz",
+            "pokemon",
+            "toonami",
+            "spongebob",
+            "simpsons",
+            "movie",
+            "movies",
+            "matrix",
+            "lotr",
+        ],
         replies: &[
             "dbz is the best show ever",
             "toonami ftw",
@@ -1080,7 +1114,9 @@ pub(super) const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "pets",
-        triggers: &["dog", "dogs", "cat", "cats", "kitty", "puppy", "puppies", "pet", "pets", "hamster"],
+        triggers: &[
+            "dog", "dogs", "cat", "cats", "kitty", "puppy", "puppies", "pet", "pets", "hamster",
+        ],
         replies: &[
             "aww i want a pet",
             "my dog is sleeping on my feet",
@@ -1095,7 +1131,25 @@ pub(super) const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "games",
-        triggers: &["runescape", "diablo", "everquest", "eq", "starcraft", "cs", "counterstrike", "ultima", "warcraft", "halo", "zelda", "mario", "n64", "gameboy", "ps2", "xbox", "nintendo"],
+        triggers: &[
+            "runescape",
+            "diablo",
+            "everquest",
+            "eq",
+            "starcraft",
+            "cs",
+            "counterstrike",
+            "ultima",
+            "warcraft",
+            "halo",
+            "zelda",
+            "mario",
+            "n64",
+            "gameboy",
+            "ps2",
+            "xbox",
+            "nintendo",
+        ],
         replies: &[
             "diablo 2 was my life",
             "starcraft is the best game ever",
@@ -1112,7 +1166,10 @@ pub(super) const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "computer",
-        triggers: &["computer", "comp", "pc", "56k", "dsl", "modem", "ram", "mouse", "keyboard", "monitor", "aim", "msn", "icq", "internet"],
+        triggers: &[
+            "computer", "comp", "pc", "56k", "dsl", "modem", "ram", "mouse", "keyboard", "monitor",
+            "aim", "msn", "icq", "internet",
+        ],
         replies: &[
             "56k is pain",
             "dsl ftw",
@@ -1129,7 +1186,9 @@ pub(super) const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "sleep",
-        triggers: &["tired", "sleepy", "sleep", "bed", "yawn", "zzz", "yawns", "*yawns*"],
+        triggers: &[
+            "tired", "sleepy", "sleep", "bed", "yawn", "zzz", "yawns", "*yawns*",
+        ],
         replies: &[
             "sleep is 4 the weak",
             "go 2 bed",
@@ -1161,7 +1220,9 @@ pub(super) const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "weather",
-        triggers: &["rain", "raining", "snow", "snowing", "weather", "hot", "cold", "sunny", "storm"],
+        triggers: &[
+            "rain", "raining", "snow", "snowing", "weather", "hot", "cold", "sunny", "storm",
+        ],
         replies: &[
             "its raining here 2",
             "i want snow",
@@ -1188,7 +1249,10 @@ pub(super) const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "gear",
-        triggers: &["armor", "sword", "staff", "weapon", "gear", "hat", "shield", "bow", "helm", "robe", "boots", "wings"],
+        triggers: &[
+            "armor", "sword", "staff", "weapon", "gear", "hat", "shield", "bow", "helm", "robe",
+            "boots", "wings",
+        ],
         replies: &[
             "nice gear",
             "where did u get that?",
@@ -1209,9 +1273,7 @@ pub(super) const TOPICS: &[Topic] = &[
         ],
         replies: &[
             "meow", ":3", "mrow", "mrrow", "meooow", "meoow", "meow :3", "nya", "nya~", "nya :3",
-            "*purrs*",
-            "nyaa",
-            "meow?",
+            "*purrs*", "nyaa", "meow?",
         ],
         chance: 0.4,
     },
@@ -1383,7 +1445,9 @@ pub(super) const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "cool",
-        triggers: &["cool", "awesome", "sweet", "nice", "sick", "leet", "1337", "rad", "neat"],
+        triggers: &[
+            "cool", "awesome", "sweet", "nice", "sick", "leet", "1337", "rad", "neat",
+        ],
         replies: &[
             "ikr",
             "ty ^_^",
@@ -1414,7 +1478,9 @@ pub(super) const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "agree",
-        triggers: &["ya", "yeah", "yep", "yes", "true", "same", "ikr", "me too", "me 2", "agreed", "word"],
+        triggers: &[
+            "ya", "yeah", "yep", "yes", "true", "same", "ikr", "me too", "me 2", "agreed", "word",
+        ],
         replies: &[
             "ya",
             "true true",

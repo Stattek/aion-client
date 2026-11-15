@@ -70,7 +70,7 @@ impl Bot<'_> {
                 return Ok(format!("sry, im in a group with {leader}"));
             }
         }
-        s.send(cm::leave_group(self.world.me))?;
+        self.leave_party(s)?;
         self.keep_out_of_bot_groups(INVITE_WINDOW);
         Ok(format!("kk left my group, inv me :) (ill wait {} min)", INVITE_WINDOW.as_secs() / 60))
     }

@@ -173,7 +173,7 @@ fn addressed(lower: &str, me: &str, named_other: bool, speaker: &str, talking_to
 /// Whether a chat line is one we may answer: SAY, SHOUT or GROUP from someone else of our race
 /// (`race` byte = race + 1; 0 for staff).
 fn answerable(chat_type: u8, race: u8, own_race: u8, from_me: bool) -> bool {
-    !from_me && matches!(chat_type, chat::SAY | chat::SHOUT | chat::GROUP) && (race == 0 || race == own_race + 1)
+    !from_me && matches!(chat_type, chat::SAY | chat::SHOUT | chat::GROUP | chat::ALLIANCE) && (race == 0 || race == own_race + 1)
 }
 
 impl Bot<'_> {
@@ -236,7 +236,7 @@ impl Bot<'_> {
             }
             pick(pool, &mut rng, |l| board.is_recent(l))
         };
-        let channel = if *chat_type == chat::GROUP { chat::GROUP } else { chat::SAY };
+        let channel = if matches!(*chat_type, chat::GROUP | chat::ALLIANCE) { chat::GROUP } else { chat::SAY };
         let reply = fill(line, name, &plan.me, level);
         debug!(to = %name, topic, depth, %reply, "answering");
         plan.last_reply = Some(now);
@@ -354,6 +354,8 @@ impl Bot<'_> {
             }
             match (l.chat_type, &l.to) {
                 (chat::WHISPER, Some(to)) => s.send(cm::chat_whisper(to, &l.text))?,
+                // (in an alliance the party's channel is the alliance's)
+                (chat::GROUP, _) if self.world.group.as_ref().is_some_and(|g| g.alliance) => s.send(cm::chat_public(chat::ALLIANCE, &l.text))?,
                 _ => s.send(cm::chat_public(l.chat_type, &l.text))?,
             }
             COORD.chat().note_said(&plan.me, &l.text, l.depth, l.line, now);

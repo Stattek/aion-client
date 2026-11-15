@@ -260,10 +260,14 @@ pub enum ServerPacket {
     /// `target`: the target object for DIE/START_LOOT/END_LOOT, the flight path id for START_FLYTELEPORT.
     /// `speed`: the sender's movement speed after the emotion (the fly speed after FLY).
     Emotion { sender: u32, emotion: u8, speed: f32, target: Option<u32> },
-    /// SM_QUESTION_WINDOW: a yes/no question (`code` 60000: group invite, `params[0]` the inviter).
+    /// SM_QUESTION_WINDOW: a yes/no question (`code` 60000: group invite, 70000: alliance invite,
+    /// `params[0]` the inviter).
     QuestionWindow { code: u32, params: Vec<String>, sender_id: u32 },
-    /// SM_GROUP_INFO: we are in a group (created, joined, leader or rules changed).
-    GroupInfo { group_id: u32, leader_id: u32 },
+    /// SM_GROUP_INFO: we are in a group (created, joined, leader or rules changed). Also
+    /// SM_ALLIANCE_INFO (`alliance`): an alliance is a party like a group, of up to 24, and its
+    /// members come as SM_ALLIANCE_MEMBER_INFO, laid out like SM_GROUP_MEMBER_INFO as far as we
+    /// read it and decoded as [`ServerPacket::GroupMemberInfo`].
+    GroupInfo { group_id: u32, leader_id: u32, alliance: bool },
     GroupMemberInfo(GroupMember),
     /// SM_LEAVE_GROUP_MEMBER: we left the group (or it was disbanded).
     LeftGroup,
@@ -551,8 +555,15 @@ impl ServerPacket {
                 r.skip(4 + 1)?;
                 ServerPacket::QuestionWindow { code, params, sender_id: r.u32()? }
             }
-            sm::GROUP_INFO => ServerPacket::GroupInfo { group_id: r.u32()?, leader_id: r.u32()? },
-            sm::GROUP_MEMBER_INFO => {
+            sm::GROUP_INFO => ServerPacket::GroupInfo { group_id: r.u32()?, leader_id: r.u32()?, alliance: false },
+            // SM_ALLIANCE_INFO.writeImpl: u16 group size, alliance id, leader id, map, vice captains, …
+            sm::ALLIANCE_INFO => {
+                r.skip(2)?;
+                ServerPacket::GroupInfo { group_id: r.u32()?, leader_id: r.u32()?, alliance: true }
+            }
+            // (SM_ALLIANCE_MEMBER_INFO: the same fields up to the name; its events have the
+            // same ids, with the name on 5, 7 and 13 too)
+            sm::GROUP_MEMBER_INFO | sm::ALLIANCE_MEMBER_INFO => {
                 let (group_id, object_id) = (r.u32()?, r.u32()?);
                 let (max_hp, hp, max_mp, mp) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
                 r.skip(4 + 4 + 4)?; // max fp, fp, unk
@@ -1451,6 +1462,16 @@ mod tests {
         let ServerPacket::GroupMemberInfo(m) = ServerPacket::decode(sm::GROUP_MEMBER_INFO, &w.into_inner()).unwrap() else { panic!() };
         assert_eq!((m.object_id, m.hp, m.max_hp, m.map_id, m.class_id, m.level, m.event), (5001, 250, 500, 210010000, 10, 9, 5));
         assert_eq!((m.position.z, m.name.as_deref()), (3.0, Some("Bota")));
+        // SM_ALLIANCE_MEMBER_INFO, enter event: the same, as a group member
+        let mut w = Writer::new();
+        w.u32(88).u32(5002).u32(500).u32(250).u32(300).u32(300).u32(60).u32(60).u32(0).u32(210010000).u32(210010000);
+        w.f32(1.0).f32(2.0).f32(3.0).u8(10).u8(0).u8(9).u8(13).u8(1).u8(1).u8(0).str_z("Botb").u32(0).u32(0).u8(0).u16(0);
+        let ServerPacket::GroupMemberInfo(m) = ServerPacket::decode(sm::ALLIANCE_MEMBER_INFO, &w.into_inner()).unwrap() else { panic!() };
+        assert_eq!((m.group_id, m.object_id, m.event, m.flying, m.name.as_deref()), (88, 5002, 13, true, Some("Botb")));
+        // SM_ALLIANCE_INFO: u16 size, then id and leader
+        let mut w = Writer::new();
+        w.u16(6).u32(88).u32(5002).u32(210010000);
+        assert!(matches!(ServerPacket::decode(sm::ALLIANCE_INFO, &w.into_inner()).unwrap(), ServerPacket::GroupInfo { group_id: 88, leader_id: 5002, alliance: true }));
         // SM_QUESTION_WINDOW group invite
         let mut w = Writer::new();
         w.u32(60000).str_z("Leader").str_z("").str_z("").u32(0).u8(0).u32(0).u32(0);

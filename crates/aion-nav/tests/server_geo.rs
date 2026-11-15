@@ -106,6 +106,34 @@ fn daeva_jumps_off_a_small_piece() {
     }
 }
 
+/// The ledges the [Spy] quests teleport onto (2422: Eltnen; 1430 and 1482: Morheim), where bots
+/// with no quest left wandered for hours (2026-11-14): they lead nowhere, a Daeva glides off
+/// them (from Eltnen's straight to open ground, from Morheim's by a ledge in between), and
+/// nobody gets off on foot onto ground that leads anywhere.
+/// Needs the built `nav/210020000.nav` and `nav/220020000.nav` (`make nav`); skipped without them.
+#[test]
+fn daeva_glides_off_the_spy_quest_ledges() {
+    let glide = aion_nav::LeapLimits { glide: Some((200.0, 60.0)), ..Default::default() };
+    for (map, ledge, hops) in [(210020000, [535.46, 2555.62, 326.636], 1), (220020000, [638.0, 2337.0, 425.0], 2)] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../nav/{map}.nav"));
+        if !path.exists() {
+            eprintln!("{} not built, skipping", path.display());
+            continue;
+        }
+        let nav = NavMap::new(NavFile::read(&path).unwrap());
+        assert!(nav.confined(ledge, 100.0), "{map}: the ledge is joined now: pick another spot");
+        assert!(nav.find_way_off(ledge, &aion_nav::LeapLimits::default()).is_none_or(|(_, leap)| nav.confined(leap.to, 100.0)), "{map}: a way off on foot");
+        let mut at = ledge;
+        for hop in 1..=hops {
+            let (_, leap) = nav.find_way_off(at, &glide).unwrap_or_else(|| panic!("{map}: no way off {at:?}"));
+            assert_eq!(leap.kind, aion_nav::LeapKind::Glide, "{map}: {leap:?}");
+            assert!(nav.find_path(leap.to, at).is_none(), "{map}: {leap:?} lands on the same piece");
+            assert_eq!(nav.confined(leap.to, 100.0), hop < hops, "{map}: hop {hop} {leap:?}");
+            at = leap.to;
+        }
+    }
+}
+
 /// Bots log in at (208, 1610) in Poeta on a piece only a 7.5 m crossing leaves (ground the
 /// builder missed): no jump for a non-Daeva, but the bots' stuck fallback (8 m gap) finds it.
 #[test]

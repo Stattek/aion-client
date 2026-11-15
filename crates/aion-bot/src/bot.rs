@@ -846,8 +846,10 @@ impl Bot<'_> {
             return;
         };
         if *sender != self.world.me {
+            self.leader_took_flight(*sender, *path);
             return;
         }
+        self.took_flight();
         let template = self.brain.as_ref().and_then(|b| b.data().travel.flypath(*path).cloned());
         info!(id = path, secs = template.as_ref().map(|t| t.seconds), "flight transport");
         let now = Instant::now();
@@ -1341,8 +1343,10 @@ impl Bot<'_> {
     /// us), else fly down and land. Ground goals wait until then.
     fn airborne_step(&mut self, s: &Session) -> Result<(), ClientError> {
         let max_level = self.my_level().saturating_add(2);
+        // (in a player's party our own quests wait, up here as on the ground)
+        let led = self.player_led();
         let npcs = match &self.quest_task {
-            Some(Task::Kill { quest, npcs }) if self.world.quest(*quest).is_some_and(|q| q.status == quest_status::START) => npcs.clone(),
+            Some(Task::Kill { quest, npcs }) if !led && self.world.quest(*quest).is_some_and(|q| q.status == quest_status::START) => npcs.clone(),
             _ => Vec::new(),
         };
         let target = self
@@ -1353,6 +1357,10 @@ impl Bot<'_> {
         match target {
             Some((id, pos)) => self.engage(s, id, pos),
             None => {
+                // with the player leading us: up to them, hovering with them, down when they land
+                if self.fly_with_leader(s)? {
+                    return Ok(());
+                }
                 // a node up here: our gather task's, or one for the skill
                 if let Some((object_id, node, quest)) = self.node_in_the_air() {
                     if self.fly_to_node(s, object_id, node, quest)? {
@@ -1564,6 +1572,10 @@ impl Bot<'_> {
                             return Ok(());
                         }
                     }
+                    // the player leading us is up in the air: after them
+                    if matches!(goal, Goal::Follow) && self.fly_up_to_leader(s, from, to)? {
+                        return Ok(());
+                    }
                     if let Some(quest) = goal.fly_quest().filter(|_| speed == RUN_SPEED) {
                         match self.air_route(from, to) {
                             Some(AirRoute::Go(corners)) => {
@@ -1636,6 +1648,11 @@ impl Bot<'_> {
                                 let leap = Leap { kind: LeapKind::Drop, ..leap };
                                 return self.walk_then_leap(s, &nav, from, path, leap, goal.fly_quest());
                             }
+                            // nothing joins towards the goal: off this piece wherever that leads,
+                            // when it leads nowhere itself (a ledge we were teleported onto)
+                            if self.way_off(s, &nav, "stuck")? {
+                                return Ok(());
+                            }
                         }
                     }
                     // the goal stands on a bit of navmesh cut off from the rest (stairs or a ramp
@@ -1647,7 +1664,10 @@ impl Bot<'_> {
                         }
                     }
                 }
-                if let Some(quest) = goal.detour_quest().filter(|_| speed == RUN_SPEED) {
+                // (following a player too: the transport they took, `leader_flight_end`, or one
+                // that catches up with them)
+                let detour = goal.detour_quest().or_else(|| (matches!(goal, Goal::Follow) && self.player_led()).then_some(0));
+                if let Some(quest) = detour.filter(|_| speed == RUN_SPEED) {
                     let walk = raw.as_ref().map(|c| path_len([from.x, from.y, from.z], c));
                     if walk.is_none_or(|w| w > FLIGHT_MIN_WALK) {
                         if let Some(flight) = self.flight_detour(&nav, from, to, walk) {
@@ -1725,6 +1745,9 @@ impl Bot<'_> {
                 self.no_paths.0 = 0;
                 if goal.way_out() {
                     self.trap.cleared();
+                }
+                if !matches!(goal, Goal::Wander) {
+                    self.trap.busy();
                 }
                 if let Some(quest) = goal.detour_quest() {
                     if self.quest_walk.is_none_or(|w| w.distance(&to) > 10.0) {
@@ -1912,6 +1935,11 @@ impl Bot<'_> {
                         Some(*quest)
                     }
                     State::TakingOff { goal, .. } => goal.fly_quest(),
+                    // (flying with the player leading us)
+                    State::Moving { goal: Goal::Follow, mover } => {
+                        self.world.position = mover.position();
+                        Some(0)
+                    }
                     _ => None,
                 };
                 if let Some(quest) = quest {
@@ -2190,7 +2218,7 @@ impl Bot<'_> {
     fn engage(&mut self, s: &Session, id: u32, pos: Position) -> Result<(), ClientError> {
         // elites and bosses: with the party, gathered and rested, or not at all
         match self.pull_gate(id, pos) {
-            pulls::Pull::Go => {}
+            pulls::Pull::Go => self.trap.busy(),
             // near it, out of its reach, sitting until rested: the party's puller starts it
             pulls::Pull::Wait => return self.hold_for_pull(s, pos),
             pulls::Pull::Skip => {
@@ -2712,7 +2740,17 @@ impl Bot<'_> {
                     let guide = self.guide;
                     let leader = self.world.group.as_ref().and_then(|g| g.members.get(&guide?)).filter(|m| m.info.map_id == map).map(|m| m.info.position);
                     if let Some(to) = leader {
-                        if to.distance_2d(&mover.destination()) > 6.0 {
+                        // (in the air the height counts, and there is no path to walk)
+                        if self.world.flying {
+                            if to.distance(&mover.destination()) > 6.0 {
+                                self.world.position = mover.position();
+                                self.last_path = now;
+                                if !self.fly_with_leader(s)? {
+                                    self.descend(s)?;
+                                }
+                                return Ok(());
+                            }
+                        } else if to.distance_2d(&mover.destination()) > 6.0 && self.group_plan.leader_flight_end(map).is_none() {
                             self.world.position = mover.position();
                             return self.move_to(s, to, 3.0, Goal::Follow);
                         }
@@ -3260,8 +3298,10 @@ impl Bot<'_> {
                 }
                 // quests first; grind when none can be advanced right now
                 let mut started = false;
+                let mut tasks = 0;
                 for _ in 0..3 {
                     let Some(task) = brain.next_task(&self.world) else { break };
+                    tasks += 1;
                     let quest = task.quest();
                     let r = self.do_task(s, &mut brain, task);
                     match r {
@@ -3285,6 +3325,10 @@ impl Bot<'_> {
                 if started {
                     return Ok(());
                 }
+                // no quest at all for where we are, on the other race's land: home
+                if tasks == 0 {
+                    self.abroad_step();
+                }
                 if self.quest_task.take().is_some() {
                     info!("no quest to advance here: hunting");
                 }
@@ -3307,6 +3351,10 @@ impl Bot<'_> {
             if let Some((id, pos)) = target {
                 return self.engage(s, id, pos);
             }
+        }
+        // nothing to do but wander, on a ledge that leads nowhere: down from it
+        if self.way_off_step(s)? {
+            return Ok(());
         }
         let angle = rng.gen_range(0.0..std::f32::consts::TAU);
         // stuck on a small piece: points farther off, where a leap may land

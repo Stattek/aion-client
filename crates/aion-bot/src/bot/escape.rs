@@ -9,14 +9,30 @@
 //! by hits; their effect is `TeleportService.moveToBindLocation`, which we follow like any
 //! teleport: to another map SM_TELEPORT_LOC → `State::Teleporting` → respawn; on the same map
 //! the respawn alone (seen live: no teleport animation).
+//!
+//! Before that, the way off (`way_off_step`): a bot with nothing but wandering to do for
+//! `ADRIFT_FOR`, on a piece of navmesh that leads nowhere (`NavMap::confined`), leaps off it to
+//! ground that does (`NavMap::find_way_off`; Daevas glide, as far down as their flight time
+//! lasts). Seen live (2026-11-14): the [Spy] quests 2422 and 1430/1482 end with a teleport onto
+//! a ledge high above Eltnen (535, 2555, 326) and Morheim (638, 2337, 425), where players glide
+//! down; the bots, with no quest left there, wandered on the ledge for hours (wandering finds
+//! paths on it, and isn't a goal that leads elsewhere, so they counted neither as stuck nor as
+//! trapped). With no way off found the bot counts as trapped, and Return or Escape follows.
+//!
+//! And going home (`abroad_step`): on the other race's land (where only the [Spy] quests and
+//! rifts take us) with no quest to advance there, Return or Escape is cast at once, as players
+//! do when their spying is done; the way off is for when both are on cooldown.
 
 use std::time::{Duration, Instant};
 
+use aion_client::movement::RUN_SPEED;
 use aion_client::{ClientError, Session};
+use aion_nav::{LeapLimits, NavMap};
 use aion_proto::game::cm;
+use aion_proto::game::types::Race;
 use tracing::{debug, info};
 
-use super::{path_threat, Bot, State};
+use super::{path_threat, Bot, State, BASE_FLY_TIME, FP_MARGIN, GLIDE_LIMITS};
 use crate::stats::Stats;
 
 pub(super) const RETURN_SKILL: u16 = 243;
@@ -33,6 +49,32 @@ const CAST_SLACK: Duration = Duration::from_secs(5);
 /// either (hopping between ledges). One alone isn't suspicious: the next walk usually follows.
 const HOPS_TO_TRAP: u8 = 2;
 
+/// Only wandering for this long: time to look whether where we stand leads anywhere.
+const ADRIFT_FOR: Duration = Duration::from_secs(90);
+/// No way off found: look again this much later (flight time comes back meanwhile).
+const WAY_OFF_RETRY: Duration = Duration::from_secs(30);
+/// A piece of navmesh from which no ground this far away can be walked to leads nowhere.
+const CONFINED_REACH: f32 = 100.0;
+/// Gliding off such a piece: farthest down (as far as the flight time lasts) and across.
+const WAY_OFF_GLIDE: (f32, f32) = (200.0, 60.0);
+
+/// How far down a glide gets on `fp` seconds of flight time (`Bot::leap_time`: a glide sinks
+/// `RUN_SPEED / 1.5` a second), at least the ordinary glide's drop and at most `WAY_OFF_GLIDE`'s.
+/// The race whose land a map is: 21xxxxxxx Elysea and the Elyos side of Balaurea, 22xxxxxxx
+/// Asmodae and the Asmodian side (the server's `world_maps.xml`); cities, the Abyss, instances
+/// and the shared maps are nobody's.
+fn land_of(map: u32) -> Option<Race> {
+    match map / 10_000_000 {
+        21 => Some(Race::Elyos),
+        22 => Some(Race::Asmodian),
+        _ => None,
+    }
+}
+
+fn glide_drop(fp: u32) -> f32 {
+    ((fp as f32 - FP_MARGIN) * RUN_SPEED / 1.5).clamp(GLIDE_LIMITS.0, WAY_OFF_GLIDE.0)
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Trap {
     /// Since when no goal that leads elsewhere has found a path.
@@ -44,6 +86,12 @@ pub(super) struct Trap {
     return_failed: bool,
     /// "Can't cast" logged since the last way out.
     logged: bool,
+    /// Since when we have only been wandering (`way_off_step`).
+    adrift: Option<Instant>,
+    /// When no way off was found last.
+    no_way_off_at: Option<Instant>,
+    /// On the other race's land with no quest to advance there: due at once.
+    abroad: bool,
     /// Testing (`--escape-first`): due at once (after `RETRY_AFTER` between tries) until a cast
     /// has taken us away.
     test: bool,
@@ -75,13 +123,24 @@ impl Trap {
         self.hops = 0;
         self.return_failed = false;
         self.logged = false;
+        self.abroad = false;
+    }
+
+    /// Something other than wandering got under way (a walk to a goal, a fight, a teleport).
+    pub(super) fn busy(&mut self) {
+        self.adrift = None;
+    }
+
+    /// Wandering for want of anything else: true once that has lasted `ADRIFT_FOR`.
+    fn adrift(&mut self, now: Instant) -> bool {
+        now.duration_since(*self.adrift.get_or_insert(now)) >= ADRIFT_FOR
     }
 
     fn due(&self, now: Instant) -> bool {
         if self.tried_at.is_some_and(|t| now.duration_since(t) < RETRY_AFTER) {
             return false;
         }
-        self.test || self.since.is_some_and(|t| now.duration_since(t) >= TRAPPED_FOR)
+        self.test || self.abroad || self.since.is_some_and(|t| now.duration_since(t) >= TRAPPED_FOR)
     }
 
     fn tried(&mut self, now: Instant) {
@@ -107,6 +166,66 @@ fn pick_escape(flying: bool, return_ready: bool, escape_ready: bool) -> Option<u
 }
 
 impl Bot<'_> {
+    /// No quest to advance where we are: on the other race's land that means going home, by
+    /// Return or Escape (`escape_step`, on the next idle step and until one has taken us away).
+    pub(super) fn abroad_step(&mut self) {
+        let abroad = land_of(self.world.world_id).is_some_and(|land| land != self.race) && !self.player_led();
+        if abroad && !self.trap.abroad {
+            info!(map = self.world.world_id, at = ?self.world.position, "no quest to advance on the other race's land: going home");
+        }
+        self.trap.abroad = abroad;
+    }
+
+    /// About to wander because there is nothing else to do: after `ADRIFT_FOR` of that, off the
+    /// piece of navmesh we stand on when it leads nowhere. True when a leap got under way.
+    pub(super) fn way_off_step(&mut self, s: &Session) -> Result<bool, ClientError> {
+        if !self.trap.adrift(Instant::now()) || self.world.flying || self.player_led() {
+            return Ok(false);
+        }
+        // instances: the stranded logic leaves them
+        if self.travel.as_ref().is_some_and(|t| t.data.travel.is_instance(self.world.world_id)) {
+            return Ok(false);
+        }
+        let Some(nav) = self.nav_map() else { return Ok(false) };
+        self.way_off(s, &nav, "nothing to do here")
+    }
+
+    /// Standing on a piece of navmesh that leads nowhere: walks to its edge and leaps to ground
+    /// that does (or to the lowest ledge in reach, to look again from there). With no way off,
+    /// we count as trapped (Return or Escape after `TRAPPED_FOR`). True when a leap got under way.
+    pub(super) fn way_off(&mut self, s: &Session, nav: &NavMap, why: &str) -> Result<bool, ClientError> {
+        let now = Instant::now();
+        // (a glide just ended: wings again in a moment)
+        if self.trap.no_way_off_at.is_some_and(|t| now.duration_since(t) < WAY_OFF_RETRY) || (self.is_daeva() && now < self.fly_ready_at) {
+            return Ok(false);
+        }
+        let at = self.world.position;
+        let from = [at.x, at.y, at.z];
+        if !nav.confined(from, CONFINED_REACH) {
+            self.trap.busy(); // open ground: look again after another `ADRIFT_FOR` of wandering
+            return Ok(false);
+        }
+        let fp = if self.world.max_fp > 0 { self.world.fp } else { BASE_FLY_TIME };
+        let glide = self.is_daeva().then(|| (glide_drop(fp), WAY_OFF_GLIDE.1));
+        let Some((path, leap)) = nav.find_way_off(from, &LeapLimits { glide, ..Default::default() }) else {
+            if self.trap.since.is_none() {
+                info!(map = self.world.world_id, ?at, fp, why, "on a piece of navmesh that leads nowhere, and no way off it");
+            }
+            self.trap.no_way_off_at = Some(now);
+            self.trap.blocked(now);
+            return Ok(false);
+        };
+        let leads = !nav.confined(leap.to, CONFINED_REACH);
+        info!(map = self.world.world_id, kind = ?leap.kind, from = ?leap.from, to = ?leap.to, leads, fp, why, "on a piece of navmesh that leads nowhere: leaping off");
+        self.walk_then_leap(s, nav, at, path, leap, None)?;
+        if leads {
+            // a way out (ledge after ledge counts as hopping, `Trap::flew`)
+            self.trap.cleared();
+            self.trap.busy();
+        }
+        Ok(true)
+    }
+
     /// Trapped for long enough: cast Return or Escape. True when a cast started.
     pub(super) fn escape_step(&mut self, s: &Session) -> Result<bool, ClientError> {
         let now = Instant::now();
@@ -132,7 +251,7 @@ impl Bot<'_> {
         };
         let cast = Duration::from_millis(book.cast_ms(skill).unwrap_or(20_000) as u64);
         self.stop_moving(s)?;
-        info!(skill, name = if skill == RETURN_SKILL { "Return" } else { "Escape" }, map = self.world.world_id, ?at, bind = ?self.world.bind_point, "no way out: casting");
+        info!(skill, name = if skill == RETURN_SKILL { "Return" } else { "Escape" }, map = self.world.world_id, ?at, bind = ?self.world.bind_point, abroad = self.trap.abroad, "no way out: casting");
         s.send(cm::cast_spell(skill, 1, self.world.me, 0))?;
         self.trap.tried(now);
         self.state = State::Returning { skill, until: now + cast + CAST_SLACK };
@@ -169,6 +288,7 @@ impl Bot<'_> {
             self.trap.test = false;
         }
         self.trap.cleared();
+        self.trap.busy();
     }
 }
 
@@ -232,6 +352,54 @@ mod tests {
         assert!(trap.return_failed);
         trap.cleared();
         assert!(!trap.return_failed);
+    }
+
+    #[test]
+    fn abroad_is_due_at_once_until_a_way_out() {
+        let t0 = Instant::now();
+        let mut trap = Trap::new(false);
+        trap.abroad = true;
+        assert!(trap.due(t0));
+        // a cast that was interrupted: again after the wait
+        trap.tried(t0);
+        assert!(!trap.due(t0 + Duration::from_secs(1)));
+        assert!(trap.due(t0 + RETRY_AFTER));
+        // the teleport home
+        trap.cleared();
+        assert!(!trap.due(t0 + RETRY_AFTER));
+    }
+
+    #[test]
+    fn lands_by_map_id() {
+        assert_eq!(land_of(210020000), Some(Race::Elyos)); // Eltnen
+        assert_eq!(land_of(220020000), Some(Race::Asmodian)); // Morheim
+        assert_eq!(land_of(110010000), None); // Sanctum
+        assert_eq!(land_of(400010000), None); // Reshanta
+        assert_eq!(land_of(300030000), None); // an instance
+    }
+
+    #[test]
+    fn adrift_after_wandering_long_enough() {
+        let t0 = Instant::now();
+        let mut trap = Trap::new(false);
+        assert!(!trap.adrift(t0));
+        assert!(!trap.adrift(t0 + Duration::from_secs(60))); // the clock keeps its start
+        assert!(trap.adrift(t0 + ADRIFT_FOR));
+        // a fight, a walk to a goal: wandering starts anew
+        trap.busy();
+        assert!(!trap.adrift(t0 + ADRIFT_FOR + Duration::from_secs(1)));
+        assert!(trap.adrift(t0 + ADRIFT_FOR * 2 + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn glides_as_far_down_as_the_flight_time_lasts() {
+        // a full minute: 208 m, capped
+        assert_eq!(glide_drop(60), WAY_OFF_GLIDE.0);
+        // 48 s: (48 - 8) s at 4 m/s
+        assert_eq!(glide_drop(48), 160.0);
+        // nearly none left: the ordinary glide
+        assert_eq!(glide_drop(10), GLIDE_LIMITS.0);
+        assert_eq!(glide_drop(0), GLIDE_LIMITS.0);
     }
 
     #[test]

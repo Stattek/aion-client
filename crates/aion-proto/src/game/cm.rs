@@ -152,6 +152,8 @@ pub mod chat {
     pub const WHISPER: u8 = 4;
     /// Group chat (blue); the server drops it when we aren't in a group.
     pub const GROUP: u8 = 5;
+    /// Alliance chat (aqua): what group chat is in an alliance.
+    pub const ALLIANCE: u8 = 6;
 }
 
 /// CM_CHAT_MESSAGE_PUBLIC (builder 0x1033d790): u8 chat type, wstr message. Text starting with `//` or
@@ -181,6 +183,17 @@ pub fn question_response(code: u32, yes: bool, sender_id: u32) -> Vec<u8> {
 pub fn leave_group(own_id: u32) -> Vec<u8> {
     let mut w = client_packet(cm::PLAYER_STATUS_INFO);
     w.u8(6).u32(own_id).u32(0).u32(0);
+    w.into_inner()
+}
+
+/// Leaves our party: a group ([`leave_group`]), or an alliance (CM_PLAYER_STATUS_INFO
+/// ALLIANCE_LEAVE, 14).
+pub fn leave_party(own_id: u32, alliance: bool) -> Vec<u8> {
+    if !alliance {
+        return leave_group(own_id);
+    }
+    let mut w = client_packet(cm::PLAYER_STATUS_INFO);
+    w.u8(14).u32(own_id).u32(0).u32(0);
     w.into_inner()
 }
 

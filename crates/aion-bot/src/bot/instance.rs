@@ -394,7 +394,7 @@ impl Bot<'_> {
             return Ok(());
         }
         info!(map = self.world.world_id, "no exit portal: leaving the group to be moved out of the instance");
-        s.send(cm::leave_group(self.world.me))?;
+        self.leave_party(s)?;
         self.instance.left_to_get_out = Some(Instant::now());
         Ok(())
     }

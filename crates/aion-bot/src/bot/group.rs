@@ -46,7 +46,7 @@ use aion_proto::game::types::Position;
 use rand::Rng;
 use tracing::{debug, info};
 
-use super::{Bot, Goal, State};
+use super::{AirRoute, Bot, Goal, State};
 use crate::coord::{Want, COORD};
 use crate::quests::{Brain, Location, Task};
 use crate::Behavior;
@@ -72,6 +72,13 @@ const APPLY_FOR: Duration = Duration::from_secs(3 * 60);
 const RETRY_RECRUITMENT_AFTER: Duration = Duration::from_secs(10 * 60);
 /// A member keeps within this distance of the leader.
 const FOLLOW_DIST: f32 = 6.0;
+/// In the air: fly to a leader farther off than this (3D), hover or land within it.
+const AIR_FOLLOW_DIST: f32 = 8.0;
+/// How close a flying follower gets to the leader.
+const AIR_FOLLOW_STOP: f32 = 4.0;
+/// How long after the landing of a flight transport the leader took we still go after it (the
+/// walk to its NPC and our own flight take that long).
+const LEADER_FLIGHT_FOR: Duration = Duration::from_secs(120);
 /// The leader waits (at most `WAIT_FOR_GROUP`) for members on its map farther than this.
 const GROUP_SPREAD: f32 = 30.0;
 const WAIT_FOR_GROUP: Duration = Duration::from_secs(30);
@@ -249,6 +256,50 @@ pub(super) struct GroupPlan {
     left_instance_at: Option<Instant>,
     /// We wanted a party for a quest or an instance at the last tick.
     wanted_party: bool,
+    /// The flight transport the player leading us took (`LeaderFlight`).
+    leader_flight: Option<LeaderFlight>,
+}
+
+/// A flight transport the player leading us was seen taking: until we have taken it too, or
+/// `LEADER_FLIGHT_FOR` past its landing, we follow to where it lands, not to the leader in
+/// mid-air (which nothing reaches, and which would pick any transport or none).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct LeaderFlight {
+    pub(super) map: u32,
+    pub(super) end: Position,
+    pub(super) seconds: f32,
+    pub(super) since: Instant,
+}
+
+impl LeaderFlight {
+    /// Where to follow to on `map` at `now`, while this is worth following.
+    fn target(&self, map: u32, now: Instant) -> Option<Position> {
+        (self.map == map
+            && now.duration_since(self.since)
+                < Duration::from_secs_f32(self.seconds) + LEADER_FLIGHT_FOR)
+            .then_some(self.end)
+    }
+}
+
+/// What a follower in the air does about the player leading it (`Bot::fly_with_leader`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AirFollow {
+    /// The leader is up here, close by: stay.
+    Hover,
+    /// Fly to the leader (in the air, or on the ground farther off).
+    FlyTo,
+    /// The leader stands on the ground right here: land.
+    Land,
+}
+
+pub(super) fn air_follow(leader_aloft: bool, distance: f32) -> AirFollow {
+    if distance > AIR_FOLLOW_DIST {
+        AirFollow::FlyTo
+    } else if leader_aloft {
+        AirFollow::Hover
+    } else {
+        AirFollow::Land
+    }
 }
 
 impl GroupPlan {
@@ -292,8 +343,15 @@ impl GroupPlan {
             cant_follow_said: None,
             left_instance_at: None,
             wanted_party: false,
+            leader_flight: None,
             name,
         }
+    }
+
+    /// Where the flight transport the leader took lands, while we still go after it on `map`.
+    pub(super) fn leader_flight_end(&self, map: u32) -> Option<Position> {
+        self.leader_flight
+            .and_then(|f| f.target(map, Instant::now()))
     }
 
     pub(super) fn died(&mut self) {
@@ -367,6 +425,159 @@ impl Bot<'_> {
                 .get(&g.leader)
                 .and_then(|m| m.info.name.as_deref())
                 .is_some_and(|n| COORD.is_bot_name(n))
+    }
+
+    /// Leaves our party, a group or an alliance.
+    pub(super) fn leave_party(&self, s: &Session) -> Result<(), ClientError> {
+        let alliance = self.world.group.as_ref().is_some_and(|g| g.alliance);
+        s.send(cm::leave_party(self.world.me, alliance))
+    }
+
+    /// The player leading our party, when online and on this map: where they are, and whether
+    /// they are up in the air (flying, or with no ground under them).
+    pub(super) fn led_by(&self) -> Option<(Position, bool)> {
+        if !self.player_led() {
+            return None;
+        }
+        let g = self.world.group.as_ref()?;
+        let m = g
+            .members
+            .get(&g.leader)
+            .filter(|m| m.online && m.info.map_id == self.world.world_id)?;
+        let at = m.info.position;
+        Some((at, m.info.flying || self.in_the_air(at)))
+    }
+
+    /// The player leading us started a flight transport (`path`, seen as SM_EMOTION): where it
+    /// lands is where we follow to, which takes us onto the same transport.
+    pub(super) fn leader_took_flight(&mut self, sender: u32, path: u32) {
+        let leads = self.player_led()
+            && self
+                .world
+                .group
+                .as_ref()
+                .is_some_and(|g| g.leader == sender);
+        if !leads {
+            return;
+        }
+        let Some(t) = self
+            .brain
+            .as_ref()
+            .and_then(|b| b.data().travel.flypath(path).cloned())
+        else {
+            return;
+        };
+        info!(path, secs = t.seconds, to = ?(t.end.x, t.end.y, t.end.z), "the leader took a flight transport: following to its landing");
+        self.group_plan.leader_flight = Some(LeaderFlight {
+            map: t.end.map_id,
+            end: Position {
+                x: t.end.x,
+                y: t.end.y,
+                z: t.end.z,
+                heading: 0,
+            },
+            seconds: t.seconds,
+            since: Instant::now(),
+        });
+    }
+
+    /// We are on a flight transport ourselves: the leader's is taken, or no longer the way.
+    pub(super) fn took_flight(&mut self) {
+        self.group_plan.leader_flight = None;
+    }
+
+    /// Where the flight transport the leader took lands, while we still go after it.
+    pub(super) fn leader_flight_end(&self) -> Option<Position> {
+        self.group_plan.leader_flight_end(self.world.world_id)
+    }
+
+    /// Flying, in a party a player leads: stay with them. Up to them when they are farther off,
+    /// hovering when they are up here, down to land when they stand on the ground. False when
+    /// no player leads us on this map or the way to them is out of the fly area (the caller
+    /// flies down and lands; on the ground we follow on foot).
+    pub(super) fn fly_with_leader(&mut self, s: &Session) -> Result<bool, ClientError> {
+        let Some((to, aloft)) = self.led_by() else {
+            return Ok(false);
+        };
+        // (on a flight transport: nothing to fly after, we take it from the ground)
+        if self.leader_flight_end().is_some() {
+            return Ok(false);
+        }
+        let at = self.world.position;
+        match air_follow(aloft, at.distance(&to)) {
+            AirFollow::Hover => {
+                self.state = State::Idle {
+                    until: Instant::now() + Duration::from_millis(500),
+                };
+            }
+            AirFollow::Land => {
+                debug!("the leader is on the ground here: landing");
+                self.land(s)?;
+                self.state = State::Idle {
+                    until: Instant::now() + Duration::from_millis(1500),
+                };
+            }
+            AirFollow::FlyTo => {
+                let d = at.distance(&to);
+                let k = (d - AIR_FOLLOW_STOP) / d;
+                let stop = Position {
+                    x: at.x + (to.x - at.x) * k,
+                    y: at.y + (to.y - at.y) * k,
+                    // (a leader on the ground: down to just above it)
+                    z: at.z + (to.z - at.z) * k + if aloft { 0.0 } else { 1.0 },
+                    heading: at.heading_towards(&to),
+                };
+                if !self.can_fly_at(stop) {
+                    return Ok(false);
+                }
+                self.fly_through(s, &[stop], Goal::Follow)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// On the ground, no walk to the player leading us, who is up in the air: take off and fly
+    /// to them (waiting for flight time first when it takes that). False when flying can't help.
+    pub(super) fn fly_up_to_leader(
+        &mut self,
+        s: &Session,
+        from: Position,
+        to: Position,
+    ) -> Result<bool, ClientError> {
+        if self.world.flying || self.leader_flight_end().is_some() {
+            return Ok(false);
+        }
+        if !self.led_by().is_some_and(|(_, aloft)| aloft) {
+            return Ok(false);
+        }
+        let d = from.distance(&to).max(0.1);
+        let k = ((d - AIR_FOLLOW_STOP) / d).max(0.0);
+        let stop = Position {
+            x: from.x + (to.x - from.x) * k,
+            y: from.y + (to.y - from.y) * k,
+            z: from.z + (to.z - from.z) * k,
+            heading: 0,
+        };
+        match self.air_route(from, stop) {
+            Some(AirRoute::Go(corners)) => {
+                info!(?to, fp = self.world.fp, "flying up to the leader");
+                self.take_off(s, corners, Goal::Follow)?;
+                Ok(true)
+            }
+            Some(AirRoute::Wait(wait)) => {
+                info!(
+                    fp = self.world.fp,
+                    wait_s = wait.as_secs(),
+                    "the leader is in the air: waiting for flight time"
+                );
+                self.state = State::Idle {
+                    until: Instant::now() + wait,
+                };
+                self.fly_wait_until = Some(Instant::now() + wait);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     /// Refuse bots' invites and keep off the group board for `d` (players may still invite us).
@@ -667,11 +878,16 @@ impl Bot<'_> {
                 // accept invites from anyone (bots answering our recruitment, or players); a bot's
                 // only when we don't play solo now and didn't just leave a group that wasn't helping
                 let player = !COORD.is_bot_name(&inviter);
-                let yes = self.world.group.is_none()
+                // a player's alliance invite reaches us in a group only as its leader, for the
+                // whole group (`PlayerAllianceInvite`): we bring it along, unless a player leads
+                // it (then they are asked, not us)
+                let alliance = code == aion_client::world::ALLIANCE_INVITE;
+                let free = self.world.group.is_none() || (alliance && player && self.world.is_leader());
+                let yes = free
                     && self.grouping_allowed()
                     && (player
                         || (!self.solo_now() && Instant::now() >= self.group_plan.no_group_until));
-                info!(%inviter, yes, "group invite");
+                info!(%inviter, yes, alliance, "group invite");
                 s.send(cm::question_response(code, yes, sender_id))?;
             }
             WorldEvent::GroupChanged => {
@@ -874,7 +1090,7 @@ impl Bot<'_> {
             }
             if let Some(reason) = self.leave_check(now) {
                 info!(?reason, "leaving the group");
-                s.send(cm::leave_group(me))?;
+                self.leave_party(s)?;
                 let p = &mut self.group_plan;
                 p.no_group_until = now + REJOIN_AFTER;
                 p.away_since = None;
@@ -895,7 +1111,7 @@ impl Bot<'_> {
                 (false, None) => p.leader_offline_since = Some(now),
                 (false, Some(t)) if t.elapsed() > LEADER_GONE => {
                     info!("leader offline: leaving the group");
-                    s.send(cm::leave_group(me))?;
+                    s.send(cm::leave_party(me, g.alliance))?;
                     p.leader_offline_since = None;
                 }
                 _ => {}
@@ -1372,12 +1588,17 @@ impl Bot<'_> {
                 FollowerTurn::LeaderOutOfReach
             });
         }
-        if leader.position.distance(&self.world.position) > FOLLOW_DIST {
+        // (a player who took a flight transport: to where it lands, by the same transport)
+        let to = self
+            .leader_flight_end()
+            .filter(|_| player)
+            .unwrap_or(leader.position);
+        if to.distance(&self.world.position) > FOLLOW_DIST {
             debug!(
-                distance = leader.position.distance(&self.world.position),
+                distance = to.distance(&self.world.position),
                 "following the leader"
             );
-            self.move_to(s, leader.position, FOLLOW_DIST / 2.0, Goal::Follow)?;
+            self.move_to(s, to, FOLLOW_DIST / 2.0, Goal::Follow)?;
             if self.on_the_way() {
                 return Ok(FollowerTurn::Busy);
             }
@@ -1391,6 +1612,40 @@ impl Bot<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flying_followers_stay_with_the_leader() {
+        // up here with us
+        assert_eq!(air_follow(true, 3.0), AirFollow::Hover);
+        // flown on, or higher up
+        assert_eq!(air_follow(true, 40.0), AirFollow::FlyTo);
+        // landed over there: to them first, then down
+        assert_eq!(air_follow(false, 40.0), AirFollow::FlyTo);
+        assert_eq!(air_follow(false, 5.0), AirFollow::Land);
+    }
+
+    #[test]
+    fn the_leaders_flight_is_followed_to_its_landing_for_a_while() {
+        let t0 = Instant::now();
+        let end = Position {
+            x: 100.0,
+            y: 200.0,
+            z: 300.0,
+            heading: 0,
+        };
+        let f = LeaderFlight {
+            map: 210020000,
+            end,
+            seconds: 40.0,
+            since: t0,
+        };
+        assert_eq!(f.target(210020000, t0), Some(end));
+        // while they fly, and while we walk to the NPC and fly after them
+        assert_eq!(f.target(210020000, t0 + Duration::from_secs(150)), Some(end));
+        assert_eq!(f.target(210020000, t0 + Duration::from_secs(161)), None);
+        // we are on another map
+        assert_eq!(f.target(220020000, t0), None);
+    }
 
     fn rec(id: u32, message: &str, size: u8, min: u8, max: u8) -> Recruitment {
         Recruitment {
