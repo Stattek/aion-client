@@ -365,3 +365,8 @@ Bot behaviour still to build, in order.
     - In the Abyss and other PvP areas: enemy players of about our level that a group comes
       across are attacked; solo bots keep away from them (routes avoid them).
     - Abyss points and ranks: what a kill gives and what a death costs, to pick fights by.
+19. **Legions** (invites built, unit-tested; not live-tested)
+    - A bot asked into a legion (SM_QUESTION_WINDOW 80001) accepts, whoever asks; the server
+      only asks characters in no legion. `legion_joins` in the stats.
+    - Not done: anything a member does (legion chat, the warehouse, legion tasks); leaving a
+      legion; bots founding or inviting; a way to tell bots to refuse.

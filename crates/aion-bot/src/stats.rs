@@ -37,6 +37,8 @@ pub struct Stats {
     /// Fights back against players of the other race who attacked us, and those we killed.
     pub pvp_fights: AtomicU64,
     pub pvp_kills: AtomicU64,
+    /// Legion invites accepted.
+    pub legion_joins: AtomicU64,
     /// Chat lines said, and of those queued, the answers to someone (`--chat`).
     pub chat_said: AtomicU64,
     pub chat_replies: AtomicU64,
@@ -71,7 +73,7 @@ impl Stats {
 
     pub fn summary(&self) -> String {
         format!(
-            "in_world={} logins={} login_failures={} disconnects={} kills={} deaths={} resurrected={} attacks={} attack_rejects={} casts={} skill_hits={} loots={} moves={} no_path={} quest_updates={} quests_done={} consumables={} sold={} listed={} relisted={} bought={} escapes={} siege_joins={} siege_kills={} pvp_fights={} pvp_kills={} chat_said={} chat_replies={} gathers={} skill_ups={} trained={} crafts={} craft_fails={} work_orders={} instance_runs={} instance_wipes={} rolls={} rolls_won={} pulls={} rests={} xp={} packets_in={}",
+            "in_world={} logins={} login_failures={} disconnects={} kills={} deaths={} resurrected={} attacks={} attack_rejects={} casts={} skill_hits={} loots={} moves={} no_path={} quest_updates={} quests_done={} consumables={} sold={} listed={} relisted={} bought={} escapes={} siege_joins={} siege_kills={} pvp_fights={} pvp_kills={} legion_joins={} chat_said={} chat_replies={} gathers={} skill_ups={} trained={} crafts={} craft_fails={} work_orders={} instance_runs={} instance_wipes={} rolls={} rolls_won={} pulls={} rests={} xp={} packets_in={}",
             self.in_world.load(Relaxed),
             self.logins.load(Relaxed),
             self.login_failures.load(Relaxed),
@@ -98,6 +100,7 @@ impl Stats {
             self.siege_kills.load(Relaxed),
             self.pvp_fights.load(Relaxed),
             self.pvp_kills.load(Relaxed),
+            self.legion_joins.load(Relaxed),
             self.chat_said.load(Relaxed),
             self.chat_replies.load(Relaxed),
             self.gathers.load(Relaxed),

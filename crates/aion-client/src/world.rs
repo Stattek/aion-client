@@ -17,6 +17,10 @@ const PACK_PENALTY: f32 = 15.0;
 /// How long damage taken counts for "who is tanking".
 const DAMAGE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// `STR_GUILD_INVITE_DO_YOU_ACCEPT_INVITATION`: the question a legion invite comes as
+/// (`LegionService.invitePlayerToLegion`).
+pub const LEGION_INVITE: u32 = 80001;
+
 /// Our group (SM_GROUP_INFO / SM_GROUP_MEMBER_INFO).
 #[derive(Debug, Clone, Default)]
 pub struct Group {
@@ -240,6 +244,9 @@ pub enum WorldEvent {
     SiegeChanged(u32),
     /// Someone invites us to a group (answer with CM_QUESTION_RESPONSE `code`, `sender_id`).
     GroupInvite { inviter: String, code: u32, sender_id: u32 },
+    /// Someone asks us into their legion (SM_QUESTION_WINDOW `LEGION_INVITE`: legion name,
+    /// legion level, inviter): answer with CM_QUESTION_RESPONSE.
+    LegionInvite { legion: String, inviter: String, sender_id: u32 },
     /// Joined, left, or the members or leader changed.
     GroupChanged,
     Recruitments(Vec<Recruitment>),
@@ -374,6 +381,11 @@ impl World {
             ServerPacket::QuestionWindow { code: 60000, params, sender_id } => {
                 Some(WorldEvent::GroupInvite { inviter: params.first().cloned().unwrap_or_default(), code: 60000, sender_id: *sender_id })
             }
+            ServerPacket::QuestionWindow { code: LEGION_INVITE, params, sender_id } => Some(WorldEvent::LegionInvite {
+                legion: params.first().cloned().unwrap_or_default(),
+                inviter: params.get(2).cloned().unwrap_or_default(),
+                sender_id: *sender_id,
+            }),
             ServerPacket::QuestionWindow { code, sender_id, .. } => Some(WorldEvent::Question { code: *code, sender_id: *sender_id }),
             ServerPacket::BindPoint { kind: 0, map_id, position } => {
                 let new = Some((*map_id, *position));
@@ -841,6 +853,20 @@ fn exp_gain(old: Option<(u64, u64)>, new: (u64, u64)) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legion_invites_are_told_apart_from_other_questions() {
+        let mut w = World::new(1, 1, Position::default());
+        let ask = |code, params: &[&str]| ServerPacket::QuestionWindow { code, params: params.iter().map(|p| p.to_string()).collect(), sender_id: 0 };
+        // legion name, legion level, inviter
+        assert_eq!(
+            w.apply(&ask(LEGION_INVITE, &["Daevas", "3", "Stattek"])),
+            Some(WorldEvent::LegionInvite { legion: "Daevas".into(), inviter: "Stattek".into(), sender_id: 0 })
+        );
+        assert_eq!(w.apply(&ask(LEGION_INVITE, &[])), Some(WorldEvent::LegionInvite { legion: String::new(), inviter: String::new(), sender_id: 0 }));
+        assert!(matches!(w.apply(&ask(60000, &["Bob"])), Some(WorldEvent::GroupInvite { .. })));
+        assert!(matches!(w.apply(&ask(160027, &[])), Some(WorldEvent::Question { code: 160027, .. })));
+    }
 
     #[test]
     fn enemy_players_are_tracked_like_monsters() {

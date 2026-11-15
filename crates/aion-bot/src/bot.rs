@@ -1883,6 +1883,12 @@ impl Bot<'_> {
             ev @ (WorldEvent::GroupInvite { .. } | WorldEvent::GroupChanged | WorldEvent::Recruitments(_) | WorldEvent::Applications(_) | WorldEvent::QuestShareOffer { .. }) => {
                 self.on_group_event(s, ev)?;
             }
+            // a legion invite: always taken (the server asks only who is in no legion)
+            WorldEvent::LegionInvite { legion, inviter, sender_id } => {
+                info!(%legion, %inviter, "legion invite: accepting");
+                Stats::inc(&self.stats.legion_joins);
+                s.send(cm::question_response(aion_client::world::LEGION_INVITE, true, sender_id))?;
+            }
             WorldEvent::Question { code: gear::SOUL_BIND_QUESTION, sender_id } => self.on_soul_bind_question(s, sender_id)?,
             WorldEvent::Question { code: aion_data::professions::LEARN_QUESTION, sender_id } => self.on_learn_question(s, sender_id)?,
             ev @ (WorldEvent::Question { .. } | WorldEvent::BindPointChanged) => self.on_bind_event(s, &ev)?,
@@ -3442,6 +3448,8 @@ fn pack_detour(world: &World, nav: &NavMap, from: Position, to: Position, direct
 /// landing comes first; then per cruise height climbing straight towards the point over the
 /// target, then climbing up, crossing over and coming down; going up, the straight line last
 /// (it may cut through the edge the target stands on).
+/// (Nothing to stay clear of: only the tests of the route shapes use this.)
+#[cfg(test)]
 fn plan_air_route(t: &aion_data::TravelData, map: u32, from: Position, to: Position, fp: u32, max_fp: u32, speed: f32) -> Option<AirRoute> {
     plan_air_route_with(t, map, from, to, fp, max_fp, speed, |_, _| true)
 }
