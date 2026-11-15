@@ -39,6 +39,10 @@ INSTANCES   ?= 1
 # loot rolls in a party a player leads (--player-loot): pass (players get every rolled item),
 # wanted (bots roll on what they would use themselves), roll (on everything, as among bots)
 PLAYER_LOOT ?= pass
+# PvP (--pvp), 1 on, 0 off: with it bots fight players of the other race who attack them (or
+# their group) when the odds are good and run when not; without it they never fight players,
+# they run from one who attacks them and cast Return once clear
+PVP         ?= 1
 # async runtime worker threads (TOKIO_WORKER_THREADS); bots are tasks shared by all workers,
 # and path queries run on them, so more threads than cores adds no CPU
 THREADS     ?= $(shell nproc)
@@ -50,9 +54,12 @@ AS_LIMIT    ?= 12000000000
 LOG         ?= aion-bots-$(shell date +%Y%m%d-%H%M%S).log
 
 LOG_DIR := logs
+
+# translate some of the options into flags
 CHAT_FLAG := $(if $(filter 1,$(CHAT)),--chat,)
 PROFESSION_FLAGS := $(if $(filter 1,$(GATHER)),--gather,) $(if $(filter 1,$(AETHERTAP)),--aethertap,) $(if $(filter 1,$(CRAFT)),--craft,)
 INSTANCE_FLAG := $(if $(filter 1,$(INSTANCES)),--instances,--no-instances)
+PVP_FLAG := $(if $(filter 1,$(PVP)),--pvp,)
 BOT = ./target/release/aion-bot
 export AION_STATIC_DATA = $(STATIC_DATA)
 
@@ -77,6 +84,7 @@ help:
 	@echo "Test flags for the first bot via EXTRA, e.g. EXTRA=--sell-first (sell now), --bind-first, --recruit-first, --broker-first, --escape-first, --siege-first, --train-first, --craft-first, --instance-first, --elite-first."
 	@echo "Group instances and [Group] quests: INSTANCES=$(INSTANCES) (parties of 3+ bots; 0 turns it off, bots still follow a player who leads them into an instance)."
 	@echo "Loot rolls in a player's party: PLAYER_LOOT=$(PLAYER_LOOT) (pass, wanted or roll)."
+	@echo "PvP: PVP=$(PVP) (1: fight attacking players of the other race when the odds are good; 0: never fight players, run from them)."
 	@echo "Gathering and crafting: GATHER=$(GATHER) (essencetapping along the way), AETHERTAP=$(AETHERTAP) (aether in the air), CRAFT=$(CRAFT) (a craft, its quests, work orders); 0 turns one off."
 	@echo "Logins are STAGGER_MS=$(STAGGER_MS) ms apart; broker listings nobody undercuts: merchant price x BROKER_PRICE_FACTOR=$(BROKER_PRICE_FACTOR)."
 	@echo "Runtime worker threads: THREADS=$(THREADS) (default: CPU cores)."
@@ -98,7 +106,7 @@ run: build $(LOG_DIR)
 	RUST_LOG=$(RUST_LOG) TOKIO_WORKER_THREADS=$(THREADS) prlimit --as=$(AS_LIMIT) $(BOT) --login $(LOGIN) --bots $(BOTS) \
 		--behavior $(BEHAVIOR) --quests $(QUESTS) --nav $(NAV) --data $(STATIC_DATA) \
 		--duration $(DURATION) --max-rss-mb $(MAX_RSS_MB) --stagger-ms $(STAGGER_MS) \
-		--broker-price-factor $(BROKER_PRICE_FACTOR) --broker-relist-hours $(BROKER_RELIST_HOURS) --broker-relist-percent $(BROKER_RELIST_PERCENT) $(CHAT_FLAG) $(PROFESSION_FLAGS) $(INSTANCE_FLAG) --player-loot $(PLAYER_LOOT) $(EXTRA) 2>&1 | tee "$(LOG_DIR)/$(LOG)"
+		--broker-price-factor $(BROKER_PRICE_FACTOR) --broker-relist-hours $(BROKER_RELIST_HOURS) --broker-relist-percent $(BROKER_RELIST_PERCENT) $(CHAT_FLAG) $(PROFESSION_FLAGS) $(INSTANCE_FLAG) $(PVP_FLAG) --player-loot $(PLAYER_LOOT) $(EXTRA) 2>&1 | tee "$(LOG_DIR)/$(LOG)"
 
 run-group:
 	$(MAKE) run EXTRA="--recruit-first $(EXTRA)"

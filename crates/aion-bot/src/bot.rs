@@ -49,6 +49,7 @@ mod group;
 mod instance;
 mod pace;
 mod pulls;
+mod pvp;
 mod rest;
 mod rolls;
 use aion_data::FlyPath;
@@ -399,6 +400,8 @@ enum Goal {
     Broker { object_id: u32 },
     /// To or into a fortress under siege (`on_foot`: no flying on the way).
     Siege { loc: u32, on_foot: bool },
+    /// Running from a player (`pvp`): to guards, the group, or away.
+    Flee { from: u32 },
 }
 
 /// What flying can do for a walk the navmesh can't make.
@@ -421,7 +424,8 @@ impl Goal {
 
     /// Walking on the ground (not fighting, looting or flying), where monsters on the way matter.
     fn on_foot(&self) -> bool {
-        !matches!(self, Goal::Attack(_) | Goal::Loot(_) | Goal::FlyTo { .. } | Goal::Rings { .. } | Goal::WindEntry { .. })
+        // (running from a player: no stopping for monsters, no detours round packs)
+        !matches!(self, Goal::Attack(_) | Goal::Loot(_) | Goal::FlyTo { .. } | Goal::Rings { .. } | Goal::WindEntry { .. } | Goal::Flee { .. })
     }
 
     /// The quest a walk is for, when flying may replace it (also teleporters/portals out of reach).
@@ -666,6 +670,8 @@ struct Bot<'a> {
     commands: std::collections::VecDeque<(String, commands::Command)>,
     /// When we last answered one.
     command_answered: Option<Instant>,
+    /// Fighting players or running from them (`--pvp`).
+    pvp: pvp::PvpPlan,
 }
 
 async fn play(
@@ -756,6 +762,7 @@ async fn play(
         chat: args.chat.then(|| chat::ChatPlan::new(name.clone())),
         commands: std::collections::VecDeque::new(),
         command_answered: None,
+        pvp: pvp::PvpPlan::new(args.pvp),
         stats,
     };
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -1722,7 +1729,7 @@ impl Bot<'_> {
                                 b.npc_useless(&self.world, quest, npc);
                             }
                         }
-                        Goal::Follow | Goal::Bind { .. } | Goal::Rally => {}
+                        Goal::Follow | Goal::Bind { .. } | Goal::Rally | Goal::Flee { .. } => {}
                         Goal::Sell { .. } => self.merchant_failed(),
                         Goal::Broker { .. } => self.broker_failed(),
                         Goal::Train { .. } => self.train_failed(),
@@ -2216,6 +2223,10 @@ impl Bot<'_> {
 
     /// Targets a monster and walks into fighting range, drawing the weapon on the way.
     fn engage(&mut self, s: &Session, id: u32, pos: Position) -> Result<(), ClientError> {
+        // a player: fight only with `--pvp` and good odds, else run
+        if !self.pvp_gate(s, id)? {
+            return Ok(());
+        }
         // elites and bosses: with the party, gathered and rested, or not at all
         match self.pull_gate(id, pos) {
             pulls::Pull::Go => self.trap.busy(),
@@ -2623,7 +2634,11 @@ impl Bot<'_> {
         self.sync_party();
         self.rest_tick(s)?;
         self.instance_tick(s)?;
-        // a player attacks us while we fight a monster: the player first
+        // running from a player, or the odds against one we fight turned
+        if self.pvp_tick(s)? {
+            return Ok(());
+        }
+        // a player attacks us while we fight a monster: the player first (or run from it)
         if let State::Attacking { target, .. } = self.state {
             if let Some((id, pos)) = player_attacker(&self.world, &self.blacklist).filter(|(id, _)| *id != target) {
                 if !self.world.npcs.get(&target).is_some_and(|n| n.info.player) {
@@ -2849,6 +2864,11 @@ impl Bot<'_> {
                         }
                         Goal::Follow => State::Idle { until: now + Duration::from_millis(500) },
                         Goal::Rally => State::Idle { until: now + Duration::from_millis(300) },
+                        // (`pvp_tick` decides what comes next)
+                        Goal::Flee { from } => {
+                            debug!(player = from, "ran to a refuge");
+                            State::Idle { until: now }
+                        }
                         Goal::Bind { object_id } => self.arrive_at_obelisk(s, object_id)?,
                         Goal::Sell { object_id } => self.arrive_at_merchant(s, object_id)?,
                         Goal::Broker { object_id } => self.arrive_at_broker(s, object_id)?,

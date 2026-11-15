@@ -542,10 +542,11 @@ impl World {
                 return Some(WorldEvent::UseBar { target: *target, time_ms: (*action == 1).then_some(*time_ms) });
             }
             // a player of the other race we may attack: kept among the monsters, so a fight with
-            // one works like any other (it is fought back only, never picked as a target)
+            // one works like any other (it is fought back only, never picked as a target); its
+            // level is 0 when the packet's tail didn't check out
             ServerPacket::PlayerInfo { object_id, position, details: Some(d) } => {
                 if d.enemy {
-                    let info = NpcInfo { object_id: *object_id, template_id: 0, creature_type: 0, state: d.state, position: *position, hp_percent: d.hp_percent, max_hp: 0, level: 0, player: true };
+                    let info = NpcInfo { object_id: *object_id, template_id: 0, creature_type: 0, state: d.state, position: *position, hp_percent: d.hp_percent, max_hp: 0, level: d.level, player: true };
                     let dead = d.dead() || d.hp_percent == 0;
                     self.npcs.insert(*object_id, Npc { info, position: *position, destination: None, hp_percent: d.hp_percent, dead, lootable: false, seen: Instant::now() });
                 } else if self.npcs.get(object_id).is_some_and(|n| n.info.player) {
@@ -889,7 +890,7 @@ mod tests {
         let info = |object_id, enemy, state| ServerPacket::PlayerInfo {
             object_id,
             position: at(5.0),
-            details: Some(PlayerDetails { enemy, race: 1, class_id: 9, state, name: "Gank".into(), hp_percent: 90 }),
+            details: Some(PlayerDetails { enemy, race: 1, class_id: 9, state, name: "Gank".into(), hp_percent: 90, level: 33, abyss_rank: 1, target: 0 }),
         };
         let hit = |attacker, target| ServerPacket::Attack { attacker, target, target_hp_percent: 80, attacker_hp_percent: 90, counter: 0 };
         let mut w = World::new(1, 400010000, at(0.0));
@@ -901,7 +902,7 @@ mod tests {
         // an enemy one is kept: not a target for hunting, but known when it hits us
         w.apply(&info(60, true, 1));
         let n = &w.npcs[&60];
-        assert!(n.info.is_enemy_player() && !n.info.is_attackable() && !n.dead && n.hp_percent == 90);
+        assert!(n.info.is_enemy_player() && !n.info.is_attackable() && !n.dead && n.hp_percent == 90 && n.info.level == 33);
         assert!(w.best_target(&[], 40.0, &|n| n.info.is_attackable()).is_none());
         w.apply(&hit(60, 1));
         assert_eq!(w.attacked_by.map(|(id, _)| id), Some(60));

@@ -338,27 +338,44 @@ Bot behaviour still to build, in order.
       doesn't run to the tank; the puller doesn't use a ranged pull or a taunt first; packs
       whose members stand more than 8 m apart but are linked; solo bots without `--instances`
       still give up quests whose targets are elites of their level.
-16. **PvP** (first step built, unit-tested; not live-tested)
+16. **PvP** (first step built, unit-tested; not live-tested). Only with `--pvp` (Makefile `PVP`,
+    default 0): without it bots never fight players (item 17).
     - Fighting back: a player of the other race who hits a bot is fought, before whatever else
       it was doing (a monster it was fighting included) and for 10 s after the player's last
       hit; group members join in, as they do against a monster that attacks one of them.
       Players who never hit a bot or its group are left alone.
     - How: SM_PLAYER_INFO is read up to the HP (the server's enemy byte, race, class, state,
-      name); enemy players are kept among the monsters (`NpcInfo.player`), so targeting,
-      skills, chasing and death work as for monsters. `pvp_fights` / `pvp_kills` in the stats.
-    - Not done: the player's level isn't read (it comes after the equipment), so a bot fights
-      back whatever the odds: no running away, no calling for help; healers don't treat an
-      attacked member differently; no hunting of enemy players (sieges, the Abyss); routes
-      don't avoid them; duels and players of our own race flagged as enemies are fought back
-      the same way.
-17. **PvP: knowing the odds**
-    - Read the attacker's level from SM_PLAYER_INFO (it comes after the equipment list, which
-      has to be parsed or skipped first), and its class.
-    - Decide between fighting and running: fight an attacker of about our level or one our
-      group outnumbers; run from one far above us (towards guards, the group, or out of
-      sight), and use Return when cornered.
-    - Healers heal a member a player attacks first; crowd control and escape skills in PvP.
-    - Leave duel partners and our own race alone unless they keep attacking.
+      name), and its level, abyss rank and target from the packet's fixed 36-byte tail; enemy
+      players are kept among the monsters (`NpcInfo.player`), so targeting, skills, chasing
+      and death work as for monsters. `pvp_fights` / `pvp_kills` in the stats.
+    - Not done: no hunting of enemy players (sieges, the Abyss); routes don't avoid them.
+17. **PvP: knowing the odds** (built, unit-tested; not live-tested)
+    - The switch `--pvp` (Makefile `PVP`, default 0 = off). Off: bots never fight players, and
+      group members don't join a fight against one; a bot a player hits runs (below), and
+      healers still heal it. On: the odds decide (`bot/pvp.rs`).
+    - The odds: our side is the bot, its group members on the map within 30 m and the guards
+      of its race (tribe `GUARD` / `GUARD_DARK`) within 20 m; theirs is every enemy player
+      within 30 m (a gank pack counts whole). Strength grows 1.3 times a level above ours
+      (unknown level: ours), times HP; a guard counts 1.5. Below 0.45 the bot runs, above 0.7
+      it fights, in between it keeps its last choice; also it runs below 25 % HP against an
+      attacker above 60 % when the odds are below even. Re-checked every step of the fight.
+      In a party a player leads, bots fight while the leader is within 30 m.
+    - Running (on foot; a flying bot lands first): to the nearest guard of its race within
+      150 m, else to a group member 30-200 m away, else 40 m straight away from the player (or
+      to the sides, never back). No hit for 6 s with the player still about: Return (else
+      Escape), not in instances or at the bound obelisk. The run ends when the player is gone
+      or 60 m off with no hit for 10 s, or stands about without attacking for 20 s. With
+      `--pvp` it turns into a fight when the odds turn (the guards or the group reached), when
+      there is nowhere to run (cornered), or after 60 s. Stats `pvp_runs`, `pvp_returns`.
+    - Healers heal a member a player of the other race attacks before the tank (anyone below
+      35 % still comes first).
+    - Duel partners and our own race: the server flags only players of the other race (and
+      everyone in free-for-all events) as enemies (`Player.isAggroIconTo`), so duel partners
+      are never fought, and bots don't accept duels. In free-for-all events the server gives
+      enemies the race opposite to ours, so a same-race attacker can't be told apart.
+    - Not done: crowd control and escape skills (skill effects aren't read yet); flying away;
+      calling solo bots nearby for help; class in the odds (only the level); the player's
+      target from SM_PLAYER_INFO is parsed but not used (it is only the target at spawn).
 18. **PvP: hunting**
     - In a siege: defenders of the other race near the gate, the generator and the boss are
       fought (healers and casters first), by the group together.

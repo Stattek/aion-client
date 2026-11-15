@@ -430,6 +430,17 @@ fn applicant_fits(a: &Application, me: u32, level: i32, map: u32, instance: Opti
     a.player != me && level_fits(a.level as i32, level) && text_fits(&a.message, map, instance)
 }
 
+/// Whom to heal among `(object id, hp %, recent damage, distance, hit by a player)`: the
+/// lowest below `HEAL_URGENT` first; else a member a player of the other race attacks; else
+/// the tank, whoever lost the most HP lately (the party's puller among equals).
+fn pick_wounded(wounded: &[(u32, u32, u32, f32, bool)], puller: Option<u32>) -> Option<&(u32, u32, u32, f32, bool)> {
+    if wounded.iter().any(|w| w.1 < HEAL_URGENT) {
+        wounded.iter().min_by_key(|w| w.1)
+    } else {
+        wounded.iter().max_by_key(|w| (w.4, w.2, puller == Some(w.0), 100 - w.1))
+    }
+}
+
 impl Bot<'_> {
     /// In a party a player leads (not us, not one of our bots).
     pub(super) fn player_led(&self) -> bool {
@@ -1363,8 +1374,12 @@ impl Bot<'_> {
             return Ok(false);
         }
         let here = self.world.position;
-        // (object id, hp %, recent damage, distance)
-        let mut wounded: Vec<(u32, u32, u32, f32)> = g
+        // hit by a player of the other race lately: healed before the tank
+        let by_player = |hit: &Option<(u32, Instant)>| {
+            hit.is_some_and(|(id, at)| at.elapsed() < FIGHT_FRESH && self.world.npcs.get(&id).is_some_and(|n| n.info.is_enemy_player()))
+        };
+        // (object id, hp %, recent damage, distance, hit by a player)
+        let mut wounded: Vec<(u32, u32, u32, f32, bool)> = g
             .members
             .values()
             .filter(|m| {
@@ -1379,6 +1394,7 @@ impl Bot<'_> {
                     m.hp_percent(),
                     m.recent_damage(),
                     m.info.position.distance(&here),
+                    by_player(&m.attacked_by),
                 )
             })
             .filter(|w| w.3 < 40.0)
@@ -1389,18 +1405,12 @@ impl Bot<'_> {
                 self.world.hp_percent(),
                 self.world.recent_damage(),
                 0.0,
+                by_player(&self.world.attacked_by),
             ));
         }
-        let pick = if wounded.iter().any(|w| w.1 < HEAL_URGENT) {
-            wounded.iter().min_by_key(|w| w.1)
-        } else {
-            // the tank: whoever lost the most HP lately (the party's puller among equals)
-            let puller = self.puller();
-            wounded
-                .iter()
-                .max_by_key(|w| (w.2, puller == Some(w.0), 100 - w.1))
-        };
-        let Some(&(target, hp, damage, distance)) = pick else {
+        let puller = self.puller();
+        let pick = pick_wounded(&wounded, puller);
+        let Some(&(target, hp, damage, distance, _)) = pick else {
             return Ok(false);
         };
         let me = target == self.world.me;
@@ -1484,8 +1494,8 @@ impl Bot<'_> {
         candidates.extend(fresh(&self.world.attacked_by));
         candidates.into_iter().find_map(|id| {
             let n = self.world.npcs.get(&id)?;
-            // (a player of the other race who attacks one of us is fought by all of us)
-            ((n.info.is_attackable() || n.info.is_enemy_player())
+            // (a player of the other race who attacks one of us is fought by all of us, with `--pvp`)
+            (super::pvp::group_may_fight(&n.info, self.pvp.enabled)
                 && !n.dead
                 && n.hp_percent > 0
                 && !self.blacklisted(id)
@@ -1658,6 +1668,19 @@ impl Bot<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_member_a_player_attacks_is_healed_before_the_tank() {
+        // the tank (puller 1) lost more HP to a monster; member 2 is hit by a player
+        let wounded = [(1, 60, 900, 5.0, false), (2, 70, 300, 8.0, true)];
+        assert_eq!(pick_wounded(&wounded, Some(1)).map(|w| w.0), Some(2));
+        // without a player in it: the tank
+        let wounded = [(1, 60, 900, 5.0, false), (2, 70, 300, 8.0, false)];
+        assert_eq!(pick_wounded(&wounded, Some(1)).map(|w| w.0), Some(1));
+        // anyone about to die comes first all the same
+        let wounded = [(1, 20, 900, 5.0, false), (2, 70, 300, 8.0, true)];
+        assert_eq!(pick_wounded(&wounded, Some(1)).map(|w| w.0), Some(1));
+    }
 
     #[test]
     fn locked_out_followers_say_why() {

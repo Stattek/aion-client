@@ -209,6 +209,11 @@ pub struct Args {
     /// answer what bots and players of their race say nearby.
     #[arg(long)]
     pub chat: bool,
+    /// PvP: fight players of the other race who attack a bot (or its group) when the odds are
+    /// good, run from them when not. Off by default: bots never fight players, they run from
+    /// one who attacks them (to guards, the group, or away) and cast Return once clear.
+    #[arg(long)]
+    pub pvp: bool,
     /// Stop the whole run when the process uses more memory than this (MB), instead of letting a
     /// runaway allocation freeze the machine.
     #[arg(long, default_value_t = 4096)]

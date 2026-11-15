@@ -236,26 +236,44 @@ impl Bot<'_> {
         if self.travel.as_ref().is_some_and(|t| t.data.travel.is_instance(self.world.world_id)) {
             return Ok(false);
         }
-        let at = self.world.position;
-        if let Some((map, bind)) = self.world.bind_point {
-            if map == self.world.world_id && bind.distance(&at) <= BIND_HERE {
-                self.cant_escape(now, "the bound obelisk is right here");
-                return Ok(false);
-            }
+        if self.near_bind_point() {
+            self.cant_escape(now, "the bound obelisk is right here");
+            return Ok(false);
         }
-        let Some(book) = self.skills.as_ref() else { return Ok(false) };
-        let flying = self.world.flying || self.trap.return_failed;
-        let Some(skill) = pick_escape(flying, book.ready_to_cast(RETURN_SKILL), book.ready_to_cast(ESCAPE_SKILL)) else {
+        if self.skills.is_none() {
+            return Ok(false);
+        }
+        let Some(skill) = self.way_out_skill() else {
             self.cant_escape(now, "Return and Escape not ready");
             return Ok(false);
         };
-        let cast = Duration::from_millis(book.cast_ms(skill).unwrap_or(20_000) as u64);
-        self.stop_moving(s)?;
-        info!(skill, name = if skill == RETURN_SKILL { "Return" } else { "Escape" }, map = self.world.world_id, ?at, bind = ?self.world.bind_point, abroad = self.trap.abroad, "no way out: casting");
-        s.send(cm::cast_spell(skill, 1, self.world.me, 0))?;
+        let why = if self.trap.abroad { "no way out (abroad)" } else { "no way out" };
+        self.cast_way_out(s, skill, why)?;
         self.trap.tried(now);
-        self.state = State::Returning { skill, until: now + cast + CAST_SLACK };
         Ok(true)
+    }
+
+    /// The bound obelisk is on this map within `BIND_HERE`: Return would put us where we are.
+    pub(super) fn near_bind_point(&self) -> bool {
+        self.world.bind_point.is_some_and(|(map, bind)| map == self.world.world_id && bind.distance(&self.world.position) <= BIND_HERE)
+    }
+
+    /// Return when it can be cast here and is ready, else Escape when it is ready.
+    pub(super) fn way_out_skill(&self) -> Option<u16> {
+        let book = self.skills.as_ref()?;
+        let flying = self.world.flying || self.trap.return_failed;
+        pick_escape(flying, book.ready_to_cast(RETURN_SKILL), book.ready_to_cast(ESCAPE_SKILL))
+    }
+
+    /// Casts Return or Escape standing still: `State::Returning` until the teleport (or not).
+    pub(super) fn cast_way_out(&mut self, s: &Session, skill: u16, why: &str) -> Result<(), ClientError> {
+        let now = Instant::now();
+        let cast = Duration::from_millis(self.skills.as_ref().and_then(|b| b.cast_ms(skill)).unwrap_or(20_000) as u64);
+        self.stop_moving(s)?;
+        info!(skill, name = if skill == RETURN_SKILL { "Return" } else { "Escape" }, map = self.world.world_id, at = ?self.world.position, bind = ?self.world.bind_point, why, "casting");
+        s.send(cm::cast_spell(skill, 1, self.world.me, 0))?;
+        self.state = State::Returning { skill, until: now + cast + CAST_SLACK };
+        Ok(())
     }
 
     fn cant_escape(&mut self, now: Instant, why: &str) {

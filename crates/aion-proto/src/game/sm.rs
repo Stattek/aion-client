@@ -44,8 +44,8 @@ pub struct NpcInfo {
     pub max_hp: u32,
     pub level: u8,
     /// Not an NPC but a player of the other race (SM_PLAYER_INFO with the enemy flag), kept
-    /// where the monsters are so that a fight with one works like any other. Template id, max
-    /// HP and level are 0 (the level isn't read).
+    /// where the monsters are so that a fight with one works like any other. Template id and max
+    /// HP are 0; the level comes from the packet's tail (0 when unknown).
     pub player: bool,
 }
 
@@ -72,6 +72,30 @@ pub struct PlayerDetails {
     pub state: u16,
     pub name: String,
     pub hp_percent: u8,
+    /// From the packet's fixed tail (`PLAYER_INFO_TAIL`); 0 when the tail didn't check out.
+    pub level: u8,
+    /// `AbyssRank` id (1 = soldier rank 9), 0 when unknown.
+    pub abyss_rank: u16,
+    /// The object the player has selected (0: none or unknown).
+    pub target: u32,
+}
+
+/// SM_PLAYER_INFO ends in a block of fixed size after the player's note: level H, display H,
+/// deny H, abyss rank H, H, target D, C, team D, mentor C, house D, membership D, D, C (3 or 5),
+/// C, C, C. What comes before it can't be walked: the equipment and looks, two strings, and an
+/// 8-byte flight path only while the player rides a flight transporter or windstream
+/// (`isUsingFlightTransporterOrWindstream`), with nothing saying so. So the tail is read from the end.
+pub const PLAYER_INFO_TAIL: usize = 36;
+
+/// (level, abyss rank, target) from the last `PLAYER_INFO_TAIL` bytes, if they look like it.
+fn player_info_tail(tail: &[u8]) -> Option<(u8, u16, u32)> {
+    if tail.len() != PLAYER_INFO_TAIL || !matches!(tail[PLAYER_INFO_TAIL - 4], 3 | 5) {
+        return None;
+    }
+    let level = u16::from_le_bytes([tail[0], tail[1]]);
+    let rank = u16::from_le_bytes([tail[6], tail[7]]);
+    let target = u32::from_le_bytes([tail[10], tail[11], tail[12], tail[13]]);
+    (1..=80).contains(&level).then_some((level as u8, rank, target))
 }
 
 impl PlayerDetails {
@@ -889,7 +913,14 @@ impl ServerPacket {
                     r.str_z()?; // legion name
                     let hp_percent = r.u8()?;
                     let _ = heading;
-                    Ok(PlayerDetails { enemy, race, class_id, state, name, hp_percent })
+                    // (dp H, C and the equipment mask D at least before the tail)
+                    let (level, abyss_rank, target) = if r.remaining() >= PLAYER_INFO_TAIL + 7 {
+                        r.skip(r.remaining() - PLAYER_INFO_TAIL)?;
+                        player_info_tail(r.rest()).unwrap_or_default()
+                    } else {
+                        Default::default()
+                    };
+                    Ok(PlayerDetails { enemy, race, class_id, state, name, hp_percent, level, abyss_rank, target })
                 };
                 let details = details().ok();
                 ServerPacket::PlayerInfo { object_id, position: Position { x, y, z, heading: 0 }, details }
@@ -1236,8 +1267,9 @@ mod tests {
 
     #[test]
     fn player_info_of_an_enemy_and_of_a_friend() {
-        // SM_PLAYER_INFO.writeImpl up to the HP percentage; the rest (equipment, looks) follows
-        let packet = |enemy: bool, state: u16, legion: Option<&str>| {
+        // SM_PLAYER_INFO.writeImpl: up to the HP percentage, then (`tail`) dp, equipment, looks,
+        // move vectors, the flight path when riding one, note, and the fixed tail
+        let packet = |enemy: bool, state: u16, legion: Option<&str>, tail: Option<(u16, bool)>| {
             let mut w = Writer::new();
             w.f32(10.0).f32(20.0).f32(30.0).u32(0x1234).u32(0xA1).u32(0).u32(0xA1).u8(0).u32(0);
             w.u8(if enemy { 0 } else { 0x26 }).u8(1).u8(9).u8(1).u16(state).u32(0).u32(0).u8(44);
@@ -1246,20 +1278,45 @@ mod tests {
                 Some(name) => w.u32(77).zeros(6).str_z(name),
                 None => w.zeros(12),
             };
-            w.u8(80).u16(0).u8(0).zeros(40);
+            w.u8(80);
+            match tail {
+                None => w.u16(0).u8(0).zeros(40),
+                Some((level, flight)) => {
+                    w.u16(0).u8(0).u32(0b11).zeros(16).zeros(16); // dp, unk, two items
+                    w.zeros(16 + 6 + 1 + 2 + 6 + 24 + 4 + 5 + 1 + 1 + 4 * 4 + 4 + 1); // looks .. port animation
+                    w.str_z("store");
+                    w.zeros(12 + 12 + 1);
+                    if flight {
+                        w.u32(73001).u32(40);
+                    }
+                    w.u8(0).str_z("a note");
+                    w.u16(level).u16(0).u16(0).u16(5).u16(0).u32(0x4321).u8(0).u32(0).u8(0).u32(0).u32(1).u32(1).u8(3).u8(0).u8(0).u8(0)
+                }
+            };
             w.into_inner()
         };
-        let p = ServerPacket::decode(sm::PLAYER_INFO, &packet(true, 1, None)).unwrap();
+        let p = ServerPacket::decode(sm::PLAYER_INFO, &packet(true, 1, None, None)).unwrap();
         let ServerPacket::PlayerInfo { object_id: 0x1234, position, details: Some(d) } = p else { panic!("{p:?}") };
         assert_eq!((position.x, position.y, position.z), (10.0, 20.0, 30.0));
-        assert_eq!(d, PlayerDetails { enemy: true, race: 1, class_id: 9, state: 1, name: "Gank".into(), hp_percent: 80 });
+        // (40 bytes of anything after the HP: no tail that checks out)
+        assert_eq!(d, PlayerDetails { enemy: true, race: 1, class_id: 9, state: 1, name: "Gank".into(), hp_percent: 80, level: 0, abyss_rank: 0, target: 0 });
         assert!(!d.dead());
         // in a legion (its name comes before the HP), not an enemy, dead
-        let p = ServerPacket::decode(sm::PLAYER_INFO, &packet(false, 7, Some("Legion"))).unwrap();
+        let p = ServerPacket::decode(sm::PLAYER_INFO, &packet(false, 7, Some("Legion"), None)).unwrap();
         let ServerPacket::PlayerInfo { details: Some(d), .. } = p else { panic!("{p:?}") };
         assert!(!d.enemy && d.dead() && d.hp_percent == 80);
+        // the whole packet: level, rank and target from the tail, flight path or not
+        for (legion, flight) in [(None, false), (Some("Legion"), true)] {
+            let p = ServerPacket::decode(sm::PLAYER_INFO, &packet(true, 1, legion, Some((42, flight)))).unwrap();
+            let ServerPacket::PlayerInfo { details: Some(d), .. } = p else { panic!("{p:?}") };
+            assert_eq!((d.level, d.abyss_rank, d.target), (42, 5, 0x4321), "legion {legion:?} flight {flight}");
+        }
+        // a level no player has: the tail isn't trusted
+        let p = ServerPacket::decode(sm::PLAYER_INFO, &packet(true, 1, None, Some((300, false)))).unwrap();
+        let ServerPacket::PlayerInfo { details: Some(d), .. } = p else { panic!("{p:?}") };
+        assert_eq!((d.level, d.target), (0, 0));
         // cut short: the position and id still come through
-        let p = ServerPacket::decode(sm::PLAYER_INFO, &packet(true, 1, None)[..20]).unwrap();
+        let p = ServerPacket::decode(sm::PLAYER_INFO, &packet(true, 1, None, None)[..20]).unwrap();
         assert!(matches!(p, ServerPacket::PlayerInfo { object_id: 0x1234, details: None, .. }));
         let npc = |player, creature_type| NpcInfo { object_id: 1, template_id: 0, creature_type, state: 0, position: Position::default(), hp_percent: 100, max_hp: 0, level: 0, player };
         assert!(npc(false, 0).is_attackable() && !npc(false, 0).is_enemy_player());
