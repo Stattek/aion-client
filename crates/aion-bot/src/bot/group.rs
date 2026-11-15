@@ -146,7 +146,10 @@ fn leave_reason(st: &Standing) -> Option<LeaveReason> {
 
 /// Changes whenever any of our quests moves (status, vars) or one is finished.
 fn quests_fingerprint(world: &aion_client::World) -> u64 {
-    let moving = world.quests.values().fold(0u64, |h, q| h ^ (q.quest_id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ ((q.status as u64) << 32 | q.vars as u64));
+    let moving = world.quests.values().fold(0u64, |h, q| {
+        h ^ (q.quest_id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ ((q.status as u64) << 32 | q.vars as u64)
+    });
     moving ^ (world.completed.len() as u64) << 48
 }
 
@@ -174,7 +177,12 @@ enum Follow {
     Wait,
 }
 
-fn follow_action(my_map: u32, leader_map: u32, leader_in_solo_instance: bool, i_am_in_instance: bool) -> Follow {
+fn follow_action(
+    my_map: u32,
+    leader_map: u32,
+    leader_in_solo_instance: bool,
+    i_am_in_instance: bool,
+) -> Follow {
     if my_map == leader_map {
         Follow::Walk
     } else if leader_in_solo_instance {
@@ -249,10 +257,18 @@ impl GroupPlan {
         let now = Instant::now();
         COORD.add_bot_name(&name);
         // spread the first board look so bots that log in together don't all recruit at once
-        let first = if recruit_now { 5 } else { rand::thread_rng().gen_range(5..30) };
+        let first = if recruit_now {
+            5
+        } else {
+            rand::thread_rng().gen_range(5..30)
+        };
         Self {
             // as if it had died enough already
-            deaths: if recruit_now { vec![now; STRUGGLE_DEATHS] } else { Vec::new() },
+            deaths: if recruit_now {
+                vec![now; STRUGGLE_DEATHS]
+            } else {
+                Vec::new()
+            },
             recruiting: None,
             applied: None,
             tried: HashMap::new(),
@@ -298,18 +314,28 @@ fn map_of(message: &str) -> Option<u32> {
 
 /// The instance a bot's board text names (`… #<mapId> …`): what it wants the party for.
 fn instance_of(message: &str) -> Option<u32> {
-    message.split_whitespace().find_map(|w| w.strip_prefix('#')?.parse().ok())
+    message
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix('#')?.parse().ok())
 }
 
 /// Whether a board text is for us: it names our map (or none), or the instance we want a party
 /// for ourselves (`instance`), wherever its writer is.
 fn text_fits(message: &str, map: u32, instance: Option<u32>) -> bool {
-    map_of(message).is_none_or(|m| m == map) || instance.is_some_and(|i| instance_of(message) == Some(i))
+    map_of(message).is_none_or(|m| m == map)
+        || instance.is_some_and(|i| instance_of(message) == Some(i))
 }
 
 /// A recruitment we could join: not ours, room left, its levels near ours, and our map (when
 /// it names one) or the instance we want to go to.
-fn recruitment_fits(r: &Recruitment, me: u32, my_name: &str, level: i32, map: u32, instance: Option<u32>) -> bool {
+fn recruitment_fits(
+    r: &Recruitment,
+    me: u32,
+    my_name: &str,
+    level: i32,
+    map: u32,
+    instance: Option<u32>,
+) -> bool {
     r.id != me
         && r.name != my_name
         && (r.size as usize) < GROUP_SIZE
@@ -332,8 +358,15 @@ fn applicant_fits(a: &Application, me: u32, level: i32, map: u32, instance: Opti
 impl Bot<'_> {
     /// In a party a player leads (not us, not one of our bots).
     pub(super) fn player_led(&self) -> bool {
-        let Some(g) = self.world.group.as_ref() else { return false };
-        g.leader != self.world.me && !g.members.get(&g.leader).and_then(|m| m.info.name.as_deref()).is_some_and(|n| COORD.is_bot_name(n))
+        let Some(g) = self.world.group.as_ref() else {
+            return false;
+        };
+        g.leader != self.world.me
+            && !g
+                .members
+                .get(&g.leader)
+                .and_then(|m| m.info.name.as_deref())
+                .is_some_and(|n| COORD.is_bot_name(n))
     }
 
     /// Refuse bots' invites and keep off the group board for `d` (players may still invite us).
@@ -347,25 +380,39 @@ impl Bot<'_> {
     }
 
     fn in_solo_instance(&self, map: u32) -> bool {
-        self.brain.as_ref().is_some_and(|b| b.data().travel.solo_instance(map))
+        self.brain
+            .as_ref()
+            .is_some_and(|b| b.data().travel.solo_instance(map))
     }
 
     /// Playing on our own right now: in an instance only we can be in, or on a solo quest.
     fn solo_now(&self) -> bool {
         self.in_solo_instance(self.world.world_id)
-            || self.brain.as_ref().is_some_and(|b| self.quest_task.as_ref().is_some_and(|t| b.data().solo(t.quest())))
+            || self.brain.as_ref().is_some_and(|b| {
+                self.quest_task
+                    .as_ref()
+                    .is_some_and(|t| b.data().solo(t.quest()))
+            })
     }
 
     /// A member off on a solo quest, or in an instance we can't enter.
     fn member_away(&self, group: u32, member: u32) -> bool {
         COORD.away(group, member)
-            || self.world.group.as_ref().and_then(|g| g.members.get(&member)).is_some_and(|m| self.in_solo_instance(m.info.map_id) && m.info.map_id != self.world.world_id)
+            || self
+                .world
+                .group
+                .as_ref()
+                .and_then(|g| g.members.get(&member))
+                .is_some_and(|m| {
+                    self.in_solo_instance(m.info.map_id) && m.info.map_id != self.world.world_id
+                })
     }
 
     /// The member we follow now: the group's quest driver, or a player leading the group.
     fn guide_id(&self) -> Option<u32> {
         let g = self.world.group.as_ref()?;
-        self.guide.filter(|d| *d != self.world.me && g.members.contains_key(d))
+        self.guide
+            .filter(|d| *d != self.world.me && g.members.contains_key(d))
     }
 
     /// Our next quest goal, for the group's coordination.
@@ -375,7 +422,19 @@ impl Bot<'_> {
         // `--instance-first`: the instance is our goal while we lead the party to it
         if let Some(instance) = self.instance.first_target() {
             let at = self.world.position;
-            return Some(Want { quest: 0, map: self.world.world_id, at, progress: 0, quests, solo: false, party: true, instance: Some(instance), inside, leaves: false, distance: 0.0 });
+            return Some(Want {
+                quest: 0,
+                map: self.world.world_id,
+                at,
+                progress: 0,
+                quests,
+                solo: false,
+                party: true,
+                instance: Some(instance),
+                inside,
+                leaves: false,
+                distance: 0.0,
+            });
         }
         let mut brain = self.brain.take()?;
         let task = brain.next_task(&self.world);
@@ -383,8 +442,12 @@ impl Bot<'_> {
         self.brain = Some(brain);
         let (task, (at, by_hop)) = (task?, at?);
         let quest = task.quest();
-        let progress = self.world.quest(quest).map_or(0, |q| (q.status as u64) << 32 | q.vars as u64);
-        let solo = self.brain.as_ref().is_some_and(|b| b.data().solo(quest)) || self.in_solo_instance(self.world.world_id);
+        let progress = self
+            .world
+            .quest(quest)
+            .map_or(0, |q| (q.status as u64) << 32 | q.vars as u64);
+        let solo = self.brain.as_ref().is_some_and(|b| b.data().solo(quest))
+            || self.in_solo_instance(self.world.world_id);
         let need = self.brain.as_ref().and_then(|b| b.data().group_need(quest));
         let distance = at.distance(&self.world.position);
         Some(Want {
@@ -406,8 +469,13 @@ impl Bot<'_> {
     /// whether that is a teleporter or portal on the way to another map.
     fn task_position(&self, brain: &Brain, task: &Task) -> Option<(Position, bool)> {
         let npcs: Vec<u32> = match task {
-            Task::Talk { npc, .. } | Task::Approach { npc, .. } | Task::Travel { npc, .. } => vec![*npc],
-            Task::Kill { npcs, .. } | Task::Use { npcs, .. } | Task::Gather { npcs, .. } | Task::Buy { npcs, .. } => npcs.clone(),
+            Task::Talk { npc, .. } | Task::Approach { npc, .. } | Task::Travel { npc, .. } => {
+                vec![*npc]
+            }
+            Task::Kill { npcs, .. }
+            | Task::Use { npcs, .. }
+            | Task::Gather { npcs, .. }
+            | Task::Buy { npcs, .. } => npcs.clone(),
             Task::Visit { at, .. } | Task::Grind { at, .. } => return Some((*at, false)),
             _ => return Some((self.world.position, false)),
         };
@@ -415,13 +483,20 @@ impl Bot<'_> {
         let here = self.world.position;
         npcs.iter()
             .filter_map(|&n| match brain.locate(&self.world, n)? {
-                Location::Visible { position, .. } | Location::Spot(position) => Some((position, travels)),
+                Location::Visible { position, .. } | Location::Spot(position) => {
+                    Some((position, travels))
+                }
                 Location::Travel { npc, .. } => match brain.locate(&self.world, npc)? {
-                    Location::Visible { position, .. } | Location::Spot(position) => Some((position, true)),
+                    Location::Visible { position, .. } | Location::Spot(position) => {
+                        Some((position, true))
+                    }
                     Location::Travel { .. } => None,
                 },
             })
-            .min_by(|a, b| a.1.cmp(&b.1).then(a.0.distance(&here).total_cmp(&b.0.distance(&here))))
+            .min_by(|a, b| {
+                a.1.cmp(&b.1)
+                    .then(a.0.distance(&here).total_cmp(&b.0.distance(&here)))
+            })
     }
 
     /// The text of our recruitment on the board: what we want a party for (the instance by map
@@ -442,25 +517,42 @@ impl Bot<'_> {
 
     /// In a group: who drives our quests now, and what we do this turn.
     pub(super) fn group_turn(&mut self, s: &Session) -> Result<GroupTurn, ClientError> {
-        let Some((gid, leader, mut members)) = self.world.group.as_ref().map(|g| (g.id, g.leader, g.members.keys().copied().collect::<Vec<u32>>())) else {
+        let Some((gid, leader, mut members)) = self.world.group.as_ref().map(|g| {
+            (
+                g.id,
+                g.leader,
+                g.members.keys().copied().collect::<Vec<u32>>(),
+            )
+        }) else {
             self.guide = None;
             return Ok(GroupTurn::Free);
         };
         let me = self.world.me;
         members.push(me);
-        let want = if self.behavior == Behavior::Quest { self.my_want() } else { None };
+        let want = if self.behavior == Behavior::Quest {
+            self.my_want()
+        } else {
+            None
+        };
         let (want_quest, want_near) = (
             want.as_ref().map(|w| w.quest),
-            want.as_ref().is_some_and(|w| w.map == self.world.world_id && w.at.distance(&self.world.position) <= OWN_GOAL_NEARBY),
+            want.as_ref().is_some_and(|w| {
+                w.map == self.world.world_id
+                    && w.at.distance(&self.world.position) <= OWN_GOAL_NEARBY
+            }),
         );
         // a solo quest (or an instance only we are in, even with nothing left to do here): play
         // on our own while still in the group
-        let away = want.as_ref().is_some_and(|w| w.solo) || self.in_solo_instance(self.world.world_id);
+        let away =
+            want.as_ref().is_some_and(|w| w.solo) || self.in_solo_instance(self.world.world_id);
         self.group_plan.has_goal = want.is_some();
         COORD.post(gid, me, want);
         if away {
             if self.group_plan.away_since.is_none() {
-                info!(quest = want_quest, "solo quest: stepping away from the group");
+                info!(
+                    quest = want_quest,
+                    "solo quest: stepping away from the group"
+                );
                 self.group_plan.away_since = Some(Instant::now());
             }
             self.guide = None;
@@ -473,7 +565,9 @@ impl Bot<'_> {
         // a group led by a player follows the player; among bots, the coordinator decides (the
         // leader when no bot has a goal, unless it is off on a solo quest)
         let driver = if leader == me || COORD.is_bot(gid, leader) {
-            COORD.driver(gid, &members).or(Some(leader).filter(|l| *l == me || !self.member_away(gid, *l)))
+            COORD
+                .driver(gid, &members)
+                .or(Some(leader).filter(|l| *l == me || !self.member_away(gid, *l)))
         } else {
             Some(leader)
         };
@@ -483,7 +577,9 @@ impl Bot<'_> {
             }
             self.guide = None;
             if self.wait_for_group() {
-                self.state = State::Idle { until: Instant::now() + Duration::from_secs(1) };
+                self.state = State::Idle {
+                    until: Instant::now() + Duration::from_secs(1),
+                };
                 return Ok(GroupTurn::Busy);
             }
             return Ok(GroupTurn::Drive);
@@ -499,7 +595,9 @@ impl Bot<'_> {
                 if want_near {
                     GroupTurn::Drive
                 } else {
-                    self.state = State::Idle { until: Instant::now() + Duration::from_millis(800) };
+                    self.state = State::Idle {
+                        until: Instant::now() + Duration::from_millis(800),
+                    };
                     GroupTurn::Busy
                 }
             }
@@ -518,19 +616,36 @@ impl Bot<'_> {
     /// `choose_next`) and try again next turn; after a while tell them.
     fn hold_for_leader(&mut self) {
         let now = Instant::now();
-        let leader = self.world.group.as_ref().and_then(|g| g.members.get(&g.leader)).map(|m| (m.info.name.clone().unwrap_or_default(), m.info.map_id, m.online));
+        let leader = self
+            .world
+            .group
+            .as_ref()
+            .and_then(|g| g.members.get(&g.leader))
+            .map(|m| {
+                (
+                    m.info.name.clone().unwrap_or_default(),
+                    m.info.map_id,
+                    m.online,
+                )
+            });
         let (name, map, online) = leader.unwrap_or_default();
         let p = &mut self.group_plan;
         let since = *p.held_since.get_or_insert_with(|| {
             info!(leader = %name, map, online, "can't reach the leader: waiting");
             now
         });
-        let tell = online && !name.is_empty() && now.duration_since(since) > CANT_FOLLOW_AFTER && p.cant_follow_said.is_none_or(|t| now.duration_since(t) > CANT_FOLLOW_EVERY);
+        let tell = online
+            && !name.is_empty()
+            && now.duration_since(since) > CANT_FOLLOW_AFTER
+            && p.cant_follow_said
+                .is_none_or(|t| now.duration_since(t) > CANT_FOLLOW_EVERY);
         if tell {
             p.cant_follow_said = Some(now);
             self.chat_whisper_line(&name, super::chat_lines::CANT_FOLLOW);
         }
-        self.state = State::Idle { until: now + Duration::from_secs(2) };
+        self.state = State::Idle {
+            until: now + Duration::from_secs(2),
+        };
     }
 
     fn group_size(&self) -> usize {
@@ -538,15 +653,24 @@ impl Bot<'_> {
     }
 
     /// Group events from the world.
-    pub(super) fn on_group_event(&mut self, s: &Session, ev: WorldEvent) -> Result<(), ClientError> {
+    pub(super) fn on_group_event(
+        &mut self,
+        s: &Session,
+        ev: WorldEvent,
+    ) -> Result<(), ClientError> {
         match ev {
-            WorldEvent::GroupInvite { inviter, code, sender_id } => {
+            WorldEvent::GroupInvite {
+                inviter,
+                code,
+                sender_id,
+            } => {
                 // accept invites from anyone (bots answering our recruitment, or players); a bot's
                 // only when we don't play solo now and didn't just leave a group that wasn't helping
                 let player = !COORD.is_bot_name(&inviter);
                 let yes = self.world.group.is_none()
                     && self.grouping_allowed()
-                    && (player || (!self.solo_now() && Instant::now() >= self.group_plan.no_group_until));
+                    && (player
+                        || (!self.solo_now() && Instant::now() >= self.group_plan.no_group_until));
                 info!(%inviter, yes, "group invite");
                 s.send(cm::question_response(code, yes, sender_id))?;
             }
@@ -567,10 +691,16 @@ impl Bot<'_> {
                         // again right away (forming the group took the solo recruitment down)
                         if !leader || size >= GROUP_SIZE {
                             p.recruiting = None;
-                        } else if p.recruiting.is_some() && p.next_repost > Instant::now() + Duration::from_secs(2) {
+                        } else if p.recruiting.is_some()
+                            && p.next_repost > Instant::now() + Duration::from_secs(2)
+                        {
                             p.next_repost = Instant::now() + Duration::from_secs(2);
                         }
-                        let names: Vec<String> = g.members.values().filter_map(|m| m.info.name.clone()).collect();
+                        let names: Vec<String> = g
+                            .members
+                            .values()
+                            .filter_map(|m| m.info.name.clone())
+                            .collect();
                         info!(leader, members = ?names, "group");
                     }
                     None => {
@@ -584,21 +714,47 @@ impl Bot<'_> {
                         p.away_since = None;
                         p.separated_since = None;
                         p.recruiting = None;
-                        if matches!(self.state, State::Moving { goal: Goal::Follow, .. }) {
-                            self.state = State::Idle { until: Instant::now() };
+                        if matches!(
+                            self.state,
+                            State::Moving {
+                                goal: Goal::Follow,
+                                ..
+                            }
+                        ) {
+                            self.state = State::Idle {
+                                until: Instant::now(),
+                            };
                         }
                     }
                 }
             }
             WorldEvent::Applications(list) => self.invite_applicants(s, &list)?,
             WorldEvent::QuestShareOffer { quest, sharer } => {
-                let member = self.world.group.as_ref().is_some_and(|g| g.members.contains_key(&sharer));
-                let take = member && self.brain.as_ref().is_some_and(|b| b.would_take(&self.world, quest));
-                let name = self.brain.as_ref().map(|b| b.name(quest).to_string()).unwrap_or_default();
+                let member = self
+                    .world
+                    .group
+                    .as_ref()
+                    .is_some_and(|g| g.members.contains_key(&sharer));
+                let take = member
+                    && self
+                        .brain
+                        .as_ref()
+                        .is_some_and(|b| b.would_take(&self.world, quest));
+                let name = self
+                    .brain
+                    .as_ref()
+                    .map(|b| b.name(quest).to_string())
+                    .unwrap_or_default();
                 info!(quest, %name, sharer, take, "shared quest offered");
                 if take {
                     // retail's "yes": CM_DIALOG_SELECT to the sharer (`Quest_ShowShareInvite`); "no" sends nothing
-                    s.send(cm::dialog_select(sharer, cm::dialog_action::QUEST_ACCEPT_1, 1, 4, quest))?;
+                    s.send(cm::dialog_select(
+                        sharer,
+                        cm::dialog_action::QUEST_ACCEPT_1,
+                        1,
+                        4,
+                        quest,
+                    ))?;
                 }
             }
             WorldEvent::Recruitments(list) => self.answer_recruitments(s, &list)?,
@@ -612,11 +768,21 @@ impl Bot<'_> {
             return Ok(());
         }
         let size = self.group_size();
-        let (me, level, map) = (self.world.me, self.world.stats.level as i32, self.world.world_id);
+        let (me, level, map) = (
+            self.world.me,
+            self.world.stats.level as i32,
+            self.world.world_id,
+        );
         let instance = self.party_instance();
         let p = &mut self.group_plan;
-        p.invited.retain(|_, t| t.elapsed() < Duration::from_secs(120));
-        let fresh: Vec<&Application> = list.iter().filter(|a| applicant_fits(a, me, level, map, instance) && !p.invited.contains_key(&a.name)).collect();
+        p.invited
+            .retain(|_, t| t.elapsed() < Duration::from_secs(120));
+        let fresh: Vec<&Application> = list
+            .iter()
+            .filter(|a| {
+                applicant_fits(a, me, level, map, instance) && !p.invited.contains_key(&a.name)
+            })
+            .collect();
         for a in fresh.into_iter().take(GROUP_SIZE.saturating_sub(size)) {
             info!(name = %a.name, level = a.level, "inviting applicant");
             s.send(cm::invite_to_group(&a.name))?;
@@ -628,11 +794,19 @@ impl Bot<'_> {
     /// Solo: join a fitting recruitment, or recruit ourselves when there is none. A solo
     /// recruiter that sees another fitting recruitment from a bot with a lower object id joins that
     /// one instead, so two small groups don't form side by side.
-    fn answer_recruitments(&mut self, s: &Session, list: &[Recruitment]) -> Result<(), ClientError> {
+    fn answer_recruitments(
+        &mut self,
+        s: &Session,
+        list: &[Recruitment],
+    ) -> Result<(), ClientError> {
         if self.world.group.is_some() || self.group_plan.applied.is_some() {
             return Ok(());
         }
-        let (me, level, map) = (self.world.me, self.world.stats.level as i32, self.world.world_id);
+        let (me, level, map) = (
+            self.world.me,
+            self.world.stats.level as i32,
+            self.world.world_id,
+        );
         let class = self.class_now() as u8;
         let instance = self.party_instance();
         let recruit_text = self.board_text("Group up");
@@ -642,7 +816,9 @@ impl Bot<'_> {
         };
         let p = &mut self.group_plan;
         p.tried.retain(|_, t| t.elapsed() < RETRY_RECRUITMENT_AFTER);
-        let fits = |r: &&Recruitment| recruitment_fits(r, me, &p.name, level, map, instance) && !p.tried.contains_key(&r.id);
+        let fits = |r: &&Recruitment| {
+            recruitment_fits(r, me, &p.name, level, map, instance) && !p.tried.contains_key(&r.id)
+        };
         // groups first (largest), then other solo recruiters
         let pick = match p.recruiting {
             // already recruiting: defer to an existing group, or a solo recruiter with a lower id
@@ -656,7 +832,12 @@ impl Bot<'_> {
                     s.send(find_group::remove_recruitment(me))?;
                 }
                 info!(recruiter = %r.name, message = %r.message, "applying to a recruitment");
-                s.send(find_group::apply(me, &apply_text, class, level.clamp(1, 255) as u8))?;
+                s.send(find_group::apply(
+                    me,
+                    &apply_text,
+                    class,
+                    level.clamp(1, 255) as u8,
+                ))?;
                 p.applied = Some((r.id, Instant::now()));
                 p.tried.insert(r.id, Instant::now());
             }
@@ -700,9 +881,12 @@ impl Bot<'_> {
                 p.separated_since = None;
                 return Ok(());
             }
-            let Some(g) = &self.world.group else { return Ok(()) };
+            let Some(g) = &self.world.group else {
+                return Ok(());
+            };
             // a group whose leader stays offline is no use
-            let leader_online = g.leader == me || g.members.get(&g.leader).is_some_and(|m| m.online);
+            let leader_online =
+                g.leader == me || g.members.get(&g.leader).is_some_and(|m| m.online);
             let leader = g.leader == me;
             let repost_text = self.board_text("Group up");
             let p = &mut self.group_plan;
@@ -771,7 +955,10 @@ impl Bot<'_> {
             return Ok(());
         } else if p.deaths.len() >= STRUGGLE_DEATHS {
             // dying a lot: recruit right away
-            let what = self.quest_task.as_ref().and_then(|t| self.brain.as_ref().map(|b| b.name(t.quest()).to_string()));
+            let what = self
+                .quest_task
+                .as_ref()
+                .and_then(|t| self.brain.as_ref().map(|b| b.name(t.quest()).to_string()));
             let message = match what {
                 Some(q) => format!("Need help with {q} @{map}"),
                 None => format!("Need a group @{map}"),
@@ -795,12 +982,17 @@ impl Bot<'_> {
     /// in it; a member joining gets them all offered again.
     fn share_quests(&mut self, s: &Session, now: Instant) -> Result<(), ClientError> {
         // sharing quests is annoying to players
-        if self.player_led(){
+        if self.player_led() {
             return Ok(());
         }
-        let Some(g) = self.world.group.as_ref() else { return Ok(()) };
+        let Some(g) = self.world.group.as_ref() else {
+            return Ok(());
+        };
         let size = g.members.len();
-        let bots = g.members.values().any(|m| m.info.name.as_deref().is_some_and(|n| COORD.is_bot_name(n)));
+        let bots = g
+            .members
+            .values()
+            .any(|m| m.info.name.as_deref().is_some_and(|n| COORD.is_bot_name(n)));
         let p = &mut self.group_plan;
         if size > p.members_seen {
             p.shared.clear();
@@ -809,13 +1001,18 @@ impl Bot<'_> {
         if !bots || now < p.next_share || self.behavior != Behavior::Quest {
             return Ok(());
         }
-        let Some(brain) = self.brain.as_ref() else { return Ok(()) };
+        let Some(brain) = self.brain.as_ref() else {
+            return Ok(());
+        };
         let data = brain.data();
         let next = self
             .world
             .quests
             .values()
-            .filter(|q| q.status == aion_proto::game::sm::quest_status::START && !p.shared.contains(&q.quest_id))
+            .filter(|q| {
+                q.status == aion_proto::game::sm::quest_status::START
+                    && !p.shared.contains(&q.quest_id)
+            })
             .map(|q| q.quest_id)
             .filter(|&id| data.quests.get(id).is_some_and(|t| !t.cannot_share) && !data.solo(id))
             .min();
@@ -836,18 +1033,29 @@ impl Bot<'_> {
         if self.player_led() {
             return None;
         }
-        let leader = (g.leader != me).then(|| g.members.get(&g.leader)).flatten().filter(|m| m.online).map(|m| (m.info.level as i32, m.info.map_id));
+        let leader = (g.leader != me)
+            .then(|| g.members.get(&g.leader))
+            .flatten()
+            .filter(|m| m.online)
+            .map(|m| (m.info.level as i32, m.info.map_id));
         let leader_away = g.leader != me && self.member_away(g.id, g.leader);
         let p = &self.group_plan;
         let away_for = p.away_since.map(|t| now.duration_since(t));
-        let apart = leader.is_some_and(|(_, map)| map != self.world.world_id) && away_for.is_none() && !leader_away;
-        let separated_since = if apart { Some(p.separated_since.unwrap_or(now)) } else { None };
+        let apart = leader.is_some_and(|(_, map)| map != self.world.world_id)
+            && away_for.is_none()
+            && !leader_away;
+        let separated_since = if apart {
+            Some(p.separated_since.unwrap_or(now))
+        } else {
+            None
+        };
         let st = Standing {
             away_for,
             my_level: self.world.stats.level as i32,
             leader_level: leader.map(|(level, _)| level),
             separated_for: separated_since.map(|t| now.duration_since(t)),
-            stalled_for: (self.behavior == Behavior::Quest && p.has_goal).then(|| now.duration_since(p.progress.1)),
+            stalled_for: (self.behavior == Behavior::Quest && p.has_goal)
+                .then(|| now.duration_since(p.progress.1)),
             party_run: self.party_run(),
         };
         self.group_plan.separated_since = separated_since;
@@ -862,7 +1070,11 @@ impl Bot<'_> {
         };
         let here = self.world.position;
         let behind = g.members.values().any(|m| {
-            m.online && m.info.hp > 0 && m.info.map_id == self.world.world_id && m.info.position.distance(&here) > GROUP_SPREAD && !COORD.away(g.id, m.info.object_id)
+            m.online
+                && m.info.hp > 0
+                && m.info.map_id == self.world.world_id
+                && m.info.position.distance(&here) > GROUP_SPREAD
+                && !COORD.away(g.id, m.info.object_id)
         });
         let p = &mut self.group_plan;
         match (behind, p.waiting_since) {
@@ -884,8 +1096,12 @@ impl Bot<'_> {
     /// Heals the member taking the most damage (or anyone in danger), ourselves included.
     /// Returns true if a heal went out.
     pub(super) fn try_heal_group(&mut self, s: &Session) -> Result<bool, ClientError> {
-        let Some(g) = &self.world.group else { return Ok(false) };
-        let Some(book) = self.skills.as_ref() else { return Ok(false) };
+        let Some(g) = &self.world.group else {
+            return Ok(false);
+        };
+        let Some(book) = self.skills.as_ref() else {
+            return Ok(false);
+        };
         if book.busy() || !book.has_friend_heal() {
             return Ok(false);
         }
@@ -894,46 +1110,92 @@ impl Bot<'_> {
         let mut wounded: Vec<(u32, u32, u32, f32)> = g
             .members
             .values()
-            .filter(|m| m.online && m.info.hp > 0 && m.info.map_id == self.world.world_id && m.hp_percent() < HEAL_BELOW)
-            .map(|m| (m.info.object_id, m.hp_percent(), m.recent_damage(), m.info.position.distance(&here)))
+            .filter(|m| {
+                m.online
+                    && m.info.hp > 0
+                    && m.info.map_id == self.world.world_id
+                    && m.hp_percent() < HEAL_BELOW
+            })
+            .map(|m| {
+                (
+                    m.info.object_id,
+                    m.hp_percent(),
+                    m.recent_damage(),
+                    m.info.position.distance(&here),
+                )
+            })
             .filter(|w| w.3 < 40.0)
             .collect();
         if self.world.hp_percent() < HEAL_BELOW && !self.world.dead {
-            wounded.push((self.world.me, self.world.hp_percent(), self.world.recent_damage(), 0.0));
+            wounded.push((
+                self.world.me,
+                self.world.hp_percent(),
+                self.world.recent_damage(),
+                0.0,
+            ));
         }
         let pick = if wounded.iter().any(|w| w.1 < HEAL_URGENT) {
             wounded.iter().min_by_key(|w| w.1)
         } else {
             // the tank: whoever lost the most HP lately (the party's puller among equals)
             let puller = self.puller();
-            wounded.iter().max_by_key(|w| (w.2, puller == Some(w.0), 100 - w.1))
+            wounded
+                .iter()
+                .max_by_key(|w| (w.2, puller == Some(w.0), 100 - w.1))
         };
-        let Some(&(target, hp, damage, distance)) = pick else { return Ok(false) };
+        let Some(&(target, hp, damage, distance)) = pick else {
+            return Ok(false);
+        };
         let me = target == self.world.me;
-        let Some(choice) = book.choose_heal(self.world.stats.mp, distance, me, &self.world.inventory) else { return Ok(false) };
+        let Some(choice) =
+            book.choose_heal(self.world.stats.mp, distance, me, &self.world.inventory)
+        else {
+            return Ok(false);
+        };
         if choice.cast_ms > 0 {
             // moving cancels a cast
             self.stop_moving(s)?;
             if self.on_the_way() {
-                self.state = State::Idle { until: Instant::now() + Duration::from_millis(choice.cast_ms as u64 + 300) };
+                self.state = State::Idle {
+                    until: Instant::now() + Duration::from_millis(choice.cast_ms as u64 + 300),
+                };
             }
         }
-        let target_id = if choice.target == SkillTarget::Me { self.world.me } else { target };
+        let target_id = if choice.target == SkillTarget::Me {
+            self.world.me
+        } else {
+            target
+        };
         // the server casts at our selected target, not the id in CM_CASTSPELL (`useSkill` uses
         // `player.getTarget()`; TARGETORME falls back to us on an enemy): select the member first,
         // and the enemy again after the heal
         let enemy = match self.state {
             State::Attacking { target, .. } => Some(target),
-            _ => self.world.target.filter(|t| self.world.npcs.contains_key(t)),
+            _ => self
+                .world
+                .target
+                .filter(|t| self.world.npcs.contains_key(t)),
         };
         if self.world.target != Some(target_id) {
             s.send(cm::target_select(target_id, false))?;
             self.world.target = Some(target_id);
         }
         self.retarget = enemy.filter(|e| *e != target_id);
-        debug!(skill = choice.skill_id, name = choice.name, target = target_id, hp, damage, "group heal");
+        debug!(
+            skill = choice.skill_id,
+            name = choice.name,
+            target = target_id,
+            hp,
+            damage,
+            "group heal"
+        );
         self.stand_up(s)?;
-        s.send(cm::cast_spell(choice.skill_id, choice.level, target_id, choice.hit_time_ms))?;
+        s.send(cm::cast_spell(
+            choice.skill_id,
+            choice.level,
+            target_id,
+            choice.hit_time_ms,
+        ))?;
         if let Some(book) = self.skills.as_mut() {
             book.on_sent(&choice);
         }
@@ -944,13 +1206,20 @@ impl Bot<'_> {
     /// An NPC a member fights or is hit by (the leader's target first), alive and in reach.
     pub(super) fn group_enemy(&self) -> Option<(u32, Position)> {
         let g = self.world.group.as_ref()?;
-        let fresh = |t: &Option<(u32, Instant)>| t.filter(|(_, at)| at.elapsed() < FIGHT_FRESH).map(|(id, _)| id);
+        let fresh = |t: &Option<(u32, Instant)>| {
+            t.filter(|(_, at)| at.elapsed() < FIGHT_FRESH)
+                .map(|(id, _)| id)
+        };
         let mut candidates: Vec<u32> = Vec::new();
         // the puller's target first: the party kills a pack in its tank's order
         if let Some(puller) = self.puller().and_then(|p| g.members.get(&p)) {
             candidates.extend(fresh(&puller.target));
         }
-        if let Some(guide) = self.guide_id().or(Some(g.leader)).and_then(|d| g.members.get(&d)) {
+        if let Some(guide) = self
+            .guide_id()
+            .or(Some(g.leader))
+            .and_then(|d| g.members.get(&d))
+        {
             candidates.extend(fresh(&guide.target));
         }
         candidates.extend(g.members.values().filter_map(|m| fresh(&m.attacked_by)));
@@ -959,7 +1228,11 @@ impl Bot<'_> {
         candidates.into_iter().find_map(|id| {
             let n = self.world.npcs.get(&id)?;
             // (a player of the other race who attacks one of us is fought by all of us)
-            ((n.info.is_attackable() || n.info.is_enemy_player()) && !n.dead && n.hp_percent > 0 && !self.blacklisted(id) && n.position.distance(&self.world.position) < 40.0)
+            ((n.info.is_attackable() || n.info.is_enemy_player())
+                && !n.dead
+                && n.hp_percent > 0
+                && !self.blacklisted(id)
+                && n.position.distance(&self.world.position) < 40.0)
                 .then_some((id, n.position))
         })
     }
@@ -973,7 +1246,11 @@ impl Bot<'_> {
             return Ok(FollowerTurn::Busy);
         }
         let guide = self.guide_id();
-        let Some(leader) = guide.and_then(|d| self.world.group.as_ref()?.members.get(&d)).filter(|m| m.online).map(|m| m.info.clone()) else {
+        let Some(leader) = guide
+            .and_then(|d| self.world.group.as_ref()?.members.get(&d))
+            .filter(|m| m.online)
+            .map(|m| m.info.clone())
+        else {
             return Ok(FollowerTurn::LeaderOutOfReach);
         };
         // a player leads: wherever they are, group instances included, we go (the server puts us
@@ -984,7 +1261,8 @@ impl Bot<'_> {
         }
         let travel = self.brain.as_ref().map(|b| &b.data().travel);
         // (an instance for an alliance takes no group either)
-        let leader_solo = travel.is_some_and(|t| t.solo_instance(leader.map_id) || t.alliance_instance(leader.map_id));
+        let leader_solo = travel
+            .is_some_and(|t| t.solo_instance(leader.map_id) || t.alliance_instance(leader.map_id));
         let in_instance = travel.is_some_and(|t| t.is_instance(self.world.world_id));
         match follow_action(self.world.world_id, leader.map_id, leader_solo, in_instance) {
             Follow::Walk | Follow::Travel => {}
@@ -992,11 +1270,36 @@ impl Bot<'_> {
             Follow::LeaveInstance => {
                 // through its exit portal, when the data has one
                 if let Some(brain) = self.brain.take() {
-                    let way = if player { brain.route_following(&self.world, &[leader.map_id]) } else { brain.route(&self.world, &[leader.map_id]) };
+                    let way = if player {
+                        brain.route_following(&self.world, &[leader.map_id])
+                    } else {
+                        brain.route(&self.world, &[leader.map_id])
+                    };
                     let r = match way.or_else(|| brain.exit_of(self.world.world_id)) {
                         Some((npc, hop)) => {
-                            debug!(map = self.world.world_id, leader_map = leader.map_id, npc, "following the leader out of the instance");
-                            self.go(s, &brain, 0, npc, Location::Travel { npc, hop }, |object_id| (Goal::Hop { object_id, hop, quest: 0 }, 1.5))
+                            debug!(
+                                map = self.world.world_id,
+                                leader_map = leader.map_id,
+                                npc,
+                                "following the leader out of the instance"
+                            );
+                            self.go(
+                                s,
+                                &brain,
+                                0,
+                                npc,
+                                Location::Travel { npc, hop },
+                                |object_id| {
+                                    (
+                                        Goal::Hop {
+                                            object_id,
+                                            hop,
+                                            quest: 0,
+                                        },
+                                        1.5,
+                                    )
+                                },
+                            )
                         }
                         None => Ok(false),
                     };
@@ -1006,8 +1309,16 @@ impl Bot<'_> {
                     }
                 }
                 let now = Instant::now();
-                if self.group_plan.left_instance_at.is_none_or(|t| now.duration_since(t) > LEAVE_INSTANCE_AGAIN) {
-                    info!(map = self.world.world_id, leader_map = leader.map_id, "the leader is out of this instance: leaving it");
+                if self
+                    .group_plan
+                    .left_instance_at
+                    .is_none_or(|t| now.duration_since(t) > LEAVE_INSTANCE_AGAIN)
+                {
+                    info!(
+                        map = self.world.world_id,
+                        leader_map = leader.map_id,
+                        "the leader is out of this instance: leaving it"
+                    );
                     if !player && self.in_group_instance() {
                         // among bots: out of the group, and the server moves us to the exit
                         self.leave_to_get_out(s)?;
@@ -1016,25 +1327,56 @@ impl Bot<'_> {
                     }
                     self.group_plan.left_instance_at = Some(now);
                 }
-                self.state = State::Idle { until: now + Duration::from_secs(1) };
+                self.state = State::Idle {
+                    until: now + Duration::from_secs(1),
+                };
                 return Ok(FollowerTurn::Busy);
             }
         }
         if leader.map_id != self.world.world_id {
-            let Some(brain) = self.brain.take() else { return Ok(FollowerTurn::LeaderOutOfReach) };
-            let way = if player { brain.route_following(&self.world, &[leader.map_id]) } else { brain.route(&self.world, &[leader.map_id]) };
+            let Some(brain) = self.brain.take() else {
+                return Ok(FollowerTurn::LeaderOutOfReach);
+            };
+            let way = if player {
+                brain.route_following(&self.world, &[leader.map_id])
+            } else {
+                brain.route(&self.world, &[leader.map_id])
+            };
             let r = match way {
                 Some((npc, hop)) => {
                     debug!(map = leader.map_id, npc, "travelling to the leader's map");
-                    self.go(s, &brain, 0, npc, Location::Travel { npc, hop }, |object_id| (Goal::Hop { object_id, hop, quest: 0 }, 1.5))
+                    self.go(
+                        s,
+                        &brain,
+                        0,
+                        npc,
+                        Location::Travel { npc, hop },
+                        |object_id| {
+                            (
+                                Goal::Hop {
+                                    object_id,
+                                    hop,
+                                    quest: 0,
+                                },
+                                1.5,
+                            )
+                        },
+                    )
                 }
                 None => Ok(false),
             };
             self.brain = Some(brain);
-            return Ok(if r? { FollowerTurn::Busy } else { FollowerTurn::LeaderOutOfReach });
+            return Ok(if r? {
+                FollowerTurn::Busy
+            } else {
+                FollowerTurn::LeaderOutOfReach
+            });
         }
         if leader.position.distance(&self.world.position) > FOLLOW_DIST {
-            debug!(distance = leader.position.distance(&self.world.position), "following the leader");
+            debug!(
+                distance = leader.position.distance(&self.world.position),
+                "following the leader"
+            );
             self.move_to(s, leader.position, FOLLOW_DIST / 2.0, Goal::Follow)?;
             if self.on_the_way() {
                 return Ok(FollowerTurn::Busy);
@@ -1051,23 +1393,53 @@ mod tests {
     use super::*;
 
     fn rec(id: u32, message: &str, size: u8, min: u8, max: u8) -> Recruitment {
-        Recruitment { id, solo: size == 1, message: message.into(), name: format!("r{id}"), size, min_level: min, max_level: max }
+        Recruitment {
+            id,
+            solo: size == 1,
+            message: message.into(),
+            name: format!("r{id}"),
+            size,
+            min_level: min,
+            max_level: max,
+        }
     }
 
     #[test]
     fn leaving() {
         let min = |m: u64| Some(Duration::from_secs(m * 60));
-        let st = |away, leader, separated, stalled| Standing { away_for: away, my_level: 10, leader_level: leader, separated_for: separated, stalled_for: stalled, party_run: false };
+        let st = |away, leader, separated, stalled| Standing {
+            away_for: away,
+            my_level: 10,
+            leader_level: leader,
+            separated_for: separated,
+            stalled_for: stalled,
+            party_run: false,
+        };
         assert_eq!(leave_reason(&st(None, Some(11), min(2), min(5))), None);
-        assert_eq!(leave_reason(&st(min(21), Some(11), None, None)), Some(LeaveReason::AwayTooLong));
+        assert_eq!(
+            leave_reason(&st(min(21), Some(11), None, None)),
+            Some(LeaveReason::AwayTooLong)
+        );
         // away for a while: nothing else counts
         assert_eq!(leave_reason(&st(min(5), Some(20), min(15), min(40))), None);
-        assert_eq!(leave_reason(&st(None, Some(14), None, None)), Some(LeaveReason::Outleveled));
+        assert_eq!(
+            leave_reason(&st(None, Some(14), None, None)),
+            Some(LeaveReason::Outleveled)
+        );
         // on an instance run nobody walks off, whatever else is true
-        let run = Standing { party_run: true, ..st(None, Some(14), min(15), min(40)) };
+        let run = Standing {
+            party_run: true,
+            ..st(None, Some(14), min(15), min(40))
+        };
         assert_eq!(leave_reason(&run), None);
-        assert_eq!(leave_reason(&st(None, Some(13), min(11), None)), Some(LeaveReason::Separated));
-        assert_eq!(leave_reason(&st(None, None, None, min(31))), Some(LeaveReason::Stalled));
+        assert_eq!(
+            leave_reason(&st(None, Some(13), min(11), None)),
+            Some(LeaveReason::Separated)
+        );
+        assert_eq!(
+            leave_reason(&st(None, None, None, min(31))),
+            Some(LeaveReason::Stalled)
+        );
     }
 
     #[test]
@@ -1078,11 +1450,17 @@ mod tests {
         assert_eq!(follow_action(town, field, false, false), Follow::Travel);
         assert_eq!(follow_action(field, inst, false, false), Follow::Travel);
         assert_eq!(follow_action(field, inst, true, false), Follow::Wait);
-        assert_eq!(follow_action(inst, field, false, true), Follow::LeaveInstance);
+        assert_eq!(
+            follow_action(inst, field, false, true),
+            Follow::LeaveInstance
+        );
         // a leader inside a group instance: we travel there (through its door), from the field or
         // from another instance's exit first
         assert_eq!(follow_action(field, inst, false, false), Follow::Travel);
-        assert_eq!(follow_action(inst + 1, inst, false, true), Follow::LeaveInstance);
+        assert_eq!(
+            follow_action(inst + 1, inst, false, true),
+            Follow::LeaveInstance
+        );
         // (an alliance's instance is as closed to us as a solo one)
         assert_eq!(follow_action(field, inst, true, false), Follow::Wait);
         assert_eq!(follow_action(inst, 300020000, true, true), Follow::Wait);
@@ -1095,28 +1473,137 @@ mod tests {
         assert_eq!(map_of("LFG anyone"), None);
         let map = 220010000;
         // same map, levels within 3, room left
-        assert!(recruitment_fits(&rec(5, "Group up @220010000", 2, 7, 9), 1, "me", 8, map, None));
-        assert!(!recruitment_fits(&rec(5, "Group up @210010000", 2, 7, 9), 1, "me", 8, map, None));
-        assert!(!recruitment_fits(&rec(5, "Group up @220010000", 2, 4, 9), 1, "me", 8, map, None));
-        assert!(!recruitment_fits(&rec(5, "Group up @220010000", 6, 8, 8), 1, "me", 8, map, None));
-        assert!(!recruitment_fits(&rec(1, "Group up @220010000", 1, 8, 8), 1, "me", 8, map, None));
+        assert!(recruitment_fits(
+            &rec(5, "Group up @220010000", 2, 7, 9),
+            1,
+            "me",
+            8,
+            map,
+            None
+        ));
+        assert!(!recruitment_fits(
+            &rec(5, "Group up @210010000", 2, 7, 9),
+            1,
+            "me",
+            8,
+            map,
+            None
+        ));
+        assert!(!recruitment_fits(
+            &rec(5, "Group up @220010000", 2, 4, 9),
+            1,
+            "me",
+            8,
+            map,
+            None
+        ));
+        assert!(!recruitment_fits(
+            &rec(5, "Group up @220010000", 6, 8, 8),
+            1,
+            "me",
+            8,
+            map,
+            None
+        ));
+        assert!(!recruitment_fits(
+            &rec(1, "Group up @220010000", 1, 8, 8),
+            1,
+            "me",
+            8,
+            map,
+            None
+        ));
         // our own group's recruitment (team id, our name)
-        assert!(!recruitment_fits(&rec(77, "Group up @220010000", 3, 8, 8), 1, "r77", 8, map, None));
+        assert!(!recruitment_fits(
+            &rec(77, "Group up @220010000", 3, 8, 8),
+            1,
+            "r77",
+            8,
+            map,
+            None
+        ));
         // a player's recruitment without a map: levels only
-        assert!(recruitment_fits(&rec(5, "LFG", 3, 6, 9), 1, "me", 8, map, None));
-        let app = |player, message: &str, level| Application { player, message: message.into(), name: format!("a{player}"), class_id: 9, level };
-        assert!(applicant_fits(&app(7, "Can help @220010000", 10), 1, 8, map, None));
-        assert!(!applicant_fits(&app(7, "Can help @220010000", 12), 1, 8, map, None));
-        assert!(!applicant_fits(&app(7, "Can help @210010000", 8), 1, 8, map, None));
+        assert!(recruitment_fits(
+            &rec(5, "LFG", 3, 6, 9),
+            1,
+            "me",
+            8,
+            map,
+            None
+        ));
+        let app = |player, message: &str, level| Application {
+            player,
+            message: message.into(),
+            name: format!("a{player}"),
+            class_id: 9,
+            level,
+        };
+        assert!(applicant_fits(
+            &app(7, "Can help @220010000", 10),
+            1,
+            8,
+            map,
+            None
+        ));
+        assert!(!applicant_fits(
+            &app(7, "Can help @220010000", 12),
+            1,
+            8,
+            map,
+            None
+        ));
+        assert!(!applicant_fits(
+            &app(7, "Can help @210010000", 8),
+            1,
+            8,
+            map,
+            None
+        ));
         // bots after the same instance find each other across maps
         let inst = Some(320100000);
         assert_eq!(instance_of("LFG Fire Temple #320100000 @210020000"), inst);
-        assert_eq!(map_of("LFG Fire Temple #320100000 @210020000"), Some(210020000));
+        assert_eq!(
+            map_of("LFG Fire Temple #320100000 @210020000"),
+            Some(210020000)
+        );
         assert_eq!(instance_of("Group up @210020000"), None);
-        assert!(recruitment_fits(&rec(5, "LFG Fire Temple #320100000 @210020000", 2, 7, 9), 1, "me", 8, map, inst));
-        assert!(!recruitment_fits(&rec(5, "LFG Fire Temple #320100000 @210020000", 2, 7, 9), 1, "me", 8, map, None));
-        assert!(!recruitment_fits(&rec(5, "LFG Nochsana #300030000 @210020000", 2, 7, 9), 1, "me", 8, map, inst));
-        assert!(applicant_fits(&app(7, "Can help #320100000 @210010000", 8), 1, 8, map, inst));
-        assert!(!applicant_fits(&app(7, "Can help #320100000 @210010000", 12), 1, 8, map, inst));
+        assert!(recruitment_fits(
+            &rec(5, "LFG Fire Temple #320100000 @210020000", 2, 7, 9),
+            1,
+            "me",
+            8,
+            map,
+            inst
+        ));
+        assert!(!recruitment_fits(
+            &rec(5, "LFG Fire Temple #320100000 @210020000", 2, 7, 9),
+            1,
+            "me",
+            8,
+            map,
+            None
+        ));
+        assert!(!recruitment_fits(
+            &rec(5, "LFG Nochsana #300030000 @210020000", 2, 7, 9),
+            1,
+            "me",
+            8,
+            map,
+            inst
+        ));
+        assert!(applicant_fits(
+            &app(7, "Can help #320100000 @210010000", 8),
+            1,
+            8,
+            map,
+            inst
+        ));
+        assert!(!applicant_fits(
+            &app(7, "Can help #320100000 @210010000", 12),
+            1,
+            8,
+            map,
+            inst
+        ));
     }
 }
