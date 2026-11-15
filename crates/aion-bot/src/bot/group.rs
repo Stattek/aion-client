@@ -794,6 +794,10 @@ impl Bot<'_> {
     /// Shares our next active quest with the group (one every 2 s) while another of our bots is
     /// in it; a member joining gets them all offered again.
     fn share_quests(&mut self, s: &Session, now: Instant) -> Result<(), ClientError> {
+        // sharing quests is annoying to players
+        if self.player_led(){
+            return Ok(());
+        }
         let Some(g) = self.world.group.as_ref() else { return Ok(()) };
         let size = g.members.len();
         let bots = g.members.values().any(|m| m.info.name.as_deref().is_some_and(|n| COORD.is_bot_name(n)));
