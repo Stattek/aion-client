@@ -232,6 +232,8 @@ fn enterable(instance: Option<u8>, destination: bool, party: bool) -> bool {
 
 /// Bots in a group before they take on a group quest or a group instance on their own.
 pub const PARTY_MIN: usize = 3;
+/// A monster this many levels below us is no threat whatever its rating (`bot/pulls.rs`).
+pub const EASY_BELOW: u8 = 6;
 
 /// The group the bot is in, as far as party quests care (`Brain::set_party`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -272,9 +274,11 @@ struct Pickup {
     starters: Vec<(u32, u32)>,
 }
 
-/// A flight transport within a map: talk to `npc` (standing at `start`), fly `seconds`, land at
-/// `end`. All flight routes in the data start and end on the same map, so they are shortcuts
-/// (across gaps the navmesh can't cross, or much shorter than walking), not map changes.
+/// A flight transport or teleport within a map: talk to `npc` (standing at `start`), fly
+/// `seconds` (a teleport: `TELEPORT_SECONDS`), land at `end`. All flight routes in the data
+/// start and end on the same map, so they are shortcuts (across gaps the navmesh can't cross,
+/// or much shorter than walking), not map changes; so are teleports that stay on the map (the
+/// Abyss landings' teleporters to the islands nearby).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Flight {
     pub npc: u32,
@@ -284,7 +288,12 @@ pub struct Flight {
     pub seconds: f32,
     pub price: u32,
     required_quest: Option<u32>,
+    /// The fortress the landing belongs to: only for the race that holds it.
+    pub fortress: Option<u32>,
 }
+
+/// What a teleport within a map counts as, in seconds of flight (the animation and the loading).
+const TELEPORT_SECONDS: f32 = 8.0;
 
 /// Where to find an NPC: an object in sight, its nearest spawn spot on this map, or the first
 /// hop of the way to a map it spawns on.
@@ -502,7 +511,12 @@ impl Brain {
         match need.instance {
             _ if need.alliance => need.instance.is_some() || self.party.enabled,
             Some(map) => !self.party.ready() || !self.instance_open(world, map),
-            None => self.party.enabled && !self.party.ready(),
+            None if need.group_tag => self.party.enabled && !self.party.ready(),
+            // elites to kill: a pair is enough (`pulls`), and far below our level they are easy
+            None => need.elite_level.is_some_and(|l| {
+                let level = world.stats.level.min(255) as u8;
+                self.party.enabled && !self.party.player_led && self.party.size < 2 && l.saturating_add(EASY_BELOW) > level
+            }),
         }
     }
 
@@ -518,7 +532,7 @@ impl Brain {
             let need = self.data.group_need(quest).filter(|n| !n.alliance)?;
             let t = self.data.quests.get(quest).filter(|t| self.wanted(t))?;
             let fit = level >= t.min_level && level - t.min_level <= LEVEL_FIT && need.instance.is_none_or(|m| self.instance_open(world, m));
-            (fit && !self.shelved(quest)).then_some(need.instance)
+            (fit && !self.shelved(quest) && self.held(world, quest)).then_some(need.instance)
         };
         let active = world
             .quests
@@ -1015,7 +1029,7 @@ impl Brain {
     /// What moving needs from the game data, for the bot to keep while the brain is busy (it is
     /// taken out of the bot while a quest task runs, and quest walks are what fly or take flights).
     pub fn travel(&self) -> Travel {
-        Travel { data: self.data.clone(), flights: self.flights.clone() }
+        Travel { data: self.data.clone(), flights: self.flights.clone(), race: self.race }
     }
 
     /// No path to this spot: skip it for a while. Returns whether the NPC has another spot on
@@ -1828,18 +1842,25 @@ fn serves(data: &GameData, npc: u32, race: QuestRace) -> bool {
 pub struct Travel {
     pub data: Arc<GameData>,
     flights: Arc<HashMap<u32, Vec<Flight>>>,
+    race: QuestRace,
 }
 
 impl Travel {
-    /// Flight transports on the current map this character may take (quest done, kinah).
+    /// Flight transports and teleports on the current map this character may take (quest
+    /// done, kinah, and for a fortress's landing: our race holds it and it takes teleports).
     pub fn flights<'a>(&'a self, world: &'a World) -> impl Iterator<Item = &'a Flight> {
-        usable_flights(&self.flights, world)
+        usable_flights(&self.flights, world, self.race)
     }
 }
 
-fn usable_flights<'a>(flights: &'a HashMap<u32, Vec<Flight>>, world: &'a World) -> impl Iterator<Item = &'a Flight> {
+fn usable_flights<'a>(flights: &'a HashMap<u32, Vec<Flight>>, world: &'a World, race: QuestRace) -> impl Iterator<Item = &'a Flight> {
     let kinah = world.item_count(KINAH);
-    flights.get(&world.world_id).into_iter().flatten().filter(move |f| f.required_quest.is_none_or(|q| world.is_completed(q)) && kinah >= f.price as u64)
+    let race_id = if race == QuestRace::Asmodians { 1 } else { 0 };
+    flights.get(&world.world_id).into_iter().flatten().filter(move |f| {
+        f.required_quest.is_none_or(|q| world.is_completed(q))
+            && kinah >= f.price as u64
+            && f.fortress.is_none_or(|id| world.sieges.get(&id).is_some_and(|l| l.can_teleport && l.race == race_id))
+    })
 }
 
 /// Flight transports by map, starting at each spawn of their teleporter.
@@ -1858,6 +1879,23 @@ pub fn flights(data: &GameData, race: QuestRace) -> HashMap<u32, Vec<Flight>> {
                     seconds: path.seconds,
                     price: l.price,
                     required_quest: l.required_quest,
+                    fortress: aion_data::siege::teleport_fortress(l.loc_id),
+                });
+            }
+        }
+        // teleports that stay on the map
+        for l in locs.iter().filter(|l| l.kind == aion_data::TeleportKind::Regular) {
+            let Some(to) = data.travel.teleport_locations.get(&l.loc_id) else { continue };
+            for spot in data.quests.spots(npc, to.map_id) {
+                flights.entry(to.map_id).or_default().push(Flight {
+                    npc,
+                    loc_id: l.loc_id,
+                    start: Position { x: spot.x, y: spot.y, z: spot.z, heading: 0 },
+                    end: Position { x: to.x, y: to.y, z: to.z, heading: 0 },
+                    seconds: TELEPORT_SECONDS,
+                    price: l.price,
+                    required_quest: l.required_quest.or(daeva_only(npc)),
+                    fortress: aion_data::siege::teleport_fortress(l.loc_id),
                 });
             }
         }
@@ -2592,6 +2630,69 @@ mod tests {
         assert_eq!(need(900), Some(None));
     }
 
+    /// Teleports that stay on the map (the Abyss landings' teleporters) are shortcuts like
+    /// flight transports; those into a fortress only for the race that holds it.
+    #[test]
+    fn teleports_within_a_map_are_shortcuts() {
+        use aion_data::{Point, Spot, TeleLocation, TeleportKind};
+        use aion_proto::game::sm::SiegeLoc;
+        let mut data = GameData {
+            skills: Default::default(),
+            motions: Default::default(),
+            quests: Default::default(),
+            travel: Default::default(),
+            items: Default::default(),
+            decomposables: Default::default(),
+            doors: Default::default(),
+            solo_quests: Default::default(),
+            group_quests: Default::default(),
+            siege: Default::default(),
+            recipes: Default::default(),
+            xp: Default::default(),
+        };
+        let loc = |loc_id, price| TeleLocation { loc_id, kind: TeleportKind::Regular, teleport_id: 0, price, required_quest: None };
+        // the teleporter stands on map 4: to an island on it (loc 42), into a fortress on it
+        // (loc 36: Siel's Western, 1131), to another map (loc 4), and a flight with no path
+        data.quests.spawns.insert(900, vec![Spot { map_id: 4, x: 10.0, y: 20.0, z: 30.0 }]);
+        data.travel.teleporters.insert(900, vec![loc(42, 1500), loc(36, 2300), loc(4, 500), TeleLocation { loc_id: 43, kind: TeleportKind::Flight, teleport_id: 43001, price: 1200, required_quest: None }]);
+        data.travel.teleport_locations.insert(42, Point { map_id: 4, x: 900.0, y: 800.0, z: 70.0 });
+        data.travel.teleport_locations.insert(36, Point { map_id: 4, x: 500.0, y: 500.0, z: 50.0 });
+        data.travel.teleport_locations.insert(4, Point { map_id: 2, x: 0.0, y: 0.0, z: 0.0 });
+        data.travel.teleport_locations.insert(43, Point { map_id: 4, x: 0.0, y: 0.0, z: 0.0 });
+        let all = flights(&data, QuestRace::Elyos);
+        assert_eq!(all.keys().copied().collect::<Vec<_>>(), vec![4], "nothing for the other map");
+        let mut locs: Vec<(u32, Option<u32>)> = all[&4].iter().map(|f| (f.loc_id, f.fortress)).collect();
+        locs.sort_unstable();
+        assert_eq!(locs, vec![(36, Some(1131)), (42, None)]);
+        let island = all[&4].iter().find(|f| f.loc_id == 42).unwrap();
+        assert_eq!((island.npc, island.price, island.seconds), (900, 1500, TELEPORT_SECONDS));
+        assert_eq!((island.start.x, island.start.z, island.end.x, island.end.z), (10.0, 30.0, 900.0, 70.0));
+        // the travel graph between maps still has only the hop to map 2
+        let edges = travel_edges(&data, QuestRace::Elyos);
+        assert_eq!(edges[&4].iter().map(|e| e.to_map).collect::<Vec<_>>(), vec![2]);
+
+        let usable = |world: &World, race| {
+            let mut v: Vec<u32> = usable_flights(&all, world, race).map(|f| f.loc_id).collect();
+            v.sort_unstable();
+            v
+        };
+        let mut world = World::new(1, 4, Position::default());
+        assert!(usable(&world, QuestRace::Elyos).is_empty(), "no kinah");
+        world.inventory.insert(7, (KINAH, 2000));
+        assert_eq!(usable(&world, QuestRace::Elyos), vec![42], "the fortress costs more, and isn't ours");
+        world.inventory.insert(7, (KINAH, 50_000));
+        assert_eq!(usable(&world, QuestRace::Elyos), vec![42], "no siege state: not ours");
+        let held = |race, can_teleport| SiegeLoc { id: 1131, legion_id: 0, race, vulnerable: false, can_teleport, next_state: 0 };
+        world.sieges.insert(1131, held(0, true));
+        assert_eq!(usable(&world, QuestRace::Elyos), vec![36, 42]);
+        assert_eq!(usable(&world, QuestRace::Asmodians), vec![42], "held by the other race");
+        world.sieges.insert(1131, held(0, false));
+        assert_eq!(usable(&world, QuestRace::Elyos), vec![42], "ours, but it takes no teleports now");
+        // on another map: none of them
+        world.world_id = 2;
+        assert!(usable(&world, QuestRace::Elyos).is_empty());
+    }
+
     /// Map 1 (here) has a teleporter to map 2 (500 kinah) and map 3 (50 000 kinah). Quest 10
     /// starts here (level 3), 20 on map 2 (level 10), 30 on map 3 (level 11), 40 on map 2
     /// (level 11, needs quest 99 done).
@@ -2821,9 +2922,11 @@ mod tests {
         data.travel.teleporters = brain.data.travel.teleporters.clone();
         data.travel.teleport_locations = brain.data.travel.teleport_locations.clone();
         data.travel.maps.insert(3, aion_data::MapInfo { instance: true, max_members: Some(6), enter_levels: [(11, 12); 2], ..Default::default() });
-        data.group_quests.insert(20, aion_data::GroupNeed { instance: None, alliance: false });
-        data.group_quests.insert(30, aion_data::GroupNeed { instance: Some(3), alliance: false });
-        data.group_quests.insert(10, aion_data::GroupNeed { instance: None, alliance: true });
+        data.group_quests.insert(20, aion_data::GroupNeed { instance: None, alliance: false, group_tag: true, elite_level: None });
+        // (40: its targets are level-12 elites)
+        data.group_quests.insert(40, aion_data::GroupNeed { elite_level: Some(12), ..Default::default() });
+        data.group_quests.insert(30, aion_data::GroupNeed { instance: Some(3), ..Default::default() });
+        data.group_quests.insert(10, aion_data::GroupNeed { alliance: true, ..Default::default() });
         world.inventory.insert(7, (KINAH, 100_000));
         world.nearby_quests = vec![(10, true), (20, true), (30, true)];
         (Brain::new(Arc::new(data), QuestFocus::All, Race::Elyos, 0), world)
@@ -2871,6 +2974,16 @@ mod tests {
         brain.forget_refused_instances();
         brain.set_party(Party { size: 2, player_led: true, enabled: false });
         assert!(!brain.held(&world, 20) && !brain.held(&world, 30));
+        // elites to kill: not alone, a pair will do; far above their level they are easy
+        brain.set_party(party(1, true));
+        assert!(brain.held(&world, 40));
+        brain.set_party(party(2, true));
+        assert!(!brain.held(&world, 40));
+        brain.set_party(party(1, false));
+        assert!(!brain.held(&world, 40), "bots that form no parties play it as before");
+        brain.set_party(party(1, true));
+        world.stats.level = 18;
+        assert!(!brain.held(&world, 40));
     }
 
     /// Every group instance our quests go to can be entered through a portal from an open map and

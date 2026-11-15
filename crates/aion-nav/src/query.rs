@@ -81,6 +81,33 @@ impl NavMap {
         self.loaded.read().unwrap().tiles.len()
     }
 
+    /// Places to land on, spread over the whole map: per box of `cell` m (horizontal) by
+    /// `cell_z` m (height) that has navmesh in it, the middle of its largest polygon.
+    pub fn landing_spots(&self, cell: f32, cell_z: f32) -> Vec<[f32; 3]> {
+        let mut best: HashMap<(i32, i32, i32), (f32, [f32; 3])> = HashMap::new();
+        for key in self.file.tiles.keys() {
+            let Some(Ok(tile)) = self.file.tile(*key) else { continue };
+            for poly in &tile.polygons {
+                let pts: Vec<[f32; 3]> = poly.iter().filter_map(|&i| tile.vertices.get(i as usize).copied()).collect();
+                if pts.len() < 3 {
+                    continue;
+                }
+                let n = pts.len() as f32;
+                let c = [pts.iter().map(|p| p[0]).sum::<f32>() / n, pts.iter().map(|p| p[1]).sum::<f32>() / n, pts.iter().map(|p| p[2]).sum::<f32>() / n];
+                // shoelace, on the horizontal plane
+                let area = (0..pts.len()).map(|i| { let (a, b) = (pts[i], pts[(i + 1) % pts.len()]); a[0] * b[1] - b[0] * a[1] }).sum::<f32>().abs() / 2.0;
+                let k = ((c[0] / cell).floor() as i32, (c[1] / cell).floor() as i32, (c[2] / cell_z).floor() as i32);
+                let e = best.entry(k).or_insert((0.0, c));
+                if area > e.0 {
+                    *e = (area, c);
+                }
+            }
+        }
+        let mut out: Vec<[f32; 3]> = best.into_values().filter(|(area, _)| *area >= 1.0).map(|(_, c)| c).collect();
+        out.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])).then(a[2].total_cmp(&b[2])));
+        out
+    }
+
     /// Loads every tile of the map.
     pub fn load_all(&self) {
         let keys: Vec<(u32, u32)> = self.file.tiles.keys().copied().collect();
@@ -203,11 +230,13 @@ pub struct NavRegistry {
     maps: Mutex<HashMap<u32, Option<Arc<NavMap>>>>,
     /// Door boxes by map (`doors.txt`), read on first use.
     doors: std::sync::OnceLock<HashMap<u32, Vec<crate::doors::DoorBox>>>,
+    /// Fortress shield meshes by map (`shields.txt`), read on first use.
+    shields: std::sync::OnceLock<HashMap<u32, Vec<crate::shields::Shield>>>,
 }
 
 impl NavRegistry {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, maps: Mutex::new(HashMap::new()), doors: std::sync::OnceLock::new() }
+        Self { dir, maps: Mutex::new(HashMap::new()), doors: std::sync::OnceLock::new(), shields: std::sync::OnceLock::new() }
     }
 
     /// The boxes of a map's doors (`aion-nav-build --doors`); none when that file is missing.
@@ -220,6 +249,20 @@ impl NavRegistry {
                 info!(maps = doors.len(), doors = doors.values().map(Vec::len).sum::<usize>(), "door boxes loaded");
             }
             doors
+        });
+        all.get(&map_id).map_or(&[], Vec::as_slice)
+    }
+
+    /// A map's fortress shields (`aion-nav-build --shields`); none when that file is missing.
+    pub fn shields(&self, map_id: u32) -> &[crate::shields::Shield] {
+        let all = self.shields.get_or_init(|| {
+            let shields = crate::shields::read_shields(&self.dir);
+            if shields.is_empty() {
+                warn!(dir = %self.dir.display(), "no shields.txt (aion-nav-build --shields): fortress shields are unknown");
+            } else {
+                info!(maps = shields.len(), shields = shields.values().map(Vec::len).sum::<usize>(), "fortress shields loaded");
+            }
+            shields
         });
         all.get(&map_id).map_or(&[], Vec::as_slice)
     }

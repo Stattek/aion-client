@@ -34,6 +34,9 @@ pub struct Stats {
     /// Sieges joined, and siege NPCs we went for that died (gates, generators, bosses, guards).
     pub siege_joins: AtomicU64,
     pub siege_kills: AtomicU64,
+    /// Fights back against players of the other race who attacked us, and those we killed.
+    pub pvp_fights: AtomicU64,
+    pub pvp_kills: AtomicU64,
     /// Chat lines said, and of those queued, the answers to someone (`--chat`).
     pub chat_said: AtomicU64,
     pub chat_replies: AtomicU64,
@@ -53,6 +56,9 @@ pub struct Stats {
     /// Group loot rolls we took part in (not passes), and the ones we won.
     pub rolls: AtomicU64,
     pub rolls_won: AtomicU64,
+    /// Fights with elites and bosses a party started together, and times a bot sat down to rest.
+    pub pulls: AtomicU64,
+    pub rests: AtomicU64,
     /// Experience all bots gained.
     pub xp: AtomicU64,
     pub packets_in: AtomicU64,
@@ -65,7 +71,7 @@ impl Stats {
 
     pub fn summary(&self) -> String {
         format!(
-            "in_world={} logins={} login_failures={} disconnects={} kills={} deaths={} resurrected={} attacks={} attack_rejects={} casts={} skill_hits={} loots={} moves={} no_path={} quest_updates={} quests_done={} consumables={} sold={} listed={} relisted={} bought={} escapes={} siege_joins={} siege_kills={} chat_said={} chat_replies={} gathers={} skill_ups={} trained={} crafts={} craft_fails={} work_orders={} instance_runs={} instance_wipes={} rolls={} rolls_won={} xp={} packets_in={}",
+            "in_world={} logins={} login_failures={} disconnects={} kills={} deaths={} resurrected={} attacks={} attack_rejects={} casts={} skill_hits={} loots={} moves={} no_path={} quest_updates={} quests_done={} consumables={} sold={} listed={} relisted={} bought={} escapes={} siege_joins={} siege_kills={} pvp_fights={} pvp_kills={} chat_said={} chat_replies={} gathers={} skill_ups={} trained={} crafts={} craft_fails={} work_orders={} instance_runs={} instance_wipes={} rolls={} rolls_won={} pulls={} rests={} xp={} packets_in={}",
             self.in_world.load(Relaxed),
             self.logins.load(Relaxed),
             self.login_failures.load(Relaxed),
@@ -90,6 +96,8 @@ impl Stats {
             self.escapes.load(Relaxed),
             self.siege_joins.load(Relaxed),
             self.siege_kills.load(Relaxed),
+            self.pvp_fights.load(Relaxed),
+            self.pvp_kills.load(Relaxed),
             self.chat_said.load(Relaxed),
             self.chat_replies.load(Relaxed),
             self.gathers.load(Relaxed),
@@ -102,6 +110,8 @@ impl Stats {
             self.instance_wipes.load(Relaxed),
             self.rolls.load(Relaxed),
             self.rolls_won.load(Relaxed),
+            self.pulls.load(Relaxed),
+            self.rests.load(Relaxed),
             self.xp.load(Relaxed),
             self.packets_in.load(Relaxed),
         )

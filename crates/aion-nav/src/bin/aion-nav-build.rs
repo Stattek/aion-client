@@ -37,6 +37,10 @@ struct Args {
     /// with geodata; no navmesh is built.
     #[arg(long)]
     doors: bool,
+    /// Only write `shields.txt` (the triangles of every fortress shield mesh, by map) for all
+    /// maps with geodata; no navmesh is built.
+    #[arg(long)]
+    shields: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -45,7 +49,7 @@ fn main() -> anyhow::Result<()> {
         .with_target(false)
         .init();
     let args = Args::parse();
-    let maps = if args.all || args.doors { geo::map_ids(&args.geo)? } else { args.maps.clone() };
+    let maps = if args.all || args.doors || args.shields { geo::map_ids(&args.geo)? } else { args.maps.clone() };
     anyhow::ensure!(!maps.is_empty(), "nothing to build: pass --map <id> or --all");
 
     let started = Instant::now();
@@ -63,6 +67,19 @@ fn main() -> anyhow::Result<()> {
         }
         let path = aion_nav::doors::write_doors(&args.out, &out)?;
         info!(maps = out.len(), doors = out.iter().map(|(_, d)| d.len()).sum::<usize>(), "wrote {}", path.display());
+        return Ok(());
+    }
+    if args.shields {
+        let mut out = Vec::new();
+        for map_id in maps {
+            let Ok(map) = GeoMap::load_instances(&args.geo, map_id, &models) else { continue };
+            if !map.shields.is_empty() {
+                info!(map_id, shields = map.shields.len(), triangles = map.shields.iter().map(|s| s.triangles.len()).sum::<usize>(), "shields");
+                out.push((map_id, map.shields));
+            }
+        }
+        let path = aion_nav::shields::write_shields(&args.out, &out)?;
+        info!(maps = out.len(), shields = out.iter().map(|(_, s)| s.len()).sum::<usize>(), "wrote {}", path.display());
         return Ok(());
     }
     let params = BuildParams::default();

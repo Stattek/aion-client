@@ -68,7 +68,31 @@ struct GroupCoord {
     /// A member found nothing left to do in this instance, which has no exit to walk to: the
     /// bots leave the group to be moved out (map, when).
     run_ended: Option<(u32, Instant)>,
+    /// A tough monster a member wants pulled by the party's puller (`bot/pulls.rs`).
+    pull: Option<PullCall>,
+    /// Tough monsters the party left be (pull key), and when.
+    pulls_skipped: HashMap<u32, Instant>,
 }
+
+/// A member's call for a pull: the party gathers by the monster and its puller starts the fight.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PullCall {
+    /// What names the pull (the pack's lowest object id).
+    pub key: u32,
+    /// The monster to pull, and where it stood.
+    pub target: u32,
+    pub at: Position,
+    pub map: u32,
+    /// When the first member called: the party's wait runs from here.
+    pub since: Instant,
+    /// When a member last asked for it.
+    seen: Instant,
+}
+
+/// A pull call nobody repeated for this long is over (the callers went on, or the fight began).
+const PULL_STALE: Duration = Duration::from_secs(10);
+/// How long a pull the party gave up stays given up.
+pub const PULL_SKIPPED_FOR: Duration = Duration::from_secs(120);
 
 /// A rally flag not refreshed for this long is over (the driver went on, or away).
 const RALLY_STALE: Duration = Duration::from_secs(30);
@@ -253,6 +277,61 @@ impl Coordinator {
     pub fn rallying(&self, group: u32) -> bool {
         let groups = self.groups.lock().unwrap();
         groups.get(&group).is_some_and(|g| g.rally.is_some_and(|t| t.elapsed() < RALLY_STALE))
+    }
+
+    /// Calls for (or repeats the call for) a pull of `target`. Gives the group's live call: this
+    /// one, or an earlier one for another monster (one pull at a time). `None` when the party
+    /// gave this pull up lately (`end_pull` with `skipped`).
+    pub fn call_pull(&self, group: u32, key: u32, target: u32, map: u32, at: Position) -> Option<PullCall> {
+        self.call_pull_at(group, key, target, map, at, Instant::now())
+    }
+
+    fn call_pull_at(&self, group: u32, key: u32, target: u32, map: u32, at: Position, now: Instant) -> Option<PullCall> {
+        let mut groups = self.groups.lock().unwrap();
+        let g = groups.entry(group).or_default();
+        g.pulls_skipped.retain(|_, t| now.duration_since(*t) < PULL_SKIPPED_FOR);
+        if g.pulls_skipped.contains_key(&key) {
+            return None;
+        }
+        match &mut g.pull {
+            Some(c) if now.duration_since(c.seen) < PULL_STALE && c.map == map => {
+                if c.key == key {
+                    c.seen = now;
+                }
+                Some(*c)
+            }
+            slot => {
+                let c = PullCall { key, target, at, map, since: now, seen: now };
+                *slot = Some(c);
+                Some(c)
+            }
+        }
+    }
+
+    /// The group's live pull call.
+    pub fn pull_call(&self, group: u32) -> Option<PullCall> {
+        let groups = self.groups.lock().unwrap();
+        groups.get(&group).and_then(|g| g.pull).filter(|c| c.seen.elapsed() < PULL_STALE)
+    }
+
+    /// A member resting for the called pull keeps the call alive meanwhile.
+    pub fn keep_pull(&self, group: u32, key: u32) {
+        let mut groups = self.groups.lock().unwrap();
+        if let Some(c) = groups.get_mut(&group).and_then(|g| g.pull.as_mut()).filter(|c| c.key == key && c.seen.elapsed() < PULL_STALE) {
+            c.seen = Instant::now();
+        }
+    }
+
+    /// The call for `key` is over: the fight began, or (`skipped`) the party leaves it be.
+    pub fn end_pull(&self, group: u32, key: u32, skipped: bool) {
+        let mut groups = self.groups.lock().unwrap();
+        let g = groups.entry(group).or_default();
+        if g.pull.is_some_and(|c| c.key == key) {
+            g.pull = None;
+        }
+        if skipped {
+            g.pulls_skipped.insert(key, Instant::now());
+        }
     }
 
     /// The group's run in instance `map` is over, and the way out is leaving the group.
@@ -440,5 +519,34 @@ mod tests {
         wants.insert(4, (Some(w4), Instant::now()));
         wants.insert(5, (Some(w5), Instant::now()));
         assert_eq!(pick_driver(&wants, &last, Some(1), want(1, 5, 100.0).as_ref()), Some(2));
+    }
+
+    #[test]
+    fn pull_calls() {
+        let c = Coordinator::default();
+        let at = Position { x: 1.0, y: 2.0, z: 3.0, heading: 0 };
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        // the first call starts the party's clock; repeating it keeps the clock
+        let first = c.call_pull_at(7, 100, 101, 1, at, t0).unwrap();
+        assert_eq!((first.key, first.target, first.since), (100, 101, t0));
+        assert_eq!(c.call_pull_at(7, 100, 100, 1, at, t0 + s(5)).map(|p| (p.target, p.since)), Some((101, t0)));
+        // one pull at a time: another monster's caller is told of the live call
+        assert_eq!(c.call_pull_at(7, 200, 200, 1, at, t0 + s(6)).map(|p| p.key), Some(100));
+        // other groups have their own
+        assert_eq!(c.call_pull_at(8, 200, 200, 1, at, t0 + s(6)).map(|p| p.key), Some(200));
+        // nobody repeated it for a while (or the party changed map): the next call is a new one
+        assert_eq!(c.call_pull_at(7, 200, 200, 1, at, t0 + s(5) + PULL_STALE).map(|p| (p.key, p.since)), Some((200, t0 + s(5) + PULL_STALE)));
+        assert_eq!(c.call_pull_at(7, 300, 300, 2, at, t0 + s(6) + PULL_STALE).map(|p| p.key), Some(300));
+        // the fight began: the call is over, and a new one may follow
+        assert!(c.pull_call(7).is_some());
+        c.end_pull(7, 300, false);
+        assert!(c.pull_call(7).is_none());
+        assert!(c.call_pull(7, 300, 300, 2, at).is_some());
+        // given up: not called again for a while
+        c.end_pull(7, 300, true);
+        assert!(c.call_pull(7, 300, 300, 2, at).is_none());
+        assert!(c.call_pull(7, 301, 301, 2, at).is_some());
+        assert!(c.call_pull_at(7, 300, 300, 2, at, Instant::now() + PULL_SKIPPED_FOR).is_some());
     }
 }

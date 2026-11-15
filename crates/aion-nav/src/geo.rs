@@ -316,6 +316,8 @@ pub struct GeoMap {
     pub missing_models: usize,
     /// The door meshes among them (`DespawnableType` 6 and 7: a door's closed and open state).
     pub doors: Vec<crate::doors::GeoDoor>,
+    /// Fortress shields: the meshes with material 11, whatever else their instance is.
+    pub shields: Vec<crate::shields::Shield>,
 }
 
 impl GeoMap {
@@ -365,6 +367,18 @@ impl GeoMap {
             let kind = c.u8()?;
             let id = c.u16()?;
             let _town_level = c.u8()?;
+            if let Some(model) = models.by_name.get(&name) {
+                if model.meshes.iter().any(|m| m.material == crate::shields::SHIELD_MATERIAL) && !crate::shields::ignored(self.map_id, &name) {
+                    let inst = Instance::new(model.clone(), r, scale, t);
+                    let mut triangles = Vec::new();
+                    for m in model.meshes.iter().filter(|m| m.material == crate::shields::SHIELD_MATERIAL) {
+                        triangles.extend(m.triangles.iter().map(|t| t.map(|i| inst.apply(m.vertices[i as usize]))));
+                    }
+                    if !triangles.is_empty() {
+                        self.shields.push(crate::shields::Shield::new(triangles));
+                    }
+                }
+            }
             if kind > 0 {
                 self.despawnable += 1;
                 if let (6 | 7, Some(model)) = (kind, models.by_name.get(&name)) {

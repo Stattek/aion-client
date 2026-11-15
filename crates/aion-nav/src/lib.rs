@@ -9,6 +9,7 @@ pub mod doors;
 pub mod geo;
 pub mod links;
 pub mod query;
+pub mod shields;
 pub mod stitch;
 pub mod store;
 
@@ -22,6 +23,7 @@ pub use build::{BuildParams, TileGrid};
 pub use doors::DoorBox;
 pub use links::{Leap, LeapKind, LeapLimits};
 pub use query::{NavMap, NavRegistry};
+pub use shields::Shield;
 pub use store::NavFile;
 
 #[derive(Debug, Error)]

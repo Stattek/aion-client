@@ -368,6 +368,11 @@ pub mod emotion_type {
     pub const ATTACKMODE_IN_STANDING: u8 = 38;
     /// Sheathe the weapon standing (ACT_EVENT_PUTIN_WEAPON).
     pub const NEUTRALMODE_IN_STANDING: u8 = 39;
+    /// Sit down (ACT_EVENT_SIT_DOWN): the server's resting state, 8 × the HP and MP regeneration;
+    /// a resting character can't attack, and only STAND ends it (moving doesn't).
+    pub const SIT: u8 = 2;
+    /// Stand up (ACT_EVENT_STAND_UP).
+    pub const STAND: u8 = 3;
     /// End of a flight teleport (ACT_EVENT_PATH_FLY_LAND).
     pub const LAND_FLYTELEPORT: u8 = 7;
     /// Take off (fly zones, Daevas only).

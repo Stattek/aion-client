@@ -180,7 +180,8 @@ pub fn needs(data: &GameData, t: &QuestTemplate, race: QuestRace) -> BTreeSet<Ne
     if maps.iter().any(|m| data.travel.is_instance(*m)) {
         n.insert(Need::Instance);
     }
-    if let Some(need) = data.group_need(t.id) {
+    // (quests that only have elites to kill are played, with a party: no need of their own)
+    if let Some(need) = data.group_need(t.id).filter(|n| n.alliance || n.group_tag || n.instance.is_some()) {
         n.insert(if need.alliance { Need::Alliance } else { Need::Group });
     }
     n

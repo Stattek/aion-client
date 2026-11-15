@@ -43,11 +43,40 @@ pub struct NpcInfo {
     pub hp_percent: u8,
     pub max_hp: u32,
     pub level: u8,
+    /// Not an NPC but a player of the other race (SM_PLAYER_INFO with the enemy flag), kept
+    /// where the monsters are so that a fight with one works like any other. Template id, max
+    /// HP and level are 0 (the level isn't read).
+    pub player: bool,
 }
 
 impl NpcInfo {
+    /// A monster we may attack. Not players: those are only fought back (`is_enemy_player`).
     pub fn is_attackable(&self) -> bool {
-        matches!(self.creature_type, 0 | 8)
+        !self.player && matches!(self.creature_type, 0 | 8)
+    }
+
+    pub fn is_enemy_player(&self) -> bool {
+        self.player && self.creature_type == 0
+    }
+}
+
+/// What SM_PLAYER_INFO says of a player after the position and id (`SM_PLAYER_INFO.writeImpl`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayerDetails {
+    /// The server's "enemy" byte: 0 for a player we may attack (the other race in a PvP area,
+    /// a duel partner, …), 0x26 otherwise.
+    pub enemy: bool,
+    pub race: u8,
+    pub class_id: u8,
+    /// `CreatureState` bits (dead: 1 + 2 + 4).
+    pub state: u16,
+    pub name: String,
+    pub hp_percent: u8,
+}
+
+impl PlayerDetails {
+    pub fn dead(&self) -> bool {
+        self.state & 7 == 7
     }
 }
 
@@ -313,7 +342,8 @@ pub enum ServerPacket {
     UseObject { player: u32, target: u32, time_ms: u32, action: u8 },
     /// A player in sight, or ourselves after a move on the same map (revive at a bind point here,
     /// same-map teleports: `TeleportService.spawnOnSameMap`, which sends no SM_PLAYER_SPAWN).
-    PlayerInfo { object_id: u32, position: Position },
+    /// `details`: `None` when the rest of the packet didn't read as expected.
+    PlayerInfo { object_id: u32, position: Position, details: Option<PlayerDetails> },
     /// Teleport with an animation; answered with CM_TELEPORT_ANIMATION_DONE when it has played.
     TeleportLoc { animation: u8, map_id: u32, position: Position },
     /// A teleporter's destination map opened (`teleport_id`: the teleporter template).
@@ -359,6 +389,9 @@ pub mod door_state {
 
 /// `EmotionType` ids the bot cares about.
 pub mod emotion {
+    /// Sat down / stood up (echo of our CM_EMOTION; STAND also when an effect makes us stand).
+    pub const SIT: u8 = 2;
+    pub const STAND: u8 = 3;
     /// A door opened or closed (`StaticDoor.setOpen`): the sender is the door's static id.
     pub const OPEN_DOOR: u8 = 31;
     pub const CLOSE_DOOR: u8 = 32;
@@ -457,6 +490,7 @@ impl ServerPacket {
                     hp_percent,
                     max_hp,
                     level,
+                    player: false,
                 })
             }
             sm::DELETE => ServerPacket::Delete { object_id: r.u32()?, animation: r.u8()? },
@@ -831,7 +865,23 @@ impl ServerPacket {
             sm::DELETE_ITEM => ServerPacket::DeleteItem { object_id: r.u32()? },
             sm::PLAYER_INFO => {
                 let (x, y, z) = (r.f32()?, r.f32()?, r.f32()?);
-                ServerPacket::PlayerInfo { object_id: r.u32()?, position: Position { x, y, z, heading: 0 } }
+                let object_id = r.u32()?;
+                let mut details = || -> Result<PlayerDetails> {
+                    r.skip(4 + 4 + 4 + 1 + 4)?; // template, robot, model, unk, transform type
+                    let enemy = r.u8()? == 0;
+                    let (race, class_id, _gender, state) = (r.u8()?, r.u8()?, r.u8()?, r.u16()?);
+                    r.skip(4 + 4)?;
+                    let heading = r.u8()?;
+                    let name = r.str_z()?;
+                    r.skip(2 + 2 + 2)?; // title, mentor flag, skill being cast
+                    r.skip(4 + 6)?; // legion id and emblem
+                    r.str_z()?; // legion name
+                    let hp_percent = r.u8()?;
+                    let _ = heading;
+                    Ok(PlayerDetails { enemy, race, class_id, state, name, hp_percent })
+                };
+                let details = details().ok();
+                ServerPacket::PlayerInfo { object_id, position: Position { x, y, z, heading: 0 }, details }
             }
             sm::TELEPORT_LOC => {
                 let animation = r.u8()?;
@@ -1171,6 +1221,39 @@ mod tests {
         w.u8(3).u8(2).u32(7).str_z("Al").str_z("wts").f32(1.0).f32(2.0).f32(3.0);
         let p = ServerPacket::decode(sm::MESSAGE, &w.into_inner()).unwrap();
         assert!(matches!(p, ServerPacket::Message { chat_type: 3, race: 2, sender: 7, ref text, .. } if text == "wts"));
+    }
+
+    #[test]
+    fn player_info_of_an_enemy_and_of_a_friend() {
+        // SM_PLAYER_INFO.writeImpl up to the HP percentage; the rest (equipment, looks) follows
+        let packet = |enemy: bool, state: u16, legion: Option<&str>| {
+            let mut w = Writer::new();
+            w.f32(10.0).f32(20.0).f32(30.0).u32(0x1234).u32(0xA1).u32(0).u32(0xA1).u8(0).u32(0);
+            w.u8(if enemy { 0 } else { 0x26 }).u8(1).u8(9).u8(1).u16(state).u32(0).u32(0).u8(44);
+            w.str_z("Gank").u16(0).u16(0).u16(0);
+            match legion {
+                Some(name) => w.u32(77).zeros(6).str_z(name),
+                None => w.zeros(12),
+            };
+            w.u8(80).u16(0).u8(0).zeros(40);
+            w.into_inner()
+        };
+        let p = ServerPacket::decode(sm::PLAYER_INFO, &packet(true, 1, None)).unwrap();
+        let ServerPacket::PlayerInfo { object_id: 0x1234, position, details: Some(d) } = p else { panic!("{p:?}") };
+        assert_eq!((position.x, position.y, position.z), (10.0, 20.0, 30.0));
+        assert_eq!(d, PlayerDetails { enemy: true, race: 1, class_id: 9, state: 1, name: "Gank".into(), hp_percent: 80 });
+        assert!(!d.dead());
+        // in a legion (its name comes before the HP), not an enemy, dead
+        let p = ServerPacket::decode(sm::PLAYER_INFO, &packet(false, 7, Some("Legion"))).unwrap();
+        let ServerPacket::PlayerInfo { details: Some(d), .. } = p else { panic!("{p:?}") };
+        assert!(!d.enemy && d.dead() && d.hp_percent == 80);
+        // cut short: the position and id still come through
+        let p = ServerPacket::decode(sm::PLAYER_INFO, &packet(true, 1, None)[..20]).unwrap();
+        assert!(matches!(p, ServerPacket::PlayerInfo { object_id: 0x1234, details: None, .. }));
+        let npc = |player, creature_type| NpcInfo { object_id: 1, template_id: 0, creature_type, state: 0, position: Position::default(), hp_percent: 100, max_hp: 0, level: 0, player };
+        assert!(npc(false, 0).is_attackable() && !npc(false, 0).is_enemy_player());
+        assert!(!npc(true, 0).is_attackable() && npc(true, 0).is_enemy_player());
+        assert!(!npc(true, 0x26).is_enemy_player());
     }
 
     #[test]

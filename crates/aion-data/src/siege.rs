@@ -91,6 +91,31 @@ impl Fortress {
     }
 }
 
+/// The fortress a teleport destination belongs to (`SiegeService.getSiegeIdByLocId`): the
+/// server lets only the race holding it teleport there (`SiegeLocation.isCanTeleport`).
+pub fn teleport_fortress(loc_id: u32) -> Option<u32> {
+    Some(match loc_id {
+        49 | 61 => 1011,
+        36 | 54 => 1131,
+        37 | 55 => 1132,
+        39 | 56 => 1141,
+        44 | 62 => 1211,
+        45 | 57 | 72 | 75 => 1221,
+        46 | 58 | 73 | 76 => 1231,
+        47 | 59 | 74 | 77 => 1241,
+        48 | 60 => 1251,
+        90 => 2011,
+        91 => 2021,
+        93 => 3011,
+        94 => 3021,
+        322 | 323 | 358 | 359 => 7011,
+        316 | 317 | 368 | 369 => 7012,
+        370 | 371 => 7013,
+        372 | 373 => 7014,
+        _ => return None,
+    })
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SiegeData {
     pub fortresses: HashMap<u32, Fortress>,

@@ -30,6 +30,7 @@ use stigma::StigmaPlan;
 use group::{GroupPlan, GroupTurn};
 use instance::{InstancePlan, Rally};
 
+mod airways;
 mod bags;
 mod bind;
 mod chat;
@@ -47,6 +48,8 @@ mod stigma;
 mod group;
 mod instance;
 mod pace;
+mod pulls;
+mod rest;
 mod rolls;
 use aion_data::FlyPath;
 use crate::stats::Stats;
@@ -302,7 +305,9 @@ async fn session(
     let in_world = InWorld::new(stats);
     let world = World::new(character.object_id, world_id, spawn);
     let first = args.bots.as_ref().and_then(|b| b.0.first().copied()).unwrap_or(args.first);
-    let recruit_now = args.recruit_first && index == first;
+    let elite_now = args.elite_first && index == first;
+    // (`--elite-first` needs a group: it recruits at once too)
+    let recruit_now = (args.recruit_first || args.elite_first) && index == first;
     let bind_now = args.bind_first && index == first;
     let sell_now = args.sell_first && index == first;
     let broker_now = args.broker_first && index == first;
@@ -312,7 +317,7 @@ async fn session(
     let gathering = GatherPlan::new(args.gather, args.aethertap, craft, args.train_first && index == first);
     let crafting = CraftPlan::new(args.craft_first && index == first);
     let instance = InstancePlan::new(!args.no_instances, args.instance_first && index == first);
-    let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, character.race, recruit_now, bind_now, sell_now, broker_now, escape_now, siege_now, gathering, crafting, instance, character.name.clone(), advanced_class).await;
+    let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, character.race, recruit_now, bind_now, sell_now, broker_now, escape_now, siege_now, elite_now, gathering, crafting, instance, character.name.clone(), advanced_class).await;
     drop(in_world);
     match result {
         Ok(()) => {
@@ -384,13 +389,15 @@ enum Goal {
     TakeOff { quest: u32, to: Position },
     /// Keep up with the group leader.
     Follow,
+    /// To where the party waits for a pull (`pulls`), or to a called pull.
+    Rally,
     /// Walk to an obelisk and bind there (`object_id` 0: only its spawn spot is known).
     Bind { object_id: u32 },
     /// A merchant to sell to (0: only its spawn spot).
     Sell { object_id: u32 },
     /// A broker to visit (0: only its spawn spot).
     Broker { object_id: u32 },
-    /// To or into a fortress under siege (`on_foot`: inside its zone, where the shield kills flyers).
+    /// To or into a fortress under siege (`on_foot`: no flying on the way).
     Siege { loc: u32, on_foot: bool },
 }
 
@@ -547,6 +554,10 @@ struct Bot<'a> {
     state: State,
     attack_no: u8,
     blacklist: HashMap<u32, Instant>,
+    /// The tough monster we wait to pull with the party (`pulls`).
+    pulls: pulls::PullPlan,
+    /// Sitting down to rest (`rest`).
+    rest: rest::RestPlan,
     /// Group loot rolls to answer (`rolls`).
     rolls: rolls::RollPlan,
     /// Quest kill targets taken off the blacklist early, and how often.
@@ -597,6 +608,8 @@ struct Bot<'a> {
     fly_wait_until: Option<Instant>,
     /// Our flying speed without slows, worked out at the last take-off.
     fly_base: Option<f32>,
+    /// The chain of flights we are on (island hopping).
+    air_plan: airways::AirPlan,
     /// Where we last took off (somewhere to fly down to when there is no ground below).
     took_off_at: Option<Position>,
     /// `landing_spot` for a position (recomputed after moving `LANDING_RECHECK` meters).
@@ -672,6 +685,7 @@ async fn play(
     broker_now: bool,
     escape_now: bool,
     siege_now: bool,
+    elite_now: bool,
     gathering: GatherPlan,
     crafting: CraftPlan,
     instance: InstancePlan,
@@ -686,6 +700,8 @@ async fn play(
         attack_no: 0,
         blacklist: HashMap::new(),
         rolls: rolls::RollPlan::new(args.player_loot),
+        pulls: pulls::PullPlan::new(elite_now),
+        rest: Default::default(),
         quest_target_retries: HashMap::new(),
         cant_gather: Default::default(),
         bad_flights: HashMap::new(),
@@ -715,6 +731,7 @@ async fn play(
         fly_ready_at: Instant::now(),
         fly_wait_until: None,
         fly_base: None,
+        air_plan: airways::AirPlan::default(),
         took_off_at: None,
         landing_cache: std::cell::Cell::new(None),
         last_threat_check: Instant::now(),
@@ -953,6 +970,10 @@ impl Bot<'_> {
             SkillTarget::Friend => self.world.me,
         };
         debug!(skill = choice.skill_id, name = choice.name, hit = choice.hit_time_ms, cast = choice.cast_ms, ?choice.target, mp = self.world.stats.mp, dp = self.world.dp, "cast");
+        if self.rest.sitting() {
+            s.send(cm::emotion(cm::emotion_type::STAND))?;
+            self.rest.stood_up();
+        }
         s.send(cm::cast_spell(choice.skill_id, choice.level, target_id, choice.hit_time_ms))?;
         book.on_sent(&choice);
         if choice.target == SkillTarget::Enemy {
@@ -1205,7 +1226,9 @@ impl Bot<'_> {
         if max_fp <= reserve {
             return None;
         }
-        let route = plan_air_route(&travel.data.travel, self.world.world_id, from, to, fp.saturating_sub(reserve), max_fp - reserve, self.fly_speed())?;
+        let shields = self.enemy_shields();
+        let clear = |a: [f32; 3], b: [f32; 3]| shields.iter().all(|s| !s.crossed_by(a, b));
+        let route = plan_air_route_with(&travel.data.travel, self.world.world_id, from, to, fp.saturating_sub(reserve), max_fp - reserve, self.fly_speed(), clear)?;
         let cooldown = self.fly_ready_at.saturating_duration_since(Instant::now());
         if cooldown.is_zero() {
             return Some(route);
@@ -1386,22 +1409,6 @@ impl Bot<'_> {
         }
     }
 
-    /// No flight reaches `to` and no walk gets closer (islands in the air, as in Reshanta): ground
-    /// on another island towards it, as far as a full flight time goes, and the flight there (or
-    /// the wait for the flight time it takes). From there the next hop is planned the same way.
-    fn air_hop(&self, nav: &NavMap, from: Position, to: Position) -> Option<(Position, AirRoute)> {
-        let travel = self.travel.as_ref()?;
-        if !self.is_daeva() || !travel.data.travel.maps.get(&self.world.world_id).is_some_and(|m| m.fly) {
-            return None;
-        }
-        let max_fp = if self.world.max_fp > 0 { self.world.max_fp } else { BASE_FLY_TIME };
-        let reach = (max_fp as f32 - FP_MARGIN) * self.fly_speed() * HOP_REACH;
-        let candidates = hop_candidates(from, to, reach, |p| nav.nearest_ground(p));
-        let stop = pick_hop(from, to, &candidates, |p| self.air_route(from, Position { x: p[0], y: p[1], z: p[2], heading: 0 }).is_some())?;
-        let stop = Position { x: stop[0], y: stop[1], z: stop[2], heading: 0 };
-        Some((stop, self.air_route(from, stop)?))
-    }
-
     /// No flight from here reaches `to` (too long for the flight time): the walkable point
     /// nearest to it from which one does, and the path there. Points are tried on rings around
     /// the target (nearest first) at heights between ours and its, a few paths at most.
@@ -1523,6 +1530,7 @@ impl Bot<'_> {
     }
 
     fn move_to_at(&mut self, s: &Session, to: Position, stop_short: f32, goal: Goal, speed: f32) -> Result<(), ClientError> {
+        self.stand_up(s)?;
         if let Some(nav) = self.nav_map() {
             self.settle_on_mesh(s, &nav)?;
         }
@@ -1542,6 +1550,11 @@ impl Bot<'_> {
                 }
                 // a door that is shut for us is a wall the navmesh doesn't have
                 if raw.as_ref().is_some_and(|path| self.shut_door_on(from, path).is_some()) {
+                    raw = None;
+                }
+                // nor is the shield of a fortress that isn't ours (walking through it kills)
+                if raw.as_ref().is_some_and(|path| self.shield_on(from, path)) {
+                    debug!(?goal, ?to, "a fortress shield on the way: no path through it");
                     raw = None;
                 }
                 // can't walk there: fly (Daevas, in fly areas) before looking for a flight transport
@@ -1570,23 +1583,30 @@ impl Bot<'_> {
                                 return Ok(());
                             }
                             // too far to fly from here: walk to where a flight can start
-                            None if self.can_take_off() && !matches!(goal, Goal::TakeOff { .. }) => {
-                                // farther than one flight, over open air (Reshanta): an island on the way first
-                                if let Some((stop, route)) = self.air_hop(&nav, from, to) {
-                                    match route {
-                                        AirRoute::Go(corners) => {
-                                            info!(quest, ?stop, ?to, "no path: flying to an island on the way");
-                                            return self.take_off(s, corners, Goal::FlyTo { quest });
-                                        }
-                                        AirRoute::Wait(wait) => {
-                                            info!(quest, fp = self.world.fp, wait_s = wait.as_secs(), "island on the way: waiting for flight time");
-                                            self.state = State::Idle { until: Instant::now() + wait };
-                                            self.fly_wait_until = Some(Instant::now() + wait);
-                                            return Ok(());
-                                        }
+                            None if self.is_daeva() && !self.world.flying && !matches!(goal, Goal::TakeOff { .. }) => {
+                                // farther than one flight, over open air (Reshanta): island by island,
+                                // or by a teleport or flight transport from this island first
+                                match self.air_hop(&nav, from, to) {
+                                    Some(airways::AirStep::Fly(stop, AirRoute::Go(corners))) => {
+                                        info!(quest, ?stop, ?to, "no path: flying to an island on the way");
+                                        return self.take_off(s, corners, Goal::FlyTo { quest });
                                     }
+                                    Some(airways::AirStep::Fly(_, AirRoute::Wait(wait))) => {
+                                        info!(quest, fp = self.world.fp, wait_s = wait.as_secs(), "island on the way: waiting for flight time");
+                                        self.state = State::Idle { until: Instant::now() + wait };
+                                        self.fly_wait_until = Some(Instant::now() + wait);
+                                        return Ok(());
+                                    }
+                                    Some(airways::AirStep::Ride(flight)) => {
+                                        info!(quest, npc = flight.npc, loc = flight.loc_id, ?to, "no path: a teleport or flight transport towards it first");
+                                        let at = self.world.nearest_with_template(&[flight.npc], 150.0, &|_| true).map(|n| n.position).unwrap_or(flight.start);
+                                        return self.move_to_at(s, at, 1.5, Goal::Flight { quest, flight }, speed);
+                                    }
+                                    None => {}
                                 }
-                                if let Some((p, path)) = self.take_off_point(&nav, from, to) {
+                                if !self.can_take_off() {
+                                    // (just landed: the next call looks again)
+                                } else if let Some((p, path)) = self.take_off_point(&nav, from, to) {
                                     info!(quest, at = ?p, ?to, walk_m = path_len([from.x, from.y, from.z], &path) as i32, "no path: walking to a take-off point");
                                     let corners: Vec<Position> = path.into_iter().map(|[x, y, z]| Position { x, y, z, heading: 0 }).collect();
                                     let (mover, packet) = Mover::start_path(from, &corners, RUN_SPEED, |x, y, z| nav.ground_z(x, y, z));
@@ -1682,7 +1702,7 @@ impl Bot<'_> {
                                 b.npc_useless(&self.world, quest, npc);
                             }
                         }
-                        Goal::Follow | Goal::Bind { .. } => {}
+                        Goal::Follow | Goal::Bind { .. } | Goal::Rally => {}
                         Goal::Sell { .. } => self.merchant_failed(),
                         Goal::Broker { .. } => self.broker_failed(),
                         Goal::Train { .. } => self.train_failed(),
@@ -1783,6 +1803,10 @@ impl Bot<'_> {
                     || matches!(self.state, State::Moving { goal: Goal::Attack(t), .. } if t == id)
                 {
                     Stats::inc(&self.stats.kills);
+                    if self.world.npcs.get(&id).is_some_and(|n| n.info.player) {
+                        Stats::inc(&self.stats.pvp_kills);
+                        info!(player = id, "killed the player who attacked us");
+                    }
                     self.pace_kill(id);
                     self.watch_kill();
                     self.stop_moving(s)?;
@@ -2158,11 +2182,29 @@ impl Bot<'_> {
 
     /// Targets a monster and walks into fighting range, drawing the weapon on the way.
     fn engage(&mut self, s: &Session, id: u32, pos: Position) -> Result<(), ClientError> {
+        // elites and bosses: with the party, gathered and rested, or not at all
+        match self.pull_gate(id, pos) {
+            pulls::Pull::Go => {}
+            // near it, out of its reach, sitting until rested: the party's puller starts it
+            pulls::Pull::Wait => return self.hold_for_pull(s, pos),
+            pulls::Pull::Skip => {
+                // (the blacklist runs BLACKLIST_FOR; a fight that comes to us is joined anyway)
+                self.blacklist.insert(id, Instant::now());
+                self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
+                return Ok(());
+            }
+        }
         debug!(target = id, "hunting");
+        if self.world.npcs.get(&id).is_some_and(|n| n.info.player) {
+            info!(player = id, hp = self.world.hp_percent(), "attacked by a player: fighting back");
+            Stats::inc(&self.stats.pvp_fights);
+        }
+        self.stand_up(s)?;
         self.pace.fight_started(id, Instant::now());
         self.fight = None;
         s.send(cm::target_select(id, false))?;
-        let engage = self.engage_range();
+        // (healers keep their distance from elites and bosses)
+        let engage = self.engage_range_for(id);
         let moving = pos.distance_2d(&self.world.position) > engage + 0.1;
         self.move_to(s, pos, engage, Goal::Attack(id))?;
         if !matches!(self.state, State::Moving { goal: Goal::Attack(_), .. }) {
@@ -2545,7 +2587,16 @@ impl Bot<'_> {
         let range = self.attack_range();
         let engage = self.engage_range();
         self.sync_party();
+        self.rest_tick(s)?;
         self.instance_tick(s)?;
+        // a player attacks us while we fight a monster: the player first
+        if let State::Attacking { target, .. } = self.state {
+            if let Some((id, pos)) = player_attacker(&self.world, &self.blacklist).filter(|(id, _)| *id != target) {
+                if !self.world.npcs.get(&target).is_some_and(|n| n.info.player) {
+                    return self.engage(s, id, pos);
+                }
+            }
+        }
         if !matches!(self.state, State::Dead { .. }) {
             self.check_class();
             self.group_tick(s)?;
@@ -2586,6 +2637,11 @@ impl Bot<'_> {
         let in_group_instance = self.in_group_instance();
         let flying = self.world.flying;
         let fly_speed = self.world.fly_speed.filter(|v| (1.0..=30.0).contains(v));
+        // (healers keep their distance from elites and bosses)
+        let attack_engage = match &self.state {
+            State::Moving { goal: Goal::Attack(t), .. } => self.engage_range_for(*t),
+            _ => engage,
+        };
         match &mut self.state {
             State::Dead { since, revive_sent, res_taken } => {
                 // give a cleric time to resurrect us first (and a resurrection we took time to land)
@@ -2614,6 +2670,7 @@ impl Bot<'_> {
                     let t = *t;
                     match self.world.npcs.get(&t) {
                         Some(npc) if !npc.dead => {
+                            let engage = attack_engage;
                             if npc.position.distance_2d(&mover.destination()) > engage + 2.0 && self.last_path.elapsed() >= REPATH_EVERY {
                                 self.world.position = mover.position();
                                 let to = npc.position;
@@ -2747,6 +2804,7 @@ impl Bot<'_> {
                             State::Idle { until: now + Duration::from_secs(2) }
                         }
                         Goal::Follow => State::Idle { until: now + Duration::from_millis(500) },
+                        Goal::Rally => State::Idle { until: now + Duration::from_millis(300) },
                         Goal::Bind { object_id } => self.arrive_at_obelisk(s, object_id)?,
                         Goal::Sell { object_id } => self.arrive_at_merchant(s, object_id)?,
                         Goal::Broker { object_id } => self.arrive_at_broker(s, object_id)?,
@@ -2859,7 +2917,9 @@ impl Bot<'_> {
                     return Ok(());
                 }
                 let dist = npc.position.distance(&self.world.position);
-                let engage = self.engage_range();
+                // a healer facing an elite or a boss stays back, and keeps its mana for heals
+                let stance = self.healer_stance_at(target);
+                let engage = stance.map_or(engage, |(r, _)| r);
                 if dist > engage.max(range) + 1.5 {
                     debug!(dist, engage, me = ?self.world.position, npc = ?npc.position, "re-approach");
                     return self.move_to(s, npc.position, engage, Goal::Attack(target));
@@ -2867,11 +2927,15 @@ impl Bot<'_> {
                 self.face(s, &npc.position)?;
                 // safety net (e.g. the draw was skipped while a buff was casting)
                 self.draw_weapon(s, false)?;
-                if self.try_skill(s, Some((target, dist)))? {
+                if stance.is_none_or(|(_, attack)| attack) && self.try_skill(s, Some((target, dist)))? {
                     return Ok(());
                 }
                 let busy = self.skills.as_ref().is_some_and(|b| b.busy());
                 if !busy && now >= next_hit_t {
+                    if dist > range + 1.0 && stance.is_some() {
+                        // (no closing in for auto-attacks: the heals are what it is here for)
+                        return Ok(());
+                    }
                     if dist > range + 1.0 {
                         // ranged class out of usable skills: close in for auto-attack
                         let to = npc.position;
@@ -3068,7 +3132,15 @@ impl Bot<'_> {
         Ok(())
     }
 
+    /// What to do next. A turn that isn't a rest ends the rest: the bot stands up.
     fn choose_next(&mut self, s: &Session) -> Result<(), ClientError> {
+        self.rest_turn();
+        let r = self.choose_turn(s);
+        self.rest_turn_end(s)?;
+        r
+    }
+
+    fn choose_turn(&mut self, s: &Session) -> Result<(), ClientError> {
         let mut rng = rand::thread_rng();
         if self.behavior == Behavior::Idle {
             self.state = State::Idle { until: Instant::now() + Duration::from_secs(10) };
@@ -3093,10 +3165,11 @@ impl Bot<'_> {
                 debug!(target = id, "attacked: fighting back");
                 return self.engage(s, id, pos);
             }
-            if self.world.hp_percent() < 50 {
+            if self.wants_rest() {
                 tracing::trace!(hp = self.world.stats.hp, max = self.world.stats.max_hp, dead = self.world.dead, "idle: resting");
-                // rest: natural regeneration before the next fight
-                self.state = State::Idle { until: Instant::now() + Duration::from_secs(5) };
+                // rest before the next fight, sitting: regeneration is eight times as fast
+                self.sit_down(s)?;
+                self.state = State::Idle { until: Instant::now() + Duration::from_secs(if self.sitting() { 2 } else { 5 }) };
                 return Ok(());
             }
             let me = self.world.position;
@@ -3150,12 +3223,20 @@ impl Bot<'_> {
                 if let Some((id, pos)) = self.group_enemy() {
                     return self.engage(s, id, pos);
                 }
+                // a member called a pull and we are the party's puller: go and start it
+                if self.pull_call_step(s)? {
+                    return Ok(());
+                }
                 if let GroupTurn::Busy = self.group_turn(s)? {
                     return Ok(());
                 }
             }
             // `--instance-first`: with a party, to the instance
             if self.instance_first_step(s)? {
+                return Ok(());
+            }
+            // `--elite-first`: with a group, to the nearest elite
+            if self.elite_first_step(s)? {
                 return Ok(());
             }
             if let Some(mut brain) = self.brain.take() {
@@ -3234,6 +3315,16 @@ impl Bot<'_> {
     }
 }
 
+/// PvP, as far as it goes: a player of the other race who hit us in the last `FIGHT_FRESH`
+/// (longer than for monsters: players cast, kite and come back), alive and not given up as out
+/// of reach. Enemy players are never picked as targets otherwise.
+fn player_attacker(world: &World, blacklist: &HashMap<u32, Instant>) -> Option<(u32, Position)> {
+    let (id, at) = world.attacked_by?;
+    let n = world.npcs.get(&id)?;
+    (at.elapsed() < FIGHT_FRESH && n.info.is_enemy_player() && !n.dead && n.hp_percent > 0 && blacklist.get(&id).is_none_or(|t| t.elapsed() >= BLACKLIST_FOR))
+        .then_some((id, n.position))
+}
+
 /// A monster to deal with before walking on: one that hit us in the last seconds, else the
 /// nearest aggressive one (that we can take: level ≤ `max_level`) within `THREAT_RADIUS` of the
 /// path points `ahead`.
@@ -3241,6 +3332,9 @@ fn path_threat(world: &World, blacklist: &HashMap<u32, Instant>, max_level: u8, 
     let usable = |n: &&aion_client::world::Npc| {
         n.info.is_attackable() && !n.dead && n.hp_percent > 0 && blacklist.get(&n.info.object_id).is_none_or(|t| t.elapsed() >= BLACKLIST_FOR)
     };
+    if let Some(player) = player_attacker(world, blacklist) {
+        return Some(player);
+    }
     if let Some(n) = world.attacked_by.filter(|(_, t)| t.elapsed() < ATTACKED_FRESH).and_then(|(id, _)| world.npcs.get(&id)).filter(usable) {
         return Some((n.info.object_id, n.position));
     }
@@ -3348,52 +3442,14 @@ fn pack_detour(world: &World, nav: &NavMap, from: Position, to: Position, direct
 /// landing comes first; then per cruise height climbing straight towards the point over the
 /// target, then climbing up, crossing over and coming down; going up, the straight line last
 /// (it may cut through the edge the target stands on).
-/// Share of a full flight time's distance an island hop may span (climbs, the way down).
-const HOP_REACH: f32 = 0.8;
-/// An island hop has to get this much closer to the goal.
-const HOP_GAIN: f32 = 50.0;
-
-/// Ground (`ground(p)`: the navmesh nearest to `p`, within 30 m up or down) along and beside the
-/// line towards `to`, up to `reach` away (2D), at heights between ours and the goal's and beyond.
-fn hop_candidates(from: Position, to: Position, reach: f32, ground: impl Fn([f32; 3]) -> Option<[f32; 3]>) -> Vec<[f32; 3]> {
-    let d = from.distance_2d(&to);
-    if d < 1.0 {
-        return Vec::new();
-    }
-    let (ux, uy) = ((to.x - from.x) / d, (to.y - from.y) / d);
-    let (lo, hi) = (from.z.min(to.z) - 120.0, from.z.max(to.z) + 120.0);
-    let mut out = Vec::new();
-    let mut along = reach.min(d);
-    while along >= 60.0 {
-        for side in [0.0f32, 40.0, -40.0, 90.0, -90.0] {
-            let (x, y) = (from.x + ux * along - uy * side, from.y + uy * along + ux * side);
-            let mut z = lo;
-            while z <= hi {
-                if let Some(g) = ground([x, y, z]) {
-                    if !out.iter().any(|o: &[f32; 3]| (o[0] - g[0]).abs() < 1.0 && (o[1] - g[1]).abs() < 1.0 && (o[2] - g[2]).abs() < 1.0) {
-                        out.push(g);
-                    }
-                }
-                z += 50.0;
-            }
-        }
-        along -= 40.0;
-    }
-    out
-}
-
-/// The candidate closest to `to` that a flight reaches (`reachable`) and that gets at least
-/// `HOP_GAIN` closer than where we are.
-fn pick_hop(from: Position, to: Position, candidates: &[[f32; 3]], reachable: impl Fn([f32; 3]) -> bool) -> Option<[f32; 3]> {
-    let goal = [to.x, to.y, to.z];
-    let dist = |p: [f32; 3]| ((p[0] - goal[0]).powi(2) + (p[1] - goal[1]).powi(2) + (p[2] - goal[2]).powi(2)).sqrt();
-    let now = dist([from.x, from.y, from.z]);
-    let mut c: Vec<[f32; 3]> = candidates.iter().copied().filter(|&p| dist(p) < now - HOP_GAIN).collect();
-    c.sort_by(|a, b| dist(*a).total_cmp(&dist(*b)));
-    c.into_iter().find(|&p| reachable(p))
-}
-
 fn plan_air_route(t: &aion_data::TravelData, map: u32, from: Position, to: Position, fp: u32, max_fp: u32, speed: f32) -> Option<AirRoute> {
+    plan_air_route_with(t, map, from, to, fp, max_fp, speed, |_, _| true)
+}
+
+/// `plan_air_route` with something in the air to stay clear of: every leg has to be `clear`
+/// (the shields of fortresses, which kill who flies through them).
+#[allow(clippy::too_many_arguments)]
+fn plan_air_route_with(t: &aion_data::TravelData, map: u32, from: Position, to: Position, fp: u32, max_fp: u32, speed: f32, clear: impl Fn([f32; 3], [f32; 3]) -> bool) -> Option<AirRoute> {
     let ok = |p: [f32; 3]| t.can_fly_at(map, p[0], p[1], p[2]);
     let start = [from.x, from.y, from.z + 1.0];
     if !ok(start) {
@@ -3406,7 +3462,7 @@ fn plan_air_route(t: &aion_data::TravelData, map: u32, from: Position, to: Posit
         corners.iter().all(|&c| {
             let d = ((c[0] - prev[0]).powi(2) + (c[1] - prev[1]).powi(2) + (c[2] - prev[2]).powi(2)).sqrt();
             let steps = (d / 4.0).ceil().max(1.0) as usize;
-            let all = (1..=steps).all(|i| {
+            let all = clear(prev, c) && (1..=steps).all(|i| {
                 let k = i as f32 / steps as f32;
                 ok([prev[0] + (c[0] - prev[0]) * k, prev[1] + (c[1] - prev[1]) * k, prev[2] + (c[2] - prev[2]) * k])
             });
@@ -3568,7 +3624,7 @@ mod tests {
         use aion_proto::game::sm::NpcInfo;
         let p = |x: f32, y: f32| Position { x, y, z: 0.0, heading: 0 };
         let npc = |id: u32, at: Position, creature_type: u8, level: u8| Npc {
-            info: NpcInfo { object_id: id, template_id: 1, creature_type, state: 0, position: at, hp_percent: 100, max_hp: 100, level },
+            info: NpcInfo { object_id: id, template_id: 1, creature_type, state: 0, position: at, hp_percent: 100, max_hp: 100, level, player: false },
             position: at,
             destination: None,
             hp_percent: 100,
@@ -3592,6 +3648,31 @@ mod tests {
         w.attacked_by = Some((12, Instant::now()));
         assert_eq!(path_threat(&w, &none, 7, &ahead).map(|t| t.0), Some(12));
         assert_eq!(path_threat(&w, &none, 0, &[]).map(|t| t.0), Some(12));
+
+        // a player of the other race standing by: left alone, on the path or not
+        let mut player = npc(20, p(5.0, 1.0), 0, 0);
+        player.info.player = true;
+        player.info.template_id = 0;
+        assert!(player.info.is_enemy_player() && !player.info.is_attackable());
+        w.npcs.insert(20, player);
+        w.attacked_by = None;
+        assert_eq!(path_threat(&w, &none, 7, &ahead).map(|t| t.0), Some(10));
+        assert_eq!(player_attacker(&w, &none), None);
+        // once it hits us it is fought back, before a monster that hits us too, and for longer
+        w.attacked_by = Some((20, Instant::now()));
+        assert_eq!(path_threat(&w, &none, 0, &[]).map(|t| t.0), Some(20));
+        w.attacked_by = Some((20, Instant::now() - Duration::from_secs(6)));
+        assert_eq!(player_attacker(&w, &none).map(|t| t.0), Some(20));
+        w.attacked_by = Some((20, Instant::now() - Duration::from_secs(11)));
+        assert_eq!(player_attacker(&w, &none), None);
+        // not a dead one, not one given up as out of reach, not a friendly player
+        w.attacked_by = Some((20, Instant::now()));
+        assert_eq!(player_attacker(&w, &HashMap::from([(20, Instant::now())])), None);
+        w.npcs.get_mut(&20).unwrap().dead = true;
+        assert_eq!(player_attacker(&w, &none), None);
+        w.npcs.get_mut(&20).unwrap().dead = false;
+        w.npcs.get_mut(&20).unwrap().info.creature_type = 0x26;
+        assert_eq!(player_attacker(&w, &none), None);
 
         // a pack (two aggressive ones 4 m apart) next to the path: not pulled, but counted as exposure
         let mut w = World::new(1, 1, p(0.0, 0.0));
@@ -3624,22 +3705,19 @@ mod tests {
     }
 
     #[test]
-    fn island_hops_towards_the_goal() {
+    fn air_routes_stay_clear_of_shields() {
         let p = |x: f32, y: f32, z: f32| Position { x, y, z, heading: 0 };
-        let (from, to) = (p(0.0, 0.0, 100.0), p(1500.0, 0.0, 100.0));
-        // islands every 300 m along the line, each 20 m higher than the last
-        let ground = |q: [f32; 3]| {
-            let k = (q[0] / 300.0).round();
-            ((q[0] - k * 300.0).abs() < 30.0 && q[1].abs() < 30.0 && (q[2] - (100.0 + 20.0 * k)).abs() <= 30.0).then_some([q[0], q[1], 100.0 + 20.0 * k])
-        };
-        let c = hop_candidates(from, to, 500.0, ground);
-        assert!(!c.is_empty());
-        // reachable within 500 m: the 300 m island is the best (600 m is out of reach)
-        let hop = pick_hop(from, to, &c, |q| q[0] <= 500.0).unwrap();
-        assert!((hop[0] - 300.0).abs() < 31.0 && (hop[2] - 120.0).abs() < 0.1, "{hop:?}");
-        // nothing reachable that gets closer
-        assert!(pick_hop(from, to, &c, |q| q[0] < 10.0).is_none());
-        assert!(pick_hop(from, to, &[[0.0, 40.0, 100.0]], |_| true).is_none());
+        let mut t = aion_data::TravelData::default();
+        t.maps.insert(9, aion_data::MapInfo { fly: true, ..Default::default() });
+        let (from, to) = (p(0.0, 0.0, 100.0), p(200.0, 0.0, 100.0));
+        assert!(matches!(plan_air_route_with(&t, 9, from, to, 60, 60, RUN_SPEED, |_, _| true), Some(AirRoute::Go(_))));
+        // a dome over the landing, up to 20 m above it: only the lowest cruise height gets under
+        let dome = |_: [f32; 3], b: [f32; 3]| !(b[0] > 150.0 && b[2] > 106.0);
+        let Some(AirRoute::Go(c)) = plan_air_route_with(&t, 9, from, to, 60, 60, RUN_SPEED, dome) else { panic!() };
+        assert!(c.iter().all(|q| q.z <= 106.0), "{c:?}");
+        // a wall all the way up between the two: no flight
+        let wall = |a: [f32; 3], b: [f32; 3]| (a[0] < 100.0) == (b[0] < 100.0);
+        assert!(plan_air_route_with(&t, 9, from, to, 60, 60, RUN_SPEED, wall).is_none());
     }
 
     #[test]

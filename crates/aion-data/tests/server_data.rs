@@ -507,7 +507,17 @@ fn group_quests() {
     // never both solo and group
     assert!(data.group_quests.keys().all(|q| !data.solo(*q)));
     let (inst, alliance) = (data.group_quests.values().filter(|n| n.instance.is_some()).count(), data.group_quests.values().filter(|n| n.alliance).count());
-    eprintln!("group quests: {} ({inst} in a group instance, {alliance} for an alliance)", data.group_quests.len());
+    let elite = data.group_quests.values().filter(|n| n.elite_level.is_some()).count();
+    let elite_only = data.group_quests.values().filter(|n| n.elite_level.is_some() && !n.alliance && !n.group_tag && n.instance.is_none()).count();
+    eprintln!("group quests: {} ({inst} in a group instance, {alliance} for an alliance, {elite} with elites to kill, {elite_only} of them not group quests otherwise)", data.group_quests.len());
+    assert!(need(1491).is_some_and(|n| n.group_tag));
+    assert!(elite_only > 0);
+    // (a sample of them, for the eye)
+    let mut sample: Vec<_> = data.group_quests.iter().filter(|(_, n)| n.elite_level.is_some() && !n.alliance && !n.group_tag && n.instance.is_none()).map(|(q, n)| (*q, n.elite_level)).collect();
+    sample.sort_unstable();
+    for (q, level) in sample.iter().take(12) {
+        eprintln!("  elites to kill: {q} {:?} (min level {:?}, elite level {level:?})", data.quests.get(*q).map(|t| &t.name), data.quests.get(*q).map(|t| t.min_level));
+    }
     let mut per: std::collections::BTreeMap<u32, usize> = Default::default();
     for n in data.group_quests.values().filter(|n| !n.alliance) {
         if let Some(m) = n.instance {

@@ -4,10 +4,13 @@
 //!
 //! Server (`FortressSiege`, `Siege`, `SiegeService`): at siege start everyone of another race
 //! inside the FORT zone is moved out, so we come after it starts. Fortress teleports serve only
-//! the owner race: we fly (island by island, `Bot::air_hop`). While the field generator lives,
-//! enemies whose movement touches the shield die, so we don't fly inside the FORT zone then and
-//! walk in through a broken gate (a dead gate despawns its geo door; the navmesh leaves doors
-//! out, so we must not walk past a living one). The race that did the most damage to the boss
+//! the owner race: we fly (island by island, `Bot::air_hop`, after a teleport to a nearer
+//! island when that is quicker). While the field generator lives, enemies whose movement
+//! touches the shield die. The shield is a mesh over the walls (`nav/shields.txt`), not the FORT
+//! zone, which takes in the whole island: flights and walks stay clear of the mesh
+//! (`Bot::enemy_shields`), we gather on open ground outside the nearest gate and walk in
+//! through the broken gate (a dead gate despawns its geo door; the navmesh leaves doors out,
+//! so we must not walk past a living one). The race that did the most damage to the boss
 //! takes the fortress; rewards (mail) rank players by abyss points earned inside the FORT zone.
 //! Only the lower fortresses (boss level ≤ `LOWER_BOSS_LEVEL`: 1131, 1132, 1141) are joined.
 //! No defending and no alliances yet.
@@ -71,6 +74,8 @@ impl SiegePlan {
     pub(super) fn died(&mut self) {
         if let Some(j) = self.joined.as_mut() {
             j.deaths += 1;
+            // (we come back to life far away: the way to the gate again)
+            j.staged = None;
         }
     }
 }
@@ -154,9 +159,9 @@ fn pick_fortress(
         .map(|f| f.id)
 }
 
-/// Outside the gate nearest to `from`: `STAGE_OFFSET` m from it, away from the boss, and on
-/// out until outside the FORT zone (`ground`: the navmesh there).
-fn staging_spot(fort: &Fortress, set: &SiegeSet, from: Position, ground: impl Fn([f32; 3]) -> Option<[f32; 3]>) -> Option<Position> {
+/// Outside the gate nearest to `from`: `STAGE_OFFSET` m from it or more, away from the boss,
+/// the first spot `ground` accepts (navmesh there, under the open sky: not below the shield).
+pub(super) fn staging_spot(set: &SiegeSet, from: Position, ground: impl Fn([f32; 3]) -> Option<[f32; 3]>) -> Option<Position> {
     let p = |x: f32, y: f32, z: f32| Position { x, y, z, heading: 0 };
     let gate = set.gates.iter().min_by(|a, b| p(a.x, a.y, a.z).distance(&from).total_cmp(&p(b.x, b.y, b.z).distance(&from)))?;
     let boss = set.bosses.first().map_or(p(gate.x, gate.y, gate.z), |b| p(b.x, b.y, b.z));
@@ -165,15 +170,47 @@ fn staging_spot(fort: &Fortress, set: &SiegeSet, from: Position, ground: impl Fn
     let (ux, uy) = (dx / len, dy / len);
     let mut off = STAGE_OFFSET;
     while off <= 90.0 {
-        let (x, y) = (gate.x + ux * off, gate.y + uy * off);
-        if !fort.inside(x, y, gate.z) {
-            if let Some([gx, gy, gz]) = ground([x, y, gate.z]) {
-                return Some(p(gx, gy, gz));
-            }
+        if let Some([gx, gy, gz]) = ground([gate.x + ux * off, gate.y + uy * off, gate.z]) {
+            return Some(p(gx, gy, gz));
         }
         off += 10.0;
     }
     None
+}
+
+/// Whether the sky over a spot on the ground is open: no deadly shield above it.
+pub(super) fn open_sky(shields: &[&aion_nav::Shield], g: &[f32; 3]) -> bool {
+    shields.iter().all(|s| !s.crossed_by([g[0], g[1], g[2] + 1.0], [g[0], g[1], g[2] + 300.0]))
+}
+
+/// The fortress a shield mesh belongs to (`ShieldService.isShieldInsideLocation`): the one
+/// whose FORT zone holds its middle, else one whose zone its box reaches into.
+fn shield_fortress(forts: &HashMap<u32, Fortress>, map: u32, shield: &aion_nav::Shield) -> Option<u32> {
+    let c = shield.center();
+    let here = || forts.values().filter(|f| f.world == map);
+    if let Some(f) = here().find(|f| f.inside(c[0], c[1], c[2])) {
+        return Some(f.id);
+    }
+    here()
+        .find(|f| {
+            f.zone.as_ref().is_some_and(|z| {
+                let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+                for q in &z.points {
+                    for i in 0..2 {
+                        lo[i] = lo[i].min(q[i]);
+                        hi[i] = hi[i].max(q[i]);
+                    }
+                }
+                (0..2).all(|i| shield.min[i] <= hi[i] && shield.max[i] >= lo[i]) && shield.min[2] <= z.top && shield.max[2] >= z.bottom
+            })
+        })
+        .map(|f| f.id)
+}
+
+/// Whether a shield would kill someone of `race` (`race_id`): its fortress isn't theirs. One
+/// of no fortress we know counts as deadly; whether the shield is up isn't known from afar.
+fn shield_deadly(forts: &HashMap<u32, Fortress>, sieges: &HashMap<u32, SiegeLoc>, map: u32, shield: &aion_nav::Shield, race: u8) -> bool {
+    !shield_fortress(forts, map, shield).is_some_and(|id| sieges.get(&id).is_some_and(|l| l.race == race))
 }
 
 /// What to hit next among the siege NPCs in sight `(object id, role, position)`: a living gate
@@ -190,6 +227,24 @@ impl Bot<'_> {
         let owner = self.world.sieges.get(&loc).and_then(|s| SiegeRace::from_id(s.race)).unwrap_or(SiegeRace::Balaur);
         let set = f.sets.get(&owner)?.clone();
         Some((f.clone(), set))
+    }
+
+    /// The fortress shields on this map that kill us: those of fortresses our race doesn't hold.
+    pub(super) fn enemy_shields(&self) -> Vec<&aion_nav::Shield> {
+        let Some(nav) = self.nav.as_ref() else { return Vec::new() };
+        let map = self.world.world_id;
+        let shields = nav.shields(map);
+        if shields.is_empty() {
+            return Vec::new();
+        }
+        let Some(t) = self.travel.as_ref() else { return shields.iter().collect() };
+        let race = race_id(our_siege_race(self.race));
+        shields.iter().filter(|s| shield_deadly(&t.data.siege.fortresses, &self.world.sieges, map, s, race)).collect()
+    }
+
+    /// Whether a path from `from` goes through such a shield.
+    pub(super) fn shield_on(&self, from: Position, corners: &[[f32; 3]]) -> bool {
+        self.enemy_shields().iter().any(|s| s.crossed_by_path([from.x, from.y, from.z], corners))
     }
 
     fn leave_siege(&mut self, why: &str) {
@@ -247,10 +302,10 @@ impl Bot<'_> {
             .filter_map(|n| role(&set, n.info.template_id).map(|r| (n.info.object_id, r, n.position)))
             .collect();
         let staged = self.siege.joined.as_ref().and_then(|j| j.staged);
-        let inside = fort.inside(me.x, me.y, me.z);
-        if staged.is_none() && !inside {
+        if staged.is_none() {
             let nav = self.nav_map();
-            let Some(spot) = staging_spot(&fort, &set, me, |p| nav.as_ref().and_then(|n| n.nearest_ground(p))) else {
+            let shields = self.enemy_shields();
+            let Some(spot) = staging_spot(&set, me, |p| nav.as_ref().and_then(|n| n.nearest_ground(p)).filter(|g| open_sky(&shields, g))) else {
                 warn!(loc, "no staging spot outside the gates");
                 self.leave_siege("no staging spot");
                 return Ok(false);
@@ -275,12 +330,12 @@ impl Bot<'_> {
             return Ok(true);
         }
         let Some((id, role, pos)) = pick_target(&seen, me) else {
-            // nothing in sight: on to the boss's spot, on foot (the shield)
+            // nothing in sight: on to the boss's spot (walks and flights stay clear of the shield)
             let Some(boss) = set.bosses.first().map(|b| Position { x: b.x, y: b.y, z: b.z, heading: 0 }) else { return Ok(false) };
             if me.distance(&boss) < 20.0 {
                 return Ok(false);
             }
-            self.move_to(s, boss, 10.0, Goal::Siege { loc, on_foot: true })?;
+            self.move_to(s, boss, 10.0, Goal::Siege { loc, on_foot: false })?;
             return Ok(self.on_the_way());
         };
         let j = self.siege.joined.as_mut().unwrap();
@@ -441,11 +496,35 @@ mod tests {
         let f = fort(1131, 40);
         let set = f.sets[&SiegeRace::Balaur].clone();
         let ground = |q: [f32; 3]| Some(q);
-        let east = staging_spot(&f, &set, p(300.0, 0.0, 100.0), ground).unwrap();
-        assert!(east.x > 50.0 && !f.inside(east.x, east.y, east.z), "{east:?}");
-        let west = staging_spot(&f, &set, p(-300.0, 0.0, 100.0), ground).unwrap();
-        assert!(west.x < -50.0, "{west:?}");
-        assert!(staging_spot(&f, &set, p(300.0, 0.0, 100.0), |_| None).is_none());
+        // inside the FORT zone is fine (it takes in the whole island): 15 m outside the gate
+        let east = staging_spot(&set, p(300.0, 0.0, 100.0), ground).unwrap();
+        assert!((east.x - 65.0).abs() < 0.1 && east.y == 0.0, "{east:?}");
+        let west = staging_spot(&set, p(-300.0, 0.0, 100.0), ground).unwrap();
+        assert!((west.x + 65.0).abs() < 0.1, "{west:?}");
+        // the first 20 m outside the gate lie below the shield: farther out
+        let far = staging_spot(&set, p(300.0, 0.0, 100.0), |q| (q[0] > 70.0).then_some(q)).unwrap();
+        assert!((far.x - 75.0).abs() < 0.1, "{far:?}");
+        assert!(staging_spot(&set, p(300.0, 0.0, 100.0), |_| None).is_none());
+    }
+
+    #[test]
+    fn shields_of_other_races_are_deadly() {
+        let forts = HashMap::from([(1131, fort(1131, 40))]);
+        let tri = |x: f32, y: f32, z: f32| aion_nav::Shield::new(vec![[[x, y, z], [x + 10.0, y, z], [x, y + 10.0, z + 10.0]]]);
+        // over the keep; outside the zone but reaching into it; far away
+        let (dome, edge, away) = (tri(0.0, 0.0, 120.0), tri(45.0, 45.0, 100.0), tri(900.0, 900.0, 100.0));
+        assert_eq!(shield_fortress(&forts, 400010000, &dome), Some(1131));
+        assert_eq!(shield_fortress(&forts, 400010000, &edge), Some(1131));
+        assert_eq!(shield_fortress(&forts, 400010000, &away), None);
+        assert_eq!(shield_fortress(&forts, 210050000, &dome), None, "another map");
+        let balaur = HashMap::from([(1131, loc(1131, 2, true))]);
+        let elyos = HashMap::from([(1131, loc(1131, 0, false))]);
+        assert!(shield_deadly(&forts, &balaur, 400010000, &dome, 0));
+        assert!(!shield_deadly(&forts, &elyos, 400010000, &dome, 0), "our own fortress");
+        assert!(shield_deadly(&forts, &elyos, 400010000, &dome, 1));
+        // no siege state yet, or no fortress we know: stay clear
+        assert!(shield_deadly(&forts, &HashMap::new(), 400010000, &dome, 0));
+        assert!(shield_deadly(&forts, &elyos, 400010000, &away, 0));
     }
 
     #[test]

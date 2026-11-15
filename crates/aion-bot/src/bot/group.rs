@@ -900,8 +900,9 @@ impl Bot<'_> {
         let pick = if wounded.iter().any(|w| w.1 < HEAL_URGENT) {
             wounded.iter().min_by_key(|w| w.1)
         } else {
-            // the tank: whoever lost the most HP lately
-            wounded.iter().max_by_key(|w| (w.2, 100 - w.1))
+            // the tank: whoever lost the most HP lately (the party's puller among equals)
+            let puller = self.puller();
+            wounded.iter().max_by_key(|w| (w.2, puller == Some(w.0), 100 - w.1))
         };
         let Some(&(target, hp, damage, distance)) = pick else { return Ok(false) };
         let me = target == self.world.me;
@@ -927,6 +928,7 @@ impl Bot<'_> {
         }
         self.retarget = enemy.filter(|e| *e != target_id);
         debug!(skill = choice.skill_id, name = choice.name, target = target_id, hp, damage, "group heal");
+        self.stand_up(s)?;
         s.send(cm::cast_spell(choice.skill_id, choice.level, target_id, choice.hit_time_ms))?;
         if let Some(book) = self.skills.as_mut() {
             book.on_sent(&choice);
@@ -940,6 +942,10 @@ impl Bot<'_> {
         let g = self.world.group.as_ref()?;
         let fresh = |t: &Option<(u32, Instant)>| t.filter(|(_, at)| at.elapsed() < FIGHT_FRESH).map(|(id, _)| id);
         let mut candidates: Vec<u32> = Vec::new();
+        // the puller's target first: the party kills a pack in its tank's order
+        if let Some(puller) = self.puller().and_then(|p| g.members.get(&p)) {
+            candidates.extend(fresh(&puller.target));
+        }
         if let Some(guide) = self.guide_id().or(Some(g.leader)).and_then(|d| g.members.get(&d)) {
             candidates.extend(fresh(&guide.target));
         }
@@ -948,7 +954,8 @@ impl Bot<'_> {
         candidates.extend(fresh(&self.world.attacked_by));
         candidates.into_iter().find_map(|id| {
             let n = self.world.npcs.get(&id)?;
-            (n.info.is_attackable() && !n.dead && n.hp_percent > 0 && !self.blacklisted(id) && n.position.distance(&self.world.position) < 40.0)
+            // (a player of the other race who attacks one of us is fought by all of us)
+            ((n.info.is_attackable() || n.info.is_enemy_player()) && !n.dead && n.hp_percent > 0 && !self.blacklisted(id) && n.position.distance(&self.world.position) < 40.0)
                 .then_some((id, n.position))
         })
     }

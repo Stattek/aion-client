@@ -156,6 +156,11 @@ pub struct GroupNeed {
     pub instance: Option<u32>,
     /// It takes an alliance or a league: the name says so, or its instance takes more than a group.
     pub alliance: bool,
+    /// The name carries a `Group` tag (the open world's group flag).
+    pub group_tag: bool,
+    /// Something it needs killed is only ever ELITE or tougher (`rating`): the lowest level of
+    /// such a target. Nobody pulls those alone while they are near their level.
+    pub elite_level: Option<u8>,
 }
 
 /// The tags in front of a quest name: `[Group] Korumonerk in Danger` → `Group`,
@@ -188,8 +193,26 @@ fn group_quests(quests: &QuestData, travel: &TravelData, solo: &HashSet<u32>) ->
         let big = npcs().any(|n| instance_of(n, &|m| travel.alliance_instance(m)).is_some());
         let tagged = |t: &str| name_tags(&q.name).any(|tag| tag.eq_ignore_ascii_case(t));
         let alliance = big || tagged("Alliance") || tagged("League");
-        if instance.is_some() || alliance || tagged("Group") {
-            out.insert(q.id, GroupNeed { instance, alliance });
+        // a kill or a drop every source of which is an elite (fortress NPCs are the sieges')
+        let elite = |n: &u32| quests.npcs.get(n).filter(|t| t.monster && t.abyss_type.is_empty() && matches!(t.rating.as_str(), "ELITE" | "HERO" | "LEGENDARY")).map(|t| t.level);
+        let all_elite = |ids: &mut dyn Iterator<Item = &u32>| -> Option<u8> {
+            let levels: Vec<Option<u8>> = ids.map(elite).collect();
+            if levels.is_empty() { None } else { levels.into_iter().collect::<Option<Vec<u8>>>()?.into_iter().min() }
+        };
+        let mut drops: HashMap<u32, Vec<u32>> = HashMap::new();
+        for d in &q.drops {
+            drops.entry(d.item).or_default().push(d.npc);
+        }
+        let elite_level = q
+            .kills
+            .iter()
+            .filter_map(|k| all_elite(&mut k.npc_ids.iter()))
+            .chain(drops.values().filter_map(|npcs| all_elite(&mut npcs.iter())))
+            .chain(all_elite(&mut s.kill_npcs.iter()))
+            .min();
+        let group_tag = tagged("Group");
+        if instance.is_some() || alliance || group_tag || elite_level.is_some() {
+            out.insert(q.id, GroupNeed { instance, alliance, group_tag, elite_level });
         }
     }
     out

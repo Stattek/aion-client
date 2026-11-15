@@ -196,6 +196,10 @@ pub struct Args {
     /// instance of its level and leads it in, with or without a quest there.
     #[arg(long)]
     pub instance_first: bool,
+    /// Testing elite pulls: the first bot of the run recruits a group at once and takes it to the
+    /// nearest ELITE monster of its level on the map; the party's tank pulls it.
+    #[arg(long)]
+    pub elite_first: bool,
     /// Loot rolls in a party a player leads: `pass` (the default) leaves every rolled item to
     /// the players, `wanted` rolls on what the bot would use itself, `roll` on everything. Among
     /// bots they always roll (with room in the cube).

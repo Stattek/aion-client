@@ -76,19 +76,35 @@ Bot behaviour still to build, in order.
      join the fortress another member of their group is on, whatever their level. They come after
      the siege starts (the server moves everyone of another race out of the fortress then).
    - On the way: teleports and portals to Reshanta (the Abyss gate statues need quest 1044 /
-     2042; portal quests and prices now count), then island by island in the air (fly, land,
-     wait for flight time) to a spot outside the nearest gate, where they wait up to 2 min for
-     group members.
+     2042; portal quests and prices now count), then through the air to open ground outside
+     the nearest gate, where they wait up to 2 min for group members.
+   - Through the air (`bot/airways.rs`, any goal on a map where flying is allowed everywhere):
+     a chain of flights from island to island, searched (A*) over landing spots all over the
+     map's navmesh, each flight within one flight time; land, wait for the flight time, take
+     off again. A teleport or flight transport from the island the bot stands on is taken
+     first when that is quicker (teleports that stay on the map are shortcuts now, like flight
+     transports: the Abyss landings' teleporters to the Shards of Latesran; those into a
+     fortress only for the race that holds it). Data test: from Teminon and Primum to all three
+     lower fortresses in 2-5 flights, 6-14 min.
+   - Fortress shields (`make shields` writes `nav/shields.txt`: the meshes with material 11 in
+     the geodata, as the server's `SiegeShield`): flights and walks never go through the
+     shield of a fortress our race doesn't hold. The shield is the dome over the walls, not
+     the FORT zone (that takes in the whole island).
    - In order: the gate, the shield's field generator, the boss, guards; attackers are fought
-     first. While the generator lives they don't fly inside the fortress zone (the shield kills),
-     they walk in through the broken gate.
+     first. They walk in through the broken gate.
+   - Fixed 2026-11-14 (found by simulating on the Reshanta navmesh, not live): the gathering
+     spot was looked for outside the FORT zone, where there is no ground (every bot left with
+     "no staging spot"); island hops only looked along the straight line to the goal (Elyos
+     never got off Teminon); a death now leads back to the gate.
    - They leave when the siege is over or the fortress is theirs, after 5 deaths, or after 20 min
      with nothing to attack, and don't join that fortress again for 70 min.
    - `--siege-first` (`make run-siege`): the first bot joins any siege going on (upper fortresses
      too, any level), its group with it. Gates (5.6 M HP) aren't scaled by the siege HP settings
      (`gameserver.siege.health.multiplier.fortress` scales only LEGENDARY bosses): `//damage` a
      gate to test.
-   - Not done: defending our race's fortresses, artifacts, alliances, siege weapons, kisks.
+   - Not done: defending our race's fortresses, artifacts, alliances, siege weapons, kisks;
+     the upper fortresses' routes are untested; shields count as up even after the generator
+     died (the server's shield state isn't read); flights don't avoid rock, only shields.
 6. **Group instances and `[Group]` quests** (built, unit/data-tested; live test pending: the first
    group instance, Nochsana Training Camp, takes level 25, Fire Temple 27, so it needs 4-6 bots
    of one race at 27-28). Switch `--instances` (on by default, `--no-instances` turns it off;
@@ -276,10 +292,76 @@ Bot behaviour still to build, in order.
     - Not done: another way round a shut door (the path search doesn't know doors); keys from
       quest rewards or NPC shops; rules that name no monsters (17 keys); doors opened after
       several kills are worked on one kill at a time; in a party only the driver does it.
-15. **Elite packs and bosses** (next)
+15. **Elite packs and bosses** (built, unit-tested; not live-tested)
     - ELITE/HERO/LEGENDARY monsters are pulled like any other today. To do: the party fights
       them together (tank first, the others assist, healers stay back), pulls one pack at a time
       and rests to full between pulls; nobody pulls alone.
     - Bosses: wait for the whole party and full HP/MP before the pull, keep out of ground
       effects and frontal attacks where the skill data tells, and after a wipe come back
       together instead of one by one.
+    - Built (`bot/pulls.rs`, asked by every fight's start): tough = rated ELITE (elite) or
+      HERO/LEGENDARY (boss) and less than 6 levels below the bot. A fight already on (the
+      monster is hurt, hits a member, a member is at it) is always joined, so the others come
+      in after the puller has its attention. Nobody pulls a tough monster alone: a bot without
+      a group leaves it be (2 minutes, then looks again). A party of bots pulls when every
+      member on the map is within 25 m of the puller and alive, the puller at 70 % HP and the
+      others at 60 % (boss: three or more, 90 % / 85 %, the puller's mana at 70 %). Until then
+      the puller stands and waits, up to 60 s (boss 150 s): the rest between pulls, and the
+      regrouping after a wipe. Then it pulls with whoever is there if they are enough, else
+      leaves the monster be. In a player's party the player decides; bots don't wait.
+    - Roles (built, unit/data-tested; not live-tested). The puller is the party's best tank
+      among its bots on the map (templar, gladiator, warrior, chanter, other melee, ranged,
+      casters, healers last; the lowest object id among equals, so every bot names the same
+      one). A member whose goal the monster is calls the pull, walks up to 20 m from it and
+      waits; the puller comes over, the party gathers around it, and it starts the fight when
+      the rules above say so (one clock for the whole party). 15 s past the wait the caller
+      stops waiting for the puller and decides for itself. The party attacks the puller's
+      target first.
+    - Healers (priests, clerics) stay 20 m from an elite or a boss (just inside their spells
+      when those are shorter), never close in for auto-attacks, and below 40 % mana only heal;
+      of two members equally hurt the puller is healed first.
+    - A pack is one pull: the monster and the aggressive ones within 8 m of one another (up to
+      6) come together. The toughest decides elite or boss, and every tough one asks for one
+      more member (two elites: three of us; at most four).
+    - Sitting (CM_EMOTION SIT 2 / STAND 3; the server regenerates HP and MP eight times as
+      fast, and a sitting character can't attack and isn't stood up by walking): bots sit for
+      the rest after a fight (below 50 % HP, casters below 30 % mana, then until 85 % / 70 %)
+      and while waiting for a pull, the members who are there too; they stand up before every
+      walk, fight and cast, and at once when hit. Stats `pulls`, `rests`.
+    - Quests with elites to kill (a kill or a quest drop all of whose monsters are ELITE or
+      tougher: 62 quests that aren't group quests otherwise) wait for a group of two or more
+      and are recruited for like `[Group]` quests, while the bot is less than 6 levels above
+      the elites; with `--no-instances` they are played as before.
+    - `--elite-first` (`make run-elite`): the first bot recruits a group at once and takes it
+      to the nearest ELITE of its level (3 below to 1 above) on the map.
+    - Not done: ground effects and frontal attacks; a healer that gets the monster's attention
+      doesn't run to the tank; the puller doesn't use a ranged pull or a taunt first; packs
+      whose members stand more than 8 m apart but are linked; solo bots without `--instances`
+      still give up quests whose targets are elites of their level.
+16. **PvP** (first step built, unit-tested; not live-tested)
+    - Fighting back: a player of the other race who hits a bot is fought, before whatever else
+      it was doing (a monster it was fighting included) and for 10 s after the player's last
+      hit; group members join in, as they do against a monster that attacks one of them.
+      Players who never hit a bot or its group are left alone.
+    - How: SM_PLAYER_INFO is read up to the HP (the server's enemy byte, race, class, state,
+      name); enemy players are kept among the monsters (`NpcInfo.player`), so targeting,
+      skills, chasing and death work as for monsters. `pvp_fights` / `pvp_kills` in the stats.
+    - Not done: the player's level isn't read (it comes after the equipment), so a bot fights
+      back whatever the odds: no running away, no calling for help; healers don't treat an
+      attacked member differently; no hunting of enemy players (sieges, the Abyss); routes
+      don't avoid them; duels and players of our own race flagged as enemies are fought back
+      the same way.
+17. **PvP: knowing the odds**
+    - Read the attacker's level from SM_PLAYER_INFO (it comes after the equipment list, which
+      has to be parsed or skipped first), and its class.
+    - Decide between fighting and running: fight an attacker of about our level or one our
+      group outnumbers; run from one far above us (towards guards, the group, or out of
+      sight), and use Return when cornered.
+    - Healers heal a member a player attacks first; crowd control and escape skills in PvP.
+    - Leave duel partners and our own race alone unless they keep attacking.
+18. **PvP: hunting**
+    - In a siege: defenders of the other race near the gate, the generator and the boss are
+      fought (healers and casters first), by the group together.
+    - In the Abyss and other PvP areas: enemy players of about our level that a group comes
+      across are attacked; solo bots keep away from them (routes avoid them).
+    - Abyss points and ranks: what a kill gives and what a death costs, to pick fights by.

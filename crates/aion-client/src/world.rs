@@ -135,10 +135,12 @@ pub struct World {
     /// On a flight transport or windstream (own START_FLYTELEPORT until LAND_FLYTELEPORT): the
     /// emotions in between carry its speed, not ours.
     pub on_transport: bool,
+    /// Sitting (own SIT until STAND, death or a revive): the server's resting state.
+    pub resting: bool,
     pub group: Option<Group>,
     /// Own HP lost recently (for "who is tanking").
     pub damage: Vec<(Instant, u32)>,
-    /// The NPC that last hit us, and when.
+    /// The NPC (or enemy player) that last hit us, and when.
     pub attacked_by: Option<(u32, Instant)>,
     /// Obelisk bind point `(map, position)`: where CM_REVIVE BIND_POINT brings us.
     pub bind_point: Option<(u32, Position)>,
@@ -507,7 +509,7 @@ impl World {
             ServerPacket::ItemUsageAnimation { player, item_id, cast_ms } if *player == self.me => {
                 return Some(WorldEvent::ItemUse { item_id: *item_id, cast_ms: *cast_ms });
             }
-            ServerPacket::PlayerInfo { object_id, position } if *object_id == self.me => {
+            ServerPacket::PlayerInfo { object_id, position, .. } if *object_id == self.me => {
                 // moved on the same map (bind point revive, teleport): no map load, no CM_LEVEL_READY
                 self.position = Position { heading: self.position.heading, ..*position };
                 self.dead = false;
@@ -517,6 +519,18 @@ impl World {
             }
             ServerPacket::UseObject { player, target, time_ms, action } if *player == self.me => {
                 return Some(WorldEvent::UseBar { target: *target, time_ms: (*action == 1).then_some(*time_ms) });
+            }
+            // a player of the other race we may attack: kept among the monsters, so a fight with
+            // one works like any other (it is fought back only, never picked as a target)
+            ServerPacket::PlayerInfo { object_id, position, details: Some(d) } => {
+                if d.enemy {
+                    let info = NpcInfo { object_id: *object_id, template_id: 0, creature_type: 0, state: d.state, position: *position, hp_percent: d.hp_percent, max_hp: 0, level: 0, player: true };
+                    let dead = d.dead() || d.hp_percent == 0;
+                    self.npcs.insert(*object_id, Npc { info, position: *position, destination: None, hp_percent: d.hp_percent, dead, lootable: false, seen: Instant::now() });
+                } else if self.npcs.get(object_id).is_some_and(|n| n.info.player) {
+                    // (no longer an enemy: a duel over, a zone left)
+                    self.npcs.remove(object_id);
+                }
             }
             ServerPacket::NpcInfo(info) => {
                 self.npcs.insert(
@@ -600,7 +614,14 @@ impl World {
                 }
                 self.dead = false;
                 self.flying = false;
+                self.resting = false;
                 return Some(WorldEvent::Resurrected);
+            }
+            ServerPacket::Emotion { sender, emotion: e @ (emotion::SIT | emotion::STAND), speed, .. } if *sender == self.me => {
+                self.resting = *e == emotion::SIT;
+                if *speed > 0.0 && !self.on_transport && !self.flying {
+                    self.ground_speed = Some(*speed);
+                }
             }
             ServerPacket::Emotion { sender, speed, .. } if *sender == self.me && !self.on_transport && *speed > 0.0 => {
                 if self.flying {
@@ -654,6 +675,7 @@ impl World {
             ServerPacket::Emotion { sender, emotion: emotion::DIE, .. } => {
                 if *sender == self.me {
                     self.dead = true;
+                    self.resting = false;
                     return Some(WorldEvent::IDied);
                 }
                 if let Some(npc) = self.npcs.get_mut(sender) {
@@ -819,6 +841,45 @@ fn exp_gain(old: Option<(u64, u64)>, new: (u64, u64)) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enemy_players_are_tracked_like_monsters() {
+        use aion_proto::game::sm::PlayerDetails;
+        let at = |x: f32| Position { x, y: 0.0, z: 0.0, heading: 0 };
+        let info = |object_id, enemy, state| ServerPacket::PlayerInfo {
+            object_id,
+            position: at(5.0),
+            details: Some(PlayerDetails { enemy, race: 1, class_id: 9, state, name: "Gank".into(), hp_percent: 90 }),
+        };
+        let hit = |attacker, target| ServerPacket::Attack { attacker, target, target_hp_percent: 80, attacker_hp_percent: 90, counter: 0 };
+        let mut w = World::new(1, 400010000, at(0.0));
+        // a friendly player is nobody to us; their hits (a duel we didn't see start) don't count
+        w.apply(&info(50, false, 1));
+        assert!(w.npcs.is_empty());
+        w.apply(&hit(50, 1));
+        assert_eq!(w.attacked_by, None);
+        // an enemy one is kept: not a target for hunting, but known when it hits us
+        w.apply(&info(60, true, 1));
+        let n = &w.npcs[&60];
+        assert!(n.info.is_enemy_player() && !n.info.is_attackable() && !n.dead && n.hp_percent == 90);
+        assert!(w.best_target(&[], 40.0, &|n| n.info.is_attackable()).is_none());
+        w.apply(&hit(60, 1));
+        assert_eq!(w.attacked_by.map(|(id, _)| id), Some(60));
+        // our hits, its moves and its death are followed
+        w.apply(&hit(1, 60));
+        assert_eq!(w.npcs[&60].hp_percent, 80);
+        w.apply(&ServerPacket::Emotion { sender: 60, emotion: emotion::DIE, speed: 0.0, target: None });
+        assert!(w.npcs[&60].dead);
+        // seen again alive, then no enemy any more (the zone left), then one seen dead
+        w.apply(&info(60, true, 1));
+        assert!(!w.npcs[&60].dead);
+        w.apply(&info(60, false, 1));
+        assert!(w.npcs.is_empty());
+        w.apply(&info(61, true, 7));
+        assert!(w.npcs[&61].dead);
+        w.apply(&ServerPacket::Delete { object_id: 61, animation: 0 });
+        assert!(w.npcs.is_empty());
+    }
 
     fn member(object_id: u32, event: u8) -> ServerPacket {
         ServerPacket::GroupMemberInfo(GroupMember {
