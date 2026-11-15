@@ -135,7 +135,9 @@ const THREAT_RADIUS: f32 = 10.0;
 const PACK_RADIUS: f32 = 8.0;
 const DETOUR_MAX: f32 = 1.6;
 /// A goal the navmesh can't reach is walked to straight from a reachable point this close.
-const LAST_STRETCH: f32 = 30.0;
+const LAST_STRETCH: f32 = 45.0;
+/// Heights tried at each point around a stranded goal (`NavMap::snap` reaches 8 m up and down).
+const STRETCH_DZ: [f32; 5] = [0.0, 8.0, -8.0, 16.0, -16.0];
 /// A hit from a monster counts as "it is attacking us" for this long.
 const ATTACKED_FRESH: Duration = Duration::from_secs(3);
 /// A monster that hit us this recently is in a fight with us (an unanswered cast doesn't drop it).
@@ -1667,6 +1669,9 @@ impl Bot<'_> {
                     if goal.detour_quest().is_some() {
                         if let Some(route) = last_stretch(&nav, from, to) {
                             debug!(?goal, ?to, "no path: walking the last stretch straight");
+                            raw = Some(route);
+                        } else if let Some(route) = first_stretch(&nav, from, to) {
+                            debug!(?goal, ?from, "no path: walking straight off this piece first");
                             raw = Some(route);
                         }
                     }
@@ -3427,24 +3432,62 @@ fn path_threat(world: &World, blacklist: &HashMap<u32, Instant>, max_level: u8, 
         .map(|n| (n.info.object_id, n.position))
 }
 
+/// Rings around `at` (8 points, 16 from 18 m out), every height the navmesh has there within
+/// `STRETCH_DZ` (not just the first: around a sunken floor that is the floor itself, and the
+/// ground that leads somewhere is the ledge above), nearest rings first. Steps up or down to
+/// `at` that no one could climb (more than the ring's radius) are left out.
+fn stretch_points(nav: &NavMap, at: Position) -> Vec<[f32; 3]> {
+    let mut out: Vec<[f32; 3]> = Vec::new();
+    for r in [4.0f32, 8.0, 12.0, 18.0, 24.0, 30.0, 38.0, LAST_STRETCH] {
+        let n = if r < 18.0 { 8 } else { 16 };
+        for i in 0..n {
+            let a = i as f32 * std::f32::consts::TAU / n as f32;
+            let (x, y) = (at.x + r * a.cos(), at.y + r * a.sin());
+            for dz in STRETCH_DZ {
+                let Some(p) = nav.snap([x, y, at.z + dz]) else { continue };
+                if (p[2] - at.z).abs() > r.max(6.0) || out.iter().any(|q| (q[0] - p[0]).abs() + (q[1] - p[1]).abs() + (q[2] - p[2]).abs() < 1.0) {
+                    continue;
+                }
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
 /// For a goal the navmesh can't reach: a path to the reachable point nearest to it (within
-/// `LAST_STRETCH` m, rings of 8 points around it), then straight to it. The server doesn't
-/// check walking against the terrain, like a player taking stairs the navmesh misses.
+/// `LAST_STRETCH` m), then straight to it. The server doesn't check walking against the terrain,
+/// like a player taking stairs the navmesh misses. Seen 2026-11-15: Therf (2945) stands in
+/// Pandaemonium's sunken training ground, whose ramp the navmesh doesn't join; the seating
+/// around it, 9 m up, is the nearest ground that leads anywhere.
 fn last_stretch(nav: &NavMap, from: Position, to: Position) -> Option<Vec<[f32; 3]>> {
-    let start = [from.x, from.y, from.z];
-    for r in [4.0f32, 8.0, 12.0, 18.0, 24.0, LAST_STRETCH] {
-        for i in 0..8 {
-            let a = i as f32 * std::f32::consts::FRAC_PI_4;
-            let (x, y) = (to.x + r * a.cos(), to.y + r * a.sin());
-            let Some(p) = [0.0f32, -6.0, 6.0, -12.0].iter().find_map(|dz| nav.snap([x, y, to.z + dz])) else { continue };
-            // the step up or down at the end has to be something one could climb
-            if (p[2] - to.z).abs() > r.max(6.0) {
-                continue;
-            }
-            if let Some(mut path) = nav.find_path(start, p) {
-                path.push([to.x, to.y, to.z]);
-                return Some(path);
-            }
+    // (a query between pieces that aren't joined fails at once: a few hundred are cheap)
+    let (start, goal) = ([from.x, from.y, from.z], [to.x, to.y, to.z]);
+    for p in stretch_points(nav, to) {
+        // on the goal's own piece: no path from here either
+        if nav.find_path(goal, p).is_some() {
+            continue;
+        }
+        if let Some(mut path) = nav.find_path(start, p) {
+            path.push(goal);
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// The other way round: we stand on a piece of navmesh cut off from the goal (down in that
+/// training ground after talking to Therf): straight to the nearest point within
+/// `LAST_STRETCH` m that has a path to the goal, then along it.
+fn first_stretch(nav: &NavMap, from: Position, to: Position) -> Option<Vec<[f32; 3]>> {
+    let (start, goal) = ([from.x, from.y, from.z], [to.x, to.y, to.z]);
+    for p in stretch_points(nav, from) {
+        // on our own piece
+        if nav.find_path(start, p).is_some() {
+            continue;
+        }
+        if let Some(path) = nav.find_path(p, goal) {
+            return Some(std::iter::once(p).chain(path).collect());
         }
     }
     None
@@ -3613,6 +3656,34 @@ fn trim_path(from: Position, mut corners: Vec<Position>, short: f32) -> Vec<Posi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Against `nav/120010000.nav`: Therf (quest 2945) in Pandaemonium's sunken training ground,
+    /// which the navmesh doesn't join to the city (seen 2026-11-15: every Asmodian shelved 2945).
+    #[test]
+    fn into_and_out_of_the_pandaemonium_training_ground() {
+        let navdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav");
+        let Ok(file) = aion_nav::NavFile::read(&aion_nav::NavFile::path(&navdir, 120010000)) else {
+            eprintln!("no nav/120010000.nav, skipping");
+            return;
+        };
+        let nav = NavMap::new(file);
+        nav.load_all();
+        let at = |x, y, z| Position { x, y, z, heading: 0 };
+        let (city, therf, balder) = (at(1198.1, 1587.4, 214.3), at(933.43, 1601.21, 223.77), at(1469.0, 1466.0, 177.0));
+        assert!(nav.find_path([city.x, city.y, city.z], [therf.x, therf.y, therf.z]).is_none(), "the navmesh joins it now: test no longer needed");
+        let t = Instant::now();
+        let down = last_stretch(&nav, city, therf).expect("a way down to Therf");
+        eprintln!("down: {} corners in {:?}, last {:?}", down.len(), t.elapsed(), &down[down.len().saturating_sub(2)..]);
+        assert_eq!(*down.last().unwrap(), [therf.x, therf.y, therf.z]);
+        let straight = down[down.len() - 2];
+        assert!(((straight[0] - therf.x).powi(2) + (straight[1] - therf.y).powi(2)).sqrt() <= LAST_STRETCH + 1.0);
+        // and back out to Balder (the hand-in): no stretch near Balder helps, the start does
+        assert!(last_stretch(&nav, therf, balder).is_none());
+        let t = Instant::now();
+        let up = first_stretch(&nav, therf, balder).expect("a way out of the training ground");
+        eprintln!("up: {} corners in {:?}, first {:?}", up.len(), t.elapsed(), up[0]);
+        assert!(nav.find_path(up[0], [balder.x, balder.y, balder.z]).is_some());
+    }
 
     #[test]
     fn runs_through_re_approaches_until_the_target_loses_hp() {

@@ -216,6 +216,10 @@ Bot behaviour still to build, in order.
       Handing an order in takes it again in the same talk; untouched, it is given back when a
       higher order is due or the visit's 5 are done.
       `--craft-first` (`make run-craft`) sends the first bot to its master's map at once.
+    - Fixed 2026-11-15: an order whose master or tool is out of reach is shelved like any quest
+      and then left for 10 minutes (it used to come back on every step: 115 tries in one run),
+      and Ascension, the Abyss entry quests and a player's unlock chain go before work orders
+      (GM-leveled bots start in the capitals, at their master, and did orders all run long).
     - Not done: the expert/master grade quests (skill 399+), the bonus item (craft type 1),
       morphing, crafting gear or potions for own use or the broker, gathering runs when a quest
       needs more skill than the bot has, node spots remembered across the map.
@@ -387,3 +391,21 @@ Bot behaviour still to build, in order.
       only asks characters in no legion. `legion_joins` in the stats.
     - Not done: anything a member does (legion chat, the warehouse, legion tasks); leaving a
       legion; bots founding or inviting; a way to tell bots to refuse.
+20. **Navmesh pieces that should be joined** (to investigate; worked around)
+    - Seen 2026-11-15 (logs/aion-bots-20261115-155122.log): every Asmodian shelved Abyss entry
+      quest 2945, because Therf (204088, 933 1601 224) stands in Pandaemonium's sunken training
+      ground (with the Triniel Arena entrance) and `nav/120010000.nav` doesn't join it to the
+      city. Three pieces: the floor at z 222, the seating around it (z 231-236, the city's
+      piece), and the ramp between them at about (994-1012, 1530-1552), z 222-225, joined to
+      neither, though cells of the same height 2 m apart lie on both sides of the cut. No door,
+      and not at a tile edge (60 m tiles): inside one tile.
+    - Worked around in the bot: `last_stretch` (walk to the nearest point that has a path, then
+      straight to the goal) now looks at every height around the goal, not only the first that
+      snaps (which was the sunken floor itself), and up to 45 m; `first_stretch` does the same
+      from the start, so the bot walks back out. Test
+      `into_and_out_of_the_pandaemonium_training_ground` fails once the navmesh joins the pieces.
+    - To do: find why the ramp's polygons aren't linked. Suspect the rerecast workaround in
+      aion-nav that drops a contour it can't triangulate (it would cut a region out of a
+      tile), or contour simplification at the ramp's foot. If so, other maps have such cuts
+      too: a check that lists small pieces with NPC spawns on them (quest NPCs, masters,
+      vendors) would find them.

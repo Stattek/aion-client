@@ -134,11 +134,16 @@ impl Bot<'_> {
             self.crafting.asked_recipes = true;
             s.send(cm::recipe_list())?;
         }
-        // an order that ran out of materials: give it up, take it again later
+        // an order that ran out of materials or was shelved (out of reach): give it up, take it
+        // again later (one we never took just waits)
         if let Some(quest) = self.brain.as_mut().and_then(|b| b.take_stuck_order()) {
-            warn!(quest, "work order can't be finished (materials used up?): giving it up");
             self.crafting.bad_orders.insert(quest, Instant::now());
-            s.send(cm::delete_quest(quest))?;
+            if self.world.quest(quest).is_some_and(|q| matches!(q.status, quest_status::START | quest_status::REWARD)) {
+                warn!(quest, "work order can't be finished (materials used up, or out of reach): giving it up");
+                s.send(cm::delete_quest(quest))?;
+            } else {
+                info!(quest, "work order out of reach: leaving it for now");
+            }
         }
         let level = self.world.skill_levels.get(&craft).copied().unwrap_or(0);
         let map = self.world.world_id;

@@ -699,9 +699,29 @@ impl Brain {
         self.stuck_order.take()
     }
 
-    /// The work order's next step: take it from its master, else go on with it.
+    /// A started quest that comes before everything else (`comes_first`) with something to do.
+    fn first_comer_task(&mut self, world: &World) -> Option<Task> {
+        let mut firsts: Vec<QuestEntry> = world
+            .quests
+            .values()
+            .filter(|q| comes_first(q.quest_id) && matches!(q.status, quest_status::START | quest_status::REWARD))
+            .filter(|q| !self.shelved(q.quest_id) && !self.held(world, q.quest_id))
+            .copied()
+            .collect();
+        firsts.sort_by_key(|q| (rank(q.quest_id), q.status != quest_status::REWARD, q.quest_id));
+        self.first_active(world, firsts.into_iter())
+    }
+
+    /// The work order's next step: take it from its master, else go on with it. A shelved order
+    /// (its master or tool out of reach, nothing left to try) is given up like a stuck one:
+    /// without that the order came back on every step, 115 times in one run (bot 526, 2026-11-15).
     fn work_order_task(&mut self, world: &World) -> Option<Task> {
         let quest = self.work_order?;
+        if self.shelved(quest) {
+            self.stuck_order = Some(quest);
+            self.work_order = None;
+            return None;
+        }
         match world.quest(quest).copied().filter(|q| matches!(q.status, quest_status::START | quest_status::REWARD)) {
             Some(q) => {
                 // items still to craft: only the craft or its components' errands will do (the
@@ -1256,13 +1276,18 @@ impl Brain {
         self.note_offers(world);
         let now = Instant::now();
         self.shelved.retain(|_, until| *until > now);
-        if let Some(task) = self.work_order_task(world) {
-            return Some(task);
-        }
         // the way to the player leading us is shut by a quest: that quest, nothing else
         if !self.unlock.is_empty() {
             let opens = self.unlock.clone();
             return self.unlock_task(world, &opens);
+        }
+        // Ascension and the Abyss entry quests before work orders: GM-leveled bots start in the
+        // capitals, where their craft's master is, and did orders all run long (2026-11-15)
+        if let Some(task) = self.first_comer_task(world) {
+            return Some(task);
+        }
+        if let Some(task) = self.work_order_task(world) {
+            return Some(task);
         }
         if self.focus == QuestFocus::CampaignFirst {
             return self.campaign_first_task(world);
@@ -2656,6 +2681,46 @@ mod tests {
         // (also when the order has other materials left that the general logic would "use")
         world.inventory.insert(15, (9700, 1));
         brain.set_work_order(Some(70));
+        assert_ne!(brain.next_task(&world).map(|t| t.quest()), Some(70));
+        assert_eq!(brain.take_stuck_order(), Some(70));
+        assert_eq!(brain.work_order(), None);
+    }
+
+    /// Seen 2026-11-15: GM-leveled bots in the capitals did work orders all run long (the
+    /// Abyss entry quests waited), and an order whose master was out of reach came back on
+    /// every step after it was shelved.
+    #[test]
+    fn abyss_entry_before_work_orders_and_shelved_orders_dropped() {
+        use aion_data::{Spot, WorkOrder};
+        let mut data = GameData::default();
+        let spot = |x: f32| vec![Spot { map_id: 1, x, y: 0.0, z: 0.0 }];
+        let mut order = QuestTemplate::new(70);
+        order.category = "TASK".into();
+        order.max_repeat = 255;
+        order.script.start_npcs = vec![801];
+        order.script.end_npcs = vec![801];
+        data.quests.quests.insert(70, order);
+        data.recipes.work_orders.insert(70, WorkOrder { quest: 70, start_npcs: vec![801], recipe: 2, given: vec![] });
+        // 1920, done but not handed in: the reward at 802
+        let mut entry = QuestTemplate::new(1920);
+        entry.category = "QUEST".into();
+        entry.script.end_npcs = vec![802];
+        data.quests.quests.insert(1920, entry);
+        for (npc, x) in [(801, 6.0), (802, 7.0)] {
+            data.quests.spawns.insert(npc, spot(x));
+        }
+        let mut brain = Brain::new(Arc::new(data), QuestFocus::All, Race::Elyos, 0);
+        let mut world = World::new(1, 1, Position::default());
+        world.stats.level = 40;
+        brain.set_work_order(Some(70));
+        assert_eq!(brain.next_task(&world), Some(Task::Talk { quest: 70, npc: 801, accept: true }));
+        // an Abyss entry quest to advance: it goes first, the order waits
+        world.quests.insert(1920, QuestEntry { quest_id: 1920, status: quest_status::REWARD, vars: 0 });
+        assert_eq!(brain.next_task(&world).map(|t| t.quest()), Some(1920));
+        assert_eq!(brain.work_order(), Some(70));
+        world.quests.remove(&1920);
+        // the order's master out of reach: shelved, then given up instead of coming back
+        brain.shelve(70, "no target");
         assert_ne!(brain.next_task(&world).map(|t| t.quest()), Some(70));
         assert_eq!(brain.take_stuck_order(), Some(70));
         assert_eq!(brain.work_order(), None);
