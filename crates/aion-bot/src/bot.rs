@@ -3274,6 +3274,9 @@ impl Bot<'_> {
                 if let GroupTurn::Busy = self.group_turn(s)? {
                     return Ok(());
                 }
+            } else {
+                // (out of the party: no leader to open a way to)
+                self.set_unlock(Vec::new());
             }
             // `--instance-first`: with a party, to the instance
             if self.instance_first_step(s)? {

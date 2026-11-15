@@ -248,8 +248,12 @@ pub(super) struct GroupPlan {
     next_share: Instant,
     /// Members of the group last time (a new one gets our quests offered again).
     members_seen: usize,
-    /// Waiting for a player leader we can't get to, since.
+    /// Waiting for a player leader we can't get to (or working on the quest that opens the way
+    /// to them), since.
     held_since: Option<Instant>,
+    /// The way to the player leading us is shut by a quest of ours: the quests one of which
+    /// opens it (`Brain::locked_by`), as found by the last `follower_step`.
+    leader_lock: Option<Vec<u32>>,
     /// Last whisper to them about it.
     cant_follow_said: Option<Instant>,
     /// Last CM_INSTANCE_LEAVE to follow the leader out.
@@ -258,6 +262,18 @@ pub(super) struct GroupPlan {
     wanted_party: bool,
     /// The flight transport the player leading us took (`LeaderFlight`).
     leader_flight: Option<LeaderFlight>,
+}
+
+/// What to whisper the player leading us when a quest of ours shuts the way to them (`opens`,
+/// `Brain::locked_by`): that we are doing it (`doing`), or that we can't go yet.
+fn cant_follow_lines(opens: &[u32], doing: bool) -> &'static [&'static str] {
+    use super::chat_lines::{ABYSS_LOCKED, ABYSS_UNLOCKING, QUEST_LOCKED, QUEST_UNLOCKING};
+    match (crate::quests::opens_abyss(opens), doing) {
+        (true, true) => ABYSS_UNLOCKING,
+        (true, false) => ABYSS_LOCKED,
+        (false, true) => QUEST_UNLOCKING,
+        (false, false) => QUEST_LOCKED,
+    }
 }
 
 /// A flight transport the player leading us was seen taking: until we have taken it too, or
@@ -340,6 +356,7 @@ impl GroupPlan {
             next_share: now,
             members_seen: 0,
             held_since: None,
+            leader_lock: None,
             cant_follow_said: None,
             left_instance_at: None,
             wanted_party: false,
@@ -812,20 +829,47 @@ impl Bot<'_> {
                     GroupTurn::Busy
                 }
             }
-            // a player's party: wait for a way to them rather than wander off on our own
+            // a player's party: wait for a way to them rather than wander off on our own, unless
+            // a quest of ours shuts it (the Abyss gates): then that quest, when it can move now
             FollowerTurn::LeaderOutOfReach if self.player_led() => {
-                self.hold_for_leader();
+                let lock = self.group_plan.leader_lock.clone();
+                if let Some(opens) = lock {
+                    let doable = self
+                        .brain
+                        .as_mut()
+                        .is_some_and(|b| b.unlock_task(&self.world, &opens).is_some());
+                    self.tell_leader(cant_follow_lines(&opens, doable), !doable);
+                    if doable {
+                        self.set_unlock(opens);
+                        return Ok(GroupTurn::Drive);
+                    }
+                } else {
+                    self.tell_leader(super::chat_lines::CANT_FOLLOW, true);
+                }
+                self.set_unlock(Vec::new());
+                self.state = State::Idle {
+                    until: Instant::now() + Duration::from_secs(2),
+                };
                 return Ok(GroupTurn::Busy);
             }
             FollowerTurn::LeaderOutOfReach => GroupTurn::Free,
         };
         self.group_plan.held_since = None;
+        self.set_unlock(Vec::new());
         Ok(turn)
     }
 
-    /// We can't get to the player leading us: wait here (fighting what attacks us, see
-    /// `choose_next`) and try again next turn; after a while tell them.
-    fn hold_for_leader(&mut self) {
+    /// Our quests work only towards these (`Brain::set_unlock`; empty: as usual).
+    pub(super) fn set_unlock(&mut self, opens: Vec<u32>) {
+        if let Some(brain) = self.brain.as_mut() {
+            brain.set_unlock(opens);
+        }
+    }
+
+    /// We can't get to the player leading us (`waiting`: we wait here, fighting what attacks
+    /// us, see `choose_next`, and try again next turn; else we work on the quest that opens the
+    /// way): after a while tell them, with a line from `pool`.
+    fn tell_leader(&mut self, pool: &'static [&'static str], waiting: bool) {
         let now = Instant::now();
         let leader = self
             .world
@@ -842,7 +886,7 @@ impl Bot<'_> {
         let (name, map, online) = leader.unwrap_or_default();
         let p = &mut self.group_plan;
         let since = *p.held_since.get_or_insert_with(|| {
-            info!(leader = %name, map, online, "can't reach the leader: waiting");
+            info!(leader = %name, map, online, waiting, lock = ?p.leader_lock, "can't reach the leader");
             now
         });
         let tell = online
@@ -852,11 +896,8 @@ impl Bot<'_> {
                 .is_none_or(|t| now.duration_since(t) > CANT_FOLLOW_EVERY);
         if tell {
             p.cant_follow_said = Some(now);
-            self.chat_whisper_line(&name, super::chat_lines::CANT_FOLLOW);
+            self.chat_whisper_line(&name, pool);
         }
-        self.state = State::Idle {
-            until: now + Duration::from_secs(2),
-        };
     }
 
     fn group_size(&self) -> usize {
@@ -1456,6 +1497,7 @@ impl Bot<'_> {
     /// A member's turn: fight with the group, else stay with the leader (travelling to its map
     /// if it is elsewhere).
     pub(super) fn follower_step(&mut self, s: &Session) -> Result<FollowerTurn, ClientError> {
+        self.group_plan.leader_lock = None;
         if let Some((id, pos)) = self.group_enemy() {
             debug!(target = id, "assisting the group");
             self.engage(s, id, pos)?;
@@ -1558,6 +1600,10 @@ impl Bot<'_> {
             } else {
                 brain.route(&self.world, &[leader.map_id])
             };
+            // (no way, but there would be one with a quest done)
+            if way.is_none() && player {
+                self.group_plan.leader_lock = brain.locked_by(&self.world, &[leader.map_id]);
+            }
             let r = match way {
                 Some((npc, hop)) => {
                     debug!(map = leader.map_id, npc, "travelling to the leader's map");
@@ -1612,6 +1658,17 @@ impl Bot<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locked_out_followers_say_why() {
+        use super::super::chat_lines::{
+            ABYSS_LOCKED, ABYSS_UNLOCKING, QUEST_LOCKED, QUEST_UNLOCKING,
+        };
+        assert_eq!(cant_follow_lines(&[2042], true), ABYSS_UNLOCKING);
+        assert_eq!(cant_follow_lines(&[1044], false), ABYSS_LOCKED);
+        assert_eq!(cant_follow_lines(&[1020, 14016], true), QUEST_UNLOCKING);
+        assert_eq!(cant_follow_lines(&[1020, 14016], false), QUEST_LOCKED);
+    }
 
     #[test]
     fn flying_followers_stay_with_the_leader() {

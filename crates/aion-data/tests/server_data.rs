@@ -405,10 +405,13 @@ fn abyss_portals_need_their_quest() {
     for (npc, quest) in [(730059, 1044), (730060, 1044), (730061, 1044), (730062, 2042), (730063, 2042), (730064, 2042)] {
         let paths = to_abyss(npc);
         assert!(!paths.is_empty(), "{npc}: no Reshanta path");
-        assert!(paths.iter().all(|p| p.required_quest == Some(quest)), "{npc}: {paths:?}");
+        assert!(paths.iter().all(|p| p.quest_reqs == [aion_data::QuestReq::done(quest)]), "{npc}: {paths:?}");
     }
-    assert!(to_abyss(805260).iter().any(|p| p.price == 36000 && p.required_quest.is_some()), "{:?}", to_abyss(805260));
+    assert!(to_abyss(805260).iter().any(|p| p.price == 36000 && !p.quest_reqs.is_empty()), "{:?}", to_abyss(805260));
     assert!(to_abyss(833046).is_empty(), "scroll paths credited to 833046: {:?}", to_abyss(833046));
+    // a path with two requirements, either one reached by a step (Verteron's Abyss gate to Aerdina)
+    let aerdina = t.portals.get(&700088).and_then(|p| p.first()).expect("700088");
+    assert_eq!(aerdina.quest_reqs, [aion_data::QuestReq { quest: 1020, step: 1 }, aion_data::QuestReq { quest: 14016, step: 1 }]);
 }
 
 /// The lower Abyss fortresses as the bots attack them: Balaur boss, gates with their geo doors,

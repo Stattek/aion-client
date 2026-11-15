@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use aion_client::world::Dialog;
 use aion_client::World;
-use aion_data::{GameData, QuestProgress, QuestRace, QuestTemplate};
+use aion_data::{GameData, QuestProgress, QuestRace, QuestReq, QuestTemplate};
 use aion_proto::game::cm::{self, dialog_action as act};
 use aion_proto::game::sm::{quest_status, QuestEntry};
 use aion_proto::game::types::{Position, Race};
@@ -56,6 +56,12 @@ const ASCENSION: [u32; 2] = [1006, 2008];
 /// (`required_quest` of the portals), and with them sieges and the Reshanta quests.
 const ABYSS_ENTRY: [u32; 8] = [1920, 1921, 1922, 1044, 2945, 2946, 2947, 2042];
 
+/// Whether one of these quests (`Brain::locked_by`) is an Abyss entry quest: the way they shut
+/// is an Abyss gate.
+pub fn opens_abyss(quests: &[u32]) -> bool {
+    quests.iter().any(|q| ABYSS_ENTRY.contains(q))
+}
+
 /// Quests that go before everything else whenever we have them, however far we have outleveled
 /// them (bots a GM leveled past 25 had the Abyss entry quests last in line, as outleveled, and
 /// never got to the Abyss): Ascension, then the Abyss entry quests.
@@ -73,6 +79,8 @@ fn rank(quest: u32) -> u8 {
         2
     }
 }
+/// How many quests back `Brain::unlock_chain` looks from the one that opens a way.
+const UNLOCK_DEPTH: usize = 8;
 /// Failed attempts (talks that changed nothing, uses without effect) before shelving.
 const MAX_FAILURES: u32 = 6;
 /// A quest this many levels below ours or fewer still fits; older ones give little experience,
@@ -225,17 +233,29 @@ pub enum Hop {
 }
 
 /// One way out of a map.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Edge {
     npc: u32,
     hop: Hop,
     to_map: u32,
-    required_quest: Option<u32>,
+    /// Quests one of which opens it (`quest_open`); empty: open.
+    quest_reqs: Vec<QuestReq>,
     min_level: u8,
     /// Kinah (teleporters; portals are free).
     price: u32,
     /// It leads into an instance taking this many players (`TravelData::instance_cap`).
     instance: Option<u8>,
+}
+
+/// What `Brain::search` found.
+#[derive(Debug, Clone, PartialEq)]
+struct Way {
+    /// The first hop: NPC and how.
+    hop: (u32, Hop),
+    /// Map changes to the destination.
+    hops: u32,
+    /// The first way on it a quest of ours doesn't open yet (searched `past_quests` only).
+    lock: Option<Vec<QuestReq>>,
 }
 
 /// Whether a route may take an edge leading to a map, given what that map is (`instance`), whether
@@ -382,6 +402,9 @@ pub struct Brain {
     bad_spots: Vec<(u32, Position, Instant)>,
     /// Teleporter and portal hops that did nothing, and when.
     bad_hops: Vec<(u32, Hop, Instant)>,
+    /// Quests one of which opens the way to the player leading us (`locked_by`): while set,
+    /// `next_task` works only towards them (`unlock_task`).
+    unlock: Vec<u32>,
     /// Quest → (NPC whose talk last advanced it, talks in a row that did). Survives the var
     /// change, unlike `Attempts`.
     talk_streaks: HashMap<u32, (u32, u32)>,
@@ -460,6 +483,7 @@ impl Brain {
             offers_checked: None,
             craft: None,
             work_order: None,
+            unlock: Vec::new(),
             stuck_order: None,
             party: Party::default(),
             refused_instances: HashMap::new(),
@@ -584,7 +608,7 @@ impl Brain {
             .keys()
             .copied()
             .filter(|m| self.data.travel.group_instance(*m) && self.instance_open(world, *m))
-            .filter_map(|m| self.search(world, &[m], Entry::AnyParty).map(|(_, hops)| (m, hops)))
+            .filter_map(|m| self.search(world, &[m], Entry::AnyParty, false).map(|w| (m, w.hops)))
             .collect();
         out.sort_by_key(|(m, hops)| (*hops, *m));
         out
@@ -612,6 +636,54 @@ impl Brain {
 
     pub fn set_craft(&mut self, craft: Option<u16>) {
         self.craft = craft;
+    }
+
+    /// `locked_by`'s quests while the way to the player leading us is shut (empty: none).
+    pub fn set_unlock(&mut self, opens: Vec<u32>) {
+        if opens != self.unlock {
+            if !opens.is_empty() {
+                info!(quests = ?opens, chain = ?self.unlock_chain(&opens), "working towards the quest that opens the way to the leader");
+            }
+            self.unlock = opens;
+        }
+    }
+
+    /// `opens` (quests one of which opens a way, `locked_by`) and the quests before them, as far
+    /// back as their `requires` go (the Abyss gates: 2945 → 2946 → 2947 → 2042).
+    fn unlock_chain(&self, opens: &[u32]) -> Vec<u32> {
+        let mut chain: Vec<u32> = Vec::new();
+        let mut frontier: Vec<u32> = opens.to_vec();
+        for _ in 0..UNLOCK_DEPTH {
+            let mut next = Vec::new();
+            for id in frontier.drain(..) {
+                if chain.contains(&id) {
+                    continue;
+                }
+                chain.push(id);
+                next.extend(self.data.quests.get(id).into_iter().flat_map(|t| t.requires.iter().copied()));
+            }
+            frontier = next;
+        }
+        chain
+    }
+
+    /// The next step towards a way only a quest opens (`set_unlock`): one of those quests or one
+    /// before it (`unlock_chain`) that is under way, or else one to pick up, however far we
+    /// outleveled it. `None` when none of them can move now.
+    pub fn unlock_task(&mut self, world: &World, opens: &[u32]) -> Option<Task> {
+        let chain = self.unlock_chain(opens);
+        let mut active: Vec<QuestEntry> = world
+            .quests
+            .values()
+            .filter(|q| chain.contains(&q.quest_id) && matches!(q.status, quest_status::START | quest_status::REWARD))
+            .filter(|q| !self.shelved(q.quest_id) && !self.held(world, q.quest_id))
+            .copied()
+            .collect();
+        active.sort_by_key(|q| (q.status != quest_status::REWARD, q.quest_id));
+        if let Some(task) = self.first_active(world, active.into_iter()) {
+            return Some(task);
+        }
+        self.pick_up(world, |_| false, |t| chain.contains(&t.id) && !world.is_completed(t.id))
     }
 
     pub fn set_work_order(&mut self, quest: Option<u32>) {
@@ -966,20 +1038,30 @@ impl Brain {
 
     /// First hop towards any of `maps` (breadth first over teleporters and portals we can pay for).
     pub fn route(&self, world: &World, maps: &[u32]) -> Option<(u32, Hop)> {
-        self.search(world, maps, Entry::Own).map(|(hop, _)| hop)
+        self.search(world, maps, Entry::Own, false).map(|w| w.hop)
     }
 
     /// `route` to the map of a player who leads our party: any group gets us into the group
     /// instance they are in (the server puts us into theirs), and whether our level may enter is
     /// left to the server.
     pub fn route_following(&self, world: &World, maps: &[u32]) -> Option<(u32, Hop)> {
-        self.search(world, maps, Entry::Following).map(|(hop, _)| hop)
+        self.search(world, maps, Entry::Following, false).map(|w| w.hop)
+    }
+
+    /// No `route_following` to `maps`, but there would be one with some quest done: the quests
+    /// one of which opens the first way it is shut by on the fewest map changes (the Abyss gates:
+    /// 1044 / 2042). `None` when there is a route, or none even then.
+    pub fn locked_by(&self, world: &World, maps: &[u32]) -> Option<Vec<u32>> {
+        if self.search(world, maps, Entry::Following, false).is_some() {
+            return None;
+        }
+        self.search(world, maps, Entry::Following, true)?.lock.map(|reqs| reqs.iter().map(|r| r.quest).collect())
     }
 
     /// `route` to an instance as if we had the party for it (`--instance-first`, and to see how
     /// far one is).
     pub fn route_with_party(&self, world: &World, maps: &[u32]) -> Option<(u32, Hop)> {
-        self.search(world, maps, Entry::AnyParty).map(|(hop, _)| hop)
+        self.search(world, maps, Entry::AnyParty, false).map(|w| w.hop)
     }
 
     /// Map changes (teleports, portals) from here to `map`; `None` when out of reach.
@@ -987,7 +1069,7 @@ impl Brain {
         if map == world.world_id {
             return Some(0);
         }
-        self.search(world, &[map], Entry::Own).map(|(_, n)| n)
+        self.search(world, &[map], Entry::Own, false).map(|w| w.hops)
     }
 
     /// A teleporter or portal did nothing when asked: routes avoid that hop for a while.
@@ -1002,7 +1084,9 @@ impl Brain {
 
     /// Breadth first search: the first hop towards any of `maps`, and how many hops it takes. A
     /// teleport counts only if the kinah we have covers it along with the teleports before it.
-    fn search(&self, world: &World, maps: &[u32], entry: Entry) -> Option<((u32, Hop), u32)> {
+    /// `past_quests`: ways a quest of ours doesn't open yet count as open, and the first one on
+    /// the route found is its `lock`.
+    fn search(&self, world: &World, maps: &[u32], entry: Entry, past_quests: bool) -> Option<Way> {
         let from = world.world_id;
         if maps.contains(&from) {
             return None;
@@ -1020,18 +1104,19 @@ impl Brain {
                 || ((entry == Entry::Following || self.data.travel.instance_level_ok(e.to_map, self.elyos(), level)) && !self.instance_refused(e.to_map) && self.entry_blocked(world, e.to_map).is_none())
         };
         let usable = |e: &&Edge| {
-            e.required_quest.is_none_or(|q| world.is_completed(q))
+            (past_quests || quest_open(world, &e.quest_reqs))
                 && level >= e.min_level
                 && enterable(e.instance, maps.contains(&e.to_map), party)
                 && open(e)
                 && !self.hop_refused(e.npc, e.hop)
         };
-        // map → (first hop, hops, kinah spent)
-        let mut reached: HashMap<u32, ((u32, Hop), u32, u64)> = HashMap::new();
+        // map → (first hop, hops, kinah spent, the first way shut by a quest)
+        type Reached<'a> = ((u32, Hop), u32, u64, Option<&'a [QuestReq]>);
+        let mut reached: HashMap<u32, Reached> = HashMap::new();
         let mut queue = std::collections::VecDeque::from([from]);
         let mut seen = std::collections::HashSet::from([from]);
         while let Some(map) = queue.pop_front() {
-            let (first, hops, spent) = reached.get(&map).copied().map_or((None, 0, 0), |(h, n, k)| (Some(h), n, k));
+            let (first, hops, spent, lock) = reached.get(&map).copied().map_or((None, 0, 0, None), |(h, n, k, l)| (Some(h), n, k, l));
             for e in self.edges.get(&map).into_iter().flatten().filter(usable) {
                 let cost = spent + e.price as u64;
                 if cost > kinah || seen.contains(&e.to_map) {
@@ -1039,10 +1124,11 @@ impl Brain {
                 }
                 seen.insert(e.to_map);
                 let hop = first.unwrap_or((e.npc, e.hop));
+                let lock = lock.or_else(|| (!quest_open(world, &e.quest_reqs)).then_some(e.quest_reqs.as_slice()));
                 if maps.contains(&e.to_map) {
-                    return Some((hop, hops + 1));
+                    return Some(Way { hop, hops: hops + 1, lock: lock.map(<[QuestReq]>::to_vec) });
                 }
-                reached.insert(e.to_map, (hop, hops + 1, cost));
+                reached.insert(e.to_map, (hop, hops + 1, cost, lock));
                 queue.push_back(e.to_map);
             }
         }
@@ -1172,6 +1258,11 @@ impl Brain {
         self.shelved.retain(|_, until| *until > now);
         if let Some(task) = self.work_order_task(world) {
             return Some(task);
+        }
+        // the way to the player leading us is shut by a quest: that quest, nothing else
+        if !self.unlock.is_empty() {
+            let opens = self.unlock.clone();
+            return self.unlock_task(world, &opens);
         }
         if self.focus == QuestFocus::CampaignFirst {
             return self.campaign_first_task(world);
@@ -1831,6 +1922,13 @@ fn progress(world: &World, quest: u32) -> QuestProgress {
     }
 }
 
+/// A way with these quest requirements is open to us: none, or one of them met (complete, or its
+/// var 0 at `step` or past it, `PortalService.checkQuests`).
+fn quest_open(world: &World, reqs: &[QuestReq]) -> bool {
+    reqs.is_empty()
+        || reqs.iter().any(|r| progress(world, r.quest) == QuestProgress::Complete || (r.step > 0 && world.quest(r.quest).is_some_and(|q| q.var(0) >= r.step)))
+}
+
 /// The template's `<start_conditions>` let us start it (prerequisites done, and none of the
 /// quests it must come without: 24016 is only for players who skipped 2200 and 2022).
 fn startable(world: &World, t: &QuestTemplate) -> bool {
@@ -1999,9 +2097,9 @@ fn travel_edges(data: &GameData, race: QuestRace) -> HashMap<u32, Vec<Edge>> {
             for l in locs {
                 if let Some(to) = data.travel.teleport_locations.get(&l.loc_id).filter(|p| p.map_id != map) {
                     let hop = Hop::Teleporter { loc_id: l.loc_id };
-                    let required_quest = l.required_quest.or(daeva_only(npc));
+                    let quest_reqs = l.required_quest.or(daeva_only(npc)).map(QuestReq::done).into_iter().collect();
                     let instance = data.travel.instance_cap(to.map_id);
-                    edges.entry(map).or_default().push(Edge { npc, hop, to_map: to.map_id, required_quest, min_level: 0, price: l.price, instance });
+                    edges.entry(map).or_default().push(Edge { npc, hop, to_map: to.map_id, quest_reqs, min_level: 0, price: l.price, instance });
                 }
             }
         }
@@ -2013,7 +2111,7 @@ fn travel_edges(data: &GameData, race: QuestRace) -> HashMap<u32, Vec<Edge>> {
                 if let Some(to) = data.travel.portal_locations.get(&p.loc_id).filter(|l| l.map_id != map) {
                     let hop = Hop::Portal { dialog: p.dialog };
                     let instance = data.travel.instance_cap(to.map_id);
-                    edges.entry(map).or_default().push(Edge { npc, hop, to_map: to.map_id, required_quest: p.required_quest, min_level: p.min_level, price: p.price, instance });
+                    edges.entry(map).or_default().push(Edge { npc, hop, to_map: to.map_id, quest_reqs: p.quest_reqs.clone(), min_level: p.min_level, price: p.price, instance });
                 }
             }
         }
@@ -2362,7 +2460,7 @@ mod tests {
         data.travel.maps.insert(5, map(true, Some(6)));
         data.travel.maps.insert(6, map(true, Some(1)));
         let spot = |map_id| vec![Spot { map_id, x: 0.0, y: 0.0, z: 0.0 }];
-        let portal = |loc_id| vec![PortalPath { loc_id, race: None, dialog: Some(10000), min_level: 0, price: 0, required_quest: None }];
+        let portal = |loc_id| vec![PortalPath { loc_id, race: None, dialog: Some(10000), min_level: 0, price: 0, quest_reqs: Vec::new() }];
         let point = |map_id| Point { map_id, x: 0.0, y: 0.0, z: 0.0 };
         // map 1: a free portal into group instance 5 (whose exit leads to map 3), a free one into
         // solo instance 6, and a teleporter to map 3
@@ -2649,9 +2747,9 @@ mod tests {
         }
         data.travel.teleport_locations.insert(4, Point { map_id: 2, x: 0.0, y: 0.0, z: 0.0 });
         let edges = travel_edges(&data, QuestRace::All);
-        let need = |npc| edges[&1].iter().find(|e| e.npc == npc).map(|e| e.required_quest);
-        assert_eq!(need(203194), Some(Some(1006)));
-        assert_eq!(need(900), Some(None));
+        let need = |npc| edges[&1].iter().find(|e| e.npc == npc).map(|e| e.quest_reqs.clone());
+        assert_eq!(need(203194), Some(vec![QuestReq::done(1006)]));
+        assert_eq!(need(900), Some(vec![]));
     }
 
     /// Teleports that stay on the map (the Abyss landings' teleporters) are shortcuts like
@@ -3155,6 +3253,85 @@ mod tests {
         world.stats.level = 10;
         world.nearby_quests = vec![(50, true), (51, true), (60, true)];
         (brain, world)
+    }
+
+    /// A portal only a quest opens (two of them, either one, one by its step, as Verteron's Abyss
+    /// gates): no route past it, `locked_by` names them, and while the way to the player leading
+    /// us is shut, the quests before the one that opens it are all we do.
+    #[test]
+    fn quest_locked_ways_and_the_quests_that_open_them() {
+        use aion_data::{Point, PortalPath, Spot};
+        let (mut brain, mut world) = leveling_with(|data| {
+            data.quests.spawns.insert(900, vec![Spot { map_id: 1, x: 0.0, y: 0.0, z: 0.0 }]);
+            let quest_reqs = vec![QuestReq { quest: 72, step: 0 }, QuestReq { quest: 73, step: 2 }];
+            data.travel.portals.insert(900, vec![PortalPath { loc_id: 20, race: None, dialog: None, min_level: 0, price: 0, quest_reqs }]);
+            data.travel.portal_locations.insert(20, Point { map_id: 2, x: 0.0, y: 0.0, z: 0.0 });
+            // 70 → 71 → 72, the last one opening the portal
+            for (id, before) in [(70, None), (71, Some(70)), (72, Some(71)), (73, None)] {
+                let mut t = QuestTemplate::new(id);
+                t.category = "MISSION".into();
+                t.min_level = 10;
+                t.script.kind = "report_to".into();
+                t.script.start_npcs = vec![540];
+                t.script.talk_npcs = vec![540];
+                t.requires = before.into_iter().collect();
+                data.quests.quests.insert(id, t);
+            }
+            data.quests.spawns.insert(540, vec![Spot { map_id: 1, x: 20.0, y: 0.0, z: 0.0 }]);
+        });
+        brain.set_pace(FAST);
+        assert_eq!(brain.route_following(&world, &[2]), None);
+        assert_eq!(brain.locked_by(&world, &[2]), Some(vec![72, 73]));
+        // the other requirement, by its step: open
+        world.quests.insert(73, QuestEntry { quest_id: 73, status: quest_status::START, vars: 1 });
+        assert_eq!(brain.locked_by(&world, &[2]), Some(vec![72, 73]));
+        world.quests.insert(73, QuestEntry { quest_id: 73, status: quest_status::START, vars: 2 });
+        assert_eq!(brain.route_following(&world, &[2]), Some((900, Hop::Portal { dialog: None })));
+        assert_eq!(brain.locked_by(&world, &[2]), None);
+        world.quests.remove(&73);
+        // under way with 71: that one, not the quests that pay more
+        world.completed.insert(70, 1);
+        world.quests.insert(71, QuestEntry { quest_id: 71, status: quest_status::START, vars: 0 });
+        assert_eq!(brain.unlock_chain(&[72, 73]), vec![72, 73, 71, 70]);
+        let theirs = brain.next_task(&world).map(|t| t.quest());
+        assert_ne!(theirs, Some(71));
+        brain.set_unlock(vec![72, 73]);
+        assert!(matches!(brain.next_task(&world), Some(t) if t.quest() == 71));
+        // none of them can move: nothing (the bot waits for the player)
+        world.quests.remove(&71);
+        world.completed.insert(71, 1);
+        world.completed.insert(72, 1);
+        world.completed.insert(73, 1);
+        assert_eq!(brain.unlock_task(&world, &[72, 73]), None);
+        brain.set_unlock(Vec::new());
+        assert_eq!(brain.next_task(&world).map(|t| t.quest()), theirs);
+    }
+
+    /// The server's data: every Abyss gate wants 2042 (Asmodians) or 1044 (Elyos) done. A
+    /// level-39 Asmodian in Morheim on 2945 can't follow a player into Reshanta, is told why, and
+    /// works back from 2042 to the 2945 it has; with 2042 done, it goes.
+    #[test]
+    fn the_abyss_gates_wait_for_the_abyss_entry_quests() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        for (race, map, last, first) in [(Race::Asmodian, 220020000, 2042, 2945), (Race::Elyos, 210020000, 1044, 1920)] {
+            let mut brain = Brain::new(data.clone(), QuestFocus::Fastest, race, 0);
+            let mut world = World::new(1, map, Position::default());
+            world.stats.level = 39;
+            world.group = Some(Default::default());
+            world.inventory.insert(7, (KINAH, 1_000_000));
+            assert_eq!(brain.route_following(&world, &[400010000]), None, "{race:?}");
+            assert_eq!(brain.locked_by(&world, &[400010000]), Some(vec![last]), "{race:?}");
+            assert!(opens_abyss(&[last]));
+            let chain = brain.unlock_chain(&[last]);
+            assert!(chain.contains(&first), "{race:?}: {chain:?}");
+            world.quests.insert(first, QuestEntry { quest_id: first, status: quest_status::START, vars: 0 });
+            brain.set_unlock(vec![last]);
+            assert!(matches!(brain.next_task(&world), Some(t) if t.quest() == first), "{race:?}");
+            world.quests.clear();
+            world.completed.insert(last, 1);
+            assert!(brain.route_following(&world, &[400010000]).is_some(), "{race:?}");
+        }
     }
 
     const SLOW: PaceView = PaceView { dps: 10.0, overhead: 30.0, speed: 6.0 };

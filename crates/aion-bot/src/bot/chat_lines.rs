@@ -573,6 +573,38 @@ pub(super) const CANT_FOLLOW: &[&str] = &[
     "how did u get there lol, i cant",
 ];
 
+/// Whispered to the player leading our party when they are in the Abyss and we haven't done the
+/// Abyss entry quests (1044 / 2042) that open its gates, and none of them can move now.
+pub(super) const ABYSS_LOCKED: &[&str] = &[
+    "i havent unlocked the abyss yet :(",
+    "cant go 2 the abyss yet, didnt do the entry quests",
+    "the abyss gate wont let me in, need the quest first",
+    "i cant get in2 the abyss yet sry",
+];
+
+/// The same, while we are doing those quests.
+pub(super) const ABYSS_UNLOCKING: &[&str] = &[
+    "havent unlocked the abyss yet, doing the quests 4 it brb",
+    "gotta do my abyss quests first, ill come asap",
+    "doing the abyss entry quests, w8 4 me",
+    "need the abyss quest 2 get in, on it",
+];
+
+/// Whispered to the player leading our party when a portal on the way to them wants a quest we
+/// haven't done, and it can't move now.
+pub(super) const QUEST_LOCKED: &[&str] = &[
+    "need 2 finish a quest b4 i can go there",
+    "the portal wont let me thru, missing a quest",
+    "cant go there yet, didnt do the quest 4 it",
+];
+
+/// The same, while we are doing that quest.
+pub(super) const QUEST_UNLOCKING: &[&str] = &[
+    "need a quest 4 that portal, doing it now",
+    "brb doing the quest i need 2 get there",
+    "gotta do a quest b4 i can go there, w8 4 me",
+];
+
 /// Answers to a whisper nothing else matches.
 pub(super) const WHISPERED: &[&str] = &[
     "hey",

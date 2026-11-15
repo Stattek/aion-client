@@ -54,8 +54,25 @@ pub struct PortalPath {
     pub min_level: u8,
     /// `kinah` the portal takes.
     pub price: u32,
-    /// `<quest_req>`: quest that must be completed first (the Abyss gate statues: 1044 / 2042).
-    pub required_quest: Option<u32>,
+    /// `<quest_req>`s: quests one of which must be completed (or `step` reached) first (the Abyss
+    /// gate statues: 1044 / 2042). Empty: open to all.
+    pub quest_reqs: Vec<QuestReq>,
+}
+
+/// A portal path's `<quest_req>` (`PortalService.checkQuests`): met when the quest is complete,
+/// or, with a `step` above 0, when the quest's var 0 has reached it. One met requirement of a
+/// path's list opens it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuestReq {
+    pub quest: u32,
+    pub step: u8,
+}
+
+impl QuestReq {
+    /// Done: `quest` completed (as a teleporter's `required_quest` wants it).
+    pub fn done(quest: u32) -> Self {
+        Self { quest, step: 0 }
+    }
 }
 
 /// A flight path or windstream.
@@ -251,13 +268,15 @@ impl TravelData {
                         dialog: if is_dialog { parse(e, b"dialog") } else { None },
                         min_level: parse(e, b"min_level").unwrap_or(0),
                         price: parse(e, b"kinah").unwrap_or(0),
-                        required_quest: None,
+                        quest_reqs: Vec::new(),
                     });
                 }
             }
             b"quest_req" => {
                 if let Some(path) = portal.and_then(|(npc, _)| d.portals.get_mut(&npc)).and_then(|p| p.last_mut()) {
-                    path.required_quest = parse(e, b"quest_id");
+                    if let Some(quest) = parse(e, b"quest_id") {
+                        path.quest_reqs.push(QuestReq { quest, step: parse(e, b"quest_step").unwrap_or(0) });
+                    }
                 }
             }
             _ => {}
