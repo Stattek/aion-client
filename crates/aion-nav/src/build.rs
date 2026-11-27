@@ -7,8 +7,7 @@
 use glam::{UVec3, Vec3, Vec3A};
 use rayon::prelude::*;
 use rerecast::{
-    AreaType, Config, ConfigBuilder, Contour, ContourSet, DetailNavmesh, HeightfieldBuilder, PolygonNavmesh, RegionVertexId,
-    TriMesh,
+    AreaType, CompactHeightfield, Config, ConfigBuilder, DetailNavmesh, HeightfieldBuilder, PolygonNavmesh, TriMesh,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -210,19 +209,16 @@ pub fn build_tile(map: &GeoMap, params: &BuildParams, grid: &TileGrid, tx: u32, 
     chf.build_regions(config.border_size, config.min_region_area, config.merge_region_area)
         .map_err(|e| err("regions", e.to_string()))?;
     let contours = chf.build_contours(config.max_simplification_error, config.max_edge_len, config.contour_flags);
-    let poly = match contours.clone().into_polygon_mesh(config.max_vertices_per_polygon) {
-        Ok(p) => p,
-        Err(e) if is_invalid_contour(&e) => {
-            drop_bad_contours(contours, config.max_vertices_per_polygon, tx, ty).map_err(|e| err("polygons", e))?
-        }
-        Err(e) => return Err(err("polygons", e.to_string())),
-    };
+    // (rerecast 0.5.1, as Recast, keeps the triangles it could make of a contour it can't fully
+    // triangulate and skips holes it can't merge; 0.5.0 failed the whole tile)
+    let poly = contours.into_polygon_mesh(config.max_vertices_per_polygon).map_err(|e| err("polygons", e.to_string()))?;
     if poly.polygon_count() == 0 {
         return Ok(None);
     }
     let detail = DetailNavmesh::new(&poly, &chf, config.detail_sample_dist, config.detail_sample_max_error)
         .map_err(|e| err("detail", format!("{e:?}")))?;
     let mut tile = convert(&poly, &detail);
+    tile.ceilings = ceilings(&tile, &chf);
     // catch bad meshes at build time rather than in every bot
     for _ in 0..16 {
         match tile.to_landmass().validate() {
@@ -232,6 +228,7 @@ pub fn build_tile(map: &GeoMap, params: &BuildParams, grid: &TileGrid, tx: u32, 
                 debug!(tx, ty, polygon = i, "dropping a concave polygon");
                 tile.polygons.remove(i);
                 tile.areas.remove(i);
+                tile.ceilings.remove(i);
                 if i < tile.height_polygons.len() {
                     tile.height_polygons.remove(i);
                 }
@@ -247,33 +244,6 @@ pub fn build_tile(map: &GeoMap, params: &BuildParams, grid: &TileGrid, tx: u32, 
         }
     }
     Err(err("validate", "too many bad polygons".into()))
-}
-
-/// Recast logs "bad triangulation" and skips a contour it can't triangulate (usually a
-/// self-overlapping one); rerecast fails the whole tile instead. Find those contours by
-/// triangulating each alone, and build the tile without them.
-fn drop_bad_contours(mut contours: ContourSet, nvp: u16, tx: u32, ty: u32) -> std::result::Result<PolygonNavmesh, String> {
-    let all = std::mem::take(&mut contours.contours);
-    let mut probe = ContourSet { contours: Vec::new(), ..contours.clone() };
-    let border = RegionVertexId::BORDER_VERTEX.bits();
-    let (good, bad): (Vec<Contour>, Vec<Contour>) = all.into_iter().partition(|c| {
-        // without the border flags: removing border vertices from a lone contour can loop
-        // forever in rerecast, and the triangulation doesn't look at them
-        let mut c = c.clone();
-        c.vertices.iter_mut().for_each(|(_, r)| *r &= !border);
-        probe.contours = vec![c];
-        !probe.clone().into_polygon_mesh(nvp).is_err_and(|e| is_invalid_contour(&e))
-    });
-    for c in &bad {
-        debug!(tx, ty, vertices = c.vertices.len(), region = ?c.region, "skipping a contour that can't be triangulated");
-    }
-    contours.contours = good;
-    contours.into_polygon_mesh(nvp).map_err(|e| e.to_string())
-}
-
-/// `PolygonNavmeshError::InvalidContour` (rerecast doesn't export the error type).
-fn is_invalid_contour(e: &impl std::fmt::Display) -> bool {
-    e.to_string().starts_with("Invalid contour")
 }
 
 /// rerecast meshes to the stored tile format, in Aion coordinates
@@ -300,5 +270,43 @@ fn convert(poly: &PolygonNavmesh, detail: &DetailNavmesh) -> TileMesh {
         // that back off so heights match the server's geodata (players stand on the ground)
         height_vertices: detail.vertices.iter().map(|&v| swap(v - Vec3::new(0.0, ch, 0.0))).collect(),
         height_triangles: detail.triangles.iter().map(|&[a, b, c]| [a, c, b]).collect(),
+        ceilings: Vec::new(),
     }
+}
+
+/// How far from a polygon's height the span under a sample point may be (sloped polygons, the
+/// detail mesh's lift).
+const CEILING_SPAN_DZ: f32 = 1.5;
+
+/// Per polygon of `tile`: the lowest ceiling over it, from the compact heightfield's clearance
+/// above the span its centre and its corners (pulled a third of the way in) stand on.
+fn ceilings(tile: &TileMesh, chf: &CompactHeightfield) -> Vec<f32> {
+    tile.polygons
+        .iter()
+        .map(|p| {
+            let vs: Vec<[f32; 3]> = p.iter().map(|&i| tile.vertices[i as usize]).collect();
+            let n = vs.len() as f32;
+            let c = [0, 1, 2].map(|k| vs.iter().map(|v| v[k]).sum::<f32>() / n);
+            let inward = vs.iter().map(|v| [0, 1, 2].map(|k| v[k] + (c[k] - v[k]) / 3.0));
+            std::iter::once(c).chain(inward).filter_map(|q| ceiling_at(chf, q)).fold(f32::INFINITY, f32::min)
+        })
+        .collect()
+}
+
+/// The ceiling over the walkable span nearest in height to `p` (Aion coordinates) in `chf`:
+/// the bottom of the next solid span up, `INFINITY` at the clearance's cap (255 cells).
+fn ceiling_at(chf: &CompactHeightfield, p: [f32; 3]) -> Option<f32> {
+    // Recast is y-up: Aion (x, y, z) is (x, z, y) there
+    let ix = ((p[0] - chf.aabb.min.x) / chf.cell_size).floor();
+    let iz = ((p[1] - chf.aabb.min.z) / chf.cell_size).floor();
+    if ix < 0.0 || iz < 0.0 || ix >= chf.width as f32 || iz >= chf.height as f32 {
+        return None;
+    }
+    let cell = &chf.cells[ix as usize + iz as usize * chf.width as usize];
+    let span = chf.spans[cell.index_range()]
+        .iter()
+        .map(|s| (chf.aabb.min.y + s.y as f32 * chf.cell_height, s.height()))
+        .filter(|(floor, _)| (floor - p[2]).abs() <= CEILING_SPAN_DZ)
+        .min_by(|a, b| (a.0 - p[2]).abs().total_cmp(&(b.0 - p[2]).abs()))?;
+    Some(if span.1 == u8::MAX { f32::INFINITY } else { span.0 + span.1 as f32 * chf.cell_height })
 }

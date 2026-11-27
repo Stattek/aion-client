@@ -1272,11 +1272,10 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rerecast"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e800c409bdb4f5762360b647a4ccfa3793a630ab2258a5d8d6c027c83b02317"
+checksum = "f0e2c94a2fc93731cf1b8f0a7ecb532f1514fd85b4ae441e315f038b06da304a"
 dependencies = [
- "anyhow",
  "bevy_reflect",
  "bitflags 2.13.2",
  "glam 0.33.12",

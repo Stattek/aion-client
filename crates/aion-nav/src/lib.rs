@@ -55,6 +55,35 @@ pub struct TileMesh {
     pub height_polygons: Vec<[u32; 4]>,
     pub height_vertices: Vec<[f32; 3]>,
     pub height_triangles: Vec<[u8; 3]>,
+    /// Per polygon: the height of the lowest solid geometry over it (the geodata's next span up,
+    /// `f32::INFINITY` when that is 51 m or more away). Empty in files of version 1. Leaps that
+    /// would pass through it are refused (`links`).
+    pub ceilings: Vec<f32>,
+}
+
+/// A tile as version-1 files store it (no `ceilings`).
+#[derive(Deserialize)]
+pub(crate) struct TileMeshV1 {
+    vertices: Vec<[f32; 3]>,
+    polygons: Vec<Vec<u16>>,
+    areas: Vec<u8>,
+    height_polygons: Vec<[u32; 4]>,
+    height_vertices: Vec<[f32; 3]>,
+    height_triangles: Vec<[u8; 3]>,
+}
+
+impl From<TileMeshV1> for TileMesh {
+    fn from(t: TileMeshV1) -> Self {
+        Self {
+            vertices: t.vertices,
+            polygons: t.polygons,
+            areas: t.areas,
+            height_polygons: t.height_polygons,
+            height_vertices: t.height_vertices,
+            height_triangles: t.height_triangles,
+            ceilings: Vec::new(),
+        }
+    }
 }
 
 impl TileMesh {

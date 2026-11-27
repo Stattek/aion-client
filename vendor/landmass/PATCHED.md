@@ -9,3 +9,7 @@ two endpoints without advancing, and the loop grows the corner list until the pr
 memory: one query in Ishalgen (`220010000`, from 1560.0, 858.9, 250.5 to 1542.2, 745.3, 248.2)
 tried to allocate 4 GB. The patch returns `NoPathFound` when a step neither advances along the
 corridor nor moves, when a corridor position repeats 64 times, or after 2048 corners.
+
+Second change, in `src/query.rs`: `SampledPoint::polygon_index()`, the polygon of the island's
+navigation mesh a sampled point is on (landmass keeps the polygon order of the mesh it was given),
+so aion-nav can look up per-polygon data it stores beside the mesh (the ceiling over each polygon).

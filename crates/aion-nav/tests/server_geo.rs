@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use aion_nav::geo::{GeoMap, Models};
-use aion_nav::{build, BuildParams, NavFile, NavMap, TileGrid};
+use aion_nav::{build, BuildParams, LeapLimits, NavFile, NavMap, TileGrid};
 
 const POETA: u32 = 210010000;
 
@@ -206,4 +206,33 @@ fn ground_follows_a_long_leg_through_verteron_citadel() {
         z = c[2];
     }
     assert!(worst_line > 8.0, "the straight line stays near the ground now ({worst_line} m): the test shows nothing");
+}
+
+/// Gunnar stands on Pandaemonium's walled arena floor (z 222.2); Garm outside it. The leap
+/// search used to "drop" off the floor's edge to the underside of a stair 8 m under that same
+/// floor (the navmesh had lost the floor over it to a signboard's erosion). Needs a navmesh
+/// built with ceilings (version 2).
+#[test]
+fn no_leap_through_the_pandaemonium_arena_floor() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav/120010000.nav");
+    if !path.exists() {
+        eprintln!("{} not built, skipping", path.display());
+        return;
+    }
+    let nav = NavMap::new(NavFile::read(&path).unwrap());
+    nav.load_all();
+    let (gunnar, garm) = ([987.53, 1546.93, 222.1], [1001.38, 1528.27, 222.19]);
+    let (edge, under) = ([987.3, 1546.5, 222.5], [987.3, 1543.9, 214.1]);
+    if nav.ceiling(under).is_none() {
+        eprintln!("navmesh without ceilings (version 1), skipping");
+        return;
+    }
+    // the stair's underside is roofed by the floor; the arena floor is open to the hall's roof
+    assert!(nav.ceiling(under).unwrap() < 222.5, "{:?}", nav.ceiling(under));
+    assert!(nav.ceiling(gunnar).unwrap() > 230.0, "{:?}", nav.ceiling(gunnar));
+    assert!(nav.through_floor(edge, under));
+    assert!(!nav.through_floor(under, under));
+    if let Some((_, leap)) = nav.find_leap(gunnar, garm, &LeapLimits::default()) {
+        assert!(leap.to[2] > 220.0, "a leap under the arena floor: {leap:?}");
+    }
 }

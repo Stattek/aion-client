@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{BuildParams, NavError, Result, TileGrid, TileMesh};
 
-pub const VERSION: u32 = 1;
+/// 2: tiles carry `ceilings`. Version 1 files still load (without them).
+pub const VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NavFile {
@@ -45,7 +46,7 @@ impl NavFile {
         let bytes = std::fs::read(path).map_err(|source| NavError::Io { path: path.to_path_buf(), source })?;
         let fmt = |message: String| NavError::Format { path: path.to_path_buf(), message };
         let file: NavFile = bincode::deserialize(&bytes).map_err(|e| fmt(e.to_string()))?;
-        if file.version != VERSION {
+        if file.version != VERSION && file.version != 1 {
             return Err(fmt(format!("version {} (expected {VERSION}); rebuild it", file.version)));
         }
         Ok(file)
@@ -53,7 +54,12 @@ impl NavFile {
 
     pub fn tile(&self, key: (u32, u32)) -> Option<Result<TileMesh>> {
         let bytes = self.tiles.get(&key)?;
-        Some(bincode::deserialize(bytes).map_err(|e| NavError::Format {
+        let decoded = if self.version == 1 {
+            bincode::deserialize::<crate::TileMeshV1>(bytes).map(TileMesh::from)
+        } else {
+            bincode::deserialize(bytes)
+        };
+        Some(decoded.map_err(|e| NavError::Format {
             path: PathBuf::from(format!("{}.nav", self.map_id)),
             message: format!("tile {key:?}: {e}"),
         }))

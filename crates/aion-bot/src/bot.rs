@@ -1557,6 +1557,8 @@ impl Bot<'_> {
             None => Mover::start(from, approach_point(&from, &to, stop_short), speed),
             Some(nav) => {
                 let mut raw = nav.find_path([from.x, from.y, from.z], [to.x, to.y, to.z]);
+                // a straight walk onto (or off) a cut-off piece: only when no flight gets there
+                let mut stretch = None;
                 // around packs of aggressive monsters rather than through them
                 if goal.on_foot() {
                     if let Some(direct) = raw.as_ref() {
@@ -1668,11 +1670,9 @@ impl Bot<'_> {
                     // the builder missed): walk to the nearest reachable point, then straight on
                     if goal.detour_quest().is_some() {
                         if let Some(route) = last_stretch(&nav, from, to) {
-                            debug!(?goal, ?to, "no path: walking the last stretch straight");
-                            raw = Some(route);
+                            stretch = Some((route, "no path: walking the last stretch straight"));
                         } else if let Some(route) = first_stretch(&nav, from, to) {
-                            debug!(?goal, ?from, "no path: walking straight off this piece first");
-                            raw = Some(route);
+                            stretch = Some((route, "no path: walking straight off this piece first"));
                         }
                     }
                 }
@@ -1683,11 +1683,15 @@ impl Bot<'_> {
                     let walk = raw.as_ref().map(|c| path_len([from.x, from.y, from.z], c));
                     if walk.is_none_or(|w| w > FLIGHT_MIN_WALK) {
                         if let Some(flight) = self.flight_detour(&nav, from, to, walk) {
-                            info!(quest, npc = flight.npc, loc = flight.loc_id, ?walk, "taking a flight transport");
+                            info!(quest, npc = flight.npc, loc = flight.loc_id, dialog = ?flight.dialog, ?walk, "taking a flight transport");
                             let at = self.world.nearest_with_template(&[flight.npc], 150.0, &|_| true).map(|n| n.position).unwrap_or(flight.start);
                             return self.move_to_at(s, at, 1.5, Goal::Flight { quest, flight }, speed);
                         }
                     }
+                }
+                if let Some((route, why)) = stretch {
+                    debug!(?goal, ?from, ?to, "{why}");
+                    raw = Some(route);
                 }
                 let corners = raw
                     .map(|c| trim_path(from, c.into_iter().map(|[x, y, z]| Position { x, y, z, heading: 0 }).collect(), stop_short))
@@ -2837,7 +2841,7 @@ impl Bot<'_> {
                             Some(n) => {
                                 let object_id = n.info.object_id;
                                 s.send(cm::show_dialog(object_id))?;
-                                State::Hopping { object_id, hop: Hop::Teleporter { loc_id: flight.loc_id }, quest, since: now, asked: false }
+                                State::Hopping { object_id, hop: flight.hop(), quest, since: now, asked: false }
                             }
                             None => {
                                 warn!(quest, npc = flight.npc, "flight transport NPC not here");
@@ -3127,8 +3131,15 @@ impl Bot<'_> {
                         }
                     }
                     // (flight transports are picked while the brain is away on a quest task)
-                    if let (Some(npc), Hop::Teleporter { loc_id }) = (npc, hop) {
-                        self.bad_flights.insert((npc, loc_id), now);
+                    match (npc, hop) {
+                        (Some(npc), Hop::Teleporter { loc_id }) => {
+                            self.bad_flights.insert((npc, loc_id), now);
+                        }
+                        // a dialog teleport (the training arenas): `Flight.loc_id` 0
+                        (Some(npc), Hop::Portal { dialog: Some(_) }) if aion_data::travel::DIALOG_TELEPORTS.iter().any(|t| t.npc == npc) => {
+                            self.bad_flights.insert((npc, 0), now);
+                        }
+                        _ => {}
                     }
                     self.state = State::Idle { until: now };
                 }
@@ -3657,8 +3668,10 @@ fn trim_path(from: Position, mut corners: Vec<Position>, short: f32) -> Vec<Posi
 mod tests {
     use super::*;
 
-    /// Against `nav/120010000.nav`: Therf (quest 2945) in Pandaemonium's sunken training ground,
+    /// Against `nav/120010000.nav`: Therf (quest 2945) in Pandaemonium's walled training ground,
     /// which the navmesh doesn't join to the city (seen 2026-11-15: every Asmodian shelved 2945).
+    /// No walk joins it in the server geodata either: it is an arena entered through Garm's
+    /// dialog (`therf_through_the_arena_teleports`); the straight stretch is the fallback.
     #[test]
     fn into_and_out_of_the_pandaemonium_training_ground() {
         let navdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav");
@@ -3683,6 +3696,38 @@ mod tests {
         let up = first_stretch(&nav, therf, balder).expect("a way out of the training ground");
         eprintln!("up: {} corners in {:?}, first {:?}", up.len(), t.elapsed(), up[0]);
         assert!(nav.find_path(up[0], [balder.x, balder.y, balder.z]).is_some());
+    }
+
+    /// Against the server data and `nav/120010000.nav`: Therf (quest 2945) stands in the walled
+    /// training arena, which Garm's dialog (ENTER_PVP) takes you into and Gunnar's (LEAVE_PVP)
+    /// out of; both are same-map flights, each end walkable from where the bots come.
+    #[test]
+    fn therf_through_the_arena_teleports() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let navdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav");
+        let Ok(file) = aion_nav::NavFile::read(&aion_nav::NavFile::path(&navdir, 120010000)) else {
+            eprintln!("no nav/120010000.nav, skipping");
+            return;
+        };
+        let data = aion_data::GameData::load(std::path::Path::new(&dir)).unwrap();
+        let nav = NavMap::new(file);
+        nav.load_all();
+        let flights = crate::quests::flights(&data, aion_data::QuestRace::Asmodians);
+        let find = |npc: u32| *flights[&120010000].iter().find(|f| f.npc == npc).expect("arena flight");
+        let (garm, gunnar) = (find(204089), find(204087));
+        assert_eq!((garm.dialog, gunnar.dialog), (Some(36), Some(37)));
+        assert_eq!(garm.hop(), Hop::Portal { dialog: Some(36) });
+        let p = |q: Position| [q.x, q.y, q.z];
+        let (therf, balder) = ([933.43, 1601.21, 223.77], [1469.0, 1466.0, 177.0]);
+        assert!(nav.find_path(balder, therf).is_none(), "the navmesh joins the arena now");
+        assert!(nav.find_path(balder, p(garm.start)).is_some(), "Balder to Garm");
+        assert!(nav.find_path(p(garm.end), therf).is_some(), "into the arena to Therf");
+        assert!(nav.find_path(therf, p(gunnar.start)).is_some(), "Therf to Gunnar");
+        assert!(nav.find_path(p(gunnar.end), balder).is_some(), "out of the arena to Balder");
+        // not for Elyos; theirs is in Sanctum
+        let elyos = crate::quests::flights(&data, aion_data::QuestRace::Elyos);
+        assert!(elyos.get(&120010000).is_none_or(|v| v.iter().all(|f| f.dialog.is_none())));
+        assert!(elyos[&110010000].iter().any(|f| f.npc == 203764 && f.dialog == Some(36)));
     }
 
     #[test]

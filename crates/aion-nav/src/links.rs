@@ -73,6 +73,16 @@ const JUMP_DISTANCES: [f32; 4] = [0.8, 1.6, 2.6, 3.5];
 const GLIDE_DISTANCES: [f32; 4] = [5.0, 8.0, 12.0, 16.0];
 /// Longer glides, only for getting off a piece with nowhere to go ([`NavMap::find_way_off`]).
 const LONG_GLIDE_DISTANCES: [f32; 4] = [24.0, 32.0, 45.0, 60.0];
+/// [`NavMap::through_floor`]: walkable ground this far above the lower end of a leap is a floor
+/// or ceiling in the way (less is the lower end's own ground, or a step).
+const CLEAR_ABOVE: f32 = 1.0;
+/// … up to this far above the upper end (the upper end's own level counts: a floor going on
+/// over the landing at the height we leave from is ground we'd stand on, not fall through).
+const CLEAR_OVER: f32 = 0.5;
+/// Room a fall needs over its landing above the height it starts from, and a jump up over its
+/// start above the ledge (a body getting up there), against the builder's ceilings.
+const FALL_ROOM: f32 = 0.3;
+const JUMP_ROOM: f32 = 1.0;
 /// [`NavMap::find_way_off`] looks for landings in bands this high (one tall band would only
 /// find the surface nearest its middle).
 const WAY_OFF_BAND: f32 = 8.0;
@@ -186,6 +196,21 @@ impl NavMap {
         (p[2] >= z_min - 0.01 && p[2] <= z_max + 0.01).then_some(p)
     }
 
+    /// Whether a leap from `from` to `to` would pass through solid geometry over its lower end:
+    /// the builder's ceiling there (`TileMesh::ceilings`) below the upper end (a fall through a
+    /// floor, a jump into a ceiling), or a navmesh layer between the two heights over it (files
+    /// without ceilings). Seen 2026-11-27: a "drop" off Pandaemonium's arena floor to the
+    /// underside of a stair 8 m under that same floor; a signboard by the edge had eroded the
+    /// floor's polygons away over the landing, so only the ceiling shows it.
+    pub fn through_floor(&self, from: [f32; 3], to: [f32; 3]) -> bool {
+        let (lo, hi, room) = if to[2] < from[2] { (to, from, FALL_ROOM) } else { (from, to, JUMP_ROOM) };
+        if self.ceiling(lo).is_some_and(|c| c < hi[2] + room) {
+            return true;
+        }
+        let (bottom, top) = (lo[2] + CLEAR_ABOVE, hi[2] + CLEAR_OVER);
+        top > bottom && self.sample_between(lo[0], lo[1], bottom, top).is_some()
+    }
+
     /// When `from` can't walk to `to`: a path from `from` to the start of a jump, drop or glide
     /// that lands where `to` can be walked to (or from where it can), or `None`.
     pub fn find_leap(&self, from: [f32; 3], to: [f32; 3], limits: &LeapLimits) -> Option<(Vec<[f32; 3]>, Leap)> {
@@ -216,6 +241,9 @@ impl NavMap {
                     }) else {
                         continue;
                     };
+                    if self.through_floor(start, land) {
+                        continue;
+                    }
                     if queries >= MAX_QUERIES {
                         // out of budget here: the other direction may still work
                         break 'into;
@@ -254,6 +282,9 @@ impl NavMap {
                     }) else {
                         continue;
                     };
+                    if self.through_floor(start, land) {
+                        continue;
+                    }
                     if queries >= MAX_QUERIES * 2 {
                         return None;
                     }
@@ -295,7 +326,7 @@ impl NavMap {
                 let mut top = start[2] + limits.jump_up;
                 while top > start[2] - deepest {
                     let bottom = (top - WAY_OFF_BAND).max(start[2] - deepest);
-                    if let Some(land) = self.sample_between(x, y, bottom, top) {
+                    if let Some(land) = self.sample_between(x, y, bottom, top).filter(|l| !self.through_floor(start, *l)) {
                         if let Some(kind) = leap_kind(start, land, d, limits) {
                             landings.push((path_to_edge.clone(), Leap { from: start, to: land, kind }));
                         }

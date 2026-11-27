@@ -43,6 +43,33 @@ pub struct TeleLocation {
     pub required_quest: Option<u32>,
 }
 
+/// A teleport the server hard-codes for one NPC's dialog action (`DialogService.onDialogSelect`)
+/// rather than taking from the static data. Instant (`TeleportAnimation.NONE`): no
+/// SM_TELEPORT_LOC, the arrival is the own SM_PLAYER_INFO.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DialogTeleport {
+    pub npc: u32,
+    /// The dialog action that starts it (the NPC must offer it in `func_dialogs`, or the
+    /// server drops the request).
+    pub action: u16,
+    pub to: Point,
+}
+
+/// `DialogAction.ENTER_PVP` / `LEAVE_PVP`.
+pub const ENTER_PVP: u16 = 36;
+pub const LEAVE_PVP: u16 = 37;
+
+/// The capitals' (and Eltnen's) training arenas: walled in, entered and left only through
+/// these NPCs. Pandaemonium: Garm takes you in, Gunnar out (Therf, quest 2945, is inside).
+pub const DIALOG_TELEPORTS: [DialogTeleport; 6] = [
+    DialogTeleport { npc: 204089, action: ENTER_PVP, to: Point { map_id: 120010000, x: 984.0, y: 1543.0, z: 222.1 } },
+    DialogTeleport { npc: 204087, action: LEAVE_PVP, to: Point { map_id: 120010000, x: 1005.1, y: 1528.9, z: 222.1 } },
+    DialogTeleport { npc: 203764, action: ENTER_PVP, to: Point { map_id: 110010000, x: 1462.5, y: 1326.1, z: 564.1 } },
+    DialogTeleport { npc: 203875, action: LEAVE_PVP, to: Point { map_id: 110010000, x: 1470.3, y: 1343.5, z: 563.7 } },
+    DialogTeleport { npc: 203981, action: ENTER_PVP, to: Point { map_id: 210020000, x: 439.3, y: 422.2, z: 274.3 } },
+    DialogTeleport { npc: 203982, action: LEAVE_PVP, to: Point { map_id: 210020000, x: 446.2, y: 431.1, z: 274.5 } },
+];
+
 /// A portal NPC's destination.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PortalPath {

@@ -48,6 +48,12 @@ impl<CS: CoordinateSystem> SampledPoint<'_, CS> {
     self.node_ref.island_id
   }
 
+  /// Gets the index of the polygon (in the island's navigation mesh) the
+  /// sampled point is on. (aion-client patch, see PATCHED.md.)
+  pub fn polygon_index(&self) -> usize {
+    self.node_ref.polygon_index
+  }
+
   /// Gets the type index the sampled point is on.
   pub fn type_index(&self) -> usize {
     self.type_index

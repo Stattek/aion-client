@@ -16,6 +16,7 @@ fn main() -> anyhow::Result<()> {
         println!("loaded {} tiles in {:?}", nav.loaded_tiles(), t.elapsed());
     }
     println!("snap from {:?} to {:?}", nav.snap(from), nav.snap(to));
+    println!("ceiling over from {:?}, over to {:?}", nav.ceiling(from), nav.ceiling(to));
     match nav.find_path(from, to) {
         Some(p) => println!("{} corners, {:.0} m: {p:?}", p.len(), path_len(from, &p)),
         None => {

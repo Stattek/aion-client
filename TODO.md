@@ -391,21 +391,41 @@ Bot behaviour still to build, in order.
       only asks characters in no legion. `legion_joins` in the stats.
     - Not done: anything a member does (legion chat, the warehouse, legion tasks); leaving a
       legion; bots founding or inviting; a way to tell bots to refuse.
-20. **Navmesh pieces that should be joined** (to investigate; worked around)
+20. **Navmesh pieces that should be joined** (investigated 2026-11-27; the training ground fixed
+    with the server's arena teleports, not the navmesh)
     - Seen 2026-11-15 (logs/aion-bots-20261115-155122.log): every Asmodian shelved Abyss entry
-      quest 2945, because Therf (204088, 933 1601 224) stands in Pandaemonium's sunken training
-      ground (with the Triniel Arena entrance) and `nav/120010000.nav` doesn't join it to the
-      city. Three pieces: the floor at z 222, the seating around it (z 231-236, the city's
-      piece), and the ramp between them at about (994-1012, 1530-1552), z 222-225, joined to
-      neither, though cells of the same height 2 m apart lie on both sides of the cut. No door,
-      and not at a tile edge (60 m tiles): inside one tile.
-    - Worked around in the bot: `last_stretch` (walk to the nearest point that has a path, then
-      straight to the goal) now looks at every height around the goal, not only the first that
-      snaps (which was the sunken floor itself), and up to 45 m; `first_stretch` does the same
-      from the start, so the bot walks back out. Test
-      `into_and_out_of_the_pandaemonium_training_ground` fails once the navmesh joins the pieces.
-    - To do: find why the ramp's polygons aren't linked. Suspect the rerecast workaround in
-      aion-nav that drops a contour it can't triangulate (it would cut a region out of a
-      tile), or contour simplification at the ramp's foot. If so, other maps have such cuts
-      too: a check that lists small pieces with NPC spawns on them (quest NPCs, masters,
-      vendors) would find them.
+      quest 2945, because Therf (204088, 933 1601 224) stands in Pandaemonium's training ground
+      and `nav/120010000.nav` doesn't join it to the city.
+    - Not a navmesh bug: the training ground is an arena the server's geodata walls in. Its
+      floor (z 222.2, raised above the streets, not sunken; Therf, Berling, Frinda, Gunnar) has
+      the 9.75 m wall of the stands around it and, on the south-east, a 2.5 m step up to Garm's
+      stage (224.7) with no stairs. No agent size or climb joins it. The server takes players in
+      and out by dialog (`DialogService`, hard-coded): Garm (204089) ENTER_PVP 36 to (984, 1543,
+      222.1), Gunnar (204087) LEAVE_PVP 37 to (1005.1, 1528.9, 222.1); the same in Sanctum
+      (203764 / 203875) and Eltnen (203981 / 203982).
+    - Done: `aion_data::travel::DIALOG_TELEPORTS`; they are same-map flights (`Flight.dialog`,
+      taken as `Hop::Portal { dialog }`: talk, press the action, the arrival is the own
+      SM_PLAYER_INFO). A flight is now tried before the straight `last_stretch`/`first_stretch`
+      walk when there is no path. Test `therf_through_the_arena_teleports`.
+    - Ruled out on the way: walk-obstacle meshes (none there), the dropped contours (rerecast
+      0.5.0 bugs, see below), tile stitching (no unmatched seams). The suspicious "ramp" and
+      "stripes" were the stage top cut up by truss-like vertical planes, and the undersides of
+      stairs and of a 60 x 60 m `nowalk_nocamera` slab under the floor (every triangle is
+      faced up, so undersides become walkable layers inside solid geometry: still so).
+    - rerecast 0.5.0 -> 0.5.1: 0.5.0 overflowed `u16` in `triangulate` (wrong ears, then a
+      hard "Invalid contour" error that dropped whole contours) and paired wrong vertices in
+      `remove_vertex`. 0.5.1 keeps what it can triangulate, as Recast; `drop_bad_contours` is
+      gone. Reachability in Pandaemonium unchanged.
+    - Leaps through floors: `find_leap` "dropped" off the arena floor's edge to a stair
+      underside 8 m under that same floor (a signboard's erosion had removed the floor's
+      polygons over the landing). Tiles now store each polygon's ceiling (the geodata's next
+      span up; `.nav` version 2, version 1 still loads without them) and
+      `NavMap::through_floor` refuses a fall whose landing is roofed below the take-off, or a
+      jump up whose start is roofed below the ledge. Walls between the two ends are still not
+      checked (the bots have no geometry; would need per-edge clearance from the builder).
+    - Tools: `examples/cut.rs` (pieces, near misses, gap chains, probes of the geodata at a
+      point), `examples/reach.rs` (NPC spawns reachable from a point). Pandaemonium: 43 of 388
+      spawns unreachable from the city: the arena (now by teleport), a district at z 209.8
+      (x 1296-1383), the museum (z 206), the Abyss gate guards (z 231.8). Not looked at yet;
+      the bot's straight-stretch fallback stays for them.
+    - Not done: `make nav-pieces` over all maps; the other capitals' unreachable spawns.

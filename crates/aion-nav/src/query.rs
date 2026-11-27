@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 use landmass::{
-    Archipelago, ArchipelagoOptions, FromAgentRadius, Island, PathStep, PermittedAnimationLinks, PointSampleDistance3d,
-    Transform, Vec3, XYZ,
+    Archipelago, ArchipelagoOptions, FromAgentRadius, Island, IslandId, PathStep, PermittedAnimationLinks,
+    PointSampleDistance3d, Transform, Vec3, XYZ,
 };
 use tracing::{debug, info, warn};
 
@@ -52,6 +52,8 @@ pub(crate) struct Loaded {
     /// Tiles already looked at (also those with no mesh).
     tiles: HashSet<(u32, u32)>,
     all: bool,
+    /// Each island's `TileMesh::ceilings` (by polygon; empty from version-1 files).
+    ceilings: HashMap<IslandId, Arc<Vec<f32>>>,
 }
 
 /// The navmesh of one map.
@@ -68,7 +70,7 @@ impl NavMap {
         options.point_sample_distance = SNAP;
         Self {
             file,
-            loaded: RwLock::new(Loaded { archipelago: Archipelago::new(options), tiles: HashSet::new(), all: false }),
+            loaded: RwLock::new(Loaded { archipelago: Archipelago::new(options), tiles: HashSet::new(), all: false, ceilings: HashMap::new() }),
             edges: Mutex::new(HashMap::new()),
         }
     }
@@ -140,8 +142,8 @@ impl NavMap {
                 continue;
             }
             let Some(tile) = self.file.tile(key) else { continue };
-            let mesh = match tile {
-                Ok(t) => t.to_landmass().validate(),
+            let (mesh, ceilings) = match tile {
+                Ok(t) => (t.to_landmass().validate(), t.ceilings),
                 Err(e) => {
                     warn!(map = self.file.map_id, "{e}");
                     continue;
@@ -150,7 +152,8 @@ impl NavMap {
             match mesh {
                 Ok(valid) => {
                     let island = Island::new(Transform { translation: Vec3::ZERO, rotation: 0.0 }, Arc::new(valid));
-                    loaded.archipelago.add_island(island);
+                    let id = loaded.archipelago.add_island(island);
+                    loaded.ceilings.insert(id, Arc::new(ceilings));
                     added += 1;
                 }
                 Err(e) => warn!(map = self.file.map_id, ?key, "invalid tile: {e:?}"),
@@ -176,6 +179,16 @@ impl NavMap {
         self.ensure_tiles([p[0], p[1]], [p[0], p[1]]);
         let loaded = self.loaded.read().unwrap();
         loaded.archipelago.sample_point(Vec3::from(p), &RESETTLE).ok().map(|s| s.point().to_array())
+    }
+
+    /// The height of the solid geometry over the navmesh polygon `p` stands on (the builder's
+    /// `TileMesh::ceilings`): `INFINITY` for open sky, `None` off the mesh or when the file
+    /// doesn't have it.
+    pub fn ceiling(&self, p: [f32; 3]) -> Option<f32> {
+        self.ensure_tiles([p[0], p[1]], [p[0], p[1]]);
+        let loaded = self.loaded.read().unwrap();
+        let s = loaded.archipelago.sample_point(Vec3::from(p), &GROUND).ok()?;
+        loaded.ceilings.get(&s.island())?.get(s.polygon_index()).copied()
     }
 
     /// Ground height under (x, y) closest to `near_z`.

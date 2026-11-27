@@ -333,6 +333,19 @@ pub struct Flight {
     required_quest: Option<u32>,
     /// The fortress the landing belongs to: only for the race that holds it.
     pub fortress: Option<u32>,
+    /// A teleport the server starts for this dialog action (`aion_data::travel::DIALOG_TELEPORTS`:
+    /// the training arenas) instead of a teleporter's map; `loc_id` is 0 then.
+    pub dialog: Option<u16>,
+}
+
+impl Flight {
+    /// How to take it: a teleporter's map entry, or a button on the NPC's page.
+    pub fn hop(&self) -> Hop {
+        match self.dialog {
+            Some(action) => Hop::Portal { dialog: Some(action) },
+            None => Hop::Teleporter { loc_id: self.loc_id },
+        }
+    }
 }
 
 /// What a teleport within a map counts as, in seconds of flight (the animation and the loading).
@@ -2027,6 +2040,7 @@ pub fn flights(data: &GameData, race: QuestRace) -> HashMap<u32, Vec<Flight>> {
                     price: l.price,
                     required_quest: l.required_quest,
                     fortress: aion_data::siege::teleport_fortress(l.loc_id),
+                    dialog: None,
                 });
             }
         }
@@ -2043,8 +2057,29 @@ pub fn flights(data: &GameData, race: QuestRace) -> HashMap<u32, Vec<Flight>> {
                     price: l.price,
                     required_quest: l.required_quest.or(daeva_only(npc)),
                     fortress: aion_data::siege::teleport_fortress(l.loc_id),
+                    dialog: None,
                 });
             }
+        }
+    }
+    // the training arenas' NPCs (walled in: in and out only through them)
+    for t in aion_data::travel::DIALOG_TELEPORTS {
+        let offered = data.quests.npc(t.npc).is_some_and(|n| n.func_dialogs.contains(&(t.action as u32)));
+        if !offered || !serves(data, t.npc, race) {
+            continue;
+        }
+        for spot in data.quests.spots(t.npc, t.to.map_id) {
+            flights.entry(t.to.map_id).or_default().push(Flight {
+                npc: t.npc,
+                loc_id: 0,
+                start: Position { x: spot.x, y: spot.y, z: spot.z, heading: 0 },
+                end: Position { x: t.to.x, y: t.to.y, z: t.to.z, heading: 0 },
+                seconds: TELEPORT_SECONDS,
+                price: 0,
+                required_quest: None,
+                fortress: None,
+                dialog: Some(t.action),
+            });
         }
     }
     flights
