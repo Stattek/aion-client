@@ -329,6 +329,9 @@ pub enum ServerPacket {
     /// A skill went off. `cooldown` is in 100 ms units; `chain_success` enables chain follow-ups.
     CastSpellResult { effector: u32, target: Option<u32>, skill_id: u16, level: u8, cooldown: u32, hit_time: u16, chain_success: bool },
     SkillCancel { effector: u32, skill_id: u16 },
+    /// SM_RIDE_ROBOT: an Aethertech got into its mech (`robot_id` from the weapon's skin) or out
+    /// of it (0). Most Aethertech skills work only inside (`ride_robot`).
+    RideRobot { object_id: u32, robot_id: u32 },
     /// SM_SKILL_REMOVE: a skill we lost (a stigma taken off, a temporary skill).
     SkillRemove { skill_id: u16, level: u8 },
     /// SM_SHOW_DECOMPOSABLE: the items a selectable bundle offers us, `(row index, item id, count)`.
@@ -773,6 +776,7 @@ impl ServerPacket {
                 ServerPacket::CastSpellResult { effector, target, skill_id, level, cooldown, hit_time, chain_success }
             }
             sm::SKILL_CANCEL => ServerPacket::SkillCancel { effector: r.u32()?, skill_id: r.u16()? },
+            sm::RIDE_ROBOT => ServerPacket::RideRobot { object_id: r.u32()?, robot_id: r.u32()? },
             sm::SKILL_REMOVE => ServerPacket::SkillRemove { skill_id: r.u16()?, level: r.u8()? },
             sm::FIRST_SHOW_DECOMPOSABLE => {
                 let object_id = r.u64()? as u32;
@@ -1251,6 +1255,15 @@ fn character_info(r: &mut Reader) -> Result<CharacterInfo> {
 mod tests {
     use super::*;
     use crate::codec::Writer;
+
+    #[test]
+    fn ride_robot() {
+        // SM_RIDE_ROBOT.writeImpl: writeD(objectId), writeD(robotId)
+        let mut w = Writer::new();
+        w.u32(108235).u32(3);
+        let p = ServerPacket::decode(sm::RIDE_ROBOT, &w.into_inner()).unwrap();
+        assert!(matches!(p, ServerPacket::RideRobot { object_id: 108235, robot_id: 3 }));
+    }
 
     #[test]
     fn chat_message() {

@@ -415,6 +415,12 @@ pub struct Brain {
     bad_spots: Vec<(u32, Position, Instant)>,
     /// Teleporter and portal hops that did nothing, and when.
     bad_hops: Vec<(u32, Hop, Instant)>,
+    /// Quests that reset on a relog (`QuestScript::resets_on_relog`): hops that failed while we
+    /// were outside every instance, and when we last relogged for each.
+    lost_instance: HashMap<u32, u32>,
+    relogged: HashMap<u32, Instant>,
+    /// A relog to ask for (`take_relog`).
+    relog: Option<u32>,
     /// Quests one of which opens the way to the player leading us (`locked_by`): while set,
     /// `next_task` works only towards them (`unlock_task`).
     unlock: Vec<u32>,
@@ -467,6 +473,9 @@ const TALK_STREAK_MAX: u32 = 3;
 const BAD_SPOT_FOR: Duration = Duration::from_secs(20 * 60);
 /// A teleporter or portal hop that did nothing is left out of routes for this long.
 const BAD_HOP_FOR: Duration = Duration::from_secs(20 * 60);
+/// Failed hops of a quest that resets on a relog before we relog for it, and how often at most.
+const LOST_INSTANCE_HOPS: u32 = 2;
+const RELOG_EVERY: Duration = Duration::from_secs(30 * 60);
 
 impl Brain {
     pub fn new(data: Arc<GameData>, focus: QuestFocus, race: Race, class_id: u32) -> Self {
@@ -492,6 +501,9 @@ impl Brain {
             talk_streaks: HashMap::new(),
             bad_spots: Vec::new(),
             bad_hops: Vec::new(),
+            lost_instance: HashMap::new(),
+            relogged: HashMap::new(),
+            relog: None,
             not_offered: HashMap::new(),
             offers_checked: None,
             craft: None,
@@ -1106,6 +1118,37 @@ impl Brain {
     }
 
     /// A teleporter or portal did nothing when asked: routes avoid that hop for a while.
+    /// A hop for `quest` did nothing. When the quest's handler sends the player into an instance
+    /// of their own and resets on a relog, and we are outside every instance, the quest is most
+    /// likely stuck on a step that only happens inside (we lost the instance): after
+    /// `LOST_INSTANCE_HOPS` such failures, a relog is asked for (`take_relog`), at most once per
+    /// quest per `RELOG_EVERY`.
+    pub fn instance_hop_failed(&mut self, quest: u32, world: &World) {
+        if quest == 0 || self.data.travel.is_instance(world.world_id) {
+            return;
+        }
+        if !self.data.quests.get(quest).is_some_and(|q| q.script.resets_on_relog()) {
+            return;
+        }
+        let n = self.lost_instance.entry(quest).or_insert(0);
+        *n += 1;
+        if *n < LOST_INSTANCE_HOPS || self.relogged.get(&quest).is_some_and(|t| t.elapsed() < RELOG_EVERY) {
+            return;
+        }
+        let var = world.quests.get(&quest).map(|q| q.vars);
+        info!(quest, name = self.name(quest), ?var, "quest stuck outside its instance: relogging (the server puts it back a step)");
+        self.lost_instance.remove(&quest);
+        self.relogged.insert(quest, Instant::now());
+        self.failures.remove(&quest);
+        self.shelved.remove(&quest);
+        self.relog = Some(quest);
+    }
+
+    /// The quest a relog was asked for, once.
+    pub fn take_relog(&mut self) -> Option<u32> {
+        self.relog.take()
+    }
+
     pub fn hop_failed(&mut self, npc: u32, hop: Hop) {
         self.bad_hops.retain(|(n, h, t)| t.elapsed() < BAD_HOP_FOR && (*n, *h) != (npc, hop));
         self.bad_hops.push((npc, hop, Instant::now()));
@@ -3732,5 +3775,40 @@ mod tests {
         assert_eq!(class_name(8), "SPIRIT_MASTER");
         assert_eq!(class_reward_group(1), "fighter");
         assert_eq!(class_reward_group(0), "");
+    }
+
+    /// 1929 (A Sliver of Darkness): the bots lost its instance at vars 93-98 and tried a portal
+    /// that does nothing; its handler puts those vars back to 2 on entering the world outside.
+    #[test]
+    fn relog_for_a_quest_stuck_outside_its_instance() {
+        let mut data = GameData::default();
+        let mut q = QuestTemplate::new(1929);
+        q.script.private_instances = vec!["IDLF1B_STIGMA".into()];
+        q.script.events = vec!["OnEnterWorld".into()];
+        data.quests.quests.insert(1929, q);
+        let mut plain = QuestTemplate::new(1930);
+        plain.script.private_instances = vec!["IDLF1B_STIGMA".into()];
+        data.quests.quests.insert(1930, plain);
+        let mut brain = Brain::new(Arc::new(data), QuestFocus::All, Race::Elyos, 0);
+        let mut world = World::new(1, 1, Position::default());
+        world.quests.insert(1929, QuestEntry { quest_id: 1929, status: quest_status::START, vars: 93 });
+        brain.instance_hop_failed(1929, &world);
+        assert_eq!(brain.take_relog(), None, "one failure");
+        brain.instance_hop_failed(1929, &world);
+        assert_eq!(brain.take_relog(), Some(1929));
+        assert_eq!(brain.take_relog(), None, "once");
+        brain.instance_hop_failed(1929, &world);
+        brain.instance_hop_failed(1929, &world);
+        assert_eq!(brain.take_relog(), None, "not again within half an hour");
+        // no reset on entering the world: a relog wouldn't help
+        brain.instance_hop_failed(1930, &world);
+        brain.instance_hop_failed(1930, &world);
+        assert_eq!(brain.take_relog(), None);
+        if let Some(dir) = std::env::var_os("AION_STATIC_DATA") {
+            let data = GameData::load(std::path::Path::new(&dir)).unwrap();
+            assert!(data.quests.get(1929).unwrap().script.resets_on_relog());
+            let n = data.quests.quests.values().filter(|q| q.script.resets_on_relog()).count();
+            assert!((10..=30).contains(&n), "{n} quests reset on a relog");
+        }
     }
 }

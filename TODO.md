@@ -429,3 +429,58 @@ Bot behaviour still to build, in order.
       (x 1296-1383), the museum (z 206), the Abyss gate guards (z 231.8). Not looked at yet;
       the bot's straight-stretch fallback stays for them.
     - Not done: `make nav-pieces` over all maps; the other capitals' unreachable spawns.
+21. **Bugs from the run of 2026-11-22** (logs/aion-bots-20261122-193811.log: 87 bots, 2 h 33 min,
+    219 quests and 16 levels in all; most bots ended at the level they started). Most costly first.
+    1. Aethertechs (class 13, RIDER) never ride their mech. Most of their skills have
+       `<useconditions><ride_robot/>` (the server's `isInRobotMode`); the mech is the toggle skill
+       Embark (2767+, needs a KEYBLADE), its state SM_RIDE_ROBOT. 61-87 % of the seven
+       Aethertechs' casts were cancelled (msg 1300023 "The skill was cancelled", 11 660 in the run).
+       Fixed (unit/data-tested, not live-tested): `SkillTemplate.ride_robot`/`mounts_robot`,
+       SM_RIDE_ROBOT parsed, the skill book skips mech skills outside the mech and gets in with
+       Embark before a fight (`Bot::mount_step`; once per 5 s, a second cast would take it out).
+       To check live: whether the GM-leveled Aethertechs hold a keyblade (else they don't get in,
+       and only their other skills are used).
+    2. Quest 1929 (Elyos stigma mission, can't be given up) stuck outside its instance at vars
+       93/94/98 (logged as var0 29/30/34): Morai (203164) sends players in only at var 2; bots
+       pressed QUEST_SELECT 56 times and tried him as a portal 22 times. The handler puts those
+       vars back to 2 on death or on entering the world outside 310070000 (a relog). 18 handlers
+       combine a private instance with such an `OnEnterWorld` reset. Also most of the 851 "solo
+       quest: stepping away from the group".
+       Fixed (unit/data-tested, not live-tested): `QuestScript::resets_on_relog`; two failed hops
+       for such a quest outside every instance make the bot relog ("relogging to reset quest",
+       `Brain::instance_hop_failed`), at most once per quest per 30 min.
+    3. The same leap ~610 times each (502, 550, 570) in Theobomos, onto broker 798218's own spot
+       (2209.1, 2099.74, 62.04), whom the bots never saw (`Broker { object_id: 0 }`, 2 189 times);
+       Return/Escape led straight back. `start_leap` sets our position to the leap's start
+       wherever we are. And a full cube goes to the broker (`market_step`) before a merchant
+       (`bag_step`): 556 set out three times for a broker 1.6 km away with 0 free slots.
+       Cause: the broker stands in a little round booth the navmesh doesn't enter; every trip
+       planned "walk 900 m, then jump in", monsters on the way cut it short (225 times for 502),
+       and the leaps counted as being trapped (Return/Escape back to the obelisk). Fixed (unit/
+       nav-tested, not live-tested): NPC goals walk to a point within 5 m (`within_reach`; the
+       server allows talk distance + 1 m, no line of sight) before trying to fly or leap; a leap
+       carried out twice within 10 min is refused for 30 min (`leap_refused`); with 2 or fewer
+       free slots the merchant goes before the broker.
+    4. Chanters heal themselves without end: 549 cast 2 646 heals in 2 h at 52-74 % HP (heals
+       below 75 %), never above ~75 %, "recent damage" 530-750 with no attacker, no experience,
+       140 min on one talk (513, 570, 405 the same). Cause unknown.
+       Guarded (not the cause): 5 heals over 30 s that don't raise a target's HP by 5 points leave
+       it for 60 s, with a warning ("heals don't raise its HP"). Own HP updates are logged at trace
+       level (`RUST_LOG=aion_client::world=trace`) for a live run with 549 to find the cause.
+    5. Group leave loop: 538 sent "leave group" 10 times a second for the last 4 minutes, all
+       ignored by the server (509 did the same before). It began when the leader left; that
+       leader's name was never known, so `player_led()` had counted the group as a player's.
+    6. Bot 548 never entered the world: no SM_PLAYER_SPAWN within 30 s, 226 relogins every 40 s.
+       Fine in the run before. Needs the game server's log; the bot should back off.
+    7. GM-leveled bots (40+) have no kinah (15-1 062): 119 STR_MSG_NOT_ENOUGH_KINA (901285) at
+       teleporters; 544 tried 393 times to pick up quest 1701 in the Abyss, 15 levels below it,
+       through a teleport that never worked; quest choice switches every few seconds.
+    8. Quest-share spam: 20 693 shares, 1 658 offers received. Every active quest is shared,
+       whatever its level, and all again whenever the group grows.
+    9. Grind spots crowded: 10-15 bots on each of two spots (about 90-100k XP/h against 140-360k
+       on spots of their own).
+    10. Pandaemonium's brokers in the z 209.8 district are cut off on the navmesh (132 "broker
+        out of reach", npcs 798056, 798314, 798315).
+    11. Quest 24014 still stuck past its last step, needs a GM (36 warnings).
+    12. Level-40 followers lose experience to deaths: 506 died 5 times and ended further from its
+        next level than it started.

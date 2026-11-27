@@ -119,6 +119,9 @@ pub struct Choice {
 /// How long after a dodge/parry/block/resist a counter skill is tried. The server allows 5 s
 /// from when it sent the SM_ATTACK; the margin covers the way there and back.
 pub const COUNTER_WINDOW: Duration = Duration::from_millis(4000);
+/// How long a sent Embark waits for SM_RIDE_ROBOT before it may be cast again (a second cast
+/// of the toggle would take us back out).
+pub const MOUNT_WAIT: Duration = Duration::from_secs(5);
 
 /// Situation the skill choice depends on.
 #[derive(Debug, Clone, Copy)]
@@ -170,6 +173,11 @@ pub struct SkillBook {
     failures: HashMap<u16, u32>,
     /// When we last dodged, parried, blocked or resisted a hit (counter skills).
     last_counter: HashMap<Counter, Instant>,
+    /// In the mech (SM_RIDE_ROBOT): `ride_robot` skills work only then.
+    riding: bool,
+    /// When we last cast the mech's toggle (Embark): not again until the server answered, or
+    /// it would take us back out.
+    mount_sent: Option<Instant>,
 }
 
 impl SkillBook {
@@ -190,7 +198,54 @@ impl SkillBook {
             last_buff: HashMap::new(),
             failures: HashMap::new(),
             last_counter: HashMap::new(),
+            riding: false,
+            mount_sent: None,
         }
+    }
+
+    /// SM_RIDE_ROBOT for us: in the mech (`true`) or out of it.
+    pub fn set_riding(&mut self, riding: bool) {
+        self.riding = riding;
+        self.mount_sent = None;
+    }
+
+    pub fn riding(&self) -> bool {
+        self.riding
+    }
+
+    /// Whether a skill can go off now as far as the mech goes.
+    fn mech_ok(&self, t: &SkillTemplate) -> bool {
+        !t.ride_robot || self.riding
+    }
+
+    /// The mech's toggle (Embark) to get in, when we have it, aren't in, hold the weapon it wants
+    /// (a KEYBLADE), have the MP and it is ready. Call [`Self::on_sent`] after sending it.
+    pub fn mount_choice(&self, mp: u32) -> Option<Choice> {
+        if self.riding || self.busy() || self.mount_sent.is_some_and(|t| t.elapsed() < MOUNT_WAIT) {
+            return None;
+        }
+        let now = Instant::now();
+        let (t, level) = self
+            .learned
+            .iter()
+            .filter_map(|&(id, level)| self.data.skills.get(id).map(|t| (t, level)))
+            .filter(|(t, _)| t.mounts_robot && t.weapons.as_ref().is_none_or(|w| w.iter().any(|g| g == self.weapon_group)))
+            .filter(|(t, _)| self.ready(t, now) && t.mp_cost <= mp)
+            .max_by_key(|(t, _)| t.level)?;
+        Some(Choice {
+            skill_id: t.id,
+            level,
+            name: t.name.clone(),
+            target: SkillTarget::Me,
+            hit_time_ms: 0,
+            cast_ms: t.cast_ms,
+            range: 0.0,
+        })
+    }
+
+    /// Whether we have a mech to get into at all (with the weapon in hand).
+    pub fn has_mech(&self) -> bool {
+        self.learned.iter().filter_map(|&(id, _)| self.data.skills.get(id)).any(|t| t.mounts_robot && t.weapons.as_ref().is_none_or(|w| w.iter().any(|g| g == self.weapon_group)))
     }
 
     fn usable(&self, t: &SkillTemplate) -> bool {
@@ -336,7 +391,7 @@ impl SkillBook {
         let now = Instant::now();
         let affordable = |t: &SkillTemplate| t.mp_cost <= ctx.mp && t.dp_cost <= ctx.dp && has_items(t, ctx.inventory);
         let candidates: Vec<&SkillTemplate> =
-            self.known().filter(|t| self.ready(t, now) && affordable(t) && self.chain_ok(t, now) && self.counter_ok(t, now)).collect();
+            self.known().filter(|t| self.ready(t, now) && affordable(t) && self.mech_ok(t) && self.chain_ok(t, now) && self.counter_ok(t, now)).collect();
 
         let make = |t: &SkillTemplate, target: SkillTarget, distance: f32| {
             let (hit, _) = self.data.skill_hit_times(t, self.body, self.weapon_key, 1.0, distance).unwrap_or((0, 0));
@@ -388,7 +443,7 @@ impl SkillBook {
         let t = self
             .known()
             .filter(|t| t.is_friend_heal() || (me && t.is_self_heal()))
-            .filter(|t| self.ready(t, now) && t.mp_cost <= mp && t.dp_cost == 0 && has_items(t, inventory) && distance <= t.range.unwrap_or(25.0))
+            .filter(|t| self.ready(t, now) && self.mech_ok(t) && t.mp_cost <= mp && t.dp_cost == 0 && has_items(t, inventory) && distance <= t.range.unwrap_or(25.0))
             .min_by_key(|t| (t.cast_ms, u32::MAX - t.cooldown))?;
         let (hit, _) = self.data.skill_hit_times(t, self.body, self.weapon_key, 1.0, distance).unwrap_or((0, 0));
         let level = self.known.iter().find(|&&(id, _)| id == t.id).map(|&(_, l)| l).unwrap_or(1);
@@ -410,6 +465,9 @@ impl SkillBook {
         if let Some(t) = self.data.skills.get(choice.skill_id) {
             if t.is_self_buff() {
                 self.last_buff.insert(t.id, now);
+            }
+            if t.mounts_robot {
+                self.mount_sent = Some(now);
             }
         }
     }
@@ -504,6 +562,39 @@ impl SkillBook {
 
 #[cfg(test)]
 mod tests {
+    /// Against the server data (`AION_STATIC_DATA`): Aethertech skills want the mech, Embark gets
+    /// us in, and only with a keyblade in hand and while we aren't in already.
+    #[test]
+    fn aethertech_gets_into_its_mech() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let cinder = data.skills.get(2807).unwrap();
+        assert!(cinder.ride_robot && !cinder.mounts_robot, "Cinder Cannon");
+        let embark = data.skills.get(2767).unwrap();
+        assert!(embark.mounts_robot && embark.activation == Activation::Toggle, "Embark");
+        assert_eq!(embark.weapons.as_deref(), Some(&["KEYBLADE".to_string()][..]));
+        let mut book = SkillBook::new(data, false, false, 13);
+        book.learn(&[(2767, 1), (2807, 1)]);
+        assert!(book.mount_choice(10_000).is_none(), "not with the Engineer's gun");
+        book.set_weapon("KEYBLADE");
+        let c = book.mount_choice(10_000).expect("Embark");
+        assert_eq!((c.skill_id, c.target), (2767, SkillTarget::Me));
+        assert!(book.mount_choice(0).is_none(), "MP");
+        book.on_sent(&c);
+        book.pending = None;
+        assert!(book.mount_choice(10_000).is_none(), "sent: wait for SM_RIDE_ROBOT, a second cast would take us out");
+        book.set_riding(true);
+        assert!(book.mount_choice(10_000).is_none(), "in already");
+        assert!(book.mech_ok(data_skill(&book, 2807)));
+        book.set_riding(false);
+        assert!(!book.mech_ok(data_skill(&book, 2807)));
+        assert!(book.mount_choice(10_000).is_some(), "out again: back in");
+    }
+
+    fn data_skill(book: &SkillBook, id: u16) -> &SkillTemplate {
+        book.data.skills.get(id).unwrap()
+    }
+
     use super::*;
 
     #[test]

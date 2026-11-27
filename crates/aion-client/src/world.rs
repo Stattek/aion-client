@@ -653,6 +653,7 @@ impl World {
                 }
             }
             ServerPacket::StatUpdateHp { hp, max_hp } => {
+                tracing::trace!(hp, max_hp, was = self.stats.hp, "own hp (SM_STATUPDATE_HP)");
                 self.took_damage(*hp);
                 self.stats.hp = *hp;
                 self.stats.max_hp = *max_hp;
@@ -663,6 +664,7 @@ impl World {
                     // own HP/MP changes (damage, regeneration, heals) arrive as percentages
                     let max = if matches!(kind, 19..=23) { self.stats.max_mp } else { self.stats.max_hp };
                     let value = (max as u64 * *percent as u64 / 100) as u32;
+                    tracing::trace!(kind, percent, value, was_hp = self.stats.hp, max_hp = self.stats.max_hp, "own hp/mp (SM_ATTACK_STATUS)");
                     if matches!(kind, 19..=23) {
                         self.stats.mp = value;
                     } else {

@@ -83,6 +83,11 @@ pub struct SkillTemplate {
     /// Items the skill uses up (`<actions><itemuse itemid count>`, e.g. Bandage Heal's
     /// bandages); without them the server refuses it with 1300018.
     pub items: Vec<(u32, u32)>,
+    /// Only while riding the mech (`<useconditions><ride_robot/>`, the server's
+    /// `isInRobotMode`): most Aethertech skills; cancelled otherwise (1300023).
+    pub ride_robot: bool,
+    /// Gets the Aethertech into the mech (`<effects><riderobot>`: Embark, a toggle).
+    pub mounts_robot: bool,
 }
 
 /// What a counter skill waits for (`counter_skill`; `AttackStatus.getBaseStatus`).
@@ -133,6 +138,8 @@ impl SkillTemplate {
             mastery: None,
             dual_wield: false,
             counter: None,
+            ride_robot: false,
+            mounts_robot: false,
             items: Vec::new(),
         }
     }
@@ -273,6 +280,8 @@ impl SkillData {
                                 s.items.push((item, attr(&e, b"count").and_then(|v| v.parse().ok()).unwrap_or(1)));
                             }
                         }
+                        b"ride_robot" if section == b"useconditions" => s.ride_robot = true,
+                        b"riderobot" if section == b"effects" => s.mounts_robot = true,
                         _ if section == b"useconditions" && tag == b"move_casting" => {
                             s.move_casting = attr(&e, b"allow").as_deref() != Some("false");
                         }

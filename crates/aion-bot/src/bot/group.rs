@@ -84,6 +84,35 @@ const GROUP_SPREAD: f32 = 30.0;
 const WAIT_FOR_GROUP: Duration = Duration::from_secs(30);
 /// Members under this HP % get healed; under `HEAL_URGENT` the lowest goes first.
 const HEAL_BELOW: u32 = 75;
+/// `Bot::heals_wasted`: this many heals over this long without the HP rising this many points
+/// leave the target for `HEAL_SKIP`; a watch older than `HEAL_WATCH_RESET` starts over.
+const HEAL_WASTED_CASTS: u32 = 5;
+const HEAL_WASTED_AFTER: Duration = Duration::from_secs(30);
+const HEAL_RISE: u32 = 5;
+const HEAL_SKIP: Duration = Duration::from_secs(60);
+const HEAL_WATCH_RESET: Duration = Duration::from_secs(120);
+
+/// Counts a heal on `target` at `hp` % (`Bot::heals_wasted`); the watch, taken out, when the
+/// heals so far are wasted.
+fn heal_watch_step(watch: &mut HashMap<u32, HealWatch>, target: u32, hp: u32, now: Instant) -> Option<HealWatch> {
+    let w = watch.entry(target).or_insert(HealWatch { since: now, start_hp: hp, casts: 0 });
+    if hp >= w.start_hp + HEAL_RISE || now.duration_since(w.since) > HEAL_WATCH_RESET {
+        *w = HealWatch { since: now, start_hp: hp, casts: 0 };
+    }
+    w.casts += 1;
+    if w.casts < HEAL_WASTED_CASTS || now.duration_since(w.since) < HEAL_WASTED_AFTER {
+        return None;
+    }
+    watch.remove(&target)
+}
+
+/// Heals cast on one target since its HP last rose (`Bot::heals_wasted`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HealWatch {
+    since: Instant,
+    start_hp: u32,
+    casts: u32,
+}
 const HEAL_URGENT: u32 = 35;
 /// A member's target or attacker counts for this long.
 const FIGHT_FRESH: Duration = Duration::from_secs(8);
@@ -1363,6 +1392,27 @@ impl Bot<'_> {
 
     /// Heals the member taking the most damage (or anyone in danger), ourselves included.
     /// Returns true if a heal went out.
+    /// Counts a heal about to go out on `target` at `hp` %. True when `HEAL_WASTED_CASTS` heals
+    /// over `HEAL_WASTED_AFTER` haven't raised its HP by `HEAL_RISE` points: the target is then
+    /// left for `HEAL_SKIP` (and we say so once, with what we saw).
+    fn heals_wasted(&mut self, target: u32, hp: u32, now: Instant) -> bool {
+        let Some(w) = heal_watch_step(&mut self.heal_watch, target, hp, now) else {
+            return false;
+        };
+        tracing::warn!(
+            target,
+            me = target == self.world.me,
+            casts = w.casts,
+            start_hp = w.start_hp,
+            hp,
+            secs = now.duration_since(w.since).as_secs(),
+            max_hp = self.world.stats.max_hp,
+            "heals don't raise its HP: leaving it a while"
+        );
+        self.heal_skip.insert(target, now + HEAL_SKIP);
+        true
+    }
+
     pub(super) fn try_heal_group(&mut self, s: &Session) -> Result<bool, ClientError> {
         let Some(g) = &self.world.group else {
             return Ok(false);
@@ -1408,6 +1458,11 @@ impl Bot<'_> {
                 by_player(&self.world.attacked_by),
             ));
         }
+        // heals that don't raise a target's HP (a chanter healed itself 2 646 times at 52-74 %
+        // in 2 h, 2026-11-22): leave that target a while
+        let now = Instant::now();
+        self.heal_skip.retain(|_, until| now < *until);
+        wounded.retain(|w| !self.heal_skip.contains_key(&w.0));
         let puller = self.puller();
         let pick = pick_wounded(&wounded, puller);
         let Some(&(target, hp, damage, distance, _)) = pick else {
@@ -1419,6 +1474,9 @@ impl Bot<'_> {
         else {
             return Ok(false);
         };
+        if self.heals_wasted(target, hp, now) {
+            return Ok(false);
+        }
         if choice.cast_ms > 0 {
             // moving cancels a cast
             self.stop_moving(s)?;
@@ -1940,5 +1998,23 @@ mod tests {
             map,
             inst
         ));
+    }
+
+    #[test]
+    fn heals_that_dont_raise_hp_are_wasted() {
+        let mut watch = HashMap::new();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // 549, 2026-11-22: a heal every 3 s, HP staying at 70-74 %
+        for (i, hp) in [72, 71, 73, 74].into_iter().enumerate() {
+            assert!(heal_watch_step(&mut watch, 7, hp, at(3 * i as u64)).is_none());
+        }
+        assert!(heal_watch_step(&mut watch, 7, 72, at(15)).is_none(), "5 casts, but only 15 s");
+        let w = heal_watch_step(&mut watch, 7, 73, at(33)).expect("30 s, 6 casts, no rise");
+        assert_eq!((w.start_hp, w.casts), (72, 6));
+        // heals that work: the HP rises, the count starts over
+        for (i, hp) in [40, 46, 52, 58, 64, 70].into_iter().enumerate() {
+            assert!(heal_watch_step(&mut watch, 8, hp, at(10 * i as u64)).is_none());
+        }
     }
 }

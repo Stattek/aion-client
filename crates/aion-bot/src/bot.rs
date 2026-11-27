@@ -101,6 +101,9 @@ const STRANDED_LEAVE: Duration = Duration::from_secs(30);
 const STRANDED_RELOG: Duration = Duration::from_secs(180);
 const INSTANCE_DESTROY_WAIT: u64 = 620;
 const STRANDED: &str = "stranded in an instance";
+/// Relogging so the server puts a quest stuck outside its instance back a step
+/// (`Brain::instance_hop_failed`).
+const QUEST_RELOG: &str = "relogging to reset quest";
 /// Flying (Daevas only: after the Ascension quest, 1006 / 2008): fly over what the navmesh can't
 /// reach, staying inside fly areas (`TravelData::can_fly_at`). The server lands a player who
 /// leaves the fly area or runs out of flight time, and refuses a take-off within 10 s of the last.
@@ -417,6 +420,22 @@ enum AirRoute {
 impl Goal {
     /// Goals worth a jump, drop or glide when walking can't get there (`distance`: how far the
     /// goal is; a leader standing close on a bit of ground the navmesh doesn't join isn't worth it).
+    /// Goals that end in a dialog with an NPC (in reach of it, not on its spot).
+    fn talks_to_npc(&self) -> bool {
+        matches!(
+            self,
+            Goal::Talk { .. }
+                | Goal::Reach { npc: Some(_), .. }
+                | Goal::Hop { .. }
+                | Goal::Train { .. }
+                | Goal::Flight { .. }
+                | Goal::Buy { .. }
+                | Goal::Bind { .. }
+                | Goal::Sell { .. }
+                | Goal::Broker { .. }
+        )
+    }
+
     fn leaps(&self, distance: f32) -> bool {
         match self {
             Goal::Follow => distance > 15.0,
@@ -575,6 +594,13 @@ struct Bot<'a> {
     /// Flight transports (NPC, location) that did nothing, and when (the server's price can be
     /// above the one in its data: `PricesService`).
     bad_flights: HashMap<(u32, u32), Instant>,
+    /// Leaps carried out (rounded ends, when): one needed again soon after didn't get us
+    /// anywhere (`leap_refused`).
+    leaps_done: Vec<([i32; 6], Instant)>,
+    /// Heals per target since its HP last rose, and targets left alone for now
+    /// (`heals_wasted`).
+    heal_watch: HashMap<u32, group::HealWatch>,
+    heal_skip: HashMap<u32, Instant>,
     /// The fight going on, across re-approaches (`fight_clock`).
     fight: Option<FightClock>,
     /// Cutscene being "watched" and when to send CM_PLAY_MOVIE_END.
@@ -713,6 +739,9 @@ async fn play(
         quest_target_retries: HashMap::new(),
         cant_gather: Default::default(),
         bad_flights: HashMap::new(),
+        leaps_done: Vec::new(),
+        heal_watch: HashMap::new(),
+        heal_skip: HashMap::new(),
         fight: None,
         rejects: HashMap::new(),
         movie: None,
@@ -812,6 +841,9 @@ async fn play(
                 }
                 if bot.stranded.is_some_and(|(since, _)| since.elapsed() > STRANDED_RELOG) {
                     return Err(ClientError::Unexpected(STRANDED.into()));
+                }
+                if let Some(quest) = bot.brain.as_mut().and_then(|b| b.take_relog()) {
+                    return Err(ClientError::Unexpected(format!("{QUEST_RELOG} {quest}")));
                 }
             }
             _ = stop.changed() => return Ok(()),
@@ -916,6 +948,10 @@ impl Bot<'_> {
                 book.on_result(*skill_id, *cooldown, *chain_success);
             }
             ServerPacket::SkillCancel { effector, skill_id } if *effector == me => book.on_cancel(*skill_id),
+            ServerPacket::RideRobot { object_id, robot_id } if *object_id == me => {
+                info!(robot = robot_id, "mech: {}", if *robot_id != 0 { "in" } else { "out" });
+                book.set_riding(*robot_id != 0);
+            }
             ServerPacket::SkillRemove { skill_id, .. } => {
                 debug!(skill = skill_id, "skill removed");
                 book.forget(*skill_id);
@@ -1087,6 +1123,22 @@ impl Bot<'_> {
     }
 
     /// Walks `path` (from `from`) to where `leap` starts; the leap itself follows on arrival.
+    /// A leap we carried out `LEAP_AGAIN` times within `LEAP_AGAIN_WITHIN` and are asked for
+    /// again: it doesn't get us anywhere (seen 2026-11-22: the same jump ~600 times each by
+    /// three bots); refused until `LEAP_BAN` after the last of them.
+    fn leap_refused(&self, leap: &Leap) -> bool {
+        let key = leap_key(leap);
+        let now = Instant::now();
+        let recent: Vec<Instant> = self.leaps_done.iter().filter(|(k, _)| *k == key).map(|(_, t)| *t).collect();
+        let refused = recent.len() >= LEAP_AGAIN as usize
+            && recent.windows(LEAP_AGAIN as usize).any(|w| w[w.len() - 1].duration_since(w[0]) < LEAP_AGAIN_WITHIN)
+            && recent.last().is_some_and(|t| now.duration_since(*t) < LEAP_BAN);
+        if refused {
+            debug!(from = ?leap.from, to = ?leap.to, "leap refused: it got us nowhere before");
+        }
+        refused
+    }
+
     fn walk_then_leap(&mut self, s: &Session, nav: &NavMap, from: Position, path: Vec<[f32; 3]>, leap: Leap, quest: Option<u32>) -> Result<(), ClientError> {
         let goal = Goal::Leap { leap, quest };
         self.trap.flew(Instant::now());
@@ -1109,6 +1161,9 @@ impl Bot<'_> {
     ///   POSITION|MANUAL without ABSOLUTE, the end higher than the start);
     /// - glide (Daevas): CM_MOVE GLIDE towards the landing (`switchToGliding`).
     fn start_leap(&mut self, s: &Session, leap: Leap) -> Result<State, ClientError> {
+        let now = Instant::now();
+        self.leaps_done.retain(|(_, t)| now.duration_since(*t) < LEAP_BAN);
+        self.leaps_done.push((leap_key(&leap), now));
         let [fx, fy, fz] = leap.from;
         let [tx, ty, tz] = leap.to;
         let mut at = Position { x: fx, y: fy, z: fz, heading: 0 };
@@ -1576,6 +1631,14 @@ impl Bot<'_> {
                     debug!(?goal, ?to, "a fortress shield on the way: no path through it");
                     raw = None;
                 }
+                // an NPC we only have to talk to: close enough is enough (a broker on a booth the
+                // navmesh doesn't reach was jumped at from 900 m away, ~600 times, 2026-11-22)
+                if raw.is_none() && goal.talks_to_npc() {
+                    if let Some(path) = within_reach(&nav, from, to, NPC_REACH) {
+                        debug!(?goal, ?to, "no path to the NPC's spot: to the nearest point within reach");
+                        raw = Some(path);
+                    }
+                }
                 // can't walk there: fly (Daevas, in fly areas) before looking for a flight transport
                 if raw.is_none() {
                     if let Goal::Attack(target) = goal {
@@ -1646,7 +1709,7 @@ impl Bot<'_> {
                     // a jump, drop or glide (Daevas) between pieces of navmesh walking doesn't join
                     if goal.leaps(from.distance(&to)) || (matches!(goal, Goal::Wander) && self.stuck()) {
                         let glide = (self.is_daeva() && Instant::now() >= self.fly_ready_at).then_some(GLIDE_LIMITS);
-                        if let Some((path, leap)) = nav.find_leap([from.x, from.y, from.z], [to.x, to.y, to.z], &LeapLimits { glide, ..Default::default() }) {
+                        if let Some((path, leap)) = nav.find_leap([from.x, from.y, from.z], [to.x, to.y, to.z], &LeapLimits { glide, ..Default::default() }).filter(|(_, l)| !self.leap_refused(l)) {
                             info!(kind = ?leap.kind, from = ?leap.from, to = ?leap.to, ?goal, "no path: leaping");
                             let quest = goal.fly_quest();
                             return self.walk_then_leap(s, &nav, from, path, leap, quest);
@@ -1654,7 +1717,7 @@ impl Bot<'_> {
                         // stuck where nothing joins: most likely ground the navmesh builder missed (a
                         // slope players walk down); walk straight across a gap of up to STUCK_GAP
                         if self.stuck() {
-                            if let Some((path, leap)) = nav.find_leap([from.x, from.y, from.z], [to.x, to.y, to.z], &LeapLimits { gap: STUCK_GAP, ..Default::default() }) {
+                            if let Some((path, leap)) = nav.find_leap([from.x, from.y, from.z], [to.x, to.y, to.z], &LeapLimits { gap: STUCK_GAP, ..Default::default() }).filter(|(_, l)| !self.leap_refused(l)) {
                                 info!(from = ?leap.from, to = ?leap.to, ?goal, "stuck: walking straight off this piece");
                                 let leap = Leap { kind: LeapKind::Drop, ..leap };
                                 return self.walk_then_leap(s, &nav, from, path, leap, goal.fly_quest());
@@ -2231,6 +2294,25 @@ impl Bot<'_> {
     }
 
     /// Targets a monster and walks into fighting range, drawing the weapon on the way.
+    /// Gets an Aethertech into its mech (the toggle skill Embark: standing still, a KEYBLADE in
+    /// hand) when it isn't in. True when the cast went out (the caller waits for it).
+    fn mount_step(&mut self, s: &Session) -> Result<bool, ClientError> {
+        let mp = self.world.stats.mp;
+        let Some(choice) = self.skills.as_ref().and_then(|b| b.mount_choice(mp)) else {
+            return Ok(false);
+        };
+        self.stop_moving(s)?;
+        self.stand_up(s)?;
+        info!(skill = choice.skill_id, name = choice.name, "mech: getting in");
+        s.send(cm::cast_spell(choice.skill_id, choice.level, self.world.me, 0))?;
+        if let Some(book) = self.skills.as_mut() {
+            book.on_sent(&choice);
+        }
+        Stats::inc(&self.stats.casts);
+        self.state = State::Idle { until: Instant::now() + Duration::from_millis(choice.cast_ms as u64 + 1200) };
+        Ok(true)
+    }
+
     fn engage(&mut self, s: &Session, id: u32, pos: Position) -> Result<(), ClientError> {
         // a player: fight only with `--pvp` and good odds, else run
         if !self.pvp_gate(s, id)? {
@@ -2247,6 +2329,10 @@ impl Bot<'_> {
                 self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
                 return Ok(());
             }
+        }
+        // an Aethertech fights from its mech (most of its skills work only in there)
+        if self.mount_step(s)? {
+            return Ok(());
         }
         debug!(target = id, "hunting");
         if self.world.npcs.get(&id).is_some_and(|n| n.info.player) {
@@ -3129,6 +3215,8 @@ impl Bot<'_> {
                         if let Some(npc) = npc {
                             b.hop_failed(npc, hop);
                         }
+                        // a quest stuck on a step inside an instance we lost: a relog resets it
+                        b.instance_hop_failed(quest, &self.world);
                     }
                     // (flight transports are picked while the brain is away on a quest task)
                     match (npc, hop) {
@@ -3272,6 +3360,12 @@ impl Bot<'_> {
             let errands = !self.player_led();
             // a fortress siege to join or go on with (before errands and quests)
             if errands && self.siege_step(s)? {
+                return Ok(());
+            }
+            // a full cube: the merchant first, wherever the broker is (bots crossed the map to a
+            // broker with 0 free slots, looting nothing meanwhile: 2026-11-22)
+            let cube_full = self.free_slots() <= CUBE_FULL || self.server_full();
+            if errands && cube_full && self.bag_step(s)? {
                 return Ok(());
             }
             // the broker first (it takes what is worth more there), then merchants
@@ -3447,6 +3541,47 @@ fn path_threat(world: &World, blacklist: &HashMap<u32, Instant>, max_level: u8, 
 /// `STRETCH_DZ` (not just the first: around a sunken floor that is the floor itself, and the
 /// ground that leads somewhere is the ledge above), nearest rings first. Steps up or down to
 /// `at` that no one could climb (more than the ring's radius) are left out.
+/// Free cube slots at which selling to a merchant goes before a broker visit.
+const CUBE_FULL: usize = 2;
+
+/// The same leap carried out this many times within `LEAP_AGAIN_WITHIN` gets refused for
+/// `LEAP_BAN` (`Bot::leap_refused`).
+const LEAP_AGAIN: u32 = 2;
+const LEAP_AGAIN_WITHIN: Duration = Duration::from_secs(10 * 60);
+const LEAP_BAN: Duration = Duration::from_secs(30 * 60);
+
+/// A leap's ends, rounded to half a metre.
+fn leap_key(leap: &Leap) -> [i32; 6] {
+    let r = |v: f32| (v * 2.0).round() as i32;
+    [r(leap.from[0]), r(leap.from[1]), r(leap.from[2]), r(leap.to[0]), r(leap.to[1]), r(leap.to[2])]
+}
+
+/// How near an NPC's spot is near enough to talk to it: the server allows the template's talk
+/// distance + 1 m (`PositionUtil.isInTalkRange`; 5 m and up, so 6 m), without a line of sight.
+const NPC_REACH: f32 = 5.0;
+
+/// A path to a point of the navmesh within `reach` m of `at` (`at` itself off the walkable
+/// mesh: an NPC on a booth, a counter, a step), nearest rings first.
+fn within_reach(nav: &NavMap, from: Position, at: Position, reach: f32) -> Option<Vec<[f32; 3]>> {
+    let start = [from.x, from.y, from.z];
+    for r in [1.0f32, 2.0, 3.0, 4.0, reach - 0.2] {
+        for i in 0..12 {
+            let a = i as f32 * std::f32::consts::TAU / 12.0;
+            for dz in [0.0f32, 1.5, -1.5, 3.0, -3.0] {
+                let Some(p) = nav.snap([at.x + r * a.cos(), at.y + r * a.sin(), at.z + dz]) else { continue };
+                let d = ((p[0] - at.x).powi(2) + (p[1] - at.y).powi(2)).sqrt();
+                if d > reach || (p[2] - at.z).abs() > 3.0 {
+                    continue;
+                }
+                if let Some(path) = nav.find_path(start, p) {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn stretch_points(nav: &NavMap, at: Position) -> Vec<[f32; 3]> {
     let mut out: Vec<[f32; 3]> = Vec::new();
     for r in [4.0f32, 8.0, 12.0, 18.0, 24.0, 30.0, 38.0, LAST_STRETCH] {
@@ -3728,6 +3863,26 @@ mod tests {
         let elyos = crate::quests::flights(&data, aion_data::QuestRace::Elyos);
         assert!(elyos.get(&120010000).is_none_or(|v| v.iter().all(|f| f.dialog.is_none())));
         assert!(elyos[&110010000].iter().any(|f| f.npc == 203764 && f.dialog == Some(36)));
+    }
+
+    /// Against `nav/210060000.nav`: Theobomos's broker Unirunerk (798218) stands on a spot the
+    /// navmesh doesn't reach; bots jumped at it from 900 m away ~600 times each (2026-11-22).
+    /// Talking needs only 5 m: a point within reach does.
+    #[test]
+    fn theobomos_broker_within_reach() {
+        let navdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav");
+        let Ok(file) = aion_nav::NavFile::read(&aion_nav::NavFile::path(&navdir, 210060000)) else {
+            eprintln!("no nav/210060000.nav, skipping");
+            return;
+        };
+        let nav = NavMap::new(file);
+        nav.load_all();
+        let at = |x, y, z| Position { x, y, z, heading: 0 };
+        let (broker, from) = (at(2209.1, 2099.74, 62.04), at(2206.9, 2096.2, 61.8));
+        assert!(nav.find_path([from.x, from.y, from.z], [broker.x, broker.y, broker.z]).is_none(), "the navmesh reaches the spot now");
+        let path = within_reach(&nav, from, broker, NPC_REACH).expect("a point within reach");
+        let end = *path.last().unwrap();
+        assert!(((end[0] - broker.x).powi(2) + (end[1] - broker.y).powi(2)).sqrt() <= NPC_REACH);
     }
 
     #[test]

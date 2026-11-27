@@ -197,6 +197,15 @@ pub struct QuestTemplate {
     pub script: QuestScript,
 }
 
+impl QuestScript {
+    /// The handler sends the player into an instance of their own and puts the quest back to
+    /// the step before it when they enter the world outside (`registerOnEnterWorld`; e.g. 1929:
+    /// vars 93-98 back to 2): a relog makes such a quest doable again after the instance is lost.
+    pub fn resets_on_relog(&self) -> bool {
+        !self.private_instances.is_empty() && self.events.iter().any(|e| e == "OnEnterWorld")
+    }
+}
+
 impl QuestTemplate {
     pub fn new(id: u32) -> Self {
         Self {
