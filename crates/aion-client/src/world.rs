@@ -158,6 +158,8 @@ pub struct World {
     /// Fortresses, artifacts and outposts by location id: owner, under siege (SM_SIEGE_LOCATION_INFO
     /// at login and after captures, SM_SIEGE_LOCATION_STATE when sieges start or end).
     pub sieges: HashMap<u32, SiegeLoc>,
+    /// SM_PRICES: (prices %, modifier %, taxes %) services are charged at (`service_price`).
+    pub prices: Option<(u8, u8, u8)>,
     /// Equipped items: object id → slot mask.
     pub equipped: HashMap<u32, u64>,
     /// Every skill we know (SM_SKILL_LIST), passives included (masteries decide what we may equip).
@@ -288,6 +290,14 @@ impl World {
         self.completed.contains_key(&id)
     }
 
+    /// What the server charges for a service (teleport, flight) of `base` kinah in the data:
+    /// SM_PRICES's percentages (sent on entering the world), rounded down after each like the
+    /// server does; the data price before it came.
+    pub fn service_price(&self, base: u64) -> u64 {
+        let (p, m, t) = self.prices.map_or((100, 100, 100), |(p, m, t)| (p as u64, m as u64, t as u64));
+        base * p / 100 * m / 100 * t / 100
+    }
+
     pub fn item_count(&self, item_id: u32) -> u64 {
         self.inventory.values().filter(|(id, _)| *id == item_id).map(|(_, n)| n).sum()
     }
@@ -313,6 +323,11 @@ impl World {
             self.damage.push((Instant::now(), self.stats.hp - new_hp));
             self.damage.retain(|(t, _)| t.elapsed() < DAMAGE_WINDOW);
         }
+    }
+
+    /// Whether we lost HP within `d` (whoever or whatever did it: spells, damage over time).
+    pub fn damaged_within(&self, d: Duration) -> bool {
+        self.damage.iter().any(|(t, _)| t.elapsed() < d)
     }
 
     /// Own HP lost in the last 10 s.
@@ -652,6 +667,10 @@ impl World {
                     self.ground_speed = Some(*speed);
                 }
             }
+            ServerPacket::Prices { prices, modifier, taxes } => {
+                tracing::debug!(prices, modifier, taxes, "service prices");
+                self.prices = Some((*prices, *modifier, *taxes));
+            }
             ServerPacket::StatUpdateHp { hp, max_hp } => {
                 tracing::trace!(hp, max_hp, was = self.stats.hp, "own hp (SM_STATUPDATE_HP)");
                 self.took_damage(*hp);
@@ -864,6 +883,16 @@ fn exp_gain(old: Option<(u64, u64)>, new: (u64, u64)) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn service_prices_follow_sm_prices() {
+        let mut w = World::new(1, 1, Position::default());
+        assert_eq!(w.service_price(1000), 1000, "before SM_PRICES: the data price");
+        w.apply(&ServerPacket::Prices { prices: 125, modifier: 100, taxes: 112 });
+        // rounded down after each factor, like PricesService.getPriceForService
+        assert_eq!(w.service_price(1001), 1001 * 125 / 100 * 112 / 100);
+        assert_eq!(w.service_price(1000), 1400);
+    }
+
     use super::*;
 
     #[test]

@@ -105,6 +105,17 @@ pub struct Coordinator {
     /// Character names of this process's bots (everyone else is a player).
     bot_names: Mutex<std::collections::HashSet<String>>,
     chat: Mutex<ChatBoard>,
+    /// Hunting spots taken: (map, spot rounded to `GRIND_CELL` m) → bot (object id) → when.
+    grind: Mutex<HashMap<(u32, i32, i32), HashMap<u32, Instant>>>,
+}
+
+/// Hunting spots closer than this are one spot for `Coordinator::grind_users`.
+const GRIND_CELL: f32 = 5.0;
+/// A claim on a hunting spot lasts this long unless renewed.
+const GRIND_CLAIM: Duration = Duration::from_secs(10 * 60);
+
+fn grind_key(map: u32, x: f32, y: f32) -> (u32, i32, i32) {
+    (map, (x / GRIND_CELL).round() as i32, (y / GRIND_CELL).round() as i32)
 }
 
 /// How long the chat board remembers a line (said or claimed).
@@ -182,6 +193,23 @@ impl ChatBoard {
 pub static COORD: LazyLock<Coordinator> = LazyLock::new(Coordinator::default);
 
 impl Coordinator {
+    /// `me` hunts at that spot now (renews the claim; drops `me`'s claims elsewhere).
+    pub fn claim_grind(&self, map: u32, x: f32, y: f32, me: u32) {
+        let mut spots = self.grind.lock().unwrap();
+        let now = Instant::now();
+        for users in spots.values_mut() {
+            users.retain(|bot, at| *bot != me && now.duration_since(*at) < GRIND_CLAIM);
+        }
+        spots.retain(|_, users| !users.is_empty());
+        spots.entry(grind_key(map, x, y)).or_default().insert(me, now);
+    }
+
+    /// Other bots hunting at that spot now (bots crowded 10-15 to a spot, 2026-11-22).
+    pub fn grind_users(&self, map: u32, x: f32, y: f32, me: u32) -> usize {
+        let spots = self.grind.lock().unwrap();
+        spots.get(&grind_key(map, x, y)).map_or(0, |users| users.iter().filter(|(bot, at)| **bot != me && at.elapsed() < GRIND_CLAIM).count())
+    }
+
     pub fn add_bot_name(&self, name: &str) {
         self.bot_names.lock().unwrap().insert(name.to_string());
     }
@@ -396,6 +424,22 @@ fn pick_driver(wants: &HashMap<u32, (Option<Want>, Instant)>, last_turn: &HashMa
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bots_spread_over_hunting_spots() {
+        let c = Coordinator::default();
+        let map = 999_000_001;
+        assert_eq!(c.grind_users(map, 2312.9, 1141.7, 1), 0);
+        c.claim_grind(map, 2312.9, 1141.7, 2);
+        c.claim_grind(map, 2313.6, 1140.9, 3); // the same spot, a step away
+        assert_eq!(c.grind_users(map, 2312.9, 1141.7, 1), 2);
+        assert_eq!(c.grind_users(map, 2312.9, 1141.7, 2), 1, "not counting ourselves");
+        // bot 2 moves on: its old claim goes
+        c.claim_grind(map, 2169.3, 1220.4, 2);
+        assert_eq!(c.grind_users(map, 2312.9, 1141.7, 1), 1);
+        assert_eq!(c.grind_users(map, 2169.3, 1220.4, 1), 1);
+        assert_eq!(c.grind_users(map + 1, 2169.3, 1220.4, 1), 0, "another map");
+    }
+
     use super::*;
 
     fn want(quest: u32, map: u32, x: f32) -> Option<Want> {

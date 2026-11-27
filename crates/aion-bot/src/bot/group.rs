@@ -35,7 +35,7 @@
 //! and the server starts it (`PlayerController.onDialogSelect`, within 100 m). The group then
 //! has the same quests and the coordinator's driver advances them for everyone.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use aion_client::combat::SkillTarget;
@@ -44,7 +44,7 @@ use aion_proto::game::cm::{self, find_group};
 use aion_proto::game::sm::{Application, Recruitment};
 use aion_proto::game::types::Position;
 use rand::Rng;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use super::{AirRoute, Bot, Goal, State};
 use crate::coord::{Want, COORD};
@@ -83,6 +83,10 @@ const LEADER_FLIGHT_FOR: Duration = Duration::from_secs(120);
 const GROUP_SPREAD: f32 = 30.0;
 const WAIT_FOR_GROUP: Duration = Duration::from_secs(30);
 /// Members under this HP % get healed; under `HEAL_URGENT` the lowest goes first.
+/// A quest shared before isn't shared again within this, even for a member who joined since.
+const RESHARE_AFTER: Duration = Duration::from_secs(5 * 60);
+/// Between two leave requests for the same group (`group_tick`).
+const LEAVE_RETRY: Duration = Duration::from_secs(10);
 const HEAL_BELOW: u32 = 75;
 /// `Bot::heals_wasted`: this many heals over this long without the HP rising this many points
 /// leave the target for `HEAL_SKIP`; a watch older than `HEAL_WATCH_RESET` starts over.
@@ -272,9 +276,12 @@ pub(super) struct GroupPlan {
     /// The group we are in (to leave the coordinator when it ends).
     group_id: Option<u32>,
     next_touch: Instant,
-    /// Quests shared with the group so far (cleared when a member joins), and when to share next.
-    shared: HashSet<u32>,
+    /// Quests shared with the group so far, when, and when to share next; a quest goes out again
+    /// only for a member who joined since, and not within `RESHARE_AFTER`.
+    shared: HashMap<u32, Instant>,
     next_share: Instant,
+    /// When a member last joined (`members_seen` grew).
+    joined_at: Option<Instant>,
     /// Members of the group last time (a new one gets our quests offered again).
     members_seen: usize,
     /// Waiting for a player leader we can't get to (or working on the quest that opens the way
@@ -291,6 +298,8 @@ pub(super) struct GroupPlan {
     wanted_party: bool,
     /// The flight transport the player leading us took (`LeaderFlight`).
     leader_flight: Option<LeaderFlight>,
+    /// Leave requests sent: (group id, when the last went out, how many).
+    leaving: Option<(u32, Instant, u8)>,
 }
 
 /// What to whisper the player leading us when a quest of ours shuts the way to them (`opens`,
@@ -381,8 +390,9 @@ impl GroupPlan {
             waiting_since: None,
             group_id: None,
             next_touch: now,
-            shared: HashSet::new(),
+            shared: HashMap::new(),
             next_share: now,
+            joined_at: None,
             members_seen: 0,
             held_since: None,
             leader_lock: None,
@@ -390,6 +400,7 @@ impl GroupPlan {
             left_instance_at: None,
             wanted_party: false,
             leader_flight: None,
+            leaving: None,
             name,
         }
     }
@@ -476,12 +487,15 @@ impl Bot<'_> {
         let Some(g) = self.world.group.as_ref() else {
             return false;
         };
+        // (a leader whose name we never got is a bot when it posts goals to the coordinator:
+        // 538 took one for a player, 2026-11-22)
         g.leader != self.world.me
             && !g
                 .members
                 .get(&g.leader)
                 .and_then(|m| m.info.name.as_deref())
                 .is_some_and(|n| COORD.is_bot_name(n))
+            && !COORD.is_bot(g.id, g.leader)
     }
 
     /// Leaves our party, a group or an alliance.
@@ -979,9 +993,11 @@ impl Bot<'_> {
                     Some(g) => {
                         p.applied = None;
                         if p.group_id != Some(g.id) {
-                            // a new group: its time without progress starts now
+                            // a new group: its time without progress starts now, nothing shared yet
                             p.progress.1 = Instant::now();
                             p.separated_since = None;
+                            p.shared.clear();
+                            p.joined_at = None;
                         }
                         p.group_id = Some(g.id);
                         // a member stops recruiting; a leader keeps filling up to six, posting
@@ -1170,8 +1186,36 @@ impl Bot<'_> {
                 }
             }
             if let Some(reason) = self.leave_check(now) {
-                info!(?reason, "leaving the group");
-                self.leave_party(s)?;
+                // one request at a time: the server ignores a leave from someone it has in no
+                // team (or in another kind of team), and 538 sent one every step for 4 min
+                // (2026-11-22): again the other way (group/alliance), then drop the group here
+                let tries = match self.group_plan.leaving {
+                    Some((g, at, n)) if g == gid => {
+                        if now.duration_since(at) < LEAVE_RETRY {
+                            return Ok(());
+                        }
+                        n
+                    }
+                    _ => 0,
+                };
+                let alliance = self.world.group.as_ref().is_some_and(|g| g.alliance);
+                match tries {
+                    0 => {
+                        info!(?reason, "leaving the group");
+                        self.leave_party(s)?;
+                    }
+                    1 => {
+                        info!(?reason, alliance = !alliance, "still in the group: leaving again the other way");
+                        s.send(cm::leave_party(me, !alliance))?;
+                    }
+                    _ => {
+                        warn!(group = gid, ?reason, "the server doesn't take our leave: dropping the group on our side");
+                        self.world.group = None;
+                        self.group_plan.leaving = None;
+                        return Ok(());
+                    }
+                }
+                self.group_plan.leaving = Some((gid, now, tries + 1));
                 let p = &mut self.group_plan;
                 p.no_group_until = now + REJOIN_AFTER;
                 p.away_since = None;
@@ -1292,7 +1336,7 @@ impl Bot<'_> {
             .any(|m| m.info.name.as_deref().is_some_and(|n| COORD.is_bot_name(n)));
         let p = &mut self.group_plan;
         if size > p.members_seen {
-            p.shared.clear();
+            p.joined_at = Some(now);
         }
         p.members_seen = size;
         if !bots || now < p.next_share || self.behavior != Behavior::Quest {
@@ -1302,21 +1346,25 @@ impl Bot<'_> {
             return Ok(());
         };
         let data = brain.data();
+        // (20 693 shares in 2.5 h on 2026-11-22: every quest, whatever its level, and all of them
+        // again whenever the group grew)
+        let joined_at = p.joined_at;
+        let due = |id: u32| match p.shared.get(&id) {
+            None => true,
+            Some(at) => joined_at.is_some_and(|j| j > *at) && now.duration_since(*at) > RESHARE_AFTER,
+        };
         let next = self
             .world
             .quests
             .values()
-            .filter(|q| {
-                q.status == aion_proto::game::sm::quest_status::START
-                    && !p.shared.contains(&q.quest_id)
-            })
+            .filter(|q| q.status == aion_proto::game::sm::quest_status::START && due(q.quest_id))
             .map(|q| q.quest_id)
-            .filter(|&id| data.quests.get(id).is_some_and(|t| !t.cannot_share) && !data.solo(id))
+            .filter(|&id| data.quests.get(id).is_some_and(|t| !t.cannot_share) && !data.solo(id) && brain.worth_sharing(&self.world, id))
             .min();
         if let Some(quest) = next {
             info!(quest, name = brain.name(quest), "sharing quest");
             s.send(cm::quest_share(quest))?;
-            p.shared.insert(quest);
+            p.shared.insert(quest, now);
             p.next_share = now + Duration::from_secs(2);
         }
         Ok(())

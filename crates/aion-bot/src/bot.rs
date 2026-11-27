@@ -143,6 +143,10 @@ const LAST_STRETCH: f32 = 45.0;
 const STRETCH_DZ: [f32; 5] = [0.0, 8.0, -8.0, 16.0, -16.0];
 /// A hit from a monster counts as "it is attacking us" for this long.
 const ATTACKED_FRESH: Duration = Duration::from_secs(3);
+/// The last attacker within this before we died killed us (`Bot::killers`), avoided for
+/// `KILLER_AVOID`.
+const KILLER_FRESH: Duration = Duration::from_secs(10);
+const KILLER_AVOID: Duration = Duration::from_secs(10 * 60);
 /// A monster that hit us this recently is in a fight with us (an unanswered cast doesn't drop it).
 const FIGHT_FRESH: Duration = Duration::from_secs(10);
 /// Kills for a quest's kill task that change neither the quest nor the inventory before the
@@ -166,7 +170,11 @@ pub async fn run(
     mut stop: watch::Receiver<bool>,
 ) {
     let identity = Identity::for_bot(&args.prefix, index, &args.password);
+    // sessions in a row that ended within `QUICK_FAILURE` (548 failed to enter the world 226
+    // times, every 40 s, 2026-11-22): the waits between them double
+    let mut quick_failures = 0u32;
     loop {
+        let started = Instant::now();
         // each session runs in its own task so a panic only costs a reconnect
         let session_task = {
             let (args, identity, data, nav, stats, mut stop) =
@@ -188,16 +196,35 @@ pub async fn run(
             return;
         }
         // the login server keeps a play key alive for a while after a dropped game connection
-        let wait = match &result {
+        let base = match &result {
             Err(ClientError::LoginFailed(m)) if m.contains("reason 7") => 60,
             Err(ClientError::Unexpected(m)) if m == STRANDED => INSTANCE_DESTROY_WAIT,
             _ => 10,
         };
+        quick_failures = if started.elapsed() < QUICK_FAILURE { quick_failures + 1 } else { 0 };
+        let wait = backoff(base, quick_failures);
+        if wait > base {
+            warn!(account = %identity.account, failures = quick_failures, wait_s = wait, "failing again and again: waiting longer");
+        }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
             _ = stop.changed() => return,
         }
     }
+}
+
+/// A session shorter than this that ends in an error counts towards the back-off.
+const QUICK_FAILURE: Duration = Duration::from_secs(5 * 60);
+/// The longest wait between reconnects.
+const MAX_RECONNECT_WAIT: u64 = 600;
+
+/// Seconds to wait before reconnecting after `quick_failures` short sessions in a row: `base`
+/// for the first two, then doubling up to `MAX_RECONNECT_WAIT`.
+fn backoff(base: u64, quick_failures: u32) -> u64 {
+    if quick_failures <= 2 {
+        return base;
+    }
+    base.saturating_mul(1u64 << (quick_failures - 2).min(16)).min(MAX_RECONNECT_WAIT.max(base))
 }
 
 /// Character name for bot `index`: "Bot" + the index in base 26 letters (names are [a-zA-Z]{2,16}).
@@ -579,6 +606,9 @@ struct Bot<'a> {
     state: State,
     attack_no: u8,
     blacklist: HashMap<u32, Instant>,
+    /// Monsters that killed us, and when: not picked as "on the way" fights for `KILLER_AVOID`
+    /// (506 went back to the one that killed it three times, 2026-11-22).
+    killers: HashMap<u32, Instant>,
     /// The tough monster we wait to pull with the party (`pulls`).
     pulls: pulls::PullPlan,
     /// Sitting down to rest (`rest`).
@@ -733,6 +763,7 @@ async fn play(
         state: State::Idle { until: Instant::now() + Duration::from_secs(2) },
         attack_no: 0,
         blacklist: HashMap::new(),
+        killers: HashMap::new(),
         rolls: rolls::RollPlan::new(args.player_loot),
         pulls: pulls::PullPlan::new(elite_now),
         rest: Default::default(),
@@ -1893,6 +1924,11 @@ impl Bot<'_> {
                 self.stop_moving(s)?;
                 self.weapon_drawn = false;
                 Stats::inc(&self.stats.deaths);
+                if let Some((killer, at)) = self.world.attacked_by.filter(|(_, at)| at.elapsed() < KILLER_FRESH) {
+                    debug!(killer, "killed by");
+                    self.killers.retain(|_, t| t.elapsed() < KILLER_AVOID);
+                    self.killers.insert(killer, at);
+                }
                 self.group_plan.died();
                 self.siege.died();
                 self.bind.died(self.world.world_id, self.world.position);
@@ -2837,7 +2873,11 @@ impl Bot<'_> {
                     let ahead: Vec<Position> =
                         if follower { Vec::new() } else { THREAT_LOOKAHEAD.iter().map(|&d| mover.ahead(d)).collect() };
                     let max_level = self.world.stats.level.clamp(1, 255) as u8;
-                    if let Some((id, pos)) = path_threat(&self.world, &self.blacklist, max_level.saturating_add(2), &ahead) {
+                    // (not one that killed us lately, unless it is at us now)
+                    let attacker = self.world.attacked_by.filter(|(_, t)| t.elapsed() < ATTACKED_FRESH).map(|(id, _)| id);
+                    let mut avoid = self.blacklist.clone();
+                    avoid.extend(self.killers.iter().filter(|(id, t)| t.elapsed() < KILLER_AVOID && Some(**id) != attacker).map(|(id, _)| (*id, now)));
+                    if let Some((id, pos)) = path_threat(&self.world, &avoid, max_level.saturating_add(2), &ahead) {
                         debug!(target = id, ?goal, "monster on the way: fighting it first");
                         self.world.position = mover.position();
                         self.stop_moving(s)?;
@@ -3883,6 +3923,13 @@ mod tests {
         let path = within_reach(&nav, from, broker, NPC_REACH).expect("a point within reach");
         let end = *path.last().unwrap();
         assert!(((end[0] - broker.x).powi(2) + (end[1] - broker.y).powi(2)).sqrt() <= NPC_REACH);
+    }
+
+    #[test]
+    fn reconnects_back_off() {
+        assert_eq!([0, 1, 2, 3, 4, 5, 8, 30].map(|n| backoff(10, n)), [10, 10, 10, 20, 40, 80, 600, 600]);
+        // a longer base wait (stranded in an instance) is never cut short
+        assert_eq!(backoff(INSTANCE_DESTROY_WAIT, 9), INSTANCE_DESTROY_WAIT.max(MAX_RECONNECT_WAIT));
     }
 
     #[test]

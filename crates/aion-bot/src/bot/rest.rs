@@ -61,8 +61,10 @@ impl Bot<'_> {
         self.rest.sitting()
     }
 
+    /// Hit lately, or losing HP all the same (506 sat down twice while it went from 27 to 10 %
+    /// HP and died, 2026-11-22: hits that name no attacker we know).
     fn attacked_now(&self) -> bool {
-        self.world.attacked_by.is_some_and(|(_, at)| at.elapsed() < ATTACKED_FRESH)
+        self.world.attacked_by.is_some_and(|(_, at)| at.elapsed() < ATTACKED_FRESH) || self.world.damaged_within(ATTACKED_FRESH)
     }
 
     /// Sits down (once), and keeps the seat through this turn.

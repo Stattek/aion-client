@@ -332,6 +332,10 @@ pub enum ServerPacket {
     /// SM_RIDE_ROBOT: an Aethertech got into its mech (`robot_id` from the weapon's skin) or out
     /// of it (0). Most Aethertech skills work only inside (`ride_robot`).
     RideRobot { object_id: u32, robot_id: u32 },
+    /// SM_PRICES: the price percentages services (teleports, flights) are charged at, Abyss
+    /// influence included: `prices` × `modifier` × `taxes`, each rounded down
+    /// (`PricesService.getPriceForService`).
+    Prices { prices: u8, modifier: u8, taxes: u8 },
     /// SM_SKILL_REMOVE: a skill we lost (a stigma taken off, a temporary skill).
     SkillRemove { skill_id: u16, level: u8 },
     /// SM_SHOW_DECOMPOSABLE: the items a selectable bundle offers us, `(row index, item id, count)`.
@@ -777,6 +781,7 @@ impl ServerPacket {
             }
             sm::SKILL_CANCEL => ServerPacket::SkillCancel { effector: r.u32()?, skill_id: r.u16()? },
             sm::RIDE_ROBOT => ServerPacket::RideRobot { object_id: r.u32()?, robot_id: r.u32()? },
+            sm::PRICES => ServerPacket::Prices { prices: r.u8()?, modifier: r.u8()?, taxes: r.u8()? },
             sm::SKILL_REMOVE => ServerPacket::SkillRemove { skill_id: r.u16()?, level: r.u8()? },
             sm::FIRST_SHOW_DECOMPOSABLE => {
                 let object_id = r.u64()? as u32;
@@ -1255,6 +1260,12 @@ fn character_info(r: &mut Reader) -> Result<CharacterInfo> {
 mod tests {
     use super::*;
     use crate::codec::Writer;
+
+    #[test]
+    fn prices() {
+        let p = ServerPacket::decode(sm::PRICES, &[125, 100, 112]).unwrap();
+        assert!(matches!(p, ServerPacket::Prices { prices: 125, modifier: 100, taxes: 112 }));
+    }
 
     #[test]
     fn ride_robot() {

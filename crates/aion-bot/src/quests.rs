@@ -968,6 +968,12 @@ impl Brain {
         comes_first(quest) || self.data.quests.get(quest).is_none_or(|t| level.saturating_sub(t.min_level) <= LEVEL_FIT)
     }
 
+    /// Worth offering to our group: fits our level (`fits`) and isn't shelved (a quest we gave up
+    /// on, or one far below us, is no use to members of about our level either).
+    pub fn worth_sharing(&self, world: &World, quest: u32) -> bool {
+        self.fits(world, quest) && !self.shelved(quest)
+    }
+
     fn shelved(&self, quest: u32) -> bool {
         self.shelved.get(&quest).is_some_and(|until| Instant::now() < *until)
     }
@@ -1194,7 +1200,9 @@ impl Brain {
         while let Some(map) = queue.pop_front() {
             let (first, hops, spent, lock) = reached.get(&map).copied().map_or((None, 0, 0, None), |(h, n, k, l)| (Some(h), n, k, l));
             for e in self.edges.get(&map).into_iter().flatten().filter(usable) {
-                let cost = spent + e.price as u64;
+                // (the server's price, Abyss influence included: its data price fell short 119
+                // times, 2026-11-22)
+                let cost = spent + world.service_price(e.price as u64);
                 if cost > kinah || seen.contains(&e.to_map) {
                     continue;
                 }
@@ -1499,7 +1507,7 @@ impl Brain {
                 let settled = key == 0 && at_level == level && since.elapsed() < GRIND_MIN;
                 if settled || rate * SWITCH_GAIN >= best {
                     let task = task.clone();
-                    self.last_grind = Some(task.clone()).filter(|t| t.quest() == 0);
+                    self.note_grind(world, &task);
                     return Some(task);
                 }
             }
@@ -1557,8 +1565,17 @@ impl Brain {
             }
             self.choice = Some((quest, Instant::now(), level));
         }
-        self.last_grind = Some(task.clone()).filter(|t| t.quest() == 0);
+        self.note_grind(world, &task);
         task
+    }
+
+    /// Remembers a hunting spot we go for (`failed` gives it up) and claims it with the other
+    /// bots, so they spread over spots (`grind`).
+    fn note_grind(&mut self, world: &World, task: &Task) {
+        self.last_grind = Some(task.clone()).filter(|t| t.quest() == 0);
+        if let Task::Grind { at, .. } = task {
+            crate::coord::COORD.claim_grind(world.world_id, at.x, at.y, world.me);
+        }
     }
 
     /// The best hunting spot on this map, as a task; none in instances, with a full experience
@@ -1575,10 +1592,12 @@ impl Brain {
         let now = Instant::now();
         self.bad_grind.retain(|(_, t)| now.duration_since(*t) < BAD_GRIND_FOR);
         let (_, spots) = self.grind_spots.as_ref()?;
+        // a spot other bots hunt at gives each of us that much less
+        let crowd = |s: &xp::GrindSpot| 1.0 + crate::coord::COORD.grind_users(world.world_id, s.at.x, s.at.y, world.me) as f64;
         spots
             .iter()
             .filter(|s| !self.bad_grind.iter().any(|(at, _)| at.distance_2d(&s.at) < 1.0))
-            .filter_map(|s| s.estimate(pace, &world.position).map(|e| (e, s)))
+            .filter_map(|s| s.estimate(pace, &world.position).map(|e| (Estimate { xp: e.xp / crowd(s), ..e }, s)))
             .max_by(|a, b| a.0.per_hour().total_cmp(&b.0.per_hour()))
             .map(|(e, s)| (e, Task::Grind { npcs: s.npcs.clone(), at: s.at }))
     }
@@ -1703,7 +1722,7 @@ impl Brain {
         match (self.world_offer(world, &allowed), here) {
             (Some((far, map, hops)), here) if here.as_ref().is_none_or(|h| gap(&far) < gap(h)) => {
                 if let Task::Talk { quest, npc, .. } = &far {
-                    info!(quest, name = self.name(*quest), npc, map, hops, level_gap = gap(&far), "picking up a quest on another map");
+                    debug!(quest, name = self.name(*quest), npc, map, hops, level_gap = gap(&far), "picking up a quest on another map");
                 }
                 Some(far)
             }
@@ -2061,7 +2080,7 @@ fn usable_flights<'a>(flights: &'a HashMap<u32, Vec<Flight>>, world: &'a World, 
     let race_id = if race == QuestRace::Asmodians { 1 } else { 0 };
     flights.get(&world.world_id).into_iter().flatten().filter(move |f| {
         f.required_quest.is_none_or(|q| world.is_completed(q))
-            && kinah >= f.price as u64
+            && kinah >= world.service_price(f.price as u64)
             && f.fortress.is_none_or(|id| world.sieges.get(&id).is_some_and(|l| l.can_teleport && l.race == race_id))
     })
 }

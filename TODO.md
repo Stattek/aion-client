@@ -470,17 +470,41 @@ Bot behaviour still to build, in order.
     5. Group leave loop: 538 sent "leave group" 10 times a second for the last 4 minutes, all
        ignored by the server (509 did the same before). It began when the leader left; that
        leader's name was never known, so `player_led()` had counted the group as a player's.
+       Fixed (not live-tested): one leave request per 10 s; the second goes the other way (group/
+       alliance), after the third the group is dropped on our side with a warning. A leader whose
+       name we don't know is a bot when it posts goals to the coordinator.
     6. Bot 548 never entered the world: no SM_PLAYER_SPAWN within 30 s, 226 relogins every 40 s.
        Fine in the run before. Needs the game server's log; the bot should back off.
+       Bot side done: after two sessions in a row that end within 5 min, the waits between
+       reconnects double up to 10 min. The cause still needs the server's log.
     7. GM-leveled bots (40+) have no kinah (15-1 062): 119 STR_MSG_NOT_ENOUGH_KINA (901285) at
        teleporters; 544 tried 393 times to pick up quest 1701 in the Abyss, 15 levels below it,
        through a teleport that never worked; quest choice switches every few seconds.
+       Fixed: SM_PRICES is read and teleports/flights are checked against the server's price
+       (`World::service_price`: prices x modifier x taxes, Abyss influence included). The 393
+       "picking up" lines were the planner's candidate logged at every look, not trips: that
+       line is debug now; 544 worked on other quests meanwhile. The kinah itself: GM-leveled
+       bots need some from a GM (`//add <name> kinah <amount>`).
     8. Quest-share spam: 20 693 shares, 1 658 offers received. Every active quest is shared,
        whatever its level, and all again whenever the group grows.
+       Fixed: only quests that fit our level and aren't shelved are shared; one goes out again
+       only for a member who joined since, and not within 5 min.
     9. Grind spots crowded: 10-15 bots on each of two spots (about 90-100k XP/h against 140-360k
        on spots of their own).
+       Fixed: bots claim their hunting spot with the coordinator; a spot's estimate is divided by
+       1 + the other bots on it.
     10. Pandaemonium's brokers in the z 209.8 district are cut off on the navmesh (132 "broker
         out of reach", npcs 798056, 798314, 798315).
+        Not cut off after all: they stand on stalls, and points 3 m away are reachable (about
+        300 m from the city start). Fixed with 3 (`within_reach` for NPC goals).
     11. Quest 24014 still stuck past its last step, needs a GM (36 warnings).
+        A mission that can't be given up; 17 Asmodians were left at var 6 before ef652e8 fixed
+        the button: Bottj, Bottl, Bottn, Bottp, Bottz, Botub, Botuf, Botuh, Botun, Botur, Botut,
+        Botuz, Botvd, Botvh, Botvl, Botvr, Botvt. For each: `//quest <name> 24014 set START 5 0`.
     12. Level-40 followers lose experience to deaths: 506 died 5 times and ended further from its
         next level than it started.
+        Causes found: 506 died three times to the same monster (79743), fought again "on the
+        way" to its obelisk after each death; and it sat down to rest while losing HP (27 % then
+        10 %, then dead). Fixed: a monster that killed us isn't picked as an on-the-way fight for
+        10 min (unless it is at us); any own HP loss in the last 3 s counts as being attacked for
+        sitting and standing up.
