@@ -39,6 +39,8 @@ pub(super) const RETURN_SKILL: u16 = 243;
 pub(super) const ESCAPE_SKILL: u16 = 302;
 /// No way out found for this long: cast.
 const TRAPPED_FOR: Duration = Duration::from_secs(5 * 60);
+/// The same, stuck right where the server put us (`Trap::landed`).
+const LANDED_TRAPPED_FOR: Duration = Duration::from_secs(60);
 /// After a cast that didn't take us away (or with both on cooldown), look again this much later.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 /// The bound obelisk this close on the same map: Return would put us where we are.
@@ -92,6 +94,8 @@ pub(super) struct Trap {
     no_way_off_at: Option<Instant>,
     /// On the other race's land with no quest to advance there: due at once.
     abroad: bool,
+    /// Stuck right after arriving (a broken instance exit, say): due after `LANDED_TRAPPED_FOR`.
+    landed: bool,
     /// Testing (`--escape-first`): due at once (after `RETRY_AFTER` between tries) until a cast
     /// has taken us away.
     test: bool,
@@ -124,6 +128,12 @@ impl Trap {
         self.return_failed = false;
         self.logged = false;
         self.abroad = false;
+        self.landed = false;
+    }
+
+    /// Stuck right after arriving: nothing here was a way anywhere to begin with.
+    pub(super) fn landed(&mut self) {
+        self.landed = true;
     }
 
     /// Something other than wandering got under way (a walk to a goal, a fight, a teleport).
@@ -140,7 +150,8 @@ impl Trap {
         if self.tried_at.is_some_and(|t| now.duration_since(t) < RETRY_AFTER) {
             return false;
         }
-        self.test || self.abroad || self.since.is_some_and(|t| now.duration_since(t) >= TRAPPED_FOR)
+        let wait = if self.landed { LANDED_TRAPPED_FOR } else { TRAPPED_FOR };
+        self.test || self.abroad || self.since.is_some_and(|t| now.duration_since(t) >= wait)
     }
 
     fn tried(&mut self, now: Instant) {
@@ -326,6 +337,20 @@ mod tests {
         // a way out resets it
         trap.cleared();
         assert!(!trap.due(t0 + Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn stuck_where_we_landed_is_a_trap_sooner() {
+        let t0 = Instant::now();
+        let mut trap = Trap::new(false);
+        trap.blocked(t0);
+        trap.landed();
+        assert!(!trap.due(t0 + Duration::from_secs(59)));
+        assert!(trap.due(t0 + LANDED_TRAPPED_FOR));
+        // a way out: the ordinary wait again
+        trap.cleared();
+        trap.blocked(t0 + Duration::from_secs(100));
+        assert!(!trap.due(t0 + Duration::from_secs(100) + LANDED_TRAPPED_FOR));
     }
 
     #[test]

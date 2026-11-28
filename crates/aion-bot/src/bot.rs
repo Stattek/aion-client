@@ -65,6 +65,10 @@ const WANDER_RADIUS: f32 = 15.0;
 /// stand on a bit of navmesh cut off from the rest. Forget the spots and quests given up as out
 /// of reach, wander farther and let wandering leap off.
 const STUCK_AFTER: u32 = 5;
+/// Stuck this soon after arriving: the server put us somewhere off the navmesh (2026-11-27: the
+/// Asmodian exit of the Triniel arena, 320090000, is the arena's own start point in Pandaemonium,
+/// (275.9, 295.7, 163.5); bots logging in there waited 5 min for `escape::TRAPPED_FOR`).
+const LANDED_STUCK: Duration = Duration::from_secs(120);
 const STUCK_RADIUS: f32 = 10.0;
 /// Widest gap a stuck bot walks straight across (a normal jump clears `LeapLimits::gap`, 3.5 m).
 const STUCK_GAP: f32 = 8.0;
@@ -97,9 +101,12 @@ const FLIGHT_GAIN: f32 = 0.7;
 /// In an instance with no quest to advance for this long: CM_INSTANCE_LEAVE …
 const STRANDED_LEAVE: Duration = Duration::from_secs(30);
 /// … and if still there after this long, log out until the server has destroyed the empty
-/// instance (`gameserver.instance.destroy_delay_seconds`, 600 s), then log in at its exit.
+/// instance, then log in at its exit.
 const STRANDED_RELOG: Duration = Duration::from_secs(180);
-const INSTANCE_DESTROY_WAIT: u64 = 620;
+/// The server destroys an empty instance `gameserver.instance.destroy_delay_seconds` (600 s)
+/// after the last player left, checked once a minute (`EmptyInstanceCheckerTask`): gone 600-660 s
+/// after we log out (620 s was too short for 538 on 2026-11-27).
+const INSTANCE_DESTROY_WAIT: u64 = 675;
 const STRANDED: &str = "stranded in an instance";
 /// Relogging so the server puts a quest stuck outside its instance back a step
 /// (`Brain::instance_hop_failed`).
@@ -190,6 +197,10 @@ pub async fn run(
         };
         match &result {
             Ok(()) => return,
+            // (logged out on purpose, see `STRANDED`)
+            Err(ClientError::Unexpected(m)) if m == STRANDED => {
+                info!(account = %identity.account, wait_s = INSTANCE_DESTROY_WAIT, "logged out until the instance is gone")
+            }
             Err(e) => warn!(account = %identity.account, "bot stopped: {e}"),
         }
         if *stop.borrow() || !args.reconnect {
@@ -716,6 +727,9 @@ struct Bot<'a> {
     kill_watch: Option<(u32, (u8, u32), u64, u32)>,
     /// Paths not found in a row, and where the first of them started (`STUCK_AFTER`).
     no_paths: (u32, Position),
+    /// When we last came into the world or onto a map (login, teleport, revive): stuck right
+    /// after that is a bad landing (`LANDED_STUCK`).
+    arrived_at: Instant,
     /// How long no way out has been found (`escape`).
     trap: escape::Trap,
     /// The fortress siege we take part in (`siege`).
@@ -793,6 +807,7 @@ async fn play(
         stranded: None,
         kill_watch: None,
         no_paths: (0, Position::default()),
+        arrived_at: Instant::now(),
         trap: escape::Trap::new(escape_now),
         siege: siege::SiegePlan::new(siege_now),
         quest_walk: None,
@@ -1608,6 +1623,10 @@ impl Bot<'_> {
             if let Some(b) = self.brain.as_mut() {
                 b.forget_unreachable();
             }
+            if self.arrived_at.elapsed() < LANDED_STUCK {
+                info!(map = self.world.world_id, at = ?from, "stuck where the server put us: Return or Escape soon");
+                self.trap.landed();
+            }
         }
     }
 
@@ -2092,6 +2111,7 @@ impl Bot<'_> {
                 }
             }
             WorldEvent::Respawned => {
+                self.arrived_at = Instant::now();
                 // (also how a Return / Escape teleport arrives: before the state is reset)
                 self.on_escape_teleport();
                 self.after_revive();
@@ -2474,6 +2494,12 @@ impl Bot<'_> {
                     })
                     .map(|n| (n.info.object_id, n.position));
                 let Some((id, pos)) = blacklisted else { return self.go_to_spawns(s, brain, quest, &npcs) };
+                // spawn spots not checked yet before those: they may be out of reach where they are
+                // (2026-11-27, 2947 on its arena timer: three monsters behind a closed door tried
+                // three times each for two minutes, the door on the way to the next spot opened after)
+                if self.unvisited_spot(brain, &npcs).is_some() && self.go_to_spawns(s, brain, quest, &npcs)? {
+                    return Ok(true);
+                }
                 if self.blacklist.get(&id).is_some_and(|t| t.elapsed() < QUEST_TARGET_RETRY) {
                     self.state = State::Idle { until: now + Duration::from_secs(2) };
                     return Ok(true);

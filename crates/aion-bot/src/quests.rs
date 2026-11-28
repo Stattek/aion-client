@@ -2879,6 +2879,25 @@ mod tests {
         assert_eq!(action_of(&s), 2546);
     }
 
+    /// Against the server data: 2947 at var 5 (kill ten in the Triniel arena on a timer): Aegir
+    /// is no NPC of that step (his hints were `onKillEvent`'s var checks), so the bot heads for the
+    /// arena portal instead of flying to him while the timer runs out (2026-11-27 loop 5 <-> 6).
+    #[test]
+    fn arena_step_of_following_through() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let t = data.quests.get(2947).unwrap();
+        assert!(t.script.npc_vars.contains(&(204301, vec![7])), "{:?}", t.script.npc_vars);
+        let mut brain = Brain::new(data.clone(), QuestFocus::Fastest, Race::Asmodian, 10);
+        let mut world = World::new(1, 120010000, Position { x: 1003.0, y: 1527.0, z: 222.2, heading: 0 });
+        world.stats.level = 25;
+        world.inventory.insert(7, (KINAH, 100_000));
+        let q = QuestEntry { quest_id: 2947, status: quest_status::START, vars: 5 };
+        world.quests.insert(2947, q);
+        assert!(matches!(brain.active_task(&world, &q), Some(Task::Kill { quest: 2947, .. })), "{:?}", brain.active_task(&world, &q));
+        assert_eq!(brain.route(&world, &[320090000]), Some((700368, Hop::Portal { dialog: None })));
+    }
+
     /// Against the server data: missions the server hands out itself have no starter to fetch.
     #[test]
     fn auto_started_missions_are_not_pickups() {

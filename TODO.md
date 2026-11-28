@@ -530,10 +530,22 @@ Bot behaviour still to build, in order.
        Other start conditions (prerequisites) we can't see for members still fail.
     4. 2947 loops var 5 <-> 6 (~12 Asmodians, 555 23 times): Garm's SETPRO3 starts the kill-10 timer in the arena
        (320090000), the bot goes to Aegir (acts only at 7) instead, the timer ends at 6, back to Garm.
+       Cause: the handler scans ran past `onDialogEvent` into `onKillEvent`, whose var checks (5, 9, 2, 3)
+       went to the NPC named last (Aegir, in the REWARD branch): at 5 he was "the NPC of this step".
+       Fixed (data-tested, not live-tested): the var-hint and button scans stop at the next event method
+       (`dialog_scope`; 196 quests lose such stray hints, no dialog action lost); test
+       `arena_step_of_following_through`. Inside, three monsters behind a closed door took two of the
+       four minutes (three tries each): unchecked spawn spots now come before such retries.
     5. Logging in after 320090000 puts the bot at Pandaemonium (275.9, 295.7, 163.5), a navmesh island
        (501, 507, 539: 742 "no path", ~7 min each; 507's 59 "merchant out of reach" in the run before).
+       Cause: server data, `instance_exit.xml` gives 320090000's (and 320120000's) Asmodian exit as the
+       arena's own start point (noted in the RE skill's server-differences.md). Fixed (unit-tested): stuck
+       within 2 min of arriving (`LANDED_STUCK`) counts as trapped after 1 min, not 5 (`Trap::landed`).
+       The server data could also be fixed (portal exit 1200103: 981.6, 1553.0, 210.5).
     6. The 620 s wait for an instance to go isn't always enough (538 came back inside 310070000 and stopped
        again); the stop is logged as "bot stopped: unexpected packet".
+       Cause: the server checks empty instances once a minute (`EmptyInstanceCheckerTask`), so one goes
+       600-660 s after the last player. Fixed: wait 675 s, logged as "logged out until the instance is gone".
     7. Chanter 549 logs in at 16 % HP and stays at 15-18 % all run, Healing Light every 3 s, ~690 recent damage
        with no attacker, never follows its group (leader 513 died 9 times). The heal guard (21.4) only throttles
        it and also fires for Bards in ordinary fights (401, 503, 509). Trace run with 549 still to do.

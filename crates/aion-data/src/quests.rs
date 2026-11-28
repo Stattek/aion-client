@@ -657,6 +657,13 @@ static RE_STATUS_CHECK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"==\s*Que
 
 /// `changeQuestStep(env, from, to…)` with a literal `from` (in `onKillEvent`: a kill at that var).
 /// The text of a handler method, from its name to the closing brace at method indentation.
+/// `text` (from `onDialogEvent` on) up to the next event method (`public … onXxxEvent(`).
+fn dialog_scope(text: &str) -> &str {
+    static RE_EVENT_METHOD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bpublic\s+\w+\s+on\w+Event\s*\(").unwrap());
+    let skip = "onDialogEvent".len().min(text.len());
+    RE_EVENT_METHOD.find(&text[skip..]).map_or(text, |m| &text[..skip + m.start()])
+}
+
 fn method_body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let start = text.find(&format!(" {name}("))?;
     let rest = &text[start..];
@@ -917,10 +924,13 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
             }
         }
         if let Some(start) = text.find("onDialogEvent") {
+            // the dialog and the helpers after it, up to the next event method: the var checks of
+            // `onKillEvent` & co. are no NPC's (2947's `var == 5` went to Aegir, named last)
+            let dialog_code = dialog_scope(&text[start..]);
             let talk: BTreeSet<u32> = s.talk_npcs.iter().copied().collect();
             let mut current: Vec<u32> = Vec::new();
             let mut hints: HashMap<u32, BTreeSet<u8>> = HashMap::new();
-            for c in RE_STEP_TOKEN.captures_iter(&text[start..]) {
+            for c in RE_STEP_TOKEN.captures_iter(dialog_code) {
                 if let Some(t) = c.get(1).or(c.get(2)) {
                     let npcs: Vec<u32> = resolve(t.as_str(), &consts, &arrays, &loops).into_iter().filter(|n| talk.contains(n)).collect();
                     if !npcs.is_empty() {
@@ -941,7 +951,7 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
             let mut actions: BTreeSet<(u32, u16)> = BTreeSet::new();
             let mut npcs: Vec<u32> = Vec::new();
             let mut button: Option<u16> = None;
-            for c in RE_BUTTON_TOKEN.captures_iter(&text[start..]) {
+            for c in RE_BUTTON_TOKEN.captures_iter(dialog_code) {
                 let action = c.get(1).or(c.get(2)).map(|n| n.as_str());
                 if let Some(a) = action.and_then(dialog_action) {
                     button = Some(a);
