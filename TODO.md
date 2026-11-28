@@ -736,3 +736,79 @@ Bot behaviour still to build, in order.
     of the run, so restarting the TUI keeps it.
     Not done: commands (stop/relog a bot, push a job); others' effects (SM_ABNORMAL_EFFECT 50);
     names of enemy players and items in the text (ids shown).
+
+31. **The Triniel arena (2947) is never won; bots die there all run** (logs/aion-bots-20261128-040519.log:
+    87 bots, 8 h 42 min). 2947: 0 wins in 366 tries, 35 Asmodians held 518 times for "keeps dying in its
+    instance" (~10 times each, back in every 30 min), 452 deaths inside. 1922 (Elyos, 310080000): 24 wins
+    in ~170 tries, 18 bots held 65 times. The arena: 240 s for 10 kills (a timeout or death sets var0 6
+    and the kill count var4 back to 0); 11 spirits (Elyos 12) of level 25 in three cells of 4/4/3, each
+    behind a door (doors 1, 2, 10), tribe AGGRESSIVESUPPORTMONSTER (a pull brings the cell); instance
+    spawns don't come back.
+    1. GM-leveled bots (lvl 40-43) never died but stopped at exactly 8 kills (132 tries): the east cell's
+       three warriors were shot at through closed door 1 (1300030 no line of sight) and blacklisted at
+       once; blacklisted quest targets were only retried within 60 m, so with the other two cells done
+       the instance was called cleared with them alive. Fixed: the first sight refusal per target walks
+       up to it (`close_in_for_sight`; the walk opens the door, `door_step`); in a solo instance the
+       kill task looks over the whole map (`SOLO_INSTANCE_RADIUS`) and remembers targets seen
+       (`seen_targets`); the instance is called cleared only after their last places were looked at.
+    2. Level 25-28 bots (mostly Bards) walked off while being hit: of the 452 deaths 293 came after a
+       walk to the next spawn spot mid-fight, 155 after "no path goal=Attack". `engage` sent them to a
+       pull point that was a navmesh island of its own (the door frames' feet), the no path
+       blacklisted the attacker, `path_threat` skips blacklisted ones, so all three mages were dropped
+       and the bot walked into the next cell. Fixed: no pull point for a monster already at us
+       (`fighting_us`); an unreachable pull point falls back to the plain approach; a monster
+       hitting us within our reach (`reach`: ranged skills or melee) that has no path is fought from
+       where we stand (`start_attacking`), not blacklisted.
+    3. After a death the bots were back inside the same instance within ~2 min (the same monster ids):
+       with kills spent there 10 more were impossible (25 tries got no kill at all). Fixed: for a timed
+       quest (`QuestScript::timed`, handler registers OnQuestTimerEnd) in a solo instance the vars are
+       followed (`InstanceRun`); an update whose counters went down after kills (`vars_went_back`)
+       refuses the instance and holds the quest for `INSTANCE_DESTROY_WAIT`.
+    4. "Keeps dying" holds now double each time (30 min, 1 h, 2 h, 4 h at most) and start over after a
+       level-up (`solo_deaths_hold`).
+    Tests: `solo_death_holds_double_until_a_level_up`, `arena_try_started_over`,
+    `triniel_arena_cells_reachable` (data + nav). The bot-level changes (engage, no path, sight
+    refusals, target memory) have no unit tests (no Bot harness); not live-tested.
+    Run 2 (logs/aion-bots-20261128-131850.log, 87 bots, 27 min, these fixes): still no 2947 win (5 tries
+    finished, 4 deaths in the arena vs 452 in 8.7 h before). Seen working: close-in opens doors 1/10/2
+    (549, level 40: 8 kills in 75 s), "the try started over" refused the used-up instance 10 times, 549
+    stayed out 11 min then went back. The 37 "nothing left" were bots logging in inside the previous
+    run's emptied instances. Found and fixed:
+    5. The first spirit of each cell was blacklisted anyway: a cast lost on the door as it opened went
+       unanswered (blacklisted while not "fighting": only a hit counted). It then stood next to the bot
+       hitting it, ignored because `path_threat` skips blacklisted monsters, and 549 ended at 8 again.
+       Fixed: `path_threat` takes a blacklisted monster that hit us or turned on us after it was
+       blacklisted as a threat again; "fighting" (for unanswered casts) includes turned on us
+       (`fighting_us`). Test: `monsters_on_the_way`.
+    6. A loop from fix 2: an attacker 17.6 m off (in skill reach 25, past engage 15) with no path:
+       re-approach -> no path -> fight from here -> re-approach, 10 times a second for a minute, no cast
+       (500 and 580, 1 205 lines). Fixed: `holding_ground` (set by the no-path fight-from-here, cleared
+       by `engage`): no re-approach or auto-attack close-in while it is within `reach`.
+    7. Classes with ranged auto-attacks closed in to `range * 0.7` (10 m and more) for sight refusals,
+       so they didn't move: 244 Bard re-refusals within 1.5 s (Gunners, Aethertechs too), then the
+       blacklist. Fixed: close in to `SIGHT_CLOSE_IN` (2 m).
+    Run 3 (logs/aion-bots-20261128-140242.log, 87 bots, 12 min, fixes 1-7): no death in the 2947
+    arena; close-in and doors work for every class seen. But 16 Asmodians (403, 501, 505, 507, 511,
+    513, 515, 517, 519, 525, 531, 535, 539, 543, 559, 579) went in at var0 5 with no cutscene, cleared
+    it (7-15 kills each) and got no quest update: the arena was already won. 2947 keeps var0 at 5 and
+    puts the 10 kills in var4 (`QUEST_SELECT` at Garm checks `getQuestVarById(4) == 10` → 2034,
+    SETPRO4 → 7); the handler's `onEnterWorldEvent` resets only when var4 isn't 10, and these bots got
+    no reset at login. Counted by vars, the earlier runs had wins after all: ~15 Asmodian 10-kill tries
+    in the 8.7 h run, 5 in run 2 (539, 549, 577, 579, 517); "0 wins" above counted only var0 7.
+    8. Fixed: `QuestScript::kill_counters` (`(var, done)` from 5-argument `defaultOnKillEvent(env,
+       npcs, from, to, var)`, 10 handlers) and `QuestEntry::counter` (vars as packed, var4 included:
+       `var()` masks the top byte). With every counter at its total the kill task is off and the
+       talks come next (`active_task`). The parser read the var index from `c.get(4)` (the regex
+       has 3 groups), so such calls never counted as "another var"; their ranges still go into
+       `kill_vars` as before. Test: `arena_step_of_following_through` (Garm at var4 10, the arena
+       at 9; 1922 counts the same). Not live-tested: the hand-in page flow at Garm (2034, SETPRO4).
+    Elyos 562 (1922): one cell of 4 killed, the next 4 at once, dead at 5 kills.
+    Run 4 (logs/aion-bots-20261128-143216.log, 87 bots, 8 min, fix 8): 2947 handed in at last: 27
+    Garm talks to var0 7 (page 2034, SETPRO4 10003), 21 completed at Aegir and went straight on to
+    2042 (19 at var 9 by the end); 7 more at REWARD when the log ended. Live arena wins: 553 (lvl 43,
+    110 s), 527 (Bard, lvl 26) and Elyos 562 (1922). 7 deaths in all (0.9/min, run 2 3.4/min).
+    9. With the count full the talk fallback took the nearest talk NPC: Aegir (a flight in Morheim)
+       and Kvasir before Garm (16 + 20 talks that did nothing, ~2.5 min each). Fixed:
+       `QuestScript::counter_npcs` (`(npc, var, value)` from `getQuestVarById(var) == value` in an
+       NPC's dialog case; 2947: Garm 4 == 10); a full count goes to that NPC first. Test as above.
+    Still open: fighting a whole cell of 4 alone at level 25-26 (Bards); gear for GM-leveled bots (24).

@@ -2008,7 +2008,24 @@ impl Brain {
             return Some(Task::UseItem { quest, item });
         }
         // kill events only count in their var range, when the handler says
-        let kill_now = s.kill_vars.is_empty() || s.kill_vars.iter().any(|&(from, to)| (from..to).contains(&var0));
+        // kills counted in another var, all at their total: done, the talk comes next (2026-11-28:
+        // 16 bots with 2947's 10 arena kills went on clearing the arena at var0 5, kills that no
+        // longer counted, for runs on end instead of telling Garm)
+        let counted = !s.kill_counters.is_empty() && s.kill_counters.iter().all(|&(var, done)| q.counter(var) >= done);
+        // the NPC whose dialog checks that count first (2026-11-28: by nearest talk NPC, bots
+        // flew to Aegir and walked to Kvasir before Garm, ~2.5 min)
+        if counted {
+            let tell: Vec<u32> = s
+                .counter_npcs
+                .iter()
+                .filter(|&&(_, var, value)| s.kill_counters.iter().any(|&(v, done)| v == var && value == done))
+                .map(|&(npc, ..)| npc)
+                .collect();
+            if let Some(npc) = self.nearest_npc(world, &[&tell], &tried) {
+                return Some(Task::Talk { quest, npc, accept: false });
+            }
+        }
+        let kill_now = !counted && (s.kill_vars.is_empty() || s.kill_vars.iter().any(|&(from, to)| (from..to).contains(&var0)));
         let kill_npcs: &[u32] = if kill_now { &s.kill_npcs } else { &[] };
         // (a monster in sight comes first: kill_spawned spawners would only spawn another one)
         let kill_first = (!s.npc_vars.is_empty() && hinted.is_empty() && self.located(world, kill_npcs))
@@ -3022,6 +3039,20 @@ mod tests {
         world.quests.insert(2947, q);
         assert!(matches!(brain.active_task(&world, &q), Some(Task::Kill { quest: 2947, .. })), "{:?}", brain.active_task(&world, &q));
         assert_eq!(brain.route(&world, &[320090000]), Some((700368, Hop::Portal { dialog: None })));
+        // the 10 kills in var 4 (var0 still 5): Garm next, not the arena again (nor Aegir or
+        // Kvasir first, though nearer: Garm's dialog is the one checking var 4)
+        assert_eq!(t.script.kill_counters, vec![(4, 10)]);
+        assert_eq!(t.script.counter_npcs, vec![(204089, 4, 10)]);
+        world.position = Position { x: 1281.0, y: 1176.0, z: 215.0, heading: 0 }; // at Kvasir
+        let won = QuestEntry { quest_id: 2947, status: quest_status::START, vars: 5 | 10 << 24 };
+        world.quests.insert(2947, won);
+        assert!(matches!(brain.active_task(&world, &won), Some(Task::Talk { quest: 2947, npc: 204089, .. })), "{:?}", brain.active_task(&world, &won));
+        // 9 of 10: still the arena
+        let nine = QuestEntry { quest_id: 2947, status: quest_status::START, vars: 5 | 9 << 24 };
+        world.quests.insert(2947, nine);
+        assert!(matches!(brain.active_task(&world, &nine), Some(Task::Kill { quest: 2947, .. })));
+        // the Elyos arena quest counts the same way
+        assert_eq!(data.quests.get(1922).unwrap().script.kill_counters, vec![(4, 10)]);
     }
 
     /// Against the server data: coin shops (TODO 24). Bronze-coin gear has its coin price, and

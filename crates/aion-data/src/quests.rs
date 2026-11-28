@@ -126,6 +126,14 @@ pub struct QuestScript {
     /// (`defaultOnKillEvent(env, npcs, from, to)`, `(env, npcs, var, reward)` = `[var, var + 1)`);
     /// empty = unknown (any var).
     pub kill_vars: Vec<(u8, u8)>,
+    /// Kill counts kept in another var: `(var index, value when done)` from
+    /// `defaultOnKillEvent(env, npcs, from, to, var)` (2947: the arena's 10 kills in var 4, while
+    /// var 0 stays 5 until Garm is told). All at their value: the kills are done.
+    pub kill_counters: Vec<(u8, u8)>,
+    /// `(npc, var, value)`: a talk NPC whose dialog checks `getQuestVarById(var) == value` for a
+    /// var other than 0 (2947: Garm at var 4 == 10, the arena's kills): who to tell once a
+    /// `kill_counters` count is full.
+    pub counter_npcs: Vec<(u32, u8, u8)>,
     /// NPCs with an at-distance event (walking close to them advances the quest).
     pub approach_npcs: Vec<u32>,
     /// Escort targets (`defaultStartFollowEvent`): an NPC follows the player to one of these and
@@ -205,6 +213,12 @@ impl QuestScript {
     /// vars 93-98 back to 2): a relog makes such a quest doable again after the instance is lost.
     pub fn resets_on_relog(&self) -> bool {
         !self.private_instances.is_empty() && self.events.iter().any(|e| e == "OnEnterWorld")
+    }
+
+    /// The handler runs a quest timer (`registerOnQuestTimerEnd`): a step to finish in time,
+    /// started over when the time is up (2947's and 1922's arenas: 240 s for 10 kills).
+    pub fn timed(&self) -> bool {
+        self.events.iter().any(|e| e == "OnQuestTimerEnd")
     }
 }
 
@@ -781,6 +795,10 @@ pub fn select_action(name: &str) -> Option<u16> {
     Some(v)
 }
 
+/// An NPC's case in a dialog, or a check of a var other than 0 (`getQuestVarById(4) == 10`).
+static RE_COUNTER_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:case\s+(\w+)\s*:|(?:targetId|npcId|getNpcId\(\))\s*==\s*(\w+)|get(?:Quest)?VarById\(\s*([1-4])\s*\)\s*==\s*(\d+))").unwrap()
+});
 static RE_STEP_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:case\s+(\w+)\s*:|(?:targetId|npcId|getNpcId\(\))\s*==\s*(\w+)|\bvar\w*\s*(?:==|>=|>)\s*(\d+)|(?:defaultCloseDialog|checkQuestItems|changeQuestStep|checkItemExistence|useQuestObject)\(env,\s*(\d+))").unwrap()
 });
@@ -894,8 +912,16 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
             }
         }
         for c in RE_KILL_VARS.captures_iter(&text) {
-            if c.get(4).is_some_and(|n| n.as_str() != "0") {
-                continue; // counts another var
+            if let Some(n) = c.get(3).filter(|n| n.as_str() != "0") {
+                // counts another var: up to the highest `to`. (Its range still goes into
+                // `kill_vars` below as before: that read `c.get(4)`, never there, and some
+                // handlers' kills may count at a var 0 only these ranges cover.)
+                if let (Ok(var), Ok(to)) = (n.as_str().parse::<u8>(), c[2].parse::<u8>()) {
+                    match s.kill_counters.iter_mut().find(|(v, _)| *v == var) {
+                        Some(e) => e.1 = e.1.max(to),
+                        None => s.kill_counters.push((var, to)),
+                    }
+                }
             }
             let Ok(from) = c[1].parse::<u8>() else { continue };
             let to = c[2].parse::<u8>().unwrap_or(from.saturating_add(1)); // `true`/`false`: one step
@@ -981,6 +1007,21 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
             let mut hints: Vec<(u32, Vec<u8>)> = hints.into_iter().map(|(n, v)| (n, v.into_iter().collect())).collect();
             hints.sort();
             s.npc_vars = hints;
+            let mut current: Vec<u32> = Vec::new();
+            for c in RE_COUNTER_TOKEN.captures_iter(dialog_code) {
+                if let Some(t) = c.get(1).or(c.get(2)) {
+                    let npcs: Vec<u32> = resolve(t.as_str(), &consts, &arrays, &loops).into_iter().filter(|n| talk.contains(n)).collect();
+                    if !npcs.is_empty() {
+                        current = npcs;
+                    }
+                } else if let (Ok(var), Ok(value)) = (c[3].parse::<u8>(), c[4].parse::<u8>()) {
+                    for &npc in &current {
+                        if !s.counter_npcs.contains(&(npc, var, value)) {
+                            s.counter_npcs.push((npc, var, value));
+                        }
+                    }
+                }
+            }
 
             // which var each button of each NPC is for, and every button each NPC takes
             let mut buttons: std::collections::BTreeMap<(u32, u16), BTreeSet<u8>> = Default::default();

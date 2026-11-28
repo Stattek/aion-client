@@ -12,7 +12,7 @@ use aion_proto::game::cm;
 use aion_data::{Counter, GameData};
 use aion_nav::{query::path_len, Leap, LeapKind, LeapLimits, NavMap, NavRegistry};
 use aion_proto::game::cm::{dialog_action, emotion_type, move_type};
-use aion_proto::game::sm::{at_step, counter_flag, quest_status, PlayMovie, ServerPacket};
+use aion_proto::game::sm::{at_step, counter_flag, quest_status, PlayMovie, QuestEntry, ServerPacket};
 use aion_proto::game::types::{Gender, Position, Race, StartClass};
 use rand::Rng;
 use tokio::sync::watch;
@@ -96,6 +96,40 @@ const LANDED_STUCK: Duration = Duration::from_secs(120);
 const SOLO_DEATHS: usize = 2;
 const SOLO_DEATHS_WITHIN: Duration = Duration::from_secs(30 * 60);
 const SOLO_DEATHS_HOLD: Duration = Duration::from_secs(30 * 60);
+/// The longest "keeps dying" hold: each one doubles the last (2026-11-28: 35 bots went back into
+/// the Triniel arena every 30 min for 8.7 h, ~10 times each, none won).
+const SOLO_DEATHS_HOLD_MAX: Duration = Duration::from_secs(4 * 3600);
+
+/// The next "keeps dying" hold for a quest held `held.0` times so far, the last time at level
+/// `held.1`: doubling from `SOLO_DEATHS_HOLD` up to `SOLO_DEATHS_HOLD_MAX`, from the start again
+/// once we levelled since. Counts this hold in.
+fn solo_deaths_hold(held: &mut (u32, u8), level: u8) -> Duration {
+    if level > held.1 {
+        held.0 = 0;
+    }
+    held.1 = level;
+    let hold = SOLO_DEATHS_HOLD.saturating_mul(1 << held.0.min(8)).min(SOLO_DEATHS_HOLD_MAX);
+    held.0 += 1;
+    hold
+}
+
+/// The quest we are on in a solo instance, and its vars as last seen in there. Once out, an
+/// update whose counters went down says the try failed and started over (2947: the arena's timer
+/// or our death sets var0 6 and var4, the kill count, back to 0). The instance's monsters killed
+/// in that try don't come back, so the next try there can't make it (2026-11-28: back in within
+/// 2 min, the same monsters' ids, 25 tries with no kill at all): stay out until it is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InstanceRun {
+    map: u32,
+    quest: u32,
+    vars: u32,
+}
+
+/// Whether one of the quest's 6-bit vars (the top one included: 2947 counts its kills in var4,
+/// bits 24-29) is lower in `now` than in `before`.
+fn vars_went_back(before: u32, now: u32) -> bool {
+    (0..5).any(|n| (now >> (6 * n) & 0x3f) < (before >> (6 * n) & 0x3f))
+}
 /// `STR_QUEST_ACQUIRE_ERROR_MAX_NORMAL` "You cannot receive any more quests" (the log is full).
 const MSG_QUEST_LOG_FULL: u32 = 1300622;
 /// Between two quests given up for room in the log.
@@ -111,6 +145,10 @@ const BLACKLIST_FOR: Duration = Duration::from_secs(120);
 /// (e.g. quest-spawned assassins that hid mid-fight), up to `QUEST_TARGET_RETRIES` times.
 const QUEST_TARGET_RETRY: Duration = Duration::from_secs(15);
 const QUEST_TARGET_RETRIES: u8 = 3;
+/// How close we walk up to a target after a cast at it was refused for no line of sight.
+const SIGHT_CLOSE_IN: f32 = 2.0;
+/// How far a kill task looks for its targets in a solo instance: all of it.
+const SOLO_INSTANCE_RADIUS: f32 = 1000.0;
 /// Run time before a bot gives up waiting for the server to answer a revive.
 const REVIVE_RETRY: Duration = Duration::from_secs(30);
 /// Dead: wait this long for someone (a cleric) to resurrect us before reviving at the bind point.
@@ -687,6 +725,15 @@ struct Bot<'a> {
     rolls: rolls::RollPlan,
     /// Quest kill targets taken off the blacklist early, and how often.
     quest_target_retries: HashMap<u32, u8>,
+    /// Targets we walked up to after a cast was refused for no line of sight, and when
+    /// (`close_in_for_sight`).
+    sight_tries: HashMap<u32, Instant>,
+    /// A monster hitting us that we have no path to, fought from where we stand
+    /// (`start_attacking` from the no-path branch): no walking up to it while it is in reach.
+    holding_ground: Option<u32>,
+    /// Quest targets seen alive in the solo instance we are in, by object id: map, where, and
+    /// whether we went looking there already (`go_to_spawns` does before calling it cleared).
+    seen_targets: HashMap<u32, (u32, Position, bool)>,
     /// SM_ATTACK_RESPONSE rejections per target.
     rejects: HashMap<u32, u32>,
     /// Gatherable templates the server told us we can't gather (no skill, or too low).
@@ -799,6 +846,11 @@ struct Bot<'a> {
     arrived_at: Instant,
     /// Deaths in a solo instance per quest we were on, when (`SOLO_DEATHS`).
     solo_deaths: HashMap<u32, Vec<Instant>>,
+    /// "Keeps dying" holds per quest so far, and our level at the last one (`SOLO_DEATHS_HOLD`
+    /// doubles with each).
+    solo_death_holds: HashMap<u32, (u32, u8)>,
+    /// The quest we are on in a solo instance and its vars as last seen there (`InstanceRun`).
+    instance_run: Option<InstanceRun>,
     /// No quest given up for room in the log before then (`log_room_step`).
     next_log_drop: Instant,
     /// How long no way out has been found (`escape`).
@@ -858,6 +910,9 @@ async fn play(
         pulls: pulls::PullPlan::new(elite_now),
         rest: Default::default(),
         quest_target_retries: HashMap::new(),
+        sight_tries: HashMap::new(),
+        holding_ground: None,
+        seen_targets: HashMap::new(),
         cant_gather: Default::default(),
         bad_flights: HashMap::new(),
         leaps_done: Vec::new(),
@@ -887,6 +942,8 @@ async fn play(
         replanned_for: HashSet::new(),
         arrived_at: Instant::now(),
         solo_deaths: HashMap::new(),
+        solo_death_holds: HashMap::new(),
+        instance_run: None,
         next_log_drop: Instant::now(),
         trap: escape::Trap::new(escape_now),
         siege: siege::SiegePlan::new(siege_now),
@@ -1246,6 +1303,44 @@ impl Bot<'_> {
 
     fn blacklisted(&self, id: u32) -> bool {
         self.blacklist.get(&id).is_some_and(|t| t.elapsed() < BLACKLIST_FOR)
+    }
+
+    /// Whether `id` is fighting us: it hit us lately, or turned on us (SM_LOOKATOBJECT).
+    fn fighting_us(&self, id: u32) -> bool {
+        self.world.attacked_by.is_some_and(|(a, t)| a == id && t.elapsed() < FIGHT_FRESH)
+            || self.world.targeting_me(aggro::TARGETED_FRESH).any(|n| n.info.object_id == id)
+    }
+
+    /// How far we hit from: our ranged skills (with the mana for them), else melee.
+    fn reach(&self) -> f32 {
+        let ranged = self.skills.as_ref().and_then(|b| b.preferred_range()).filter(|_| self.world.stats.mp >= 20).unwrap_or(0.0);
+        ranged.max(self.attack_range())
+    }
+
+    /// Fights `target` from where we stand.
+    fn start_attacking(&mut self, s: &Session, target: u32) -> Result<(), ClientError> {
+        let now = Instant::now();
+        s.send(cm::target_select(target, false))?;
+        self.world.target = Some(target);
+        let hp = self.world.npcs.get(&target).map_or(100, |n| n.hp_percent);
+        let clock = fight_clock(self.fight, target, hp, now);
+        self.fight = Some(clock);
+        self.state = State::Attacking { target, since: clock.since, next_hit: now };
+        self.draw_weapon(s, false)
+    }
+
+    /// A cast at `target` refused for no line of sight: the first time (per `BLACKLIST_FOR`),
+    /// walk up to it instead of giving it up. The walk goes through the doorway and opens the
+    /// door on the way (`door_step`); 2026-11-28 the three spirits behind the Triniel arena's
+    /// door 1 were given up at once, every try, and 2947 never got its 10 kills.
+    fn close_in_for_sight(&mut self, target: u32) -> bool {
+        let now = Instant::now();
+        self.sight_tries.retain(|_, t| t.elapsed() < BLACKLIST_FOR);
+        if self.sight_tries.contains_key(&target) {
+            return false;
+        }
+        self.sight_tries.insert(target, now);
+        true
     }
 
     fn nav_map(&self) -> Option<Arc<NavMap>> {
@@ -1773,10 +1868,44 @@ impl Bot<'_> {
         deaths.push(now);
         if deaths.len() >= SOLO_DEATHS {
             deaths.clear();
-            info!(quest, map, hold_s = SOLO_DEATHS_HOLD.as_secs(), "keeps dying in its instance: leaving the quest a while");
+            let level = self.my_level();
+            let held = self.solo_death_holds.entry(quest).or_insert((0, level));
+            let hold = solo_deaths_hold(held, level);
+            info!(quest, map, hold_s = hold.as_secs(), holds = held.0, "keeps dying in its instance: leaving the quest a while");
             if let Some(b) = self.brain.as_mut() {
-                b.hold(quest, "keeps dying in its instance", SOLO_DEATHS_HOLD);
+                b.hold(quest, "keeps dying in its instance", hold);
             }
+        }
+    }
+
+    /// A quest update: follows a timed quest's try in its solo instance (`InstanceRun`). A try
+    /// that started over after kills there leaves the instance used up: not back in until the
+    /// server has destroyed it, the quest held as long.
+    fn note_instance_run(&mut self, q: &QuestEntry) {
+        let map = self.world.world_id;
+        if let Some(run) = self.instance_run.filter(|r| r.quest == q.quest_id) {
+            if q.status == quest_status::START && vars_went_back(run.vars, q.vars) {
+                self.instance_run = None;
+                let gone = Duration::from_secs(INSTANCE_DESTROY_WAIT);
+                info!(quest = run.quest, map = run.map, wait_s = gone.as_secs(), "the try started over: its instance is used up, not back in until it is gone");
+                if let Some(b) = self.brain.as_mut() {
+                    b.refuse_instance(run.map, gone);
+                    b.hold(run.quest, "instance used up", gone);
+                }
+                return;
+            }
+            if run.map != map {
+                // out with the counters kept: done in there
+                self.instance_run = None;
+                return;
+            }
+        }
+        let on_it = self.quest_task.as_ref().is_some_and(|t| t.quest() == q.quest_id);
+        let timed = self.travel.as_ref().is_some_and(|t| {
+            t.data.travel.solo_instance(map) && t.data.quests.quests.get(&q.quest_id).is_some_and(|tpl| tpl.script.timed())
+        });
+        if on_it && timed && q.status == quest_status::START {
+            self.instance_run = Some(InstanceRun { map, quest: q.quest_id, vars: q.vars });
         }
     }
 
@@ -1991,6 +2120,18 @@ impl Bot<'_> {
                         self.trap.blocked(Instant::now());
                     }
                     match goal {
+                        // one hitting us within our reach: fight it from here. Given up, it kept
+                        // hitting us while we walked off into the next pack (2026-11-28, 155 of
+                        // the 452 deaths in the Triniel arena came after such a "no path")
+                        Goal::Attack(t) if self.fighting_us(t) => {
+                            let reach = self.reach();
+                            if self.world.npcs.get(&t).is_some_and(|n| n.position.distance(&from) <= reach) {
+                                debug!(target = t, reach, "no path to a monster hitting us: fighting it from here");
+                                self.holding_ground = Some(t);
+                                return self.start_attacking(s, t);
+                            }
+                            self.blacklist.insert(t, Instant::now());
+                        }
                         Goal::Attack(t) | Goal::Loot(t) => {
                             self.blacklist.insert(t, Instant::now());
                         }
@@ -2129,6 +2270,7 @@ impl Bot<'_> {
             }
             WorldEvent::NpcDied(id) => {
                 self.on_siege_npc_died(id);
+                self.seen_targets.remove(&id);
                 if matches!(self.state, State::Attacking { target, .. } if target == id)
                     || matches!(self.state, State::Moving { goal: Goal::Attack(t), .. } if t == id)
                 {
@@ -2294,6 +2436,8 @@ impl Bot<'_> {
             WorldEvent::Respawned => {
                 self.arrived_at = Instant::now();
                 self.replanned_for.clear();
+                // (another instance next time, even of the same map)
+                self.seen_targets.clear();
                 self.trap.arrived();
                 // (also how a Return / Escape teleport arrives: before the state is reset)
                 self.on_escape_teleport();
@@ -2424,7 +2568,7 @@ impl Bot<'_> {
             }
             WorldEvent::QuestChanged(q) => {
                 let name = self.brain.as_ref().map(|b| b.name(q.quest_id).to_string()).unwrap_or_default();
-                info!(quest = q.quest_id, name, status = q.status, var0 = q.var(0), "quest update");
+                info!(quest = q.quest_id, name, status = q.status, var0 = q.var(0), vars = q.vars, "quest update");
                 // getting something done: not trapped (a quest dropped or given up is no way out:
                 // 529 on 2026-11-27 lost its "landed" clock to a work order it let go)
                 if q.status != quest_status::NONE {
@@ -2446,6 +2590,7 @@ impl Bot<'_> {
                         b.advanced_otherwise(q.quest_id);
                     }
                 }
+                self.note_instance_run(&q);
                 match &mut self.state {
                     State::Talking(run) => run.on_quest(&q),
                     State::Using { quest, .. } if *quest == q.quest_id => {
@@ -2581,6 +2726,7 @@ impl Bot<'_> {
             return Ok(());
         }
         debug!(target = id, "hunting");
+        self.holding_ground = None;
         if self.world.npcs.get(&id).is_some_and(|n| n.info.player) {
             info!(player = id, hp = self.world.hp_percent(), "attacked by a player: fighting back");
             Stats::inc(&self.stats.pvp_fights);
@@ -2592,11 +2738,23 @@ impl Bot<'_> {
         // (healers keep their distance from elites and bosses)
         let engage = self.engage_range_for(id);
         let moving = pos.distance_2d(&self.world.position) > engage + 0.1;
-        // one of a pack: from where the others' aggro ranges don't reach, so it comes alone
-        match self.pull_point(id, engage) {
+        // one of a pack: from where the others' aggro ranges don't reach, so it comes alone (not
+        // one already at us: its pack is coming anyway)
+        let pull = if self.fighting_us(id) { None } else { self.pull_point(id, engage) };
+        match pull {
             Some(at) => {
                 debug!(target = id, ?at, "pulling it out of its pack from here");
+                let listed = self.blacklist.contains_key(&id);
                 self.move_to(s, at, 0.5, Goal::Attack(id))?;
+                // the stand point can be a piece of navmesh of its own (a door frame's foot in the
+                // Triniel arena, 2026-11-28): the plain approach then
+                if matches!(self.state, State::Idle { .. }) {
+                    debug!(target = id, ?at, "no way to the pull point: going at it directly");
+                    if !listed {
+                        self.blacklist.remove(&id);
+                    }
+                    self.move_to(s, pos, engage, Goal::Attack(id))?;
+                }
             }
             None => self.move_to(s, pos, engage, Goal::Attack(id))?,
         }
@@ -2667,9 +2825,17 @@ impl Bot<'_> {
             }
             Task::Kill { quest, npcs } => {
                 let max_level = self.my_level().saturating_add(2);
+                // a solo instance is small and what is in it is all ours: every target in it, not
+                // just those near (2026-11-28: the Triniel arena's three spirits behind door 1, 80 m
+                // off, never tried again, and the instance was called cleared with them in it)
+                let solo = brain.data().travel.solo_instance(self.world.world_id);
+                let radius = if solo { SOLO_INSTANCE_RADIUS } else { 60.0 };
+                if solo {
+                    self.remember_targets(&npcs);
+                }
                 let target = self
                     .world
-                    .best_target(&npcs, 60.0, &|n| {
+                    .best_target(&npcs, radius, &|n| {
                         n.info.is_attackable() && !n.dead && n.hp_percent > 0 && n.info.level <= max_level && !self.blacklisted(n.info.object_id)
                     })
                     .map(|n| (n.info.object_id, n.position));
@@ -2681,7 +2847,7 @@ impl Bot<'_> {
                 // so try them again soon rather than shelve it (and leave its instance)
                 let blacklisted = self
                     .world
-                    .best_target(&npcs, 60.0, &|n| {
+                    .best_target(&npcs, radius, &|n| {
                         n.info.is_attackable()
                             && !n.dead
                             && n.hp_percent > 0
@@ -2883,6 +3049,15 @@ impl Bot<'_> {
             // within 10 min, bots walked between empty spots for the whole four-minute timer)
             let map = self.world.world_id;
             if quest != 0 && brain.data().travel.solo_instance(map) {
+                // not while targets seen in here may still be alive where we saw them last (out of
+                // sight now: the server forgets them for us)
+                while let Some((id, at)) = self.unsought_target() {
+                    debug!(quest, target = id, ?at, "a target seen in here may still be about: going where it was");
+                    self.move_to(s, at, 3.0, Goal::Reach { quest, npc: None })?;
+                    if self.on_the_way() {
+                        return Ok(true);
+                    }
+                }
                 info!(quest, map, "every spawn spot of this instance checked, nothing left: not back in until it is gone");
                 let gone = Duration::from_secs(INSTANCE_DESTROY_WAIT);
                 brain.refuse_instance(map, gone);
@@ -2896,6 +3071,32 @@ impl Bot<'_> {
             Some((npc, hop)) => self.go(s, brain, quest, npc, Location::Travel { npc, hop }, |object_id| (Goal::Hop { object_id, hop, quest }, 1.5)),
             None => Ok(false),
         }
+    }
+
+    /// Notes the living targets of `npcs` in sight (in a solo instance: `seen_targets`).
+    fn remember_targets(&mut self, npcs: &[u32]) {
+        let map = self.world.world_id;
+        self.seen_targets.retain(|id, (m, _, _)| *m == map && !self.world.npcs.get(id).is_some_and(|n| n.dead || n.hp_percent == 0));
+        for n in self.world.npcs.values().filter(|n| npcs.contains(&n.info.template_id) && !n.dead && n.hp_percent > 0) {
+            let e = self.seen_targets.entry(n.info.object_id).or_insert((map, n.position, false));
+            e.1 = n.position;
+        }
+    }
+
+    /// The nearest target seen alive on this map, out of sight now, whose last place we haven't
+    /// looked at yet; marked as looked at.
+    fn unsought_target(&mut self) -> Option<(u32, Position)> {
+        let (map, me) = (self.world.world_id, self.world.position);
+        let (id, at) = self
+            .seen_targets
+            .iter()
+            .filter(|(id, (m, _, sought))| *m == map && !*sought && !self.world.npcs.contains_key(id))
+            .map(|(id, (_, p, _))| (*id, *p))
+            .min_by(|a, b| a.1.distance(&me).total_cmp(&b.1.distance(&me)))?;
+        if let Some(e) = self.seen_targets.get_mut(&id) {
+            e.2 = true;
+        }
+        Some((id, at))
     }
 
     /// Nearest spawn spot of any of `npcs` not checked recently.
@@ -3176,15 +3377,7 @@ impl Bot<'_> {
                     self.world.position = mover.destination();
                     let goal = std::mem::replace(goal, Goal::Wander);
                     self.state = match goal {
-                        Goal::Attack(target) => {
-                            s.send(cm::target_select(target, false))?;
-                            self.world.target = Some(target);
-                            let hp = self.world.npcs.get(&target).map_or(100, |n| n.hp_percent);
-                            let clock = fight_clock(self.fight, target, hp, now);
-                            self.fight = Some(clock);
-                            self.state = State::Attacking { target, since: clock.since, next_hit: now };
-                            return self.draw_weapon(s, false);
-                        }
+                        Goal::Attack(target) => return self.start_attacking(s, target),
                         Goal::Loot(corpse) => {
                             s.send(cm::start_loot(corpse, false))?;
                             self.loot_open = Some(corpse);
@@ -3361,8 +3554,16 @@ impl Bot<'_> {
                 // ignored cast on a monster already fighting us says nothing about the target (an
                 // unmet skill condition: the skill book backs off that skill): fight on, since
                 // walking off to another monster brings both
-                let fighting = self.world.attacked_by.is_some_and(|(id, t)| id == target && t.elapsed() < FIGHT_FRESH)
-                    || self.world.npcs.get(&target).is_some_and(|n| n.hp_percent < 100);
+                let fighting = self.fighting_us(target) || self.world.npcs.get(&target).is_some_and(|n| n.hp_percent < 100);
+                // no line of sight: a door or a corner between us; walk up to it once first
+                if refused == Some(Refusal::Obstacle) && self.close_in_for_sight(target) {
+                    if let Some(to) = self.world.npcs.get(&target).filter(|n| !n.dead).map(|n| n.position) {
+                        debug!(target, "no line of sight: closing in");
+                        // (right up to it: a Bard's or Gunner's "melee" range is 10 m and more, and
+                        // they stayed where they were, 2026-11-28, 244 refusals again within 1.5 s)
+                        return self.move_to(s, to, (range * 0.7).min(SIGHT_CLOSE_IN), Goal::Attack(target));
+                    }
+                }
                 if bad_target || (unanswered && !fighting) {
                     self.blacklist.insert(target, now);
                     self.state = State::Idle { until: now + Duration::from_millis(300) };
@@ -3388,7 +3589,10 @@ impl Bot<'_> {
                 // a healer facing an elite or a boss stays back, and keeps its mana for heals
                 let stance = self.healer_stance_at(target);
                 let engage = stance.map_or(engage, |(r, _)| r);
-                if dist > engage.max(range) + 1.5 {
+                // (one we have no path to, in reach of our skills: from here; 2026-11-28 walking up to
+                // it found no path again, ten times a second for a minute, and no cast went out)
+                let holding = self.holding_ground == Some(target) && dist <= self.reach() + 1.0;
+                if dist > engage.max(range) + 1.5 && !holding {
                     debug!(dist, engage, me = ?self.world.position, npc = ?npc.position, "re-approach");
                     return self.move_to(s, npc.position, engage, Goal::Attack(target));
                 }
@@ -3400,8 +3604,9 @@ impl Bot<'_> {
                 }
                 let busy = self.skills.as_ref().is_some_and(|b| b.busy());
                 if !busy && now >= next_hit_t {
-                    if dist > range + 1.0 && stance.is_some() {
-                        // (no closing in for auto-attacks: the heals are what it is here for)
+                    if dist > range + 1.0 && (stance.is_some() || holding) {
+                        // (no closing in for auto-attacks: the heals are what it is here for, or there is no
+                        // path to it)
                         return Ok(());
                     }
                     if dist > range + 1.0 {
@@ -3845,11 +4050,28 @@ fn path_threat(world: &World, blacklist: &HashMap<u32, Instant>, max_level: u8, 
     if let Some(player) = player_attacker(world, blacklist) {
         return Some(player);
     }
-    if let Some(n) = world.attacked_by.filter(|(_, t)| t.elapsed() < ATTACKED_FRESH).and_then(|(id, _)| world.npcs.get(&id)).filter(usable) {
+    // one given up on that came at us after that is a threat again (2026-11-28: the first spirit
+    // of each Triniel arena cell, blacklisted for a cast lost on its door, stood next to the bot
+    // hitting it while the bot walked on to the next cell)
+    let came_back = |n: &&aion_client::world::Npc, at: Instant| {
+        n.info.is_attackable() && !n.dead && n.hp_percent > 0 && blacklist.get(&n.info.object_id).is_some_and(|t| at > *t)
+    };
+    if let Some(n) = world
+        .attacked_by
+        .filter(|(_, t)| t.elapsed() < ATTACKED_FRESH)
+        .and_then(|(id, at)| world.npcs.get(&id).map(|n| (n, at)))
+        .filter(|(n, at)| usable(n) || came_back(n, *at))
+        .map(|(n, _)| n)
+    {
         return Some((n.info.object_id, n.position));
     }
     // turned on us (SM_LOOKATOBJECT) and coming: the nearest, before it hits
-    if let Some(n) = world.targeting_me(aggro::TARGETED_FRESH).filter(|n| usable(n) && !n.info.player).min_by(|a, b| a.position.distance(&world.position).total_cmp(&b.position.distance(&world.position))) {
+    let turned_since = |n: &&aion_client::world::Npc| world.targeted_by.get(&n.info.object_id).is_some_and(|at| came_back(n, *at));
+    if let Some(n) = world
+        .targeting_me(aggro::TARGETED_FRESH)
+        .filter(|n| (usable(n) || turned_since(n)) && !n.info.player)
+        .min_by(|a, b| a.position.distance(&world.position).total_cmp(&b.position.distance(&world.position)))
+    {
         return Some((n.info.object_id, n.position));
     }
     // only lone ones: pulling one out of a pack brings the pack (walking goes around those)
@@ -4357,6 +4579,20 @@ mod tests {
         // blacklisted (unreachable): skipped
         let bl = HashMap::from([(10, Instant::now())]);
         assert_eq!(path_threat(&w, &bl, 7, &ahead), None);
+        // given up on, then it hit us or turned on us: a threat again; a hit from before we gave
+        // up on it doesn't count
+        let before = Instant::now() - Duration::from_secs(1);
+        let bl_before = HashMap::from([(10, before)]);
+        w.attacked_by = Some((10, before));
+        assert_eq!(path_threat(&w, &bl, 7, &ahead), None);
+        w.attacked_by = Some((10, Instant::now()));
+        assert_eq!(path_threat(&w, &bl_before, 7, &ahead).map(|t| t.0), Some(10));
+        w.attacked_by = None;
+        w.targeted_by.insert(10, Instant::now());
+        assert_eq!(path_threat(&w, &bl_before, 0, &[]).map(|t| t.0), Some(10));
+        w.targeted_by.insert(10, before);
+        assert_eq!(path_threat(&w, &bl, 0, &[]), None);
+        w.targeted_by.clear();
         // whatever hits us comes first, whatever its level
         w.attacked_by = Some((12, Instant::now()));
         assert_eq!(path_threat(&w, &none, 7, &ahead).map(|t| t.0), Some(12));
@@ -4451,6 +4687,60 @@ mod tests {
         assert!(character_name(123456, 2).chars().all(|c| c.is_ascii_alphabetic()));
         assert!(character_name(123456, 3).len() <= 16);
     }
+
+    /// "Keeps dying" holds double (30 min, 1 h, 2 h, 4 h, then 4 h) and start over after a
+    /// level-up.
+    #[test]
+    fn solo_death_holds_double_until_a_level_up() {
+        let mins = |d: Duration| d.as_secs() / 60;
+        let mut held = (0, 26);
+        let holds: Vec<u64> = (0..5).map(|_| mins(solo_deaths_hold(&mut held, 26))).collect();
+        assert_eq!(holds, [30, 60, 120, 240, 240]);
+        assert_eq!(mins(solo_deaths_hold(&mut held, 27)), 30, "levelled since the last one");
+        assert_eq!(mins(solo_deaths_hold(&mut held, 27)), 60);
+    }
+
+    /// 2947's arena try in vars (var0 step, var4 kills, bits 24-29): a timeout or death sets
+    /// var0 6 and the kills back to 0 (started over); 10 kills, then Garm's var0 7, is not.
+    #[test]
+    fn arena_try_started_over() {
+        let vars = |var0: u32, kills: u32| var0 | kills << 24;
+        assert!(vars_went_back(vars(5, 3), vars(6, 0)), "timer or death");
+        assert!(!vars_went_back(vars(5, 9), vars(5, 10)), "the tenth kill");
+        assert!(!vars_went_back(vars(5, 10), vars(7, 10)), "Garm after the win");
+        assert!(!vars_went_back(vars(5, 0), vars(6, 0)), "no kill, nothing used up");
+    }
+
+    /// Against the server data and `nav/320090000.nav`: 2947 and 1922 run on a quest timer in
+    /// one-player arenas, and every spirit's spawn spot in the Triniel arena (three cells behind
+    /// doors 1, 2 and 10) is walkable from the entrance (the bots shot at the east cell's three
+    /// through its closed door, 2026-11-28, and never went in).
+    #[test]
+    fn triniel_arena_cells_reachable() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = aion_data::GameData::load(std::path::Path::new(&dir)).unwrap();
+        for (quest, map) in [(2947, 320090000), (1922, 310080000)] {
+            assert!(data.quests.quests[&quest].script.timed(), "{quest} timed");
+            assert!(data.travel.solo_instance(map), "{map} a solo instance");
+        }
+        let navdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav");
+        let Ok(file) = aion_nav::NavFile::read(&aion_nav::NavFile::path(&navdir, 320090000)) else {
+            eprintln!("no nav/320090000.nav, skipping");
+            return;
+        };
+        let nav = NavMap::new(file);
+        nav.load_all();
+        let entrance = [275.9, 295.7, 163.5];
+        let spots: Vec<[f32; 3]> = data.quests.quests[&2947]
+            .script
+            .kill_npcs
+            .iter()
+            .flat_map(|&n| data.quests.spots(n, 320090000))
+            .map(|s| [s.x, s.y, s.z])
+            .collect();
+        assert_eq!(spots.len(), 11, "4 + 4 + 3 spirits");
+        for to in spots {
+            assert!(nav.find_path(entrance, to).is_some(), "entrance to {to:?}");
+        }
+    }
 }
-
-

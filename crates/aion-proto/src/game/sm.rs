@@ -256,6 +256,16 @@ impl QuestEntry {
         ((self.vars & 0x00ff_ffff) >> (6 * n as u32) & 0x3f) as u8
     }
 
+    /// Quest var `n` (0-4) as the server packs it (`QuestVars.getQuestVars`: var n at bits
+    /// 6n..6n+5, the top byte included): handlers count kills in var 4 too (2947: the arena's
+    /// kill count), which [`var`](Self::var) masks away.
+    pub fn counter(&self, n: u8) -> u8 {
+        if n > 4 {
+            return 0;
+        }
+        (self.vars >> (6 * n as u32) & 0x3f) as u8
+    }
+
     /// Whether the quest is at a handler's step `step` (see [`at_step`]).
     pub fn at_step(&self, step: u8) -> bool {
         at_step(self.vars, step)
