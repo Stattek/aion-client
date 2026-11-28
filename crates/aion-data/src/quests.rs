@@ -175,6 +175,8 @@ pub struct QuestTemplate {
     pub combine_skillpoint: u16,
     /// `cannot_share`: group members can't be given it (CM_QUEST_SHARE).
     pub cannot_share: bool,
+    /// `cannot_giveup`: CM_DELETE_QUEST is refused for it.
+    pub cannot_giveup: bool,
     pub kills: Vec<QuestKill>,
     /// `(item id, count)` to bring.
     pub collect: Vec<(u32, u32)>,
@@ -222,6 +224,7 @@ impl QuestTemplate {
             combine_skill: None,
             combine_skillpoint: 0,
             cannot_share: false,
+            cannot_giveup: false,
             kills: Vec::new(),
             collect: Vec::new(),
             drops: Vec::new(),
@@ -254,6 +257,13 @@ impl QuestTemplate {
     /// orders, faction dailies, coin or challenge tasks).
     pub fn is_side(&self) -> bool {
         matches!(self.category.as_str(), "QUEST" | "IMPORTANT" | "SIGNIFICANT" | "PRIMARY" | "NON_COUNT" | "SEEN_MARKER") && !self.crafting
+    }
+
+    /// Counted against the quest log's limit (`QuestStateList.getNormalQuests`: category QUEST only,
+    /// not complete or locked; `gameserver.basic.questsize.limit` 40). With the log full, no quest
+    /// but NON_COUNT and EVENT ones starts at all, missions and work orders neither (1300622).
+    pub fn counts_in_log(&self) -> bool {
+        self.category == "QUEST"
     }
 
     pub fn is_repeatable(&self) -> bool {
@@ -471,6 +481,7 @@ fn load_templates(path: &Path) -> Result<HashMap<u32, QuestTemplate>> {
                 q.combine_skillpoint = attr(&e, b"combine_skillpoint").and_then(|v| v.parse().ok()).unwrap_or(0);
                 q.crafting = q.combine_skill.is_some();
                 q.cannot_share = attr(&e, b"cannot_share").as_deref() == Some("true");
+                q.cannot_giveup = attr(&e, b"cannot_giveup").as_deref() == Some("true");
                 if let Some(old) = cur.replace(q) {
                     quests.insert(old.id, old);
                 }

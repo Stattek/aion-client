@@ -275,6 +275,14 @@ fn enterable(instance: Option<u8>, destination: bool, party: bool) -> bool {
 
 /// Bots in a group before they take on a group quest or a group instance on their own.
 pub const PARTY_MIN: usize = 3;
+/// The quest log's limit (`gameserver.basic.questsize.limit`): QUEST-category quests in progress.
+pub const QUEST_LOG_LIMIT: usize = 40;
+/// New QUEST-category pickups stop this many short of the limit, so missions, work orders and
+/// shared quests can still start (2026-11-27: 1300622 "You cannot receive any more quests" 737
+/// times in 36 min, the Elyos work orders 5400/5500/5100 among them).
+const QUEST_LOG_ROOM: usize = 2;
+/// The server said the log is full this recently: make room whatever our count says.
+const LOG_FULL_FRESH: Duration = Duration::from_secs(60);
 /// A monster this many levels below us is no threat whatever its rating (`bot/pulls.rs`).
 pub const EASY_BELOW: u8 = 6;
 
@@ -404,6 +412,8 @@ pub struct Brain {
     /// Quests held back until then (`hold`): unlike shelving, progress doesn't end it (2947's
     /// timer and deaths move its var while it is held).
     holds: HashMap<u32, Instant>,
+    /// When the server last refused a quest for a full log (1300622).
+    log_full_at: Option<Instant>,
     failures: HashMap<u32, u32>,
     attempts: HashMap<u32, Attempts>,
     /// Map → ways out of it.
@@ -496,6 +506,7 @@ impl Brain {
             reward_group: class_reward_group(class_id),
             shelved: HashMap::new(),
             holds: HashMap::new(),
+            log_full_at: None,
             failures: HashMap::new(),
             attempts: HashMap::new(),
             edges,
@@ -966,6 +977,7 @@ impl Brain {
             && !self.data.solo(quest)
             && !self.held(world, quest)
             && !self.gathering_beyond_us(world, t)
+            && Self::log_has_room(t, self.quests_in_log(world))
     }
 
     /// Worth doing now at our level: Ascension, or a quest at most `LEVEL_FIT` levels below us.
@@ -1027,6 +1039,50 @@ impl Brain {
         if *n >= MAX_FAILURES {
             self.shelve(quest, why);
         }
+    }
+
+    /// Quests in the log that count against `QUEST_LOG_LIMIT`.
+    pub fn quests_in_log(&self, world: &World) -> usize {
+        world
+            .quests
+            .values()
+            .filter(|q| matches!(q.status, quest_status::START | quest_status::REWARD))
+            .filter(|q| self.data.quests.get(q.quest_id).is_some_and(|t| t.counts_in_log()))
+            .count()
+    }
+
+    /// Whether picking up `t` leaves room in the log (`QUEST_LOG_ROOM`); `in_log` from `quests_in_log`.
+    fn log_has_room(t: &QuestTemplate, in_log: usize) -> bool {
+        !t.counts_in_log() || in_log + QUEST_LOG_ROOM < QUEST_LOG_LIMIT
+    }
+
+    /// The server refused a quest: the log is full (1300622).
+    pub fn log_full(&mut self) {
+        self.log_full_at = Some(Instant::now());
+    }
+
+    /// A quest was given up for room: the server's refusal is answered (one quest per refusal).
+    pub fn made_room(&mut self) {
+        self.log_full_at = None;
+    }
+
+    /// A quest to give up so that one more can start: only with the log at the limit or one
+    /// short (or the server saying so), and only one we can give up that is in progress (a hand-in
+    /// is nearly done). Shelved ones first, then those we outleveled, then the hopeless, then the
+    /// lowest.
+    pub fn quest_to_drop(&self, world: &World) -> Option<u32> {
+        let refused = self.log_full_at.is_some_and(|t| t.elapsed() < LOG_FULL_FRESH);
+        if !refused && self.quests_in_log(world) + 1 < QUEST_LOG_LIMIT {
+            return None;
+        }
+        let ledger = self.ledger.lock().unwrap();
+        world
+            .quests
+            .values()
+            .filter(|q| q.status == quest_status::START && !comes_first(q.quest_id))
+            .filter_map(|q| self.data.quests.get(q.quest_id).filter(|t| t.counts_in_log() && !t.cannot_giveup))
+            .min_by_key(|t| (!self.shelved(t.id), self.fits(world, t.id), !ledger.hopeless(t.id), t.min_level, t.id))
+            .map(|t| t.id)
     }
 
     pub fn progressed(&mut self, q: &QuestEntry) {
@@ -1756,6 +1812,7 @@ impl Brain {
         let level = world.stats.level.min(255) as u8;
         let mut hops: HashMap<u32, Option<u32>> = HashMap::new();
         let mut best: Option<((bool, u32, u8, u32), Task, u32)> = None;
+        let in_log = self.quests_in_log(world);
         for p in &self.pickups {
             if p.min_level > level || (p.max_level != 0 && level > p.max_level) {
                 continue;
@@ -1767,7 +1824,7 @@ impl Brain {
             if self.held(world, id) {
                 continue;
             }
-            let Some(t) = self.data.quests.get(id).filter(|t| self.wanted(t) && allowed(t)) else { continue };
+            let Some(t) = self.data.quests.get(id).filter(|t| self.wanted(t) && allowed(t) && Self::log_has_room(t, in_log)) else { continue };
             if !startable(world, t) || self.gathering_beyond_us(world, t) {
                 continue;
             }
@@ -1795,6 +1852,7 @@ impl Brain {
     /// its nearest starter, quest, starter)`.
     fn offers(&self, world: &World, later: &impl Fn(&QuestTemplate) -> bool, allowed: &impl Fn(&QuestTemplate) -> bool) -> Vec<(bool, f32, u32, u32)> {
         let mut offers: Vec<(bool, f32, u32, u32)> = Vec::new();
+        let in_log = self.quests_in_log(world);
         for &(id, available) in &world.nearby_quests {
             if !available || self.shelved(id) || world.is_completed(id) || self.held(world, id) {
                 continue;
@@ -1802,7 +1860,7 @@ impl Brain {
             if world.quest(id).is_some_and(|q| q.status != quest_status::NONE && q.status != quest_status::LOCKED) {
                 continue;
             }
-            let Some(t) = self.data.quests.get(id).filter(|t| self.wanted(t) && allowed(t) && !self.gathering_beyond_us(world, t)) else { continue };
+            let Some(t) = self.data.quests.get(id).filter(|t| self.wanted(t) && allowed(t) && Self::log_has_room(t, in_log) && !self.gathering_beyond_us(world, t)) else { continue };
             let starters = starters(t);
             let tried = self.attempts.get(&id).map(|a| a.tried_npcs.clone()).unwrap_or_default();
             if let Some(npc) = self.nearest_npc(world, &[&starters], &tried) {
@@ -2860,6 +2918,47 @@ mod tests {
     /// Only real give-ups reach the ledger: a quest set aside for having nothing to do here, or
     /// held back, isn't one, and a shelved quest isn't counted again (2026-11-27: 416 of 526 quests
     /// "hopeless" from bulk "nothing left to try").
+    /// The quest log: QUEST-category pickups stop two short of the limit, a mission still starts;
+    /// at the limit (or when the server says so) one quest is given up, a shelved one first, never
+    /// one that can't be given up.
+    #[test]
+    fn quest_log_room() {
+        let (mut brain, mut world) = world_quests();
+        world.stats.level = 30;
+        {
+            let data = &mut Arc::get_mut(&mut brain.data).expect("only the brain holds the data").quests;
+            for id in 1000..1040 {
+                let mut t = QuestTemplate::new(id);
+                t.category = "QUEST".into();
+                t.min_level = 28;
+                t.cannot_giveup = id == 1000;
+                data.quests.insert(id, t);
+            }
+        }
+        let mission = { let mut t = QuestTemplate::new(2000); t.category = "MISSION".into(); t };
+        let side = brain.data.quests.get(1000).unwrap().clone();
+        for id in 1000..1037 {
+            world.quests.insert(id, QuestEntry { quest_id: id, status: quest_status::START, vars: 0 });
+        }
+        assert_eq!(brain.quests_in_log(&world), 37);
+        assert!(Brain::log_has_room(&side, 37) && !Brain::log_has_room(&side, 38) && Brain::log_has_room(&mission, 39));
+        assert_eq!(brain.quest_to_drop(&world), None);
+        // the server says it's full: one goes, a shelved one first (1000 can't be given up)
+        brain.log_full();
+        brain.shelve(1020, "no target");
+        assert_eq!(brain.quest_to_drop(&world), Some(1020));
+        brain.made_room();
+        assert_eq!(brain.quest_to_drop(&world), None);
+        // 39 in the log: no mission could start, the lowest that may be given up goes
+        for id in 1037..1039 {
+            world.quests.insert(id, QuestEntry { quest_id: id, status: quest_status::START, vars: 0 });
+        }
+        world.quests.remove(&1020);
+        world.quests.insert(1039, QuestEntry { quest_id: 1039, status: quest_status::START, vars: 0 });
+        assert_eq!(brain.quests_in_log(&world), 39);
+        assert_eq!(brain.quest_to_drop(&world), Some(1001));
+    }
+
     /// A hold outlasts quest progress, shelving doesn't (2947's var moves on a death or the
     /// timer while the bot is meant to stay away).
     #[test]

@@ -551,6 +551,15 @@ Bot behaviour still to build, in order.
        it and also fires for Bards in ordinary fights (401, 503, 509). Trace run with 549 still to do.
     8. Elyos work orders 5400/5500/5100 are refused at the NPC (page 4), 6 tries per bot (15 bots) before
        "work order out of reach".
+       Cause: not the orders: QUEST_ACCEPT_1 answers 1300622 "You cannot receive any more quests". The
+       quest log was full: 40 QUEST-category quests in progress (`gameserver.basic.questsize.limit`;
+       `QuestStateList.getNormalQuests`), and with it full nothing but NON_COUNT/EVENT quests starts.
+       737 refusals from 45 bots in the 36-min run, 534 from 33 in the 30-min one; bots never gave
+       anything up. Fixed (unit-tested, not live-tested): QUEST-category pickups (and shares taken)
+       stop 2 short of the limit (`Brain::log_has_room`); at 39, or when the server says 1300622, one
+       quest is given up (`log_room_step`, CM_DELETE_QUEST, one per 5 s): shelved first, then
+       outleveled, then hopeless, then the lowest, never `cannot_giveup` (now parsed) or a hand-in;
+       it's held 1 h. Test `quest_log_room`.
 23. **Bugs from the run of 2026-11-27 evening** (logs/aion-bots-20261127-192940.log: 87 bots, 30 min on
     1f1f99f, 46 quests, 2 levels, ~10.5 M XP/h as before). Seen working live: 1929 done by 574 (2546 and
     2720 pressed), ledger only 3 "hopeless" quests, "no members in range" shares 1 493 -> 178 and
@@ -589,6 +598,10 @@ Bot behaviour still to build, in order.
        dialogs at all; 1 108 sellers for 15 602 items remain. Test `sellers_offer_buy`.
     7. 556 with a full cube took 10 min to reach a merchant 938 m away (fights on the way, 6 "cube full"
        refusals of loot meanwhile).
+       Looked at, not changed: 8 pulls of aggressive monsters on the path (on purpose: one at a time
+       rather than a pack dragged along), 6 rests at 13-45 % HP, the loot tries cost seconds (kinah and
+       existing stacks still fit). Idea: with the cube full and the merchant far, Return (if ready) when
+       the bind point's town has one, as players do.
     Still open from 22: 7 (Chanter 549: 0 XP again, 12 heal warnings) and 8 (work orders).
 24. **Gear for bots that skipped their levels** (not built). GM-leveled bots (40+) wear their starting
     gear: 553 (level 43 Assassin) needed ~15 s per level-25 spirit in 2947's arena and died with 4 on it;

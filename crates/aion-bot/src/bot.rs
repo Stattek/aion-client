@@ -74,6 +74,12 @@ const LANDED_STUCK: Duration = Duration::from_secs(120);
 const SOLO_DEATHS: usize = 2;
 const SOLO_DEATHS_WITHIN: Duration = Duration::from_secs(30 * 60);
 const SOLO_DEATHS_HOLD: Duration = Duration::from_secs(30 * 60);
+/// `STR_QUEST_ACQUIRE_ERROR_MAX_NORMAL` "You cannot receive any more quests" (the log is full).
+const MSG_QUEST_LOG_FULL: u32 = 1300622;
+/// Between two quests given up for room in the log.
+const LOG_DROP_EVERY: Duration = Duration::from_secs(5);
+/// A quest given up for room isn't picked up again for this long.
+const LOG_DROP_HOLD: Duration = Duration::from_secs(60 * 60);
 const STUCK_RADIUS: f32 = 10.0;
 /// Widest gap a stuck bot walks straight across (a normal jump clears `LeapLimits::gap`, 3.5 m).
 const STUCK_GAP: f32 = 8.0;
@@ -737,6 +743,8 @@ struct Bot<'a> {
     arrived_at: Instant,
     /// Deaths in a solo instance per quest we were on, when (`SOLO_DEATHS`).
     solo_deaths: HashMap<u32, Vec<Instant>>,
+    /// No quest given up for room in the log before then (`log_room_step`).
+    next_log_drop: Instant,
     /// How long no way out has been found (`escape`).
     trap: escape::Trap,
     /// The fortress siege we take part in (`siege`).
@@ -816,6 +824,7 @@ async fn play(
         no_paths: (0, Position::default()),
         arrived_at: Instant::now(),
         solo_deaths: HashMap::new(),
+        next_log_drop: Instant::now(),
         trap: escape::Trap::new(escape_now),
         siege: siege::SiegePlan::new(siege_now),
         quest_walk: None,
@@ -1043,6 +1052,11 @@ impl Bot<'_> {
                 if (*msg_id == gathering::MSG_GATHER_CUBE_FULL || gathering::GATHER_MISSES.contains(msg_id)) && matches!(self.state, State::Gathering { .. }) {
                     debug!(msg_id, "gathering refused from here");
                     self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
+                }
+                if *msg_id == MSG_QUEST_LOG_FULL {
+                    if let Some(b) = self.brain.as_mut() {
+                        b.log_full();
+                    }
                 }
                 if let Some(reason) = book.on_system_message(*msg_id) {
                     self.refusal = Some(reason);
@@ -1617,6 +1631,23 @@ impl Bot<'_> {
 
     fn stuck(&self) -> bool {
         self.no_paths.0 >= STUCK_AFTER
+    }
+
+    /// With the quest log full (`Brain::quest_to_drop`), gives one quest up (CM_DELETE_QUEST), at
+    /// most one every `LOG_DROP_EVERY` (the server's quest update comes in between).
+    fn log_room_step(&mut self, s: &Session) -> Result<(), ClientError> {
+        let now = Instant::now();
+        if now < self.next_log_drop {
+            return Ok(());
+        }
+        let Some(b) = self.brain.as_mut() else { return Ok(()) };
+        let Some(quest) = b.quest_to_drop(&self.world) else { return Ok(()) };
+        info!(quest, name = b.name(quest), in_log = b.quests_in_log(&self.world), "quest log full: giving a quest up to make room");
+        b.hold(quest, "given up for room in the quest log", LOG_DROP_HOLD);
+        b.made_room();
+        s.send(cm::delete_quest(quest))?;
+        self.next_log_drop = now + LOG_DROP_EVERY;
+        Ok(())
     }
 
     /// Died in a solo instance on a quest: the `SOLO_DEATHS`th time within `SOLO_DEATHS_WITHIN`, the
@@ -3515,6 +3546,8 @@ impl Bot<'_> {
             if errands && self.gather_step(s)? {
                 return Ok(());
             }
+            // room in the quest log first: with it full nothing starts, missions and work orders neither
+            self.log_room_step(s)?;
             // work orders while at our craft's master (the quest loop below carries them out)
             if errands && self.craft_step(s)? {
                 return Ok(());
