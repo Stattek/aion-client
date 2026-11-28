@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use aion_botview::{pct, Activity, BotDetail, BotSummary, Conn, EffectView, GroupView, MemberView, Motion, TargetView};
+use aion_botview::{pct, Activity, BotDetail, BotSummary, Conn, EffectView, GroupRole, GroupView, MemberView, Motion, TargetView};
 use aion_data::GameData;
 use aion_proto::game::types::Position;
 
@@ -379,6 +379,11 @@ impl Bot<'_> {
             flying: w.flying || w.on_transport,
             dead: w.dead || matches!(self.state, State::Dead { .. }),
             resting: w.resting,
+            group_role: match &w.group {
+                None => GroupRole::Solo,
+                Some(g) if g.leader == w.me => GroupRole::Leader,
+                Some(_) => GroupRole::Member,
+            },
             activity,
             motion: motion_of(&self.state, w.flying),
             doing,

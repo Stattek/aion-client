@@ -57,15 +57,18 @@ quests done, experience, memory used, and how old the data is.
 ### Tab 1: Bots
 
 The table on the left has one row per bot: index, name (the account before a character is
-chosen), race (Elyos green, Asmodian blue), class, level, map, HP and MP bars, flight time (✈ while flying), the current
-activity and what the bot is doing right now. Red rows are dead bots, grey rows are offline
+chosen; gold for a group leader, aqua for another group member), race (Elyos green, Asmodian blue), class, level, map, HP and MP bars, flight time (✈ while flying), the current
+activity (each activity in its own color, the same as on the Time tab) and what the bot is doing
+right now. Red rows are dead bots, grey rows are offline
 (logging in, or waiting to reconnect).
 
 The panel on the right (or below, on a narrow terminal) shows the selected bot in full:
 - connection state, map and position, HP, MP, DP, flight time, speeds;
 - the AI state, where it is walking and why, the quest task, the running job and the jobs waiting;
 - its target, what hit it last, how many monsters are targeting it;
-- group members with their HP and MP (★ marks the leader);
+- group members, one per line: name, class, level, an `HP` bar (green, yellow below 60 %, red below
+  30 %) and an `MP` bar (blue); names are gold for the leader and aqua for the others; ★ marks the leader, ▸ the member the bot follows, `(player)` a
+  member who isn't a bot;
 - buffs (▲ green) and debuffs (▼ red) with the time left;
 - kinah, free bag slots, active quests, kills and deaths this run, experience this session, bind
   point, and how this bot's time splits between activities.

@@ -167,6 +167,16 @@ impl Motion {
     }
 }
 
+/// A bot's place in a group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default)]
+pub enum GroupRole {
+    #[default]
+    Solo,
+    /// Leads its group or alliance.
+    Leader,
+    Member,
+}
+
 /// One row of the bot list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct BotSummary {
@@ -199,6 +209,8 @@ pub struct BotSummary {
     pub flying: bool,
     pub dead: bool,
     pub resting: bool,
+    #[serde(default)]
+    pub group_role: GroupRole,
     pub activity: Activity,
     pub motion: Motion,
     /// What the bot is doing now, in a few words ("attacking Mosbear (62 %)").

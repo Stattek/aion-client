@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use aion_botview::{Activity, BotDetail, BotSummary, Conn, Motion};
+use aion_botview::{Activity, BotDetail, BotSummary, Conn, GroupRole, Motion};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -17,6 +17,10 @@ const DIM: Style = Style::new().fg(Color::DarkGray);
 const KEY: Style = Style::new().fg(Color::Cyan);
 const ELYOS: Color = Color::Green;
 const ASMODIAN: Color = Color::Blue;
+const MANA: Color = Color::LightBlue;
+/// Names of group leaders and of other group members.
+const LEADER: Color = Color::Indexed(220);
+const MEMBER: Color = Color::Indexed(87);
 
 pub fn draw(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary]) {
     let [top, tabs, body, foot] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
@@ -88,6 +92,58 @@ fn bar(p: u32, width: usize, color: Color) -> Line<'static> {
         Span::styled("░".repeat(width - filled), DIM),
         Span::raw(format!(" {p:>3}")),
     ])
+}
+
+/// `HP ████░ 85%`: a labelled bar of `width` cells.
+fn gauge(label: &'static str, p: u32, width: usize, color: Color) -> Vec<Span<'static>> {
+    let filled = (p as usize * width).div_ceil(100).min(width);
+    vec![
+        Span::styled(format!("{label} "), DIM),
+        Span::styled("█".repeat(filled), Style::new().fg(color)),
+        Span::styled("░".repeat(width - filled), DIM),
+        Span::styled(format!(" {p:>3}%"), Style::new().fg(color)),
+    ]
+}
+
+/// Each activity's own color (256-color palette: 16 colors aren't enough for 18). Errands to
+/// NPCs are warm, fights red/pink, group work blue/purple, gathering and crafting earthy, and
+/// idle, offline grey.
+pub fn activity_color(a: Activity) -> Color {
+    Color::Indexed(match a {
+        Activity::Quest => 114,       // green
+        Activity::Grind => 203,       // salmon
+        Activity::Siege => 201,       // magenta
+        Activity::Instance => 141,    // purple
+        Activity::Sell => 220,        // gold
+        Activity::Broker => 214,      // orange
+        Activity::CoinShop => 229,    // pale yellow
+        Activity::Train => 51,        // cyan
+        Activity::Gather => 106,      // olive
+        Activity::WorkOrder => 180,   // tan
+        Activity::Bind => 75,         // sky blue
+        Activity::Escape => 208,      // dark orange
+        Activity::Rest => 152,        // pale cyan
+        Activity::FollowGroup => 33,  // blue
+        Activity::Flee => 196,        // red
+        Activity::Dead => 124,        // dark red
+        Activity::Idle => 248,        // light grey
+        Activity::Offline => 240,     // dark grey
+    })
+}
+
+fn activity_span(a: Activity) -> Span<'static> {
+    Span::styled(a.name(), Style::new().fg(activity_color(a)))
+}
+
+/// The bot's name (the account before a character is chosen): gold for a group leader, aqua for
+/// another member.
+fn name_span(b: &BotSummary) -> Span<'static> {
+    let name = if b.name.is_empty() { b.account.clone() } else { b.name.clone() };
+    match b.group_role {
+        GroupRole::Leader => Span::styled(name, Style::new().fg(LEADER)),
+        GroupRole::Member => Span::styled(name, Style::new().fg(MEMBER)),
+        GroupRole::Solo => Span::raw(name),
+    }
 }
 
 fn hp_color(p: u32) -> Color {
@@ -172,15 +228,15 @@ fn draw_table(f: &mut Frame, state: &mut TableState, sort: &str, reverse: bool, 
         let doing = if offline { b.conn.label().to_string() } else { b.doing.clone() };
         let row = Row::new(vec![
             Cell::from(b.index.to_string()),
-            Cell::from(if b.name.is_empty() { b.account.clone() } else { b.name.clone() }),
+            Cell::from(Line::from(name_span(b))),
             Cell::from(Line::from(race)),
             Cell::from(b.class.to_lowercase().replace('_', " ")),
             Cell::from(format!("{:>3}", b.level)),
             Cell::from(b.map_name.clone()),
             Cell::from(if offline { Line::raw("") } else { bar(hp, 6, hp_color(hp)) }),
-            Cell::from(if offline { Line::raw("") } else { bar(b.mp_pct(), 6, Color::Blue) }),
+            Cell::from(if offline { Line::raw("") } else { bar(b.mp_pct(), 6, MANA) }),
             Cell::from(fp),
-            Cell::from(b.activity.name()),
+            Cell::from(Line::from(activity_span(b.activity))),
             Cell::from(doing),
         ]);
         if offline {
@@ -239,11 +295,12 @@ fn summary_lines(b: &BotSummary) -> Vec<Line<'static>> {
         ),
         kv("where", format!("{} ({}) {:.0}, {:.0}, {:.0}", b.map_name, b.map_id, b.x, b.y, b.z)),
     ];
-    let mut status = vec![Span::styled(format!("{:<9}", "hp mp"), DIM)];
-    status.push(Span::styled(format!("{}/{} ({} %)", b.hp, b.max_hp, b.hp_pct()), Style::new().fg(hp_color(b.hp_pct()))));
-    status.push(Span::raw(format!("  {}/{} ({} %)", b.mp, b.max_mp, b.mp_pct())));
-    status.push(Span::raw(format!("  dp {}", b.dp)));
-    l.push(Line::from(status));
+    l.push(Line::from(vec![
+        Span::styled(format!("{:<9}", "HP"), DIM),
+        Span::styled(format!("{}/{} ({} %)", b.hp, b.max_hp, b.hp_pct()), Style::new().fg(hp_color(b.hp_pct()))),
+    ]));
+    l.push(Line::from(vec![Span::styled(format!("{:<9}", "MP"), DIM), Span::styled(format!("{}/{} ({} %)", b.mp, b.max_mp, b.mp_pct()), Style::new().fg(MANA))]));
+    l.push(kv("DP", b.dp.to_string()));
     let mut flight = format!("{}/{} s", b.fp, b.max_fp);
     if b.flying {
         flight.push_str("  flying");
@@ -259,7 +316,7 @@ fn summary_lines(b: &BotSummary) -> Vec<Line<'static>> {
     if !flags.is_empty() {
         l.push(kv("", flags.join(", ")));
     }
-    l.push(kv("activity", format!("{} / {}", b.activity.name(), b.motion.name())));
+    l.push(Line::from(vec![Span::styled(format!("{:<9}", "activity"), DIM), activity_span(b.activity), Span::raw(format!(" / {}", b.motion.name()))]));
     if !b.focus.is_empty() {
         l.push(kv("focus", b.focus.clone()));
     }
@@ -297,17 +354,44 @@ fn detail_lines(d: &BotDetail) -> Vec<Line<'static>> {
     }
     if let Some(g) = &d.group {
         l.push(Line::raw(""));
-        l.push(kv("group", format!("{} {}{}", if g.alliance { "alliance" } else { "group" }, g.id, g.following.map(|f| format!(", following {f}")).unwrap_or_default())));
+        let kind = if g.alliance { "alliance" } else { "group" };
+        l.push(Line::from(vec![
+            Span::styled(format!("{:<9}", "group"), DIM),
+            Span::raw(format!("{kind} {}, {} others", g.id, g.members.len())),
+            Span::styled("   ★ leader  ▸ followed  (player) not a bot", DIM),
+        ]));
+        if g.members.iter().all(|m| m.object_id != g.leader) {
+            l.push(Line::styled("  ★ the bot itself leads", DIM));
+        }
         for m in &g.members {
             let lead = if m.object_id == g.leader { "★" } else { " " };
-            let who = if m.bot { "" } else { " (player)" };
+            let followed = if g.following == Some(m.object_id) { "▸" } else { " " };
             let style = if m.online { Style::new() } else { DIM };
-            l.push(Line::from(vec![
-                Span::raw(format!("  {lead} ")),
-                Span::styled(format!("{} {} {}{who} ", m.name, m.class.to_lowercase(), m.level), style),
-                Span::styled(format!("{} %", m.hp_pct), Style::new().fg(hp_color(m.hp_pct))),
-                Span::raw(format!(" mp {} %{}", m.mp_pct, if m.flying { " ✈" } else { "" })),
-            ]));
+            let name = if m.name.is_empty() { format!("#{}", m.object_id) } else { m.name.clone() };
+            let name_style = match (m.online, m.object_id == g.leader) {
+                (false, _) => DIM,
+                (true, true) => Style::new().fg(LEADER),
+                (true, false) => Style::new().fg(MEMBER),
+            };
+            let mut spans = vec![
+                Span::raw(format!("  {lead}{followed} ")),
+                Span::styled(format!("{name:<14} "), name_style),
+                Span::styled(format!("{:<13} {:>2} ", m.class.to_lowercase().replace('_', " "), m.level), style),
+            ];
+            if m.online {
+                spans.extend(gauge("HP", m.hp_pct, 5, hp_color(m.hp_pct)));
+                spans.push(Span::raw("  "));
+                spans.extend(gauge("MP", m.mp_pct, 5, MANA));
+                if m.flying {
+                    spans.push(Span::styled("  ✈ flying", Style::new().fg(Color::Cyan)));
+                }
+            } else {
+                spans.push(Span::styled("offline", DIM));
+            }
+            if !m.bot {
+                spans.push(Span::styled("  (player)", style));
+            }
+            l.push(Line::from(spans));
         }
     }
     l.push(Line::raw(""));
@@ -383,9 +467,12 @@ fn draw_time(f: &mut Frame, app: &mut App, snap: &Snapshot, area: Rect) {
         right
     };
     let total = group.total_s();
-    let activities: Vec<(String, f64, usize)> = Activity::ALL.iter().map(|a| (a.name().to_string(), group.activity_s.get(a).copied().unwrap_or(0.0), group.activity_now.get(a).copied().unwrap_or(0))).collect();
-    let motions: Vec<(String, f64, usize)> = Motion::ALL.iter().map(|m| (m.name().to_string(), group.motion_s.get(m).copied().unwrap_or(0.0), group.motion_now.get(m).copied().unwrap_or(0))).collect();
-    let n_act = activities.iter().filter(|(_, s, now)| *s >= 0.5 || *now > 0).count() as u16;
+    let activities: Vec<Share> = Activity::ALL
+        .iter()
+        .map(|a| (a.name().to_string(), group.activity_s.get(a).copied().unwrap_or(0.0), group.activity_now.get(a).copied().unwrap_or(0), Some(activity_color(*a))))
+        .collect();
+    let motions: Vec<Share> = Motion::ALL.iter().map(|m| (m.name().to_string(), group.motion_s.get(m).copied().unwrap_or(0.0), group.motion_now.get(m).copied().unwrap_or(0), None)).collect();
+    let n_act = activities.iter().filter(|(_, s, now, _)| *s >= 0.5 || *now > 0).count() as u16;
     let [top, bottom] = Layout::vertical([Constraint::Length(n_act.max(1) + 3), Constraint::Fill(1)]).areas(right);
     let title = format!(" {}: {} bots, {} of bot time ", group.name.to_lowercase().replace('_', " "), group.bots, duration(total));
     draw_share_table(f, &title, "activity", activities, total, top);
@@ -415,18 +502,21 @@ fn hours(s: f64) -> String {
 }
 
 /// Rows of (name, seconds, bots on it now), biggest first, with each row's share of `total`.
-fn draw_share_table(f: &mut Frame, title: &str, what: &str, mut items: Vec<(String, f64, usize)>, total: f64, area: Rect) {
-    items.retain(|(_, s, now)| *s >= 0.5 || *now > 0);
+/// A row of a share table: name, seconds, bots on it now, the name's color.
+type Share = (String, f64, usize, Option<Color>);
+
+fn draw_share_table(f: &mut Frame, title: &str, what: &str, mut items: Vec<Share>, total: f64, area: Rect) {
+    items.retain(|(_, s, now, _)| *s >= 0.5 || *now > 0);
     items.sort_by(|a, b| b.1.total_cmp(&a.1));
     let bar_w = area.width.saturating_sub(12 + 10 + 7 + 6 + 8).clamp(5, 40) as usize;
-    let rows = items.iter().map(|(name, s, now)| {
+    let rows = items.iter().map(|(name, s, now, color)| {
         let p = if total > 0.0 { *s * 100.0 / total } else { 0.0 };
         let filled = ((p / 100.0) * bar_w as f64).round() as usize;
         Row::new(vec![
-            Cell::from(name.clone()),
+            Cell::from(name.clone()).style(color.map_or(Style::new(), |c| Style::new().fg(c))),
             Cell::from(duration(*s)),
             Cell::from(format!("{p:>5.1}")),
-            Cell::from(Line::from(vec![Span::styled("█".repeat(filled.min(bar_w)), Style::new().fg(Color::Cyan)), Span::styled("░".repeat(bar_w - filled.min(bar_w)), DIM)])),
+            Cell::from(Line::from(vec![Span::styled("█".repeat(filled.min(bar_w)), Style::new().fg(color.unwrap_or(Color::Cyan))), Span::styled("░".repeat(bar_w - filled.min(bar_w)), DIM)])),
             Cell::from(if *now > 0 { now.to_string() } else { String::new() }),
         ])
     });
@@ -439,7 +529,7 @@ fn draw_share_table(f: &mut Frame, title: &str, what: &str, mut items: Vec<(Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aion_botview::{BotTime, EffectView, ProcessView, TimeView};
+    use aion_botview::{BotTime, EffectView, GroupView, MemberView, ProcessView, TimeView};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -470,6 +560,19 @@ mod tests {
         detail.effects.push(EffectView { skill: 1, name: "Blessing".into(), level: 1, secs_left: Some(90), debuff: false, own: true });
         detail.effects.push(EffectView { skill: 2, name: "Poison".into(), level: 1, secs_left: None, debuff: true, own: false });
         detail.activity_s.insert(Activity::Quest, 600.0);
+        let member = |object_id, name: &str, bot, online| MemberView {
+            object_id,
+            name: name.into(),
+            class: "SPIRIT_MASTER".into(),
+            level: 24,
+            hp_pct: 85,
+            mp_pct: 40,
+            map_id: 0,
+            online,
+            flying: object_id == 7,
+            bot,
+        };
+        detail.group = Some(GroupView { id: 9, leader: 7, alliance: false, members: vec![member(7, "Botlead", true, true), member(8, "Stattek", false, true), member(10, "Botgone", true, false)], following: Some(7) });
         let time = TimeView {
             uptime_s: 700,
             bots: bots
@@ -487,6 +590,21 @@ mod tests {
                 .collect(),
         };
         Snapshot { bots, process: Some(ProcessView { bots: 3, ..Default::default() }), time: Some(time), detail: Some(detail), error: None, fetched_at: None }
+    }
+
+    #[test]
+    fn group_names_are_colored_by_role() {
+        let bot = |name: &str, group_role| BotSummary { name: name.into(), account: "bot0400".into(), group_role, ..Default::default() };
+        assert_eq!(name_span(&bot("Botlead", GroupRole::Leader)).style.fg, Some(LEADER));
+        assert_eq!(name_span(&bot("Botmem", GroupRole::Member)).style.fg, Some(MEMBER));
+        assert_eq!(name_span(&bot("Botsolo", GroupRole::Solo)).style.fg, None);
+        assert_eq!(name_span(&bot("", GroupRole::Solo)).content, "bot0400", "the account before a name");
+    }
+
+    #[test]
+    fn every_activity_has_its_own_color() {
+        let colors: HashSet<String> = Activity::ALL.iter().map(|a| format!("{:?}", activity_color(*a))).collect();
+        assert_eq!(colors.len(), Activity::ALL.len());
     }
 
     /// Both tabs, every grouping, wide and narrow screens: nothing panics, the data shows.
@@ -512,6 +630,14 @@ mod tests {
                 term.draw(|f| draw(f, &mut app, &snap, &rows)).unwrap();
                 let text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
                 assert!(text.contains("Bot401") && text.contains("Blessing") && text.contains("reconnecting"), "{text}");
+                assert!(text.contains("HP █████  85%") && text.contains("MP ██░░░  40%") && text.contains("(player)") && text.contains("offline"), "{text}");
+                if std::env::var("SHOW_SCREEN").is_ok() {
+                    let buf = term.backend().buffer();
+                    for y in 0..buf.area.height {
+                        let line: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect();
+                        println!("{}", line.trim_end());
+                    }
+                }
             }
         }
     }
