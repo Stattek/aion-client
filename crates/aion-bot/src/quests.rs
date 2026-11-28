@@ -401,6 +401,9 @@ pub struct Brain {
     starting_class_name: &'static str,
     reward_group: &'static str,
     shelved: HashMap<u32, Instant>,
+    /// Quests held back until then (`hold`): unlike shelving, progress doesn't end it (2947's
+    /// timer and deaths move its var while it is held).
+    holds: HashMap<u32, Instant>,
     failures: HashMap<u32, u32>,
     attempts: HashMap<u32, Attempts>,
     /// Map → ways out of it.
@@ -492,6 +495,7 @@ impl Brain {
             starting_class_name: class_name(aion_client::combat::starting_class_of(class_id)),
             reward_group: class_reward_group(class_id),
             shelved: HashMap::new(),
+            holds: HashMap::new(),
             failures: HashMap::new(),
             attempts: HashMap::new(),
             edges,
@@ -652,6 +656,9 @@ impl Brain {
     /// Holds a quest back for `d` without counting it as a failure (a party run given up).
     pub fn hold(&mut self, quest: u32, why: &str, d: Duration) {
         self.shelve_for(quest, why, d, false);
+        let until = Instant::now() + d;
+        let e = self.holds.entry(quest).or_insert(until);
+        *e = (*e).max(until);
     }
 
     /// Our quests in progress that happen in this instance.
@@ -975,7 +982,8 @@ impl Brain {
     }
 
     fn shelved(&self, quest: u32) -> bool {
-        self.shelved.get(&quest).is_some_and(|until| Instant::now() < *until)
+        let now = Instant::now();
+        self.shelved.get(&quest).is_some_and(|until| now < *until) || self.holds.get(&quest).is_some_and(|until| now < *until)
     }
 
     pub fn shelve(&mut self, quest: u32, why: &str) {
@@ -1349,6 +1357,7 @@ impl Brain {
         self.note_offers(world);
         let now = Instant::now();
         self.shelved.retain(|_, until| *until > now);
+        self.holds.retain(|_, until| *until > now);
         // the way to the player leading us is shut by a quest: that quest, nothing else
         if !self.unlock.is_empty() {
             let opens = self.unlock.clone();
@@ -2017,6 +2026,11 @@ fn q_known_source(data: &GameData, item: u32) -> bool {
 const KINAH: u32 = 182_400_001;
 
 /// What we have of `quest`, for start conditions.
+/// Every quest we have a state for, as start conditions see it (`progress`), for `coord::QuestView`.
+pub fn quest_progress(world: &World) -> HashMap<u32, QuestProgress> {
+    world.completed.keys().chain(world.quests.keys()).map(|&q| (q, progress(world, q))).collect()
+}
+
 fn progress(world: &World, quest: u32) -> QuestProgress {
     if world.is_completed(quest) {
         return QuestProgress::Complete;
@@ -2846,6 +2860,19 @@ mod tests {
     /// Only real give-ups reach the ledger: a quest set aside for having nothing to do here, or
     /// held back, isn't one, and a shelved quest isn't counted again (2026-11-27: 416 of 526 quests
     /// "hopeless" from bulk "nothing left to try").
+    /// A hold outlasts quest progress, shelving doesn't (2947's var moves on a death or the
+    /// timer while the bot is meant to stay away).
+    #[test]
+    fn holds_outlast_progress() {
+        let (mut brain, _) = world_quests();
+        brain.hold(90, "keeps dying in its instance", Duration::from_secs(60));
+        brain.shelve(91, "no target");
+        for quest_id in [90, 91] {
+            brain.progressed(&QuestEntry { quest_id, status: quest_status::START, vars: 6 });
+        }
+        assert!(brain.shelved(90) && !brain.shelved(91));
+    }
+
     #[test]
     fn ledger_counts_real_give_ups_once() {
         let (mut brain, _) = world_quests();
@@ -2896,6 +2923,19 @@ mod tests {
         world.quests.insert(2947, q);
         assert!(matches!(brain.active_task(&world, &q), Some(Task::Kill { quest: 2947, .. })), "{:?}", brain.active_task(&world, &q));
         assert_eq!(brain.route(&world, &[320090000]), Some((700368, Hop::Portal { dialog: None })));
+    }
+
+    /// Against the server data: only NPCs that offer BUY sell. Broker 798056 in Pandaemonium has
+    /// a trade list too but no BUY (2026-11-27: 567 waited for its list for 2960's 169300005).
+    #[test]
+    fn sellers_offer_buy() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = GameData::load(std::path::Path::new(&dir)).unwrap();
+        let sellers = &data.quests.sold_by[&169300005];
+        assert!(!sellers.contains(&798056) && !sellers.is_empty(), "{sellers:?}");
+        let npcs: std::collections::BTreeSet<u32> = data.quests.sold_by.values().flatten().copied().collect();
+        assert!(npcs.iter().all(|n| data.quests.npc(*n).is_none_or(|t| t.func_dialogs.is_empty() || t.sells())));
+        eprintln!("{} selling NPCs for {} items", npcs.len(), data.quests.sold_by.len());
     }
 
     /// Against the server data: missions the server hands out itself have no starter to fetch.

@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use aion_data::{QuestProgress, QuestTemplate};
 use aion_proto::game::types::Position;
 
 /// How long a member drives before the next one gets a turn, unless its quest keeps moving:
@@ -107,6 +108,40 @@ pub struct Coordinator {
     chat: Mutex<ChatBoard>,
     /// Hunting spots taken: (map, spot rounded to `GRIND_CELL` m) → bot (object id) → when.
     grind: Mutex<HashMap<(u32, i32, i32), HashMap<u32, Instant>>>,
+    /// Each bot's quests by character name (`publish_quests`), for quest sharing.
+    quest_views: Mutex<HashMap<String, QuestView>>,
+}
+
+/// A published `QuestView` older than this is no use.
+const QUEST_VIEW_FRESH: Duration = Duration::from_secs(60);
+
+/// One bot's level and quests as the others see them: enough to tell whether it could take a
+/// shared quest (the server's start conditions turned down 2 147 shares on 2026-11-27).
+#[derive(Debug, Clone)]
+pub struct QuestView {
+    pub level: u8,
+    /// Quests completed or in the quest list (anything missing is `Unknown`).
+    pub quests: HashMap<u32, QuestProgress>,
+    at: Instant,
+}
+
+impl QuestView {
+    pub fn new(level: u8, quests: HashMap<u32, QuestProgress>) -> Self {
+        Self { level, quests, at: Instant::now() }
+    }
+
+    pub fn progress(&self, quest: u32) -> QuestProgress {
+        self.quests.get(&quest).copied().unwrap_or(QuestProgress::Unknown)
+    }
+
+    /// Whether this bot could start `t` if it were shared: within its levels, not already taken
+    /// or done, its prerequisites met.
+    pub fn could_take(&self, t: &QuestTemplate) -> bool {
+        t.min_level <= self.level
+            && (t.max_level == 0 || self.level <= t.max_level)
+            && !matches!(self.progress(t.id), QuestProgress::Active | QuestProgress::Complete)
+            && t.start_conditions_met(|q| self.progress(q))
+    }
 }
 
 /// Hunting spots closer than this are one spot for `Coordinator::grind_users`.
@@ -208,6 +243,16 @@ impl Coordinator {
     pub fn grind_users(&self, map: u32, x: f32, y: f32, me: u32) -> usize {
         let spots = self.grind.lock().unwrap();
         spots.get(&grind_key(map, x, y)).map_or(0, |users| users.iter().filter(|(bot, at)| **bot != me && at.elapsed() < GRIND_CLAIM).count())
+    }
+
+    /// Our quests as they are now, for the others' quest sharing.
+    pub fn publish_quests(&self, name: &str, view: QuestView) {
+        self.quest_views.lock().unwrap().insert(name.to_string(), view);
+    }
+
+    /// A bot's quests, if it published them lately.
+    pub fn quest_view(&self, name: &str) -> Option<QuestView> {
+        self.quest_views.lock().unwrap().get(name).filter(|v| v.at.elapsed() < QUEST_VIEW_FRESH).cloned()
     }
 
     pub fn add_bot_name(&self, name: &str) {

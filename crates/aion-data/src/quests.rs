@@ -305,6 +305,11 @@ impl NpcTemplate {
         self.func_dialogs.contains(&3)
     }
 
+    /// A shop that sells: offers BUY (2).
+    pub fn sells(&self) -> bool {
+        self.func_dialogs.contains(&2)
+    }
+
     /// A broker (OPEN_VENDOR, 33).
     pub fn brokers(&self) -> bool {
         self.func_dialogs.contains(&33)
@@ -392,6 +397,15 @@ impl QuestData {
             spawns.entry(id).or_default().extend(spots);
         }
         let (gather_sources, gather_skill, gather_limits) = load_gather_sources(&static_data.join("gatherables/gatherable_templates.xml"))?;
+        let npcs = load_npcs(&static_data.join("npcs/npc_templates.xml"))?;
+        let mut sold_by = load_shops(static_data)?;
+        // a trade list alone makes no shop: the NPC must offer BUY (2026-11-27: broker 798056 has
+        // one, the server never sent its list, `purchase failed stage=List`); unknown NPCs and ones
+        // without `func_dialogs` stay
+        for sellers in sold_by.values_mut() {
+            sellers.retain(|n| npcs.get(n).is_none_or(|t| t.func_dialogs.is_empty() || t.sells()));
+        }
+        sold_by.retain(|_, sellers| !sellers.is_empty());
         Ok(Self {
             quests,
             spawns,
@@ -399,9 +413,9 @@ impl QuestData {
             gather_sources,
             gather_skill,
             gather_limits,
-            sold_by: load_shops(static_data)?,
+            sold_by,
             crafted: load_crafted(&static_data.join("recipe/recipe_templates.xml"))?,
-            npcs: load_npcs(&static_data.join("npcs/npc_templates.xml"))?,
+            npcs,
             zones: load_zones(&static_data.join("zones"))?,
         })
     }

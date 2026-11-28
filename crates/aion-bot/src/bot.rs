@@ -69,6 +69,11 @@ const STUCK_AFTER: u32 = 5;
 /// Asmodian exit of the Triniel arena, 320090000, is the arena's own start point in Pandaemonium,
 /// (275.9, 295.7, 163.5); bots logging in there waited 5 min for `escape::TRAPPED_FOR`).
 const LANDED_STUCK: Duration = Duration::from_secs(120);
+/// Deaths in a solo instance on one quest within `SOLO_DEATHS_WITHIN` that hold the quest for
+/// `SOLO_DEATHS_HOLD`.
+const SOLO_DEATHS: usize = 2;
+const SOLO_DEATHS_WITHIN: Duration = Duration::from_secs(30 * 60);
+const SOLO_DEATHS_HOLD: Duration = Duration::from_secs(30 * 60);
 const STUCK_RADIUS: f32 = 10.0;
 /// Widest gap a stuck bot walks straight across (a normal jump clears `LeapLimits::gap`, 3.5 m).
 const STUCK_GAP: f32 = 8.0;
@@ -730,6 +735,8 @@ struct Bot<'a> {
     /// When we last came into the world or onto a map (login, teleport, revive): stuck right
     /// after that is a bad landing (`LANDED_STUCK`).
     arrived_at: Instant,
+    /// Deaths in a solo instance per quest we were on, when (`SOLO_DEATHS`).
+    solo_deaths: HashMap<u32, Vec<Instant>>,
     /// How long no way out has been found (`escape`).
     trap: escape::Trap,
     /// The fortress siege we take part in (`siege`).
@@ -808,6 +815,7 @@ async fn play(
         kill_watch: None,
         no_paths: (0, Position::default()),
         arrived_at: Instant::now(),
+        solo_deaths: HashMap::new(),
         trap: escape::Trap::new(escape_now),
         siege: siege::SiegePlan::new(siege_now),
         quest_walk: None,
@@ -1611,6 +1619,28 @@ impl Bot<'_> {
         self.no_paths.0 >= STUCK_AFTER
     }
 
+    /// Died in a solo instance on a quest: the `SOLO_DEATHS`th time within `SOLO_DEATHS_WITHIN`, the
+    /// quest is held for `SOLO_DEATHS_HOLD` (2026-11-27: 24 of 34 tries at 2947's arena ended in
+    /// death, bots going straight back in after each). Gear for under-geared bots: TODO 24.
+    fn died_in_solo_instance(&mut self) {
+        let map = self.world.world_id;
+        let Some(quest) = self.quest_task.as_ref().map(|t| t.quest()).filter(|q| *q != 0) else { return };
+        if !self.travel.as_ref().is_some_and(|t| t.data.travel.solo_instance(map)) {
+            return;
+        }
+        let now = Instant::now();
+        let deaths = self.solo_deaths.entry(quest).or_default();
+        deaths.retain(|t| now.duration_since(*t) < SOLO_DEATHS_WITHIN);
+        deaths.push(now);
+        if deaths.len() >= SOLO_DEATHS {
+            deaths.clear();
+            info!(quest, map, hold_s = SOLO_DEATHS_HOLD.as_secs(), "keeps dying in its instance: leaving the quest a while");
+            if let Some(b) = self.brain.as_mut() {
+                b.hold(quest, "keeps dying in its instance", SOLO_DEATHS_HOLD);
+            }
+        }
+    }
+
     /// Counts a path not found from `from`; on becoming stuck, the spots and quests given up as
     /// out of reach meanwhile get another chance (they were out of reach only from here).
     fn no_path_from(&mut self, from: Position) {
@@ -1949,6 +1979,7 @@ impl Bot<'_> {
                     self.killers.retain(|_, t| t.elapsed() < KILLER_AVOID);
                     self.killers.insert(killer, at);
                 }
+                self.died_in_solo_instance();
                 self.group_plan.died();
                 self.siege.died();
                 self.bind.died(self.world.world_id, self.world.position);
@@ -2112,6 +2143,7 @@ impl Bot<'_> {
             }
             WorldEvent::Respawned => {
                 self.arrived_at = Instant::now();
+                self.trap.arrived();
                 // (also how a Return / Escape teleport arrives: before the state is reset)
                 self.on_escape_teleport();
                 self.after_revive();
@@ -2242,7 +2274,11 @@ impl Bot<'_> {
             WorldEvent::QuestChanged(q) => {
                 let name = self.brain.as_ref().map(|b| b.name(q.quest_id).to_string()).unwrap_or_default();
                 info!(quest = q.quest_id, name, status = q.status, var0 = q.var(0), "quest update");
-                self.trap.cleared(); // getting something done: not trapped
+                // getting something done: not trapped (a quest dropped or given up is no way out:
+                // 529 on 2026-11-27 lost its "landed" clock to a work order it let go)
+                if q.status != quest_status::NONE {
+                    self.trap.cleared();
+                }
                 Stats::inc(&self.stats.quest_updates);
                 self.pace_quest(q.quest_id, q.status);
                 if q.status == quest_status::COMPLETE {

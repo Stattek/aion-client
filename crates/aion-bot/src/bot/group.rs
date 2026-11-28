@@ -48,7 +48,7 @@ use rand::Rng;
 use tracing::{debug, info, warn};
 
 use super::{AirRoute, Bot, Goal, State};
-use crate::coord::{Want, COORD};
+use crate::coord::{QuestView, Want, COORD};
 use crate::quests::{Brain, Location, Task};
 use crate::Behavior;
 
@@ -89,6 +89,8 @@ const RESHARE_AFTER: Duration = Duration::from_secs(5 * 60);
 /// The server shares a quest only with members this close (`gameserver.playergroup.maxdistance`
 /// 100, CM_QUEST_SHARE), a little less for the members' positions lagging.
 const SHARE_RANGE: f32 = 90.0;
+/// How often a bot in a group publishes its quests to the coordinator.
+const QUEST_PUBLISH_EVERY: Duration = Duration::from_secs(10);
 /// Between two leave requests for the same group (`group_tick`).
 const LEAVE_RETRY: Duration = Duration::from_secs(10);
 const HEAL_BELOW: u32 = 75;
@@ -284,6 +286,8 @@ pub(super) struct GroupPlan {
     /// only for a member who joined since, and not within `RESHARE_AFTER`.
     shared: HashMap<u32, Instant>,
     next_share: Instant,
+    /// When to publish our quests to the coordinator next (`QuestView`).
+    next_publish: Instant,
     /// When a member last joined (`members_seen` grew).
     joined_at: Option<Instant>,
     /// Members of the group last time (a new one gets our quests offered again).
@@ -396,6 +400,7 @@ impl GroupPlan {
             next_touch: now,
             shared: HashMap::new(),
             next_share: now,
+            next_publish: now,
             joined_at: None,
             members_seen: 0,
             held_since: None,
@@ -1326,6 +1331,12 @@ impl Bot<'_> {
     /// Shares our next active quest with the group (one every 2 s) while another of our bots is
     /// in it; a member joining gets them all offered again.
     fn share_quests(&mut self, s: &Session, now: Instant) -> Result<(), ClientError> {
+        // what we could take, for the bots sharing with us
+        if now >= self.group_plan.next_publish && self.world.group.is_some() && !self.group_plan.name.is_empty() {
+            let view = QuestView::new(self.world.stats.level.min(255) as u8, crate::quests::quest_progress(&self.world));
+            COORD.publish_quests(&self.group_plan.name, view);
+            self.group_plan.next_publish = now + QUEST_PUBLISH_EVERY;
+        }
         // sharing quests is annoying to players
         if self.player_led() {
             return Ok(());
@@ -1341,12 +1352,13 @@ impl Bot<'_> {
         // the bots the server would share with now: online, on our map, in range (2026-11-27: 1 493
         // of ~2 750 shares answered "no group members to share the quest with")
         let (map, pos) = (self.world.world_id, self.world.position);
-        let near: Vec<u8> = g
+        // (with their published quests: 2 147 shares on 2026-11-27 went to members who had the
+        // quest already or lacked its prerequisites)
+        let near: Vec<(u8, Option<QuestView>)> = g
             .members
             .values()
             .filter(|m| m.online && m.info.map_id == map && m.info.position.distance(&pos) <= SHARE_RANGE)
-            .filter(|m| m.info.name.as_deref().is_some_and(|n| COORD.is_bot_name(n)))
-            .map(|m| m.info.level)
+            .filter_map(|m| m.info.name.as_deref().filter(|n| COORD.is_bot_name(n)).map(|n| (m.info.level, COORD.quest_view(n))))
             .collect();
         let p = &mut self.group_plan;
         if size > p.members_seen {
@@ -1373,7 +1385,7 @@ impl Bot<'_> {
             .values()
             .filter(|q| q.status == aion_proto::game::sm::quest_status::START && due(q.quest_id))
             .map(|q| q.quest_id)
-            .filter(|&id| data.quests.get(id).is_some_and(|t| !t.cannot_share && near.iter().any(|&l| level_allows(t, l))) && !data.solo(id) && brain.worth_sharing(&self.world, id))
+            .filter(|&id| data.quests.get(id).is_some_and(|t| !t.cannot_share && near.iter().any(|(l, view)| member_may_take(t, *l, view.as_ref()))) && !data.solo(id) && brain.worth_sharing(&self.world, id))
             .min();
         if let Some(quest) = next {
             info!(quest, name = brain.name(quest), "sharing quest");
@@ -1791,9 +1803,31 @@ fn level_allows(t: &QuestTemplate, level: u8) -> bool {
     t.min_level <= level && (t.max_level == 0 || level <= t.max_level)
 }
 
+/// A member of `level` could take `t` if we shared it: by its published quests when we have them
+/// (`QuestView::could_take`), else by its level alone.
+fn member_may_take(t: &QuestTemplate, level: u8, view: Option<&QuestView>) -> bool {
+    view.map_or_else(|| level_allows(t, level), |v| v.could_take(t))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A member's published quests decide: one with the quest already, or done with it, or without
+    /// its prerequisite, isn't offered it; without a view only its level counts.
+    #[test]
+    fn shares_only_what_a_member_could_take() {
+        use aion_data::{QuestProgress, StartCondition};
+        let mut t = QuestTemplate::new(30);
+        t.min_level = 20;
+        t.start_conditions.push(StartCondition { finished: vec![29], ..Default::default() });
+        let view = |quests: &[(u32, QuestProgress)]| QuestView::new(25, quests.iter().copied().collect());
+        assert!(member_may_take(&t, 25, Some(&view(&[(29, QuestProgress::Complete)]))));
+        assert!(!member_may_take(&t, 25, Some(&view(&[]))), "prerequisite 29 not done");
+        assert!(!member_may_take(&t, 25, Some(&view(&[(29, QuestProgress::Complete), (30, QuestProgress::Active)]))));
+        assert!(!member_may_take(&t, 25, Some(&view(&[(29, QuestProgress::Complete), (30, QuestProgress::Complete)]))));
+        assert!(member_may_take(&t, 25, None) && !member_may_take(&t, 19, None));
+    }
 
     #[test]
     fn shares_only_within_the_quest_levels() {

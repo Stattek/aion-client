@@ -558,7 +558,12 @@ Bot behaviour still to build, in order.
     ground cast Return within ~1 min. 22.6 (instance wait) didn't come up.
     1. 2947 arena: 24 of 34 finished attempts ended in death. Bots of level 25-27 (mostly Bards and
        Clerics) go in alone (one player only) against packs of 4-5 level-25 spirits (11 in all, three
-       spots); 2 bots (505, 555) reached the 10 kills by the end of the log.
+       spots); 2 bots (505, 555) reached the 10 kills by the end of the log. Gear matters too:
+       GM-leveled 553 (level 43 Assassin, starting gear) took ~15 s per level-25 spirit and died with 4
+       on it (see 24). Fixed in part (unit-tested, not live-tested): two deaths in a solo instance on one
+       quest within 30 min hold the quest 30 min (`died_in_solo_instance`). Holds now outlast quest
+       progress (`Brain::holds`; `progressed()` used to end them at the next var change, which also
+       undid 23.2's hold). Fighting packs alone stays open.
     2. Back into the arena within 10 min: the same instance, its dead monsters don't come back; 4
        attempts walked between empty spots the whole four minutes (519, 501, 509, 553: 0 kills).
        Fixed (not live-tested): every spawn spot of a solo instance checked with nothing left, the
@@ -569,10 +574,29 @@ Bot behaviour still to build, in order.
        is more than `NPC_REACH` + 1 m away.
     4. Quest shares refused for start conditions: 2 147 times 1100003 for 1 546 shares. Members already
        have the quest or lack its prerequisites; the bots could tell each other their quests (COORD).
+       Fixed (unit-tested, not live-tested): bots in a group publish their level and quests every 10 s
+       (`COORD.publish_quests`, `QuestView`); a quest is shared only if an in-range bot member could take
+       it (`QuestView::could_take`: levels, not taken or done, start conditions), else by level alone.
     5. 529 landed off Pandaemonium's ground but cast Return only after 5 min: something cleared
        `Trap::landed` before the minute was up.
+       Cause: dropping work order 6004 (status 0) is a quest update, and every update cleared the trap,
+       `landed` with it. Fixed (unit-tested): updates to status 0 don't clear it, and `landed` lasts
+       until the next arrival (`Trap::arrived` on respawn/teleport), not the next way out.
     6. 567 couldn't buy 169300005 (quest 2960) from stall merchant 798056 in Pandaemonium (z 209.8):
        no list came back (`purchase failed stage=List`, 6 tries in 42 s), no system message.
+       Cause: 798056 is a broker (`func_dialogs` 33, no 2 BUY) with an `npc_trade_list.xml` entry.
+       Fixed (data-tested): `sold_by` keeps only NPCs that offer BUY (`NpcTemplate::sells`) or list no
+       dialogs at all; 1 108 sellers for 15 602 items remain. Test `sellers_offer_buy`.
     7. 556 with a full cube took 10 min to reach a merchant 938 m away (fights on the way, 6 "cube full"
        refusals of loot meanwhile).
     Still open from 22: 7 (Chanter 549: 0 XP again, 12 heal warnings) and 8 (work orders).
+24. **Gear for bots that skipped their levels** (not built). GM-leveled bots (40+) wear their starting
+    gear: 553 (level 43 Assassin) needed ~15 s per level-25 spirit in 2947's arena and died with 4 on it;
+    the level-40 bots are also most of the 25 with no experience. Two ways:
+    - do the campaign quests in order: their rewards include gear (weight the campaign's gear rewards
+      higher for an under-geared bot; `--quests campaign-first` already plays them in order);
+    - buy gear from the coin merchants with the bronze, silver, gold and platinum coins picked up while
+      leveling: the best piece per slot the coins in the cube afford, compared by gear score (as
+      `best_reward` / `bot/gear.rs` choose rewards).
+    Needs: coin-priced trade lists (`load_shops` skips them today: "only kinah shops"), a measure of
+    being under-geared (gear score against level), and a shopping trip like selling (`bags.rs`).

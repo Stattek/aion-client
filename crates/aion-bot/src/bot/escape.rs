@@ -128,12 +128,17 @@ impl Trap {
         self.return_failed = false;
         self.logged = false;
         self.abroad = false;
-        self.landed = false;
     }
 
-    /// Stuck right after arriving: nothing here was a way anywhere to begin with.
+    /// Stuck right after arriving: nothing here was a way anywhere to begin with. Lasts until we
+    /// arrive somewhere else (`arrived`), not just until the next way out.
     pub(super) fn landed(&mut self) {
         self.landed = true;
+    }
+
+    /// Arrived on a map (login, teleport, revive): where we were stuck is behind us.
+    pub(super) fn arrived(&mut self) {
+        self.landed = false;
     }
 
     /// Something other than wandering got under way (a walk to a goal, a fight, a teleport).
@@ -347,10 +352,15 @@ mod tests {
         trap.landed();
         assert!(!trap.due(t0 + Duration::from_secs(59)));
         assert!(trap.due(t0 + LANDED_TRAPPED_FOR));
-        // a way out: the ordinary wait again
+        // a way out (a path, a quest update) keeps the short wait: we are still where we landed
         trap.cleared();
         trap.blocked(t0 + Duration::from_secs(100));
-        assert!(!trap.due(t0 + Duration::from_secs(100) + LANDED_TRAPPED_FOR));
+        assert!(trap.due(t0 + Duration::from_secs(100) + LANDED_TRAPPED_FOR));
+        // somewhere else: the ordinary wait again
+        trap.arrived();
+        trap.cleared();
+        trap.blocked(t0 + Duration::from_secs(200));
+        assert!(!trap.due(t0 + Duration::from_secs(200) + LANDED_TRAPPED_FOR));
     }
 
     #[test]
