@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use aion_proto::game::sm::{
-    door_state, emotion, group_event, loot_status, quest_status, Application, GroupLoot, GroupMember, ItemState, NpcInfo, QuestEntry, Recruitment, ServerPacket, SiegeLoc, StatsInfo,
+    door_state, effect_slot, emotion, group_event, loot_status, quest_status, AbnormalEffect, Application, GroupLoot, GroupMember, ItemState, NpcInfo, QuestEntry, Recruitment, ServerPacket, SiegeLoc, StatsInfo,
 };
 use aion_proto::game::types::Position;
 
@@ -175,6 +175,46 @@ pub struct World {
     /// Instance entries used and their cooldowns (SM_INSTANCE_INFO): player (we and team members
     /// the server told us about) → cooldown id (`instance_cooltimes.xml`) → state.
     pub instance_entries: HashMap<u32, HashMap<u32, InstanceEntryState>>,
+    /// Our own buffs and debuffs (SM_ABNORMAL_STATE), with when each ends (`None`: no end shown).
+    pub effects: Vec<Effect>,
+    /// The `AbnormalState` bit set from the last SM_ABNORMAL_STATE (stun, root, sleep, …).
+    pub abnormals: u64,
+}
+
+/// One of our own effects (SM_ABNORMAL_STATE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Effect {
+    pub skill: u16,
+    pub level: u8,
+    /// Who cast it.
+    pub effector: u32,
+    /// `effect_slot`: BUFF, DEBUFF, CHANT, …
+    pub slot: u8,
+    pub ends: Option<Instant>,
+}
+
+impl Effect {
+    /// A debuff (the DEBUFF slot; soul sickness, SPEC2, counts too).
+    pub fn is_debuff(&self) -> bool {
+        matches!(self.slot, effect_slot::DEBUFF | effect_slot::SPEC2)
+    }
+
+    pub fn left(&self, now: Instant) -> Option<Duration> {
+        self.ends.map(|e| e.saturating_duration_since(now))
+    }
+}
+
+/// SM_ABNORMAL_STATE as the client applies it (`SM_ABNORMAL_STATE_Handler` 0x1036e030): the effects
+/// in the slots of `slots` (`1 << slot`) go, then the packet's are added.
+fn apply_effects(effects: &mut Vec<Effect>, slots: u8, new: &[AbnormalEffect], now: Instant) {
+    effects.retain(|e| e.slot >= 8 || slots & (1 << e.slot) == 0);
+    effects.extend(new.iter().map(|e| Effect {
+        skill: e.skill,
+        level: e.level,
+        effector: e.effector,
+        slot: e.slot,
+        ends: (e.remaining_ms > 0).then(|| now + Duration::from_millis(e.remaining_ms as u64)),
+    }));
 }
 
 /// One instance's entry count of a player.
@@ -642,6 +682,10 @@ impl World {
                 self.fp = *current;
                 self.max_fp = *max;
             }
+            ServerPacket::AbnormalState { abnormals, slots, effects } => {
+                self.abnormals = *abnormals;
+                apply_effects(&mut self.effects, *slots, effects, Instant::now());
+            }
             ServerPacket::Emotion { sender, emotion: emotion::FLY, speed, .. } if *sender == self.me => {
                 self.flying = true;
                 self.fly_speed = Some(*speed);
@@ -941,6 +985,23 @@ mod tests {
         assert!(w.apply(&list).is_none(), "re-sent after an item");
         w.loot_taken.retain(|c| *c != 50);
         assert!(matches!(w.apply(&list), Some(WorldEvent::LootListOpened(50))));
+    }
+
+    #[test]
+    fn effects_replace_their_slots() {
+        let mut w = World::new(1, 1, Position::default());
+        let e = |skill, slot, remaining_ms| AbnormalEffect { effector: 1, skill, level: 1, slot, remaining_ms };
+        w.apply(&ServerPacket::AbnormalState { abnormals: 0, slots: 127, effects: vec![e(10, effect_slot::BUFF, 60_000), e(20, effect_slot::DEBUFF, 0)] });
+        assert_eq!(w.effects.len(), 2);
+        assert!(w.effects[1].is_debuff() && w.effects[1].ends.is_none());
+        assert!(w.effects[0].left(Instant::now()).is_some_and(|l| l > Duration::from_secs(55)));
+        // only the BUFF slot: the debuff stays
+        w.apply(&ServerPacket::AbnormalState { abnormals: 0, slots: 1, effects: vec![e(11, effect_slot::BUFF, 1000)] });
+        let skills: Vec<u16> = w.effects.iter().map(|e| e.skill).collect();
+        assert_eq!(skills, vec![20, 11]);
+        // all slots, nothing left
+        w.apply(&ServerPacket::AbnormalState { abnormals: 0, slots: 127, effects: vec![] });
+        assert!(w.effects.is_empty());
     }
 
     #[test]

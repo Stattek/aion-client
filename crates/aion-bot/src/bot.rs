@@ -55,8 +55,10 @@ mod pulls;
 mod pvp;
 mod rest;
 mod rolls;
+mod status_view;
 use aion_data::FlyPath;
 use crate::stats::Stats;
+use crate::status::STATUS;
 use crate::{Args, Behavior, ClassChoice, RaceChoice};
 
 const MAP_LOAD: Duration = Duration::from_secs(3);
@@ -204,6 +206,7 @@ pub async fn run(
     // times, every 40 s, 2026-11-22): the waits between them double
     let mut quick_failures = 0u32;
     loop {
+        STATUS.connecting(index, &identity.account);
         let started = Instant::now();
         // each session runs in its own task so a panic only costs a reconnect
         let session_task = {
@@ -219,7 +222,10 @@ pub async fn run(
             }
         };
         match &result {
-            Ok(()) => return,
+            Ok(()) => {
+                STATUS.stopped(index, &identity.account, None);
+                return;
+            }
             // (logged out on purpose, see `STRANDED`)
             Err(ClientError::Unexpected(m)) if m == STRANDED => {
                 info!(account = %identity.account, wait_s = INSTANCE_DESTROY_WAIT, "logged out until the instance is gone")
@@ -227,6 +233,7 @@ pub async fn run(
             Err(e) => warn!(account = %identity.account, "bot stopped: {e}"),
         }
         if *stop.borrow() || !args.reconnect {
+            STATUS.stopped(index, &identity.account, result.err().map(|e| e.to_string()));
             return;
         }
         // the login server keeps a play key alive for a while after a dropped game connection
@@ -240,12 +247,19 @@ pub async fn run(
         if wait > base {
             warn!(account = %identity.account, failures = quick_failures, wait_s = wait, "failing again and again: waiting longer");
         }
+        STATUS.reconnecting(index, &identity.account, wait, result.err().map(|e| e.to_string()).unwrap_or_default());
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
-            _ = stop.changed() => return,
+            _ = stop.changed() => {
+                STATUS.stopped(index, &identity.account, None);
+                return;
+            }
         }
     }
 }
+
+/// How often a bot in the world publishes its status (`status_view`).
+const STATUS_EVERY: Duration = Duration::from_secs(1);
 
 /// A session shorter than this that ends in an error counts towards the back-off.
 const QUICK_FAILURE: Duration = Duration::from_secs(5 * 60);
@@ -387,7 +401,7 @@ async fn session(
     let gathering = GatherPlan::new(args.gather, args.aethertap, craft, args.train_first && index == first);
     let crafting = CraftPlan::new(args.craft_first && index == first);
     let instance = InstancePlan::new(!args.no_instances, args.instance_first && index == first);
-    let result = play(args, &mut s, world, skills, brain, nav, stats, stop, character.class_id, character.race, recruit_now, bind_now, sell_now, broker_now, escape_now, siege_now, elite_now, gathering, crafting, instance, character.name.clone(), advanced_class).await;
+    let result = play(args, index, &mut s, world, skills, brain, nav, stats, stop, character.class_id, character.race, recruit_now, bind_now, sell_now, broker_now, escape_now, siege_now, elite_now, gathering, crafting, instance, character.name.clone(), advanced_class).await;
     drop(in_world);
     match result {
         Ok(()) => {
@@ -637,6 +651,13 @@ struct WindstreamRun {
 }
 
 struct Bot<'a> {
+    /// Bot index (account `bot<index:04>`).
+    index: u32,
+    /// Character name.
+    name: String,
+    /// When we last published our status (`status_view`), and entered the world this session.
+    status_at: Instant,
+    entered_at: Instant,
     behavior: Behavior,
     world: World,
     home: Position,
@@ -786,6 +807,7 @@ struct Bot<'a> {
 
 async fn play(
     args: &Args,
+    index: u32,
     s: &mut Session,
     world: World,
     skills: Option<SkillBook>,
@@ -809,6 +831,10 @@ async fn play(
     advanced_class: Option<&'static str>,
 ) -> Result<(), ClientError> {
     let mut bot = Bot {
+        index,
+        name: name.clone(),
+        status_at: Instant::now(),
+        entered_at: Instant::now(),
         behavior: args.behavior,
         home: world.position,
         world,
@@ -925,6 +951,9 @@ async fn play(
                     return Err(ClientError::Timeout("server packets (300 s silence)"));
                 }
                 bot.step(s).await?;
+                if bot.status_at.elapsed() >= STATUS_EVERY {
+                    bot.publish_status();
+                }
                 // (not while we are in there with someone we follow: a player's party, a driver)
                 if bot.with_guide_in_instance() {
                     bot.stranded = None;
@@ -2073,6 +2102,7 @@ impl Bot<'_> {
                 self.stop_moving(s)?;
                 self.weapon_drawn = false;
                 Stats::inc(&self.stats.deaths);
+                STATUS.note_death(self.index);
                 if let Some((killer, at)) = self.world.attacked_by.filter(|(_, at)| at.elapsed() < KILLER_FRESH) {
                     debug!(killer, "killed by");
                     self.killers.retain(|_, t| t.elapsed() < KILLER_AVOID);
@@ -2091,6 +2121,7 @@ impl Bot<'_> {
                     || matches!(self.state, State::Moving { goal: Goal::Attack(t), .. } if t == id)
                 {
                     Stats::inc(&self.stats.kills);
+                    STATUS.note_kill(self.index);
                     if self.world.npcs.get(&id).is_some_and(|n| n.info.player) {
                         Stats::inc(&self.stats.pvp_kills);
                         info!(player = id, "killed the player who attacked us");

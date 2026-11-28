@@ -1,0 +1,124 @@
+//! A small HTTP/1.1 GET for the status API on this machine (one request per connection), and the
+//! poller thread that keeps the latest data.
+
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use aion_botview::{BotDetail, BotSummary, ProcessView, TimeView};
+use anyhow::{anyhow, bail, Context, Result};
+use serde::de::DeserializeOwned;
+
+const TIMEOUT: Duration = Duration::from_secs(2);
+
+/// `GET path` from `addr`: the body of a 200 response.
+pub fn get(addr: &str, path: &str) -> Result<Vec<u8>> {
+    let sock = addr.to_socket_addrs()?.next().ok_or_else(|| anyhow!("{addr}: no address"))?;
+    let mut c = TcpStream::connect_timeout(&sock, TIMEOUT)?;
+    c.set_read_timeout(Some(TIMEOUT))?;
+    c.set_write_timeout(Some(TIMEOUT))?;
+    write!(c, "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n")?;
+    let mut raw = Vec::new();
+    c.read_to_end(&mut raw)?;
+    parse_response(&raw)
+}
+
+fn parse_response(raw: &[u8]) -> Result<Vec<u8>> {
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| anyhow!("no HTTP header"))?;
+    let head = std::str::from_utf8(&raw[..split]).context("HTTP header")?;
+    let body = &raw[split + 4..];
+    let status: u16 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).ok_or_else(|| anyhow!("bad status line"))?;
+    if status != 200 {
+        bail!("HTTP {status}");
+    }
+    let chunked = head.lines().any(|l| {
+        let l = l.to_ascii_lowercase();
+        l.starts_with("transfer-encoding:") && l.contains("chunked")
+    });
+    if !chunked {
+        return Ok(body.to_vec());
+    }
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let eol = rest.windows(2).position(|w| w == b"\r\n").ok_or_else(|| anyhow!("bad chunk"))?;
+        let size = usize::from_str_radix(std::str::from_utf8(&rest[..eol])?.split(';').next().unwrap_or("").trim(), 16)?;
+        rest = &rest[eol + 2..];
+        if size == 0 {
+            return Ok(out);
+        }
+        if rest.len() < size {
+            bail!("short chunk");
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = rest.get(size + 2..).unwrap_or(&[]);
+    }
+}
+
+fn get_json<T: DeserializeOwned>(addr: &str, path: &str) -> Result<T> {
+    let body = get(addr, path)?;
+    serde_json::from_slice(&body).with_context(|| format!("{path}: JSON"))
+}
+
+/// The latest data from the API.
+#[derive(Debug, Default)]
+pub struct Snapshot {
+    pub bots: Vec<BotSummary>,
+    pub process: Option<ProcessView>,
+    pub time: Option<TimeView>,
+    pub detail: Option<BotDetail>,
+    /// The last poll's error (the data above is from before it).
+    pub error: Option<String>,
+    pub fetched_at: Option<Instant>,
+}
+
+/// What the screen wants polled.
+#[derive(Debug, Default)]
+pub struct Wants {
+    /// The bot whose detail to fetch (`u32::MAX`: none).
+    pub selected: AtomicU32,
+    pub time: AtomicBool,
+}
+
+/// Polls every `every` on its own thread until the process ends.
+pub fn spawn_poller(addr: String, every: Duration, wants: Arc<Wants>, snap: Arc<Mutex<Snapshot>>) {
+    std::thread::spawn(move || loop {
+        let started = Instant::now();
+        let result = (|| -> Result<()> {
+            let bots: Vec<BotSummary> = get_json(&addr, "/api/bots")?;
+            let process: ProcessView = get_json(&addr, "/api/process")?;
+            let selected = wants.selected.load(Relaxed);
+            let detail = if selected == u32::MAX { None } else { get_json::<BotDetail>(&addr, &format!("/api/bots/{selected}")).ok() };
+            let time = if wants.time.load(Relaxed) { Some(get_json::<TimeView>(&addr, "/api/time")?) } else { None };
+            let mut s = snap.lock().unwrap_or_else(|e| e.into_inner());
+            s.bots = bots;
+            s.process = Some(process);
+            s.detail = detail;
+            if time.is_some() {
+                s.time = time;
+            }
+            s.error = None;
+            s.fetched_at = Some(Instant::now());
+            Ok(())
+        })();
+        if let Err(e) = result {
+            snap.lock().unwrap_or_else(|e| e.into_inner()).error = Some(format!("{addr}: {e}"));
+        }
+        std::thread::sleep(every.saturating_sub(started.elapsed()));
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn responses() {
+        assert_eq!(parse_response(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n[]").unwrap(), b"[]");
+        assert!(parse_response(b"HTTP/1.1 404 Not Found\r\n\r\n").unwrap_err().to_string().contains("404"));
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n[1,\r\n2\r\n2]\r\n0\r\n\r\n";
+        assert_eq!(parse_response(chunked).unwrap(), b"[1,2]");
+    }
+}

@@ -46,6 +46,9 @@ PVP         ?= 1
 # async runtime worker threads (TOKIO_WORKER_THREADS); bots are tasks shared by all workers,
 # and path queries run on them, so more threads than cores adds no CPU
 THREADS     ?= $(shell nproc)
+# the status API for `make watch` (aion-botctl): plain HTTP, read-only, keep it on this machine;
+# empty = off
+API         ?= 127.0.0.1:7878
 EXTRA       ?=
 RUST_LOG    ?= info,aion_bot=debug
 # memory guards: the bot's own watchdog, and a hard address-space cap from the kernel
@@ -60,10 +63,12 @@ CHAT_FLAG := $(if $(filter 1,$(CHAT)),--chat,)
 PROFESSION_FLAGS := $(if $(filter 1,$(GATHER)),--gather,) $(if $(filter 1,$(AETHERTAP)),--aethertap,) $(if $(filter 1,$(CRAFT)),--craft,)
 INSTANCE_FLAG := $(if $(filter 1,$(INSTANCES)),--instances,--no-instances)
 PVP_FLAG := $(if $(filter 1,$(PVP)),--pvp,)
+API_FLAG := $(if $(API),--api $(API),)
 BOT = ./target/release/aion-bot
+BOTCTL = ./target/release/aion-botctl
 export AION_STATIC_DATA = $(STATIC_DATA)
 
-.PHONY: doors shields help build test run run-group run-broker run-escape run-siege run-train run-craft run-instance run-elite audit audit-xp nav
+.PHONY: doors shields help build test watch run run-group run-broker run-escape run-siege run-train run-craft run-instance run-elite audit audit-xp nav
 
 help:
 	@echo "make build      release build of the bot"
@@ -77,6 +82,7 @@ help:
 	@echo "make run-craft  same, with --craft-first (the first bot goes to its craft's master for work orders at once)"
 	@echo "make run-elite    same, with --elite-first (the first bot recruits a group and takes it to the nearest ELITE of its level; the party's tank pulls)"
 	@echo "make run-instance same, with --instance-first (the first bot gets a party for the nearest group instance of its level and leads it in)"
+	@echo "make watch      live view of a running \`make run\` (aion-botctl on API=$(API)): bots, their stats, buffs, tasks, time spent"
 	@echo "make audit      per-race quest coverage report"
 	@echo "make nav        build missing navmeshes into $(NAV)/ (all maps: ~20 min, 1.3 GB), and doors.txt"
 	@echo "make doors      only $(NAV)/doors.txt: the boxes of every door in the geodata (a second; bots ignore doors without it)"
@@ -91,7 +97,7 @@ help:
 	@echo "Run one bot process at a time; RUST_LOG=info,aion_client=trace logs every packet."
 
 build:
-	$(CARGO) build --release -p aion-bot
+	$(CARGO) build --release -p aion-bot -p aion-botctl
 
 test:
 	$(CARGO) test --release --workspace
@@ -106,7 +112,12 @@ run: build $(LOG_DIR)
 	RUST_LOG=$(RUST_LOG) TOKIO_WORKER_THREADS=$(THREADS) prlimit --as=$(AS_LIMIT) $(BOT) --login $(LOGIN) --bots $(BOTS) \
 		--behavior $(BEHAVIOR) --quests $(QUESTS) --nav $(NAV) --data $(STATIC_DATA) \
 		--duration $(DURATION) --max-rss-mb $(MAX_RSS_MB) --stagger-ms $(STAGGER_MS) \
-		--broker-price-factor $(BROKER_PRICE_FACTOR) --broker-relist-hours $(BROKER_RELIST_HOURS) --broker-relist-percent $(BROKER_RELIST_PERCENT) $(CHAT_FLAG) $(PROFESSION_FLAGS) $(INSTANCE_FLAG) $(PVP_FLAG) --player-loot $(PLAYER_LOOT) $(EXTRA) 2>&1 | tee "$(LOG_DIR)/$(LOG)"
+		--broker-price-factor $(BROKER_PRICE_FACTOR) --broker-relist-hours $(BROKER_RELIST_HOURS) --broker-relist-percent $(BROKER_RELIST_PERCENT) $(CHAT_FLAG) $(PROFESSION_FLAGS) $(INSTANCE_FLAG) $(PVP_FLAG) $(API_FLAG) --player-loot $(PLAYER_LOOT) $(EXTRA) 2>&1 | tee "$(LOG_DIR)/$(LOG)"
+
+# in a second terminal while `make run` is going
+watch:
+	$(CARGO) build --release -p aion-botctl
+	$(BOTCTL) --api $(API)
 
 run-group:
 	$(MAKE) run EXTRA="--recruit-first $(EXTRA)"

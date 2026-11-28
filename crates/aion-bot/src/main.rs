@@ -2,11 +2,13 @@
 //!
 //! `cargo run --release -p aion-bot -- --login 127.0.0.1:2106 --count 10 --duration 600`
 
+mod api;
 mod audit;
 mod bot;
 mod coord;
 mod quests;
 mod stats;
+mod status;
 mod xp;
 
 use std::sync::Arc;
@@ -224,6 +226,10 @@ pub struct Args {
     /// Seconds between status lines.
     #[arg(long, default_value_t = 30)]
     pub report_every: u64,
+    /// Serve what every bot is doing as JSON at this address (e.g. `127.0.0.1:7878`), for
+    /// `aion-botctl`. Plain HTTP, read-only: keep it on this machine (or the Tailscale address).
+    #[arg(long)]
+    pub api: Option<String>,
 }
 
 /// Resident memory of this process in MB (Linux `/proc/self/statm`; 0 elsewhere).
@@ -313,6 +319,17 @@ async fn main() -> anyhow::Result<()> {
     }
 
     spawn_memory_watchdog(args.max_rss_mb);
+    let api = match &args.api {
+        Some(addr) => {
+            let (addr, stats) = (addr.clone(), stats.clone());
+            Some(tokio::spawn(async move {
+                if let Err(e) = api::serve(&addr, &status::STATUS, stats).await {
+                    tracing::error!("status API stopped: {e}");
+                }
+            }))
+        }
+        None => None,
+    };
     let indices: Vec<u32> = args.bots.clone().map(|b| b.0).unwrap_or_else(|| (args.first..args.first + args.count).collect());
     info!(count = indices.len(), login = %args.login, behavior = ?args.behavior, "starting bots");
     let mut handles = Vec::new();
@@ -361,6 +378,9 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     reporter.abort();
+    if let Some(api) = api {
+        api.abort();
+    }
     if let Err(e) = xp::save_ledger(&args.xp_ledger) {
         tracing::warn!(file = %args.xp_ledger.display(), "saving quest times: {e}");
     }

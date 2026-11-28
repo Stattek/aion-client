@@ -159,6 +159,30 @@ pub struct GroupLoot {
 /// `SM_GROUP_LOOT.value` of the packet that ends a roll.
 pub const GROUP_LOOT_RESULT: u32 = 0xFFFF_FFFF;
 
+/// One of our own effects in SM_ABNORMAL_STATE (12 bytes; retail `SM_ABNORMAL_STATE_Handler`
+/// `0x1036e030` reads them in this order and adds each with `World_AddOwnAbnormalEffect`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbnormalEffect {
+    /// Who cast it (us for our own buffs).
+    pub effector: u32,
+    pub skill: u16,
+    pub level: u8,
+    /// `SkillTargetSlot` ordinal: 0 BUFF, 1 DEBUFF, 2 CHANT, 3 SPEC, 4 SPEC2 (soul sickness), 5 BOOST, 6 NOSHOW, 7 NONE.
+    pub slot: u8,
+    /// Time left in ms (0: no end shown, like toggles and auras).
+    pub remaining_ms: u32,
+}
+
+/// `AbnormalEffect::slot` values.
+pub mod effect_slot {
+    pub const BUFF: u8 = 0;
+    pub const DEBUFF: u8 = 1;
+    pub const CHANT: u8 = 2;
+    pub const SPEC: u8 = 3;
+    pub const SPEC2: u8 = 4;
+    pub const BOOST: u8 = 5;
+}
+
 #[derive(Debug, Clone)]
 pub struct LootItem {
     pub index: u8,
@@ -325,6 +349,11 @@ pub enum ServerPacket {
     SiegeState { id: u32, vulnerable: bool },
     /// SM_FLY_TIME: own flight time (FP) in seconds of flight.
     FlyTime { current: u32, max: u32 },
+    /// SM_ABNORMAL_STATE (49): our own effects. `slots` is a mask of `1 << slot` (127 = all): the
+    /// client first drops the effects it has in those slots, then adds `effects` (the server sends
+    /// every shown effect each time, `PlayerEffectController.updatePlayerEffectIcons`).
+    /// `abnormals`: the `AbnormalState` bit set (stun, root, sleep, …).
+    AbnormalState { abnormals: u64, slots: u8, effects: Vec<AbnormalEffect> },
     LootStatus { object_id: u32, status: u8 },
     LootItemList { corpse: u32, items: Vec<LootItem> },
     GroupLoot(GroupLoot),
@@ -572,6 +601,18 @@ impl ServerPacket {
                 ServerPacket::StatsInfo(StatsInfo { object_id, level, max_hp, hp, max_mp, mp, attack_range, attack_speed, class_id })
             }
             sm::FLY_TIME => ServerPacket::FlyTime { current: r.u32()?, max: r.u32()? },
+            sm::ABNORMAL_STATE => {
+                // u64 abnormal mask, 4 bytes the client skips, u8 slot mask, i16 count, entries
+                let abnormals = r.u64()?;
+                r.skip(4)?;
+                let slots = r.u8()?;
+                let n = r.i16()?.max(0) as usize;
+                let mut effects = Vec::with_capacity(n);
+                for _ in 0..n {
+                    effects.push(AbnormalEffect { effector: r.u32()?, skill: r.u16()?, level: r.u8()?, slot: r.u8()?, remaining_ms: r.u32()? });
+                }
+                ServerPacket::AbnormalState { abnormals, slots, effects }
+            }
             sm::SIEGE_LOCATION_INFO => {
                 let update = r.u8()? == 1;
                 let n = r.u16()?;
@@ -1280,6 +1321,22 @@ fn character_info(r: &mut Reader) -> Result<CharacterInfo> {
 mod tests {
     use super::*;
     use crate::codec::Writer;
+
+    #[test]
+    fn abnormal_state() {
+        // SM_ABNORMAL_STATE.writeImpl: D abnormals, D 0, D 0, C slot, H n, n × {D effector, H skill, C level, C slot, D ms}
+        let mut w = Writer::new();
+        w.u32(0x4000).u32(0).u32(0).u8(127).u16(2);
+        w.u32(100).u16(1500).u8(3).u8(0).u32(1_800_000);
+        w.u32(200).u16(8100).u8(1).u8(1).u32(5_000);
+        let p = ServerPacket::decode(sm::ABNORMAL_STATE, &w.into_inner()).unwrap();
+        let ServerPacket::AbnormalState { abnormals, slots, effects } = p else { panic!("{p:?}") };
+        assert_eq!((abnormals, slots), (0x4000, 127));
+        assert_eq!(effects, vec![
+            AbnormalEffect { effector: 100, skill: 1500, level: 3, slot: effect_slot::BUFF, remaining_ms: 1_800_000 },
+            AbnormalEffect { effector: 200, skill: 8100, level: 1, slot: effect_slot::DEBUFF, remaining_ms: 5_000 },
+        ]);
+    }
 
     #[test]
     fn prices() {

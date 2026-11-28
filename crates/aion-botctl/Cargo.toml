@@ -1,0 +1,14 @@
+[package]
+name = "aion-botctl"
+description = "Live terminal view of the bots of a running aion-bot (its --api)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+aion-botview.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+ratatui = "0.30.2"
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "aion-botview"
+description = "What the bot status API (aion-bot --api) sends: shared by aion-bot and aion-botctl"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

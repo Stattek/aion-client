@@ -16,6 +16,8 @@ Ghidra project `aion_4_8.rep` (skill `aion-client-re`, references `minimal-clien
 | `aion-nav` | Navmeshes from the server's geodata (`data/geo`: `models.mesh`, `<map>.geo`, heightmap PNGs) built with rerecast (Recast port) into 60 m tiles, and path/height queries with landmass. Binary `aion-nav-build` writes `<mapId>.nav`. |
 | `aion-client` | tokio client: `login()` (login server), `Session` (game server: connect, character list/create, enter world, quit), `GameConn` (reader/writer tasks, retail timers), `World` (state from server packets), `movement::Mover` (CM_MOVE along a path of corners, z following the ground), `combat::SkillBook` (skill choice, cooldowns, chains, hit times, server refusals). |
 | `aion-bot` | Runs N bots: auto-created accounts, a character per account, then hunt/wander/idle. |
+| `aion-botview` | The status API's JSON types (`aion-bot --api`), shared by `aion-bot` and `aion-botctl`. |
+| `aion-botctl` | Live terminal view (ratatui) of a running `aion-bot --api`: every bot's stats, buffs, task and job, filters and sorting, and the time all bots spent per activity. `make watch`. |
 
 ## Building navmeshes
 

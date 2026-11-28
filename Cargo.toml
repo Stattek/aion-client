@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/aion-proto", "crates/aion-client", "crates/aion-bot", "crates/aion-data", "crates/aion-nav"]
+members = ["crates/aion-proto", "crates/aion-client", "crates/aion-bot", "crates/aion-data", "crates/aion-nav", "crates/aion-botview", "crates/aion-botctl"]
 
 [workspace.package]
 edition = "2021"
@@ -12,6 +12,7 @@ aion-proto = { path = "crates/aion-proto" }
 aion-client = { path = "crates/aion-client" }
 aion-data = { path = "crates/aion-data" }
 aion-nav = { path = "crates/aion-nav" }
+aion-botview = { path = "crates/aion-botview" }
 quick-xml = "0.36.2"
 anyhow = "1.0.86"
 blowfish = "0.9.1"
@@ -20,6 +21,7 @@ md-5 = "0.10.6"
 num-bigint = "0.4.6"
 rand = "0.8.5"
 serde = { version = "1.0.209", features = ["derive"] }
+serde_json = "1.0.128"
 thiserror = "1.0.63"
 tokio = { version = "1.40.0", features = ["full"] }
 toml = "0.8.19"

@@ -715,3 +715,24 @@ Bot behaviour still to build, in order.
     Sieges first (the user): a siege is overdue after 2 min on a quest (60 + 20/min) and goes ahead
     of every other waiting job, overdue ones too; only a job overdue for 20 min (starving) goes
     before it (with sieges wanted back to back the simulation starved every other job, ~3.9 h).
+
+30. **A live view of the bots** (the user, 2026-11-28: see every bot, what its AI does and is focused
+    on, where it is, HP/MP/DP, flight time, buffs/debuffs; a separate CLI talking to an API of the
+    bot process). Built (unit-tested, smoke-tested against a dead login address; not live-tested in
+    the world). `aion-bot --api 127.0.0.1:7878` (Makefile `API`, on by default; empty = off) serves
+    read-only JSON over plain HTTP (`api.rs`, axum): `/api/bots`, `/api/bots/{index}`, `/api/process`,
+    `/api/time`; types in the new crate `aion-botview`. Bots publish a `BotDetail` once a second
+    (`bot/status_view.rs` → `status::STATUS`), `bot::run` the connection state (connecting,
+    reconnecting in N s with the error, stopped). Buffs/debuffs: SM_ABNORMAL_STATE (49) is now decoded
+    (retail handler layout checked, address-map.md) into `World.effects` with end times.
+    `aion-botctl` (`make watch`, ratatui): tab 1 the bot list (filter line `/` with
+    `race: class: lvl:20-30 hp:<50 mp: map: act: conn:` or text, quick race/class cycles `r`/`c`, sort
+    `s`/`S` by index, name, race, class, level, hp, map, activity) beside the selected bot's details
+    (state, goal, task, job queue, target, attacker, group, effects with timers, kinah, kills/deaths,
+    its time split); tab 2 time spent per activity (quest, grind, siege, instance, sell, broker, coin
+    shop, train, gather, work order, bind, escape, rest, follow group, flee, dead, idle, offline) and
+    per motion (fighting, walking, flying, at an NPC, …), grouped by all/race/class/level band (`g`),
+    with the bot filter applied or not (`f`). The time is counted in the bot process from the start
+    of the run, so restarting the TUI keeps it.
+    Not done: commands (stop/relog a bot, push a job); others' effects (SM_ABNORMAL_EFFECT 50);
+    names of enemy players and items in the text (ids shown).
