@@ -201,6 +201,8 @@ impl Bot<'_> {
             WorldEvent::Question { code: BIND_QUESTION, sender_id } if matches!(self.state, State::Binding { .. }) => {
                 s.send(cm::question_response(BIND_QUESTION, true, *sender_id))?;
             }
+            // any other question is left unanswered (the server times it out): say which
+            WorldEvent::Question { code, sender_id } => debug!(code, sender_id, "question not answered"),
             WorldEvent::BindPointChanged => {
                 if let Some((o, _)) = self.bind.pending.take() {
                     info!(npc = o.npc, kinah = self.kinah(), "bound at the obelisk");

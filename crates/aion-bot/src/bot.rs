@@ -75,6 +75,18 @@ fn loot_still_open(state: &State, corpse: u32) -> bool {
     matches!(state, State::Looting { corpse: c, .. } if *c == corpse)
 }
 
+/// `STR_TELEPORT_NEED_CONFIRM`: "teleport to <place> for <price> kinah?", asked by the teleport
+/// towers of the Abyss (Teminon, Primum: 730073-730078, server AI `portal_request`) once their use
+/// bar is over; they teleport only on a yes (2026-11-28: no bot ever got through one, 45 of 45
+/// tries timed out as "did nothing").
+const TELEPORT_CONFIRM_QUESTION: u32 = 160013;
+
+/// Whether a teleport question from `sender_id` is the one we are waiting for: we are using that
+/// tower as a teleporter hop.
+fn teleport_wanted(state: &State, sender_id: u32) -> bool {
+    matches!(state, State::Hopping { object_id, hop: Hop::Teleporter { .. }, .. } if *object_id == sender_id)
+}
+
 /// Stuck this soon after arriving: the server put us somewhere off the navmesh (2026-11-27: the
 /// Asmodian exit of the Triniel arena, 320090000, is the arena's own start point in Pandaemonium,
 /// (275.9, 295.7, 163.5); bots logging in there waited 5 min for `escape::TRAPPED_FOR`).
@@ -2213,6 +2225,11 @@ impl Bot<'_> {
             }
             WorldEvent::Question { code: gear::SOUL_BIND_QUESTION, sender_id } => self.on_soul_bind_question(s, sender_id)?,
             WorldEvent::Question { code: aion_data::professions::LEARN_QUESTION, sender_id } => self.on_learn_question(s, sender_id)?,
+            WorldEvent::Question { code: TELEPORT_CONFIRM_QUESTION, sender_id } => {
+                let yes = teleport_wanted(&self.state, sender_id);
+                debug!(yes, sender_id, "teleport question");
+                s.send(cm::question_response(TELEPORT_CONFIRM_QUESTION, yes, sender_id))?;
+            }
             ev @ (WorldEvent::Question { .. } | WorldEvent::BindPointChanged) => self.on_bind_event(s, &ev)?,
             WorldEvent::TookOff => {
                 // the flying speed without the slows on us now, for planning later flights (only
@@ -4125,6 +4142,18 @@ mod tests {
     /// dialog (`therf_through_the_arena_teleports`); the straight stretch is the fallback.
     /// An opened loot stays open only while we are at that corpse's loot; anything else (a fight,
     /// a heal, a walk) closes it (2026-11-27: bots walked on in the looting animation).
+    /// The Abyss teleport towers ask before they teleport: yes only to the tower we are using as
+    /// a teleporter hop (not a portal's, not another tower's, not when we've moved on).
+    #[test]
+    fn teleport_question_answered_for_our_tower_only() {
+        let now = Instant::now();
+        let hopping = |hop| State::Hopping { object_id: 7, hop, quest: 1472, since: now, asked: false };
+        assert!(teleport_wanted(&hopping(Hop::Teleporter { loc_id: 5 }), 7));
+        assert!(!teleport_wanted(&hopping(Hop::Teleporter { loc_id: 5 }), 8));
+        assert!(!teleport_wanted(&hopping(Hop::Portal { dialog: None }), 7));
+        assert!(!teleport_wanted(&State::Idle { until: now }, 7));
+    }
+
     #[test]
     fn loot_left_open_gets_closed() {
         let now = Instant::now();
