@@ -112,11 +112,39 @@ impl Filter {
     }
 }
 
+/// A class as the game names it (the server's `PlayerClass` names: `SPIRIT_MASTER` is the
+/// Spiritmaster, `RIDER` the Aethertech); empty while unknown.
+pub fn class_label(class: &str) -> String {
+    match class {
+        "" => String::new(),
+        "SPIRIT_MASTER" => "Spiritmaster".into(),
+        "RIDER" => "Aethertech".into(),
+        c => {
+            let lower = c.to_lowercase();
+            let mut chars = lower.chars();
+            chars.next().map(|f| f.to_uppercase().chain(chars).collect()).unwrap_or_default()
+        }
+    }
+}
+
+/// The starting class a class grew out of (itself for a starting class).
+pub fn archetype(class: &str) -> &'static str {
+    match class {
+        "WARRIOR" | "GLADIATOR" | "TEMPLAR" => "WARRIOR",
+        "SCOUT" | "ASSASSIN" | "RANGER" => "SCOUT",
+        "MAGE" | "SORCERER" | "SPIRIT_MASTER" => "MAGE",
+        "PRIEST" | "CLERIC" | "CHANTER" => "PRIEST",
+        "ENGINEER" | "GUNNER" | "RIDER" => "ENGINEER",
+        "ARTIST" | "BARD" => "ARTIST",
+        _ => "",
+    }
+}
+
 fn term_matches(t: &Term, b: &BotSummary) -> bool {
     let starts = |have: &str, want: &str| have.to_lowercase().starts_with(want);
     match t {
         Term::Race(r) => starts(&b.race, r),
-        Term::Class(c) => starts(&b.class, c) || starts(&b.class.replace('_', " "), c),
+        Term::Class(c) => starts(&b.class, c) || starts(&b.class.replace('_', " "), c) || starts(&class_label(&b.class), c),
         Term::Level(n) => n.test(b.level as f64),
         Term::Hp(n) => n.test(b.hp_pct() as f64),
         Term::Mp(n) => n.test(b.mp_pct() as f64),
@@ -344,6 +372,17 @@ mod tests {
         let f = Filter::parse("lvl:abc zone:x hp:");
         assert_eq!(f.bad, vec!["lvl:abc", "zone:x", "hp:"]);
         assert!(f.is_empty());
+    }
+
+    #[test]
+    fn class_names() {
+        assert_eq!(class_label("SPIRIT_MASTER"), "Spiritmaster");
+        assert_eq!(class_label("RIDER"), "Aethertech");
+        assert_eq!(class_label("CLERIC"), "Cleric");
+        assert_eq!(class_label(""), "");
+        assert_eq!(archetype("GUNNER"), "ENGINEER");
+        assert!(Filter::parse("class:aether").matches(&bot(1, "x", "", "RIDER", 1, 1)));
+        assert!(Filter::parse("class:spiritm").matches(&bot(1, "x", "", "SPIRIT_MASTER", 1, 1)));
     }
 
     #[test]

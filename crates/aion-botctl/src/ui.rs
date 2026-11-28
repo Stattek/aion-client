@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Tabs, Wra
 use ratatui::Frame;
 
 use crate::http::Snapshot;
-use crate::model::{duration, group_times, GroupBy, TimeGroup};
+use crate::model::{archetype, class_label, duration, group_times, GroupBy, TimeGroup};
 use crate::{App, Tab};
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
@@ -146,6 +146,29 @@ fn name_span(b: &BotSummary) -> Span<'static> {
     }
 }
 
+/// Classes by their starting class: warriors blue, scouts green, mages purple, priests gold,
+/// engineers orange, artists pink.
+pub fn class_color(class: &str) -> Option<Color> {
+    Some(Color::Indexed(match archetype(class) {
+        "WARRIOR" => 69,
+        "SCOUT" => 76,
+        "MAGE" => 135,
+        "PRIEST" => 220,
+        "ENGINEER" => 208,
+        "ARTIST" => 211,
+        _ => return None,
+    }))
+}
+
+/// The class's game name in its color.
+fn class_span(class: &str, width: usize) -> Span<'static> {
+    let text = format!("{:<width$}", class_label(class));
+    match class_color(class) {
+        Some(c) => Span::styled(text, Style::new().fg(c)),
+        None => Span::raw(text),
+    }
+}
+
 fn hp_color(p: u32) -> Color {
     match p {
         0..=29 => Color::Red,
@@ -158,7 +181,7 @@ fn filter_line(app: &App, shown: usize, total: usize) -> Line<'static> {
     let mut spans = vec![Span::styled(format!(" {shown}/{total} shown "), Style::new().bold())];
     let quick = |label: &str, v: &Option<String>| format!("│ {label}: {} ", v.as_deref().unwrap_or("all"));
     spans.push(Span::raw(quick("race", &app.quick.race)));
-    spans.push(Span::raw(quick("class", &app.quick.class)));
+    spans.push(Span::raw(quick("class", &app.quick.class.as_deref().map(class_label))));
     spans.push(Span::raw(format!("│ sort: {} {} ", app.sort.name(), if app.reverse { "↓" } else { "↑" })));
     if !app.filter_line.is_empty() {
         spans.push(Span::raw("│ filter: "));
@@ -230,7 +253,7 @@ fn draw_table(f: &mut Frame, state: &mut TableState, sort: &str, reverse: bool, 
             Cell::from(b.index.to_string()),
             Cell::from(Line::from(name_span(b))),
             Cell::from(Line::from(race)),
-            Cell::from(b.class.to_lowercase().replace('_', " ")),
+            Cell::from(Line::from(class_span(&b.class, 0))),
             Cell::from(format!("{:>3}", b.level)),
             Cell::from(b.map_name.clone()),
             Cell::from(if offline { Line::raw("") } else { bar(hp, 6, hp_color(hp)) }),
@@ -283,7 +306,9 @@ fn summary_lines(b: &BotSummary) -> Vec<Line<'static>> {
             Span::styled(format!("{:<9}", "who"), DIM),
             Span::raw(format!("{} ", b.account)),
             Span::styled(b.race.clone(), race),
-            Span::raw(format!(" {} lvl {}{}", b.class.to_lowercase(), b.level, b.exp_pct.map(|e| format!(" ({e:.1} %)")).unwrap_or_default())),
+            Span::raw(" "),
+            class_span(&b.class, 0),
+            Span::raw(format!(" lvl {}{}", b.level, b.exp_pct.map(|e| format!(" ({e:.1} %)")).unwrap_or_default())),
         ]),
         kv(
             "conn",
@@ -376,7 +401,8 @@ fn detail_lines(d: &BotDetail) -> Vec<Line<'static>> {
             let mut spans = vec![
                 Span::raw(format!("  {lead}{followed} ")),
                 Span::styled(format!("{name:<14} "), name_style),
-                Span::styled(format!("{:<13} {:>2} ", m.class.to_lowercase().replace('_', " "), m.level), style),
+                if m.online { class_span(&m.class, 13) } else { Span::styled(format!("{:<13}", class_label(&m.class)), DIM) },
+                Span::styled(format!(" {:>2} ", m.level), style),
             ];
             if m.online {
                 spans.extend(gauge("HP", m.hp_pct, 5, hp_color(m.hp_pct)));
@@ -456,7 +482,11 @@ fn draw_time(f: &mut Frame, app: &mut App, snap: &Snapshot, area: Rect) {
         rest
     } else {
         let [left, right] = Layout::horizontal([Constraint::Length(34), Constraint::Fill(1)]).areas(rest);
-        let rows = groups.iter().map(|g| Row::new(vec![Cell::from(g.name.to_lowercase().replace('_', " ")), Cell::from(g.bots.to_string()), Cell::from(hours(g.total_s()))]));
+        let by_class = app.group_by == GroupBy::Class;
+        let rows = groups.iter().map(|g| {
+            let name = if by_class { Line::from(class_span(&g.name, 0)) } else { Line::raw(g.name.clone()) };
+            Row::new(vec![Cell::from(name), Cell::from(g.bots.to_string()), Cell::from(hours(g.total_s()))])
+        });
         let table = Table::new(rows, [Constraint::Fill(1), Constraint::Length(5), Constraint::Length(8)])
             .header(Row::new(["group", "bots", "bot-h"]).style(Style::new().bold()))
             .block(Block::bordered().title(format!(" by {} ", app.group_by.name())))
@@ -474,7 +504,8 @@ fn draw_time(f: &mut Frame, app: &mut App, snap: &Snapshot, area: Rect) {
     let motions: Vec<Share> = Motion::ALL.iter().map(|m| (m.name().to_string(), group.motion_s.get(m).copied().unwrap_or(0.0), group.motion_now.get(m).copied().unwrap_or(0), None)).collect();
     let n_act = activities.iter().filter(|(_, s, now, _)| *s >= 0.5 || *now > 0).count() as u16;
     let [top, bottom] = Layout::vertical([Constraint::Length(n_act.max(1) + 3), Constraint::Fill(1)]).areas(right);
-    let title = format!(" {}: {} bots, {} of bot time ", group.name.to_lowercase().replace('_', " "), group.bots, duration(total));
+    let shown = if app.group_by == GroupBy::Class { class_label(&group.name) } else { group.name.clone() };
+    let title = format!(" {shown}: {} bots, {} of bot time ", group.bots, duration(total));
     draw_share_table(f, &title, "activity", activities, total, top);
     draw_share_table(f, " what the bots' bodies did ", "motion", motions, total, bottom);
 }
@@ -485,7 +516,7 @@ fn filter_summary(app: &App) -> String {
         parts.push(r.clone());
     }
     if let Some(c) = &app.quick.class {
-        parts.push(c.to_lowercase());
+        parts.push(class_label(c));
     }
     if !app.filter_line.is_empty() {
         parts.push(app.filter_line.clone());
@@ -599,6 +630,18 @@ mod tests {
         assert_eq!(name_span(&bot("Botmem", GroupRole::Member)).style.fg, Some(MEMBER));
         assert_eq!(name_span(&bot("Botsolo", GroupRole::Solo)).style.fg, None);
         assert_eq!(name_span(&bot("", GroupRole::Solo)).content, "bot0400", "the account before a name");
+    }
+
+    #[test]
+    fn classes_are_colored_by_starting_class() {
+        assert_eq!(class_color("SORCERER"), class_color("SPIRIT_MASTER"));
+        assert_eq!(class_color("ASSASSIN"), class_color("RANGER"));
+        assert_eq!(class_color("CLERIC"), class_color("CHANTER"));
+        assert_eq!(class_color("GLADIATOR"), class_color("TEMPLAR"));
+        let starts: HashSet<String> = ["WARRIOR", "SCOUT", "MAGE", "PRIEST", "ENGINEER", "ARTIST"].iter().map(|c| format!("{:?}", class_color(c))).collect();
+        assert_eq!(starts.len(), 6, "a color per starting class");
+        assert_eq!(class_color(""), None);
+        assert_eq!(class_span("SPIRIT_MASTER", 0).content, "Spiritmaster");
     }
 
     #[test]
