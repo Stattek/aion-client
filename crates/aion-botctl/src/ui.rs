@@ -21,6 +21,7 @@ const MANA: Color = Color::LightBlue;
 /// Names of group leaders and of other group members.
 const LEADER: Color = Color::Indexed(220);
 const MEMBER: Color = Color::Indexed(87);
+const KINAH: Color = Color::Indexed(220);
 
 pub fn draw(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary]) {
     let [top, tabs, body, foot] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
@@ -231,7 +232,7 @@ fn draw_bots(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary],
         let selected = app.selected.and_then(|i| rows.iter().find(|b| b.index == i));
         let detail = snap.detail.as_ref().filter(|d| Some(d.summary.index) == app.selected);
         let lines = match (detail, selected) {
-            (Some(d), _) => detail_lines(d),
+            (Some(d), row) => detail_lines(d, row.unwrap_or(&d.summary)),
             (None, Some(b)) => {
                 let mut l = summary_lines(b);
                 l.push(Line::styled("loading details…", DIM));
@@ -314,13 +315,21 @@ fn kv(k: &str, v: String) -> Line<'static> {
     Line::from(vec![Span::styled(format!("{k:<9}"), DIM), Span::raw(v)])
 }
 
+/// Everything the bot's table row shows, and more. `b` is the row itself when it is still listed,
+/// so the pane and the row agree even when the detail was fetched a moment earlier.
 fn summary_lines(b: &BotSummary) -> Vec<Line<'static>> {
     let race = match b.race.as_str() {
         "Elyos" => Style::new().fg(ELYOS),
         "Asmodian" => Style::new().fg(ASMODIAN),
         _ => Style::new(),
     };
+    let role = match b.group_role {
+        GroupRole::Leader => "  group leader",
+        GroupRole::Member => "  in a group",
+        GroupRole::Solo => "",
+    };
     let mut l = vec![
+        Line::from(vec![Span::styled(format!("{:<9}", "bot"), DIM), name_span(b), Span::raw(format!("  n {}", b.index)), Span::styled(role, DIM)]),
         Line::from(vec![
             Span::styled(format!("{:<9}", "who"), DIM),
             Span::raw(format!("{} ", b.account)),
@@ -343,11 +352,14 @@ fn summary_lines(b: &BotSummary) -> Vec<Line<'static>> {
             Span::raw(format!(" ({}) {:.0}, {:.0}, {:.0}", b.map_id, b.x, b.y, b.z)),
         ]),
     ];
-    l.push(Line::from(vec![
-        Span::styled(format!("{:<9}", "HP"), DIM),
-        Span::styled(format!("{}/{} ({} %)", b.hp, b.max_hp, b.hp_pct()), Style::new().fg(hp_color(b.hp_pct()))),
-    ]));
-    l.push(Line::from(vec![Span::styled(format!("{:<9}", "MP"), DIM), Span::styled(format!("{}/{} ({} %)", b.mp, b.max_mp, b.mp_pct()), Style::new().fg(MANA))]));
+    let points = |label: &str, cur: u32, max: u32, p: u32, color: Color| {
+        let mut spans = vec![Span::styled(format!("{label:<9}"), DIM)];
+        spans.extend(bar(p, 10, color).spans);
+        spans.push(Span::styled(format!(" %  {cur}/{max}"), Style::new().fg(color)));
+        Line::from(spans)
+    };
+    l.push(points("HP", b.hp, b.max_hp, b.hp_pct(), hp_color(b.hp_pct())));
+    l.push(points("MP", b.mp, b.max_mp, b.mp_pct(), MANA));
     l.push(kv("DP", b.dp.to_string()));
     let mut flight = format!("{}/{} s", b.fp, b.max_fp);
     if b.flying {
@@ -372,8 +384,8 @@ fn summary_lines(b: &BotSummary) -> Vec<Line<'static>> {
     l
 }
 
-fn detail_lines(d: &BotDetail) -> Vec<Line<'static>> {
-    let mut l = summary_lines(&d.summary);
+fn detail_lines(d: &BotDetail, row: &BotSummary) -> Vec<Line<'static>> {
+    let mut l = summary_lines(row);
     if let Some(s) = d.ground_speed {
         l.push(kv("speed", format!("{s:.1} m/s{}", d.fly_speed.map(|f| format!(", flying {f:.1}")).unwrap_or_default())));
     }
@@ -462,7 +474,11 @@ fn detail_lines(d: &BotDetail) -> Vec<Line<'static>> {
         l.push(kv("abnormal", format!("{:#x}", d.abnormals)));
     }
     l.push(Line::raw(""));
-    l.push(kv("kinah", format!("{}  free slots {}  quests {}", d.kinah, d.free_slots, d.quests_active)));
+    l.push(Line::from(vec![
+        Span::styled(format!("{:<9}", "kinah"), DIM),
+        Span::styled(d.kinah.to_string(), Style::new().fg(KINAH)),
+        Span::raw(format!("  free slots {}  quests {}", d.free_slots, d.quests_active)),
+    ]));
     l.push(kv("run", format!("kills {} deaths {}  xp {} this session ({})", d.kills, d.deaths, d.xp_gained, duration(d.session_s as f64))));
     if let Some(b) = &d.bind_point {
         l.push(kv("bound at", b.clone()));
@@ -681,6 +697,37 @@ mod tests {
     fn every_activity_has_its_own_color() {
         let colors: HashSet<String> = Activity::ALL.iter().map(|a| format!("{:?}", activity_color(*a))).collect();
         assert_eq!(colors.len(), Activity::ALL.len());
+    }
+
+    /// What each table column shows for a bot is in its detail pane too, and kinah is gold.
+    #[test]
+    fn detail_pane_shows_every_row_column() {
+        let snap = snapshot();
+        let mut d = snap.detail.clone().unwrap();
+        d.kinah = 123456;
+        let b = BotSummary { mp: 70, max_mp: 90, group_role: GroupRole::Leader, ..snap.bots[0].clone() };
+        let lines = detail_lines(&d, &b);
+        let text: String = lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>() + "\n").collect();
+        for (col, want) in [
+            ("n", b.index.to_string()),
+            ("name", b.name.clone()),
+            ("race", b.race.clone()),
+            ("class", class_label(&b.class)),
+            ("lvl", format!("lvl {}", b.level)),
+            ("map", b.map_name.clone()),
+            ("hp", format!("{}/{}", b.hp, b.max_hp)),
+            ("mp", format!("{}/{}", b.mp, b.max_mp)),
+            ("fp", format!("{}/{}", b.fp, b.max_fp)),
+            ("activity", b.activity.name().to_string()),
+            ("doing", b.doing.clone()),
+        ] {
+            assert!(text.contains(&want), "column {col}: {want:?} not in\n{text}");
+        }
+        assert!(text.contains("HP       ███░░░░░░░  30 %  30/100"), "{text}");
+        let name = lines.iter().flat_map(|l| &l.spans).find(|s| s.content == "Bot400").unwrap();
+        assert_eq!(name.style.fg, Some(LEADER), "the name in its group color");
+        let kinah = lines.iter().flat_map(|l| &l.spans).find(|s| s.content == "123456").unwrap();
+        assert_eq!(kinah.style.fg, Some(KINAH));
     }
 
     /// Both tabs, every grouping, wide and narrow screens: nothing panics, the data shows.
