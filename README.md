@@ -17,7 +17,7 @@ Ghidra project `aion_4_8.rep` (skill `aion-client-re`, references `minimal-clien
 | `aion-client` | tokio client: `login()` (login server), `Session` (game server: connect, character list/create, enter world, quit), `GameConn` (reader/writer tasks, retail timers), `World` (state from server packets), `movement::Mover` (CM_MOVE along a path of corners, z following the ground), `combat::SkillBook` (skill choice, cooldowns, chains, hit times, server refusals). |
 | `aion-bot` | Runs N bots: auto-created accounts, a character per account, then hunt/wander/idle. |
 | `aion-botview` | The status API's JSON types (`aion-bot --api`), shared by `aion-bot` and `aion-botctl`. |
-| `aion-botctl` | Live terminal view (ratatui) of a running `aion-bot --api`: every bot's stats, buffs, task and job, filters and sorting, and the time all bots spent per activity. `make watch`. |
+| `aion-botctl` | Live terminal view (ratatui) of a running `aion-bot --api`: every bot's stats, buffs, task and job, filters and sorting, and the time all bots spent per activity. `make watch`; see [its README](crates/aion-botctl/README.md). |
 
 ## Building navmeshes
 

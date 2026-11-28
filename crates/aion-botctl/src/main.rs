@@ -119,10 +119,27 @@ impl App {
         }
         let rows = self.visible(&snap.bots);
         let groups = if self.tab == Tab::Time { ui::time_groups(self, snap).len() } else { 0 };
+        if let Some(by) = self.motion(k) {
+            if self.tab == Tab::Bots {
+                self.move_selection(&rows, by);
+            } else if groups > 0 {
+                self.group_sel = (self.group_sel as isize).saturating_add(by).clamp(0, groups as isize - 1) as usize;
+            }
+            return true;
+        }
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
             KeyCode::Char('q') => return false,
-            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return false,
+            KeyCode::Char('c') if ctrl => return false,
+            // detail panel: one line (vim Ctrl-e / Ctrl-y), or three
+            KeyCode::Char('e') if ctrl => self.detail_scroll = self.detail_scroll.saturating_add(1),
+            KeyCode::Char('y') if ctrl => self.detail_scroll = self.detail_scroll.saturating_sub(1),
+            KeyCode::Char('J') | KeyCode::Char(']') => self.detail_scroll = self.detail_scroll.saturating_add(3),
+            KeyCode::Char('K') | KeyCode::Char('[') => self.detail_scroll = self.detail_scroll.saturating_sub(3),
+            _ if ctrl => {}
             KeyCode::Tab | KeyCode::BackTab => self.tab = if self.tab == Tab::Bots { Tab::Time } else { Tab::Bots },
+            KeyCode::Char('h') | KeyCode::Left => self.tab = Tab::Bots,
+            KeyCode::Char('l') | KeyCode::Right => self.tab = Tab::Time,
             KeyCode::Char('1') => self.tab = Tab::Bots,
             KeyCode::Char('2') => self.tab = Tab::Time,
             KeyCode::Char('/') => self.editing = Some(self.filter_line.clone()),
@@ -136,32 +153,42 @@ impl App {
             KeyCode::Char('s') => self.sort = self.sort.next(),
             KeyCode::Char('S') => self.reverse = !self.reverse,
             KeyCode::Char('d') => self.show_detail = !self.show_detail,
-            KeyCode::Char(']') => self.detail_scroll = self.detail_scroll.saturating_add(3),
-            KeyCode::Char('[') => self.detail_scroll = self.detail_scroll.saturating_sub(3),
-            KeyCode::Char('g') => {
+            KeyCode::Char('b') => {
                 self.group_by = self.group_by.next();
                 self.group_sel = 0;
             }
             KeyCode::Char('f') => self.time_filtered = !self.time_filtered,
-            KeyCode::Up | KeyCode::Char('k') | KeyCode::Down | KeyCode::Char('j') | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End => {
-                let page = self.page.max(1) as isize;
-                let by = match k.code {
-                    KeyCode::Up | KeyCode::Char('k') => -1,
-                    KeyCode::Down | KeyCode::Char('j') => 1,
-                    KeyCode::PageUp => -page,
-                    KeyCode::PageDown => page,
-                    KeyCode::Home => isize::MIN / 2,
-                    _ => isize::MAX / 2,
-                };
-                if self.tab == Tab::Bots {
-                    self.move_selection(&rows, by);
-                } else if groups > 0 {
-                    self.group_sel = (self.group_sel as isize).saturating_add(by).clamp(0, groups as isize - 1) as usize;
-                }
-            }
             _ => {}
         }
         true
+    }
+
+    /// How many rows a key moves the selection (vim-style and arrows), if it is a move.
+    fn motion(&self, k: KeyEvent) -> Option<isize> {
+        let page = self.page.max(1) as isize;
+        let half = (page / 2).max(1);
+        const TOP: isize = isize::MIN / 2;
+        const BOTTOM: isize = isize::MAX / 2;
+        if k.modifiers.contains(KeyModifiers::CONTROL) {
+            return match k.code {
+                KeyCode::Char('d') => Some(half),
+                KeyCode::Char('u') => Some(-half),
+                KeyCode::Char('f') => Some(page),
+                KeyCode::Char('b') => Some(-page),
+                KeyCode::Char('n') => Some(1),
+                KeyCode::Char('p') => Some(-1),
+                _ => None,
+            };
+        }
+        match k.code {
+            KeyCode::Up | KeyCode::Char('k') => Some(-1),
+            KeyCode::Down | KeyCode::Char('j') => Some(1),
+            KeyCode::PageUp => Some(-page),
+            KeyCode::PageDown => Some(page),
+            KeyCode::Home | KeyCode::Char('g') => Some(TOP),
+            KeyCode::End | KeyCode::Char('G') => Some(BOTTOM),
+            _ => None,
+        }
     }
 }
 
@@ -199,4 +226,47 @@ fn main() -> anyhow::Result<()> {
     })();
     ratatui::restore();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(app: &mut App, snap: &Snapshot, code: KeyCode, modifiers: KeyModifiers) -> bool {
+        let rows = app.visible(&snap.bots);
+        app.sync_selection(&rows);
+        app.key(KeyEvent::new(code, modifiers), snap)
+    }
+
+    /// Vim motions move the selection; `b` groups the time tab; `h`/`l` pick tabs; `q` quits.
+    #[test]
+    fn vim_keys() {
+        let snap = Snapshot { bots: (0..50).map(|i| BotSummary { index: i, ..Default::default() }).collect(), ..Default::default() };
+        let mut app = App::new(String::new());
+        app.page = 10;
+        let none = KeyModifiers::NONE;
+        let ctrl = KeyModifiers::CONTROL;
+        press(&mut app, &snap, KeyCode::Char('G'), KeyModifiers::SHIFT);
+        assert_eq!(app.selected, Some(49));
+        press(&mut app, &snap, KeyCode::Char('g'), none);
+        assert_eq!(app.selected, Some(0));
+        press(&mut app, &snap, KeyCode::Char('d'), ctrl);
+        assert_eq!(app.selected, Some(5), "half a page");
+        press(&mut app, &snap, KeyCode::Char('f'), ctrl);
+        assert_eq!(app.selected, Some(15), "a page");
+        press(&mut app, &snap, KeyCode::Char('u'), ctrl);
+        press(&mut app, &snap, KeyCode::Char('k'), none);
+        assert_eq!(app.selected, Some(9));
+        assert!(app.show_detail, "Ctrl-d is a motion, not the detail toggle");
+        assert!(!app.time_filtered, "Ctrl-f is a motion, not the filter toggle");
+        press(&mut app, &snap, KeyCode::Char('l'), none);
+        assert_eq!(app.tab, Tab::Time);
+        press(&mut app, &snap, KeyCode::Char('b'), none);
+        assert_eq!(app.group_by, GroupBy::Race);
+        press(&mut app, &snap, KeyCode::Char('h'), none);
+        assert_eq!(app.tab, Tab::Bots);
+        press(&mut app, &snap, KeyCode::Char('J'), KeyModifiers::SHIFT);
+        assert_eq!(app.detail_scroll, 3);
+        assert!(!press(&mut app, &snap, KeyCode::Char('q'), none));
+    }
 }

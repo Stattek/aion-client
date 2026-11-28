@@ -15,6 +15,8 @@ use crate::{App, Tab};
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
 const KEY: Style = Style::new().fg(Color::Cyan);
+const ELYOS: Color = Color::Green;
+const ASMODIAN: Color = Color::Blue;
 
 pub fn draw(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary]) {
     let [top, tabs, body, foot] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
@@ -67,8 +69,8 @@ fn footer(app: &App) -> Line<'static> {
         ]);
     }
     let keys: &[(&str, &str)] = match app.tab {
-        Tab::Bots => &[("q", "quit"), ("Tab", "time"), ("↑↓ PgUp PgDn", "select"), ("/", "filter"), ("r", "race"), ("c", "class"), ("Esc", "clear"), ("s S", "sort/reverse"), ("d", "detail"), ("[ ]", "scroll")],
-        Tab::Time => &[("q", "quit"), ("Tab", "bots"), ("g", "group by"), ("↑↓", "group"), ("f", "use bot filter"), ("/", "filter"), ("r c", "race/class"), ("Esc", "clear")],
+        Tab::Bots => &[("q", "quit"), ("Tab l", "time"), ("j k", "select"), ("g G", "top/bottom"), ("^d ^u", "half page"), ("/", "filter"), ("r c", "race/class"), ("Esc", "clear"), ("s S", "sort/reverse"), ("d", "detail"), ("J K", "scroll")],
+        Tab::Time => &[("q", "quit"), ("Tab h", "bots"), ("b", "group by"), ("j k g G", "group"), ("f", "use bot filter"), ("/", "filter"), ("r c", "race/class"), ("Esc", "clear")],
     };
     let mut spans = Vec::new();
     for (k, what) in keys {
@@ -163,8 +165,8 @@ fn draw_table(f: &mut Frame, state: &mut TableState, sort: &str, reverse: bool, 
             ])
         };
         let race = match b.race.as_str() {
-            "Elyos" => Span::styled("Ely", Style::new().fg(Color::LightBlue)),
-            "Asmodian" => Span::styled("Asm", Style::new().fg(Color::LightMagenta)),
+            "Elyos" => Span::styled("Ely", Style::new().fg(ELYOS)),
+            "Asmodian" => Span::styled("Asm", Style::new().fg(ASMODIAN)),
             r => Span::raw(r.to_string()),
         };
         let doing = if offline { b.conn.label().to_string() } else { b.doing.clone() };
@@ -215,8 +217,18 @@ fn kv(k: &str, v: String) -> Line<'static> {
 }
 
 fn summary_lines(b: &BotSummary) -> Vec<Line<'static>> {
+    let race = match b.race.as_str() {
+        "Elyos" => Style::new().fg(ELYOS),
+        "Asmodian" => Style::new().fg(ASMODIAN),
+        _ => Style::new(),
+    };
     let mut l = vec![
-        kv("who", format!("{} {} {} lvl {}{}", b.account, b.race, b.class.to_lowercase(), b.level, b.exp_pct.map(|e| format!(" ({e:.1} %)")).unwrap_or_default())),
+        Line::from(vec![
+            Span::styled(format!("{:<9}", "who"), DIM),
+            Span::raw(format!("{} ", b.account)),
+            Span::styled(b.race.clone(), race),
+            Span::raw(format!(" {} lvl {}{}", b.class.to_lowercase(), b.level, b.exp_pct.map(|e| format!(" ({e:.1} %)")).unwrap_or_default())),
+        ]),
         kv(
             "conn",
             match &b.conn {
