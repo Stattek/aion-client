@@ -1,6 +1,6 @@
 //! One bot: connect, make sure a character exists, enter the world and play.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,6 +30,7 @@ use stigma::StigmaPlan;
 use group::{GroupPlan, GroupTurn};
 use instance::{InstancePlan, Rally};
 
+mod aggro;
 mod airways;
 mod bags;
 mod bind;
@@ -160,6 +161,10 @@ const THREAT_RADIUS: f32 = 10.0;
 /// Aggressive monsters this close together are a pack; a detour around one may be this many
 /// times as long as the direct path.
 const PACK_RADIUS: f32 = 8.0;
+/// Looked this far along the path for packs to walk around (`aggro`, re-planned while walking).
+const PACK_LOOKAHEAD: [f32; 7] = [0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0];
+/// Added to a monster's aggro range when keeping clear of it (the path wobbles, it walks about).
+const REACH_MARGIN: f32 = 3.0;
 const DETOUR_MAX: f32 = 1.6;
 /// A goal the navmesh can't reach is walked to straight from a reachable point this close.
 const LAST_STRETCH: f32 = 45.0;
@@ -751,6 +756,8 @@ struct Bot<'a> {
     no_paths: (u32, Position),
     /// A corpse we sent CM_START_LOOT OPEN for and no CLOSE yet (`close_left_loot`).
     loot_open: Option<u32>,
+    /// Pack members a walk was planned again for (`PACK_LOOKAHEAD`): once per pack.
+    replanned_for: HashSet<u32>,
     /// When we last came into the world or onto a map (login, teleport, revive): stuck right
     /// after that is a bad landing (`LANDED_STUCK`).
     arrived_at: Instant,
@@ -836,6 +843,7 @@ async fn play(
         kill_watch: None,
         no_paths: (0, Position::default()),
         loot_open: None,
+        replanned_for: HashSet::new(),
         arrived_at: Instant::now(),
         solo_deaths: HashMap::new(),
         next_log_drop: Instant::now(),
@@ -1648,6 +1656,25 @@ impl Bot<'_> {
         self.no_paths.0 >= STUCK_AFTER
     }
 
+    /// A monster turned on us (SM_LOOKATOBJECT): on our way somewhere on foot, stop and take it
+    /// on here, where it comes alone, rather than walk on and bring more along. Fights, talks and
+    /// the rest go on (`path_threat` picks it up at the next look).
+    fn on_targeted(&mut self, s: &Session, id: u32) -> Result<(), ClientError> {
+        let Some(n) = self.world.npcs.get(&id) else { return Ok(()) };
+        if n.info.player || !n.info.is_attackable() || n.dead {
+            return Ok(());
+        }
+        let (pos, level, distance) = (n.position, n.info.level, n.position.distance(&self.world.position));
+        let others = self.world.targeting_me(aggro::TARGETED_FRESH).count();
+        debug!(npc = id, template = n.info.template_id, level, distance = distance as i32, at_us = others, "aggro'd: a monster turned on us");
+        let walking = matches!(&self.state, State::Moving { goal, .. } if goal.on_foot() && !matches!(goal, Goal::Attack(_) | Goal::Loot(_) | Goal::Flee { .. }));
+        if walking && !self.blacklisted(id) {
+            self.stop_moving(s)?;
+            return self.engage(s, id, pos);
+        }
+        Ok(())
+    }
+
     /// CM_START_LOOT CLOSE for a corpse we opened, unless we are still looting it. The server keeps
     /// us LOOTING until then, and everyone around sees the looting animation go on while we walk
     /// and fight (2026-11-27): left open when the bot went on before the list came (a heal, the
@@ -1765,7 +1792,8 @@ impl Bot<'_> {
                 // around packs of aggressive monsters rather than through them
                 if goal.on_foot() {
                     if let Some(direct) = raw.as_ref() {
-                        if let Some(detour) = pack_detour(&self.world, &nav, from, to, direct) {
+                        let reach = |n: &aion_client::world::Npc| (self.reach_of(n) + REACH_MARGIN).max(THREAT_RADIUS);
+                        if let Some(detour) = pack_detour(&self.world, &nav, from, to, direct, &reach) {
                             raw = Some(detour);
                         }
                     }
@@ -2087,6 +2115,7 @@ impl Bot<'_> {
                     self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
                 }
             }
+            WorldEvent::TargetedBy(id) => self.on_targeted(s, id)?,
             WorldEvent::LootListOpened(corpse) => {
                 if let Some((c, items)) = self.world.open_loot.take() {
                     debug!(corpse = c, items = items.len(), "looting");
@@ -2212,6 +2241,7 @@ impl Bot<'_> {
             }
             WorldEvent::Respawned => {
                 self.arrived_at = Instant::now();
+                self.replanned_for.clear();
                 self.trap.arrived();
                 // (also how a Return / Escape teleport arrives: before the state is reset)
                 self.on_escape_teleport();
@@ -2510,7 +2540,14 @@ impl Bot<'_> {
         // (healers keep their distance from elites and bosses)
         let engage = self.engage_range_for(id);
         let moving = pos.distance_2d(&self.world.position) > engage + 0.1;
-        self.move_to(s, pos, engage, Goal::Attack(id))?;
+        // one of a pack: from where the others' aggro ranges don't reach, so it comes alone
+        match self.pull_point(id, engage) {
+            Some(at) => {
+                debug!(target = id, ?at, "pulling it out of its pack from here");
+                self.move_to(s, at, 0.5, Goal::Attack(id))?;
+            }
+            None => self.move_to(s, pos, engage, Goal::Attack(id))?,
+        }
         if !matches!(self.state, State::Moving { goal: Goal::Attack(_), .. }) {
             return Ok(()); // unreachable
         }
@@ -3026,6 +3063,23 @@ impl Bot<'_> {
                         self.world.position = mover.position();
                         self.stop_moving(s)?;
                         return self.engage(s, id, pos);
+                    }
+                    // a pack come into view ahead (the walk's detour was planned with what we saw
+                    // when it started): plan again from here, around it (once per pack)
+                    if !follower && self.last_path.elapsed() >= Duration::from_secs(2) {
+                        let ahead: Vec<[f32; 3]> = PACK_LOOKAHEAD.iter().map(|&d| mover.ahead(d)).map(|p| [p.x, p.y, p.z]).collect();
+                        // (the brain's data alone: the state is borrowed here)
+                        let data = self.brain.as_ref().map(|b| b.data());
+                        let reach = |n: &aion_client::world::Npc| aggro::aggro_reach(data.and_then(|d| d.quests.npc(n.info.template_id))) + REACH_MARGIN;
+                        let exposed = pack_exposure(&self.world, &ahead, &reach);
+                        if exposed.len() >= 2 && !exposed.iter().all(|id| self.replanned_for.contains(id)) {
+                            self.replanned_for.extend(exposed.iter().copied());
+                            debug!(pack = exposed.len(), ?goal, "a pack ahead: planning the walk again around it");
+                            let to = mover.destination();
+                            let goal = std::mem::replace(goal, Goal::Wander);
+                            self.world.position = mover.position();
+                            return self.move_to(s, to, 0.0, goal);
+                        }
                     }
                 }
                 // an NPC who walks a route (Ludina, 203852 in Sanctum): after them, or the server
@@ -3741,6 +3795,10 @@ fn path_threat(world: &World, blacklist: &HashMap<u32, Instant>, max_level: u8, 
     if let Some(n) = world.attacked_by.filter(|(_, t)| t.elapsed() < ATTACKED_FRESH).and_then(|(id, _)| world.npcs.get(&id)).filter(usable) {
         return Some((n.info.object_id, n.position));
     }
+    // turned on us (SM_LOOKATOBJECT) and coming: the nearest, before it hits
+    if let Some(n) = world.targeting_me(aggro::TARGETED_FRESH).filter(|n| usable(n) && !n.info.player).min_by(|a, b| a.position.distance(&world.position).total_cmp(&b.position.distance(&world.position))) {
+        return Some((n.info.object_id, n.position));
+    }
     // only lone ones: pulling one out of a pack brings the pack (walking goes around those)
     world
         .npcs
@@ -3876,13 +3934,16 @@ fn sample_path(from: [f32; 3], corners: &[[f32; 3]], step: f32) -> Vec<[f32; 3]>
 
 /// Aggressive monsters in packs (another aggressive one within `PACK_RADIUS`) that come within
 /// `THREAT_RADIUS` of the path: walking past wakes them together.
-fn pack_exposure(world: &World, points: &[[f32; 3]]) -> Vec<u32> {
+fn pack_exposure(world: &World, points: &[[f32; 3]], reach: &dyn Fn(&aion_client::world::Npc) -> f32) -> Vec<u32> {
     world
         .npcs
         .values()
         .filter(|n| n.info.creature_type == 8 && !n.dead && n.hp_percent > 0)
         .filter(|n| world.aggressive_near(&n.position, PACK_RADIUS, n.info.object_id) > 0)
-        .filter(|n| points.iter().any(|p| n.position.distance(&Position { x: p[0], y: p[1], z: p[2], heading: 0 }) <= THREAT_RADIUS))
+        .filter(|n| {
+            let r = reach(n);
+            points.iter().any(|p| n.position.distance(&Position { x: p[0], y: p[1], z: p[2], heading: 0 }) <= r)
+        })
         .map(|n| n.info.object_id)
         .collect()
 }
@@ -3890,9 +3951,9 @@ fn pack_exposure(world: &World, points: &[[f32; 3]]) -> Vec<u32> {
 /// A way around the packs `direct` passes: through a point 25 or 40 m to either side of their
 /// centre, across the line of travel; the one passing the fewest pack monsters, at most
 /// `DETOUR_MAX` × as long. `None` if the direct path passes no pack, or no detour is better.
-fn pack_detour(world: &World, nav: &NavMap, from: Position, to: Position, direct: &[[f32; 3]]) -> Option<Vec<[f32; 3]>> {
+fn pack_detour(world: &World, nav: &NavMap, from: Position, to: Position, direct: &[[f32; 3]], reach: &dyn Fn(&aion_client::world::Npc) -> f32) -> Option<Vec<[f32; 3]>> {
     let start = [from.x, from.y, from.z];
-    let exposed = pack_exposure(world, &sample_path(start, direct, 4.0));
+    let exposed = pack_exposure(world, &sample_path(start, direct, 4.0), reach);
     if exposed.len() < 2 {
         return None;
     }
@@ -3910,7 +3971,7 @@ fn pack_detour(world: &World, nav: &NavMap, from: Position, to: Position, direct
         if path_len(start, &route) > max_len {
             continue;
         }
-        let e = pack_exposure(world, &sample_path(start, &route, 4.0)).len();
+        let e = pack_exposure(world, &sample_path(start, &route, 4.0), reach).len();
         if e < exposed.len() && best.as_ref().is_none_or(|(be, _)| e < *be) {
             best = Some((e, route));
         }
@@ -4268,10 +4329,10 @@ mod tests {
         w.npcs.insert(32, npc(32, p(40.0, 30.0), 8, 5));
         assert_eq!(path_threat(&w, &none, 7, &ahead), None);
         let route = sample_path([0.0, 0.0, 0.0], &[[20.0, 0.0, 0.0]], 4.0);
-        let mut exposed = pack_exposure(&w, &route);
+        let mut exposed = pack_exposure(&w, &route, &|_| THREAT_RADIUS);
         exposed.sort();
         assert_eq!(exposed, vec![30, 31]);
-        assert!(pack_exposure(&w, &sample_path([0.0, -30.0, 0.0], &[[20.0, -30.0, 0.0]], 4.0)).is_empty());
+        assert!(pack_exposure(&w, &sample_path([0.0, -30.0, 0.0], &[[20.0, -30.0, 0.0]], 4.0), &|_| THREAT_RADIUS).is_empty());
 
         // targets: a lone one 20 m away beats one 10 m away next to two aggressive ones
         let mut w = World::new(1, 1, p(0.0, 0.0));

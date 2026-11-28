@@ -673,3 +673,18 @@ Bot behaviour still to build, in order.
     uses fixed 10 / 8 m radii. The pack detour is planned once at the walk's start, so packs that come
     into view on a long walk are walked into; `path_threat` never takes packs apart (monsters don't
     call for help, only guards, so a member pulled from outside the others' aggro range comes alone).
+    Built (unit/data-tested, not live-tested), `bot/aggro.rs`:
+    - `NpcTemplate::aggro_range` / `aggro_angle` (`srange` / `sangle`: 14 303 monsters, 2 320 at 15 m
+      or more); `would_aggro` mirrors the server (range, cone, short range all round, 10 levels).
+    - SM_LOOKATOBJECT parsed (`ServerPacket::LookAt`): `World::targeted_by`, `WorldEvent::TargetedBy`.
+      Walking on foot, a monster that turns on us is taken on where we stand ("aggro'd: a monster
+      turned on us"); `path_threat` takes the nearest one targeting us before it hits.
+    - While walking, packs within their own aggro range (+3 m) of the next 30 m make the walk be
+      planned again from there, around them (once per pack; "a pack ahead: planning the walk again");
+      the start-of-walk detour uses each monster's range too.
+    - `engage` pulls a pack member from a `stand_point`: in our attack range of it, clear of every
+      neighbour's aggro range + 2 m, on the navmesh, nearest us ("pulling it out of its pack from
+      here"), when walking straight up to it would aggro a neighbour; none: as before.
+    Not done: running away from several at once (the PvP flee needs a refuge; for monsters it
+    would want its own rules), pulling with a ranged skill on purpose (the stand point is at our
+    engage range, so casters pull from afar, melee only where the pack leaves room).

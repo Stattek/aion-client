@@ -1,0 +1,220 @@
+//! Aggro as the server decides it, and as a client sees it (TODO 28).
+//!
+//! Server (`CreatureEventHandler.isInSeeRange` + `validateAggro`): an aggressive monster attacks
+//! a creature within its template's `srange` (`NpcTemplate::aggro_range`, 5-10 m mostly, some 15,
+//! 20, 50 m) that is in front of it within half its `sangle` (`aggro_angle`, 240° mostly; 0 =
+//! never by sight), or within its short range (half the range below 8 m, else 4 m) whichever way
+//! it faces; not when we are 10 or more levels above it. On the target change the server
+//! broadcasts SM_LOOKATOBJECT (40) {npc, target, heading} (`NpcController.onTargetChanged`): the
+//! client sees the monster turn on it before its first hit (`World::targeted_by`).
+//!
+//! Monsters don't call others for help (only guards answer `CREATURE_NEEDS_SUPPORT`), so one pulled
+//! from where its neighbours' aggro ranges don't reach comes alone (`stand_point`).
+
+use std::time::Duration;
+
+use aion_client::world::Npc;
+use aion_data::NpcTemplate;
+use aion_proto::game::types::Position;
+
+use super::Bot;
+
+/// Aggro range when the template isn't known.
+const DEFAULT_REACH: f32 = 10.0;
+/// A monster that turned on us counts as at us this long (SM_LOOKATOBJECT comes once per change).
+pub(super) const TARGETED_FRESH: Duration = Duration::from_secs(20);
+/// Kept clear of a neighbour's aggro range when pulling one out of a pack.
+const CLEAR_OF: f32 = 2.0;
+
+/// How near `t` (the NPC's template) notices us: its `srange`, 0 when it never aggroes by sight.
+pub(super) fn aggro_reach(t: Option<&NpcTemplate>) -> f32 {
+    match t {
+        Some(t) if t.aggro_angle == 0 => 0.0,
+        Some(t) => t.aggro_range as f32,
+        None => DEFAULT_REACH,
+    }
+}
+
+/// The server's `getShortAggroRange`: half the range below 8 m, else 4 m.
+fn short_reach(reach: f32) -> f32 {
+    if reach < 8.0 {
+        reach / 2.0
+    } else {
+        4.0
+    }
+}
+
+/// Whether an aggressive monster at `npc` (its heading: × 3 = degrees) with `reach` / `angle`
+/// would turn on someone of `level` at `at` (the server's `isInSeeRange` and level rule).
+pub(super) fn would_aggro(npc: &Position, npc_level: u8, reach: f32, angle: f32, at: &Position, level: u8) -> bool {
+    if reach <= 0.0 || angle <= 0.0 || level.saturating_sub(npc_level) >= 10 {
+        return false;
+    }
+    let d = npc.distance(at);
+    if d > reach {
+        return false;
+    }
+    if d <= short_reach(reach) || angle >= 360.0 {
+        return true;
+    }
+    let to_us = (at.y - npc.y).atan2(at.x - npc.x).to_degrees().rem_euclid(360.0);
+    let facing = (npc.heading as f32 * 3.0).rem_euclid(360.0);
+    let mut diff = (to_us - facing).abs();
+    if diff > 180.0 {
+        diff = 360.0 - diff;
+    }
+    diff <= angle / 2.0
+}
+
+/// Where to stand to fight `target` from `range` away without coming within `CLEAR_OF` of any
+/// `neighbours`' aggro range (position, reach): of 16 directions at `range` and 0.8 × `range`, the
+/// point nearest `from` that the navmesh has (`snap`). `None` if there is none.
+pub(super) fn stand_point(target: Position, neighbours: &[(Position, f32)], range: f32, from: Position, snap: impl Fn([f32; 3]) -> Option<[f32; 3]>) -> Option<Position> {
+    let mut best: Option<(f32, Position)> = None;
+    for r in [range, range * 0.8] {
+        for i in 0..16 {
+            let a = i as f32 / 16.0 * std::f32::consts::TAU;
+            let Some([x, y, z]) = snap([target.x + r * a.cos(), target.y + r * a.sin(), target.z]) else { continue };
+            let p = Position { x, y, z, heading: 0 };
+            // (the snap may have moved it: still in range, and not up or down a cliff)
+            if p.distance(&target) > range + 0.5 || (p.z - target.z).abs() > 4.0 {
+                continue;
+            }
+            if neighbours.iter().any(|(n, reach)| n.distance(&p) <= reach + CLEAR_OF) {
+                continue;
+            }
+            let d = p.distance(&from);
+            if best.as_ref().is_none_or(|(bd, _)| d < *bd) {
+                best = Some((d, p));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+impl Bot<'_> {
+    /// How near this NPC notices us (`aggro_reach` of its template).
+    pub(super) fn reach_of(&self, n: &Npc) -> f32 {
+        aggro_reach(self.brain.as_ref().and_then(|b| b.data().quests.npc(n.info.template_id)))
+    }
+
+    fn angle_of(&self, n: &Npc) -> f32 {
+        self.brain.as_ref().and_then(|b| b.data().quests.npc(n.info.template_id)).map_or(240.0, |t| t.aggro_angle as f32)
+    }
+
+    /// Where to fight `id` from `engage` away so its pack doesn't come along (`stand_point`): only
+    /// when walking straight up to it would put us in a neighbour's aggro range; `None` then means
+    /// "as usual".
+    pub(super) fn pull_point(&self, id: u32, engage: f32) -> Option<Position> {
+        let target = self.world.npcs.get(&id)?;
+        if target.info.player {
+            return None;
+        }
+        let level = self.world.stats.level.clamp(1, 255) as u8;
+        let neighbours: Vec<(&Npc, f32)> = self
+            .world
+            .npcs
+            .values()
+            .filter(|n| n.info.object_id != id && n.info.creature_type == 8 && !n.dead && n.hp_percent > 0)
+            .filter(|n| n.position.distance(&target.position) <= 40.0)
+            .map(|n| (n, self.reach_of(n)))
+            .filter(|(_, reach)| *reach > 0.0)
+            .collect();
+        if neighbours.is_empty() {
+            return None;
+        }
+        // the plain approach: up to `engage` from it, on the line from us
+        let me = self.world.position;
+        let d = target.position.distance(&me).max(0.1);
+        let k = (engage / d).min(1.0);
+        let plain = Position { x: target.position.x + (me.x - target.position.x) * k, y: target.position.y + (me.y - target.position.y) * k, z: target.position.z, heading: 0 };
+        if !neighbours.iter().any(|(n, reach)| would_aggro(&n.position, n.info.level, *reach, self.angle_of(n), &plain, level)) {
+            return None;
+        }
+        let nav = self.nav_map()?;
+        let ring: Vec<(Position, f32)> = neighbours.iter().map(|(n, reach)| (n.position, *reach)).collect();
+        stand_point(target.position, &ring, engage, me, |p| nav.snap(p))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(x: f32, y: f32, heading: u8) -> Position {
+        Position { x, y, z: 0.0, heading }
+    }
+
+    /// The server's rule: range, the cone in front, the short range all round, the level gap.
+    #[test]
+    fn aggro_like_the_server() {
+        // facing east (heading 0), range 10, cone 240° (±120°)
+        let m = at(0.0, 0.0, 0);
+        assert!(would_aggro(&m, 30, 10.0, 240.0, &at(8.0, 0.0, 0), 30), "in front, in range");
+        assert!(!would_aggro(&m, 30, 10.0, 240.0, &at(11.0, 0.0, 0), 30), "out of range");
+        assert!(!would_aggro(&m, 30, 10.0, 240.0, &at(-8.0, 0.0, 0), 30), "behind it");
+        assert!(would_aggro(&m, 30, 10.0, 240.0, &at(-3.0, 0.0, 0), 30), "behind but within 4 m");
+        assert!(!would_aggro(&m, 30, 10.0, 240.0, &at(8.0, 0.0, 0), 40), "10 levels above it");
+        assert!(!would_aggro(&m, 30, 10.0, 0.0, &at(1.0, 0.0, 0), 30), "blind (sangle 0)");
+        // facing north (heading 30 = 90°): east of it is 90° off, inside ±120°
+        assert!(would_aggro(&at(0.0, 0.0, 30), 30, 10.0, 240.0, &at(8.0, 0.0, 0), 30));
+        // a 140° cone (±70°): 90° off is outside
+        assert!(!would_aggro(&at(0.0, 0.0, 30), 30, 10.0, 140.0, &at(8.0, 0.0, 0), 30));
+        // a short range of half the range below 8 m
+        assert!(would_aggro(&m, 30, 6.0, 240.0, &at(-2.9, 0.0, 0), 30) && !would_aggro(&m, 30, 6.0, 240.0, &at(-3.1, 0.0, 0), 30));
+    }
+
+    /// A pack member can be pulled from the far side of its neighbours; one in the middle of a
+    /// ring can't.
+    #[test]
+    fn stand_point_clear_of_the_pack() {
+        let flat = |p: [f32; 3]| Some(p);
+        let target = at(0.0, 0.0, 0);
+        // a neighbour 6 m east with a reach of 8: stand west, 20 m out (a caster)
+        let east = [(at(6.0, 0.0, 0), 8.0)];
+        let p = stand_point(target, &east, 20.0, at(-50.0, 0.0, 0), flat).expect("a point");
+        assert!(p.distance(&east[0].0) > 10.0 && p.distance(&target) <= 20.5 && p.x < 0.0, "{p:?}");
+        // melee (3 m) next to a neighbour 4 m away with a reach of 8: nowhere
+        assert_eq!(stand_point(target, &[(at(4.0, 0.0, 0), 8.0)], 3.0, at(-50.0, 0.0, 0), flat), None);
+        // ringed by four neighbours at 8 m with a reach of 10, from 12 m: nowhere
+        let ring: Vec<(Position, f32)> = [(8.0, 0.0), (-8.0, 0.0), (0.0, 8.0), (0.0, -8.0)].iter().map(|&(x, y)| (at(x, y, 0), 10.0)).collect();
+        assert_eq!(stand_point(target, &ring, 12.0, at(-50.0, 0.0, 0), flat), None);
+        // no navmesh there: no point
+        assert_eq!(stand_point(target, &east, 20.0, at(-50.0, 0.0, 0), |_| None), None);
+    }
+
+    /// Against the server data: `srange` / `sangle` come through (most monsters 5-10 m, 1 600+
+    /// at 15 m or more).
+    #[test]
+    fn aggro_ranges_in_the_server_data() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = aion_data::GameData::load(std::path::Path::new(&dir)).unwrap();
+        let monsters: Vec<&NpcTemplate> = data.quests.npcs.values().filter(|t| t.monster).collect();
+        let far = monsters.iter().filter(|t| t.aggro_range >= 15).count();
+        let typical = monsters.iter().filter(|t| (5..=10).contains(&t.aggro_range)).count();
+        eprintln!("{} monsters, {typical} with 5-10 m, {far} with 15 m or more", monsters.len());
+        assert!(far > 1000 && typical > far && monsters.iter().any(|t| t.aggro_angle == 240));
+    }
+
+    #[test]
+    fn reach_from_the_template() {
+        assert_eq!(aggro_reach(None), DEFAULT_REACH);
+        let mut t = NpcTemplate {
+            name: String::new(),
+            ai: String::new(),
+            level: 1,
+            tribe: String::new(),
+            func_dialogs: Vec::new(),
+            abyss_type: String::new(),
+            rating: String::new(),
+            rank: 0,
+            max_hp: 0,
+            monster: true,
+            aggro_range: 20,
+            aggro_angle: 240,
+        };
+        assert_eq!(aggro_reach(Some(&t)), 20.0);
+        t.aggro_angle = 0;
+        assert_eq!(aggro_reach(Some(&t)), 0.0);
+    }
+}

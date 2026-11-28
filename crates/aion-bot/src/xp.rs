@@ -261,7 +261,7 @@ mod tests {
             rating: "NORMAL".into(),
             rank: 1,
             max_hp,
-            monster: true,
+            monster: true, aggro_range: 10, aggro_angle: 240,
         }
     }
 

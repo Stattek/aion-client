@@ -214,7 +214,7 @@ impl Bot<'_> {
                     && self.used.get(*id).is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
                     && node_gives_skill(&data, &self.world, levelled, *t)
             })
-            .filter(|(_, (_, p))| pack_exposure(&self.world, &[[p.x, p.y, p.z]]).is_empty() && self.in_the_air(*p) == aerial && (!aerial || self.can_fly_at(*p)))
+            .filter(|(_, (_, p))| pack_exposure(&self.world, &[[p.x, p.y, p.z]], &|n| self.reach_of(n) + super::REACH_MARGIN).is_empty() && self.in_the_air(*p) == aerial && (!aerial || self.can_fly_at(*p)))
             .map(|(id, (_, p))| (*id, *p))
             .min_by(|a, b| a.1.distance(&at).total_cmp(&b.1.distance(&at)))
     }

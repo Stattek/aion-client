@@ -306,6 +306,11 @@ pub struct NpcTemplate {
     pub max_hp: u32,
     /// `type="MONSTER"`.
     pub monster: bool,
+    /// `srange`: how near a monster notices (and an aggressive one attacks) us, in metres (5-10
+    /// mostly; 15, 20, 50 for some). `CreatureEventHandler.isInSeeRange`.
+    pub aggro_range: u16,
+    /// `sangle`: the cone in front it sees in, in degrees (240 mostly; 0 = blind).
+    pub aggro_angle: u16,
 }
 
 impl NpcTemplate {
@@ -1193,6 +1198,8 @@ fn load_npcs(path: &Path) -> Result<HashMap<u32, NpcTemplate>> {
                             rank: attr(&e, b"rank").map_or(0, |r| RANKS.iter().position(|n| *n == r).unwrap_or(0) as u8),
                             max_hp: 0,
                             monster: attr(&e, b"type").as_deref() == Some("MONSTER"),
+                            aggro_range: attr(&e, b"srange").and_then(|v| v.parse().ok()).unwrap_or(0),
+                            aggro_angle: attr(&e, b"sangle").and_then(|v| v.parse().ok()).unwrap_or(0),
                         },
                     );
                 }

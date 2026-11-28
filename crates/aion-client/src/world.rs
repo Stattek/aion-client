@@ -154,6 +154,8 @@ pub struct World {
     pub damage: Vec<(Instant, u32)>,
     /// The NPC (or enemy player) that last hit us, and when.
     pub attacked_by: Option<(u32, Instant)>,
+    /// NPCs whose target is us (SM_LOOKATOBJECT), since when: aggro seen before the first hit.
+    pub targeted_by: HashMap<u32, Instant>,
     /// Obelisk bind point `(map, position)`: where CM_REVIVE BIND_POINT brings us.
     pub bind_point: Option<(u32, Position)>,
     /// Fortresses, artifacts and outposts by location id: owner, under siege (SM_SIEGE_LOCATION_INFO
@@ -206,6 +208,8 @@ pub struct Dialog {
 /// Something the bot may want to react to, produced while applying a packet.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorldEvent {
+    /// An NPC turned on us (SM_LOOKATOBJECT with us as its target).
+    TargetedBy(u32),
     NpcDied(u32),
     NpcRemoved(u32),
     LootAvailable(u32),
@@ -272,6 +276,15 @@ pub enum WorldEvent {
 impl World {
     pub fn new(me: u32, world_id: u32, position: Position) -> Self {
         Self { me, world_id, client_world_id: world_id, position, ..Default::default() }
+    }
+
+    /// Living NPCs that target us now (`targeted_by`), the first time each did within `fresh`.
+    pub fn targeting_me(&self, fresh: Duration) -> impl Iterator<Item = &Npc> + '_ {
+        self.targeted_by
+            .iter()
+            .filter(move |(_, at)| at.elapsed() < fresh)
+            .filter_map(|(id, _)| self.npcs.get(id))
+            .filter(|n| !n.dead && n.hp_percent > 0)
     }
 
     pub fn hp_percent(&self) -> u32 {
@@ -708,6 +721,20 @@ impl World {
                     npc.hp_percent = *attacker_hp_percent;
                 }
             }
+            ServerPacket::LookAt { object_id, target, heading } => {
+                if let Some(npc) = self.npcs.get_mut(object_id) {
+                    npc.position.heading = *heading;
+                }
+                self.targeted_by.retain(|_, at| at.elapsed() < Duration::from_secs(60));
+                if *target == self.me && self.me != 0 {
+                    let new = self.targeted_by.insert(*object_id, Instant::now()).is_none();
+                    if new && self.npcs.contains_key(object_id) {
+                        return Some(WorldEvent::TargetedBy(*object_id));
+                    }
+                } else {
+                    self.targeted_by.remove(object_id);
+                }
+            }
             ServerPacket::TargetSelected { object_id, hp, max_hp, .. } => {
                 if let Some(npc) = self.npcs.get_mut(object_id) {
                     if *max_hp > 0 {
@@ -886,6 +913,25 @@ fn exp_gain(old: Option<(u64, u64)>, new: (u64, u64)) -> u64 {
 mod tests {
     /// A corpse's list opens it once (the server re-sends it after every item taken); cleared from
     /// `loot_taken` (as the bot does when it opens the corpse again), it opens it again.
+    /// SM_LOOKATOBJECT: a monster turning on us is an event once, and counts until it turns away
+    /// (or dies); its heading follows.
+    #[test]
+    fn monsters_turning_on_us() {
+        let mut w = World::new(1, 1, Position::default());
+        let info = NpcInfo { object_id: 70, template_id: 0, creature_type: 8, state: 0, position: Position::default(), hp_percent: 100, max_hp: 0, level: 20, player: false };
+        w.npcs.insert(70, Npc { info, position: Position::default(), destination: None, hp_percent: 100, dead: false, lootable: false, seen: Instant::now() });
+        let look = |target| ServerPacket::LookAt { object_id: 70, target, heading: 45 };
+        assert!(matches!(w.apply(&look(1)), Some(WorldEvent::TargetedBy(70))));
+        assert!(w.apply(&look(1)).is_none(), "once");
+        assert_eq!(w.npcs[&70].position.heading, 45);
+        assert_eq!(w.targeting_me(Duration::from_secs(20)).count(), 1);
+        w.apply(&look(2));
+        assert_eq!(w.targeting_me(Duration::from_secs(20)).count(), 0, "turned to someone else");
+        w.apply(&look(1));
+        w.npcs.get_mut(&70).unwrap().dead = true;
+        assert_eq!(w.targeting_me(Duration::from_secs(20)).count(), 0, "dead");
+    }
+
     #[test]
     fn loot_list_opens_again_after_a_new_open() {
         use aion_proto::game::sm::LootItem;

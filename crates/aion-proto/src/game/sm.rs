@@ -294,6 +294,10 @@ pub enum ServerPacket {
     Attack { attacker: u32, target: u32, target_hp_percent: u8, attacker_hp_percent: u8, counter: u16 },
     AttackResponse { message: u8, count: u8 },
     TargetSelected { object_id: u32, level: u16, max_hp: u32, hp: u32 },
+    /// SM_LOOKATOBJECT (40, `[S_NPC_CHANGED_TARGET]`): an NPC's new target (0: none) and heading,
+    /// sent by the server on every target change (`NpcController.onTargetChanged`): how a client
+    /// sees a monster turn on it before the first hit.
+    LookAt { object_id: u32, target: u32, heading: u8 },
     /// Own death: revive options.
     Die { revive_by_skill: bool, revive_by_item: bool },
     /// `target`: the target object for DIE/START_LOOT/END_LOOT, the flight path id for START_FLYTELEPORT.
@@ -688,6 +692,7 @@ impl ServerPacket {
                 ServerPacket::Attack { attacker, target, target_hp_percent, attacker_hp_percent, counter }
             }
             sm::ATTACK_RESPONSE => ServerPacket::AttackResponse { message: r.u8()?, count: r.u8()? },
+            sm::LOOKATOBJECT => ServerPacket::LookAt { object_id: r.u32()?, target: r.u32()?, heading: r.u8()? },
             sm::TARGET_SELECTED => ServerPacket::TargetSelected {
                 object_id: r.u32()?,
                 level: r.u16()?,
