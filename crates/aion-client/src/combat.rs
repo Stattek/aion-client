@@ -308,7 +308,19 @@ impl SkillBook {
 
     fn refresh_known(&mut self) {
         let learned = std::mem::take(&mut self.learned);
-        self.known = learned.iter().copied().filter(|&(id, _)| self.data.skills.get(id).is_some_and(|t| self.usable(t))).collect();
+        let usable: Vec<(u16, u8)> = learned.iter().copied().filter(|&(id, _)| self.data.skills.get(id).is_some_and(|t| self.usable(t))).collect();
+        // only the highest rank of each skill (same name and group: Healing Light I-VI), the one
+        // the retail client casts. With every rank known they tie everywhere: heals took rank I
+        // (110 HP for a level-40 Chanter, 2026-11-27) and buffs went out once per rank.
+        let rank = |id: u16| self.data.skills.get(id).map(|t| (t.name.as_str(), t.group.as_str(), t.level));
+        self.known = usable
+            .iter()
+            .copied()
+            .filter(|&(id, _)| {
+                let Some((name, group, level)) = rank(id) else { return true };
+                !usable.iter().any(|&(other, _)| other != id && rank(other).is_some_and(|(n, g, l)| n == name && g == group && (l, other) > (level, id)))
+            })
+            .collect();
         self.learned = learned;
     }
 
@@ -589,6 +601,26 @@ mod tests {
         book.set_riding(false);
         assert!(!book.mech_ok(data_skill(&book, 2807)));
         assert!(book.mount_choice(10_000).is_some(), "out again: back in");
+    }
+
+    /// Against the server data: a Chanter knowing Healing Light I-V heals with V (290-ish HP, not
+    /// I's 110), and buffs only with the highest rank of each (2026-11-27: every rank tied, so
+    /// heals took rank I and Protectorate's Prayer was cast once per rank).
+    #[test]
+    fn highest_rank_only() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let mut book = SkillBook::new(data, true, false, 11);
+        book.learn(&[(1838, 1), (1839, 1), (1840, 1), (1841, 1), (1842, 1), (1685, 1), (1686, 1), (1687, 1)]);
+        let heal = book.choose_heal(10_000, 10.0, false, &HashMap::new()).expect("a heal");
+        assert_eq!((heal.skill_id, heal.name.as_str()), (1842, "Healing Light"));
+        let me = book.choose_heal(10_000, 0.0, true, &HashMap::new()).expect("a heal");
+        assert_eq!(me.skill_id, 1842);
+        let ids: Vec<u16> = book.known().map(|t| t.id).collect();
+        assert!(ids.contains(&1687) && !ids.contains(&1686) && !ids.contains(&1685) && !ids.contains(&1838), "{ids:?}");
+        // a rank learned later (a level up) replaces the one before
+        book.learn(&[(1843, 1)]);
+        assert_eq!(book.choose_heal(10_000, 10.0, false, &HashMap::new()).map(|c| c.skill_id), Some(1843));
     }
 
     fn data_skill(book: &SkillBook, id: u16) -> &SkillTemplate {

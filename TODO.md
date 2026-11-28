@@ -461,7 +461,7 @@ Bot behaviour still to build, in order.
        server allows talk distance + 1 m, no line of sight) before trying to fly or leap; a leap
        carried out twice within 10 min is refused for 30 min (`leap_refused`); with 2 or fewer
        free slots the merchant goes before the broker.
-    4. Chanters heal themselves without end: 549 cast 2 646 heals in 2 h at 52-74 % HP (heals
+    4. (See 25.1: rank-I heals.) Chanters heal themselves without end: 549 cast 2 646 heals in 2 h at 52-74 % HP (heals
        below 75 %), never above ~75 %, "recent damage" 530-750 with no attacker, no experience,
        140 min on one talk (513, 570, 405 the same). Cause unknown.
        Guarded (not the cause): 5 heals over 30 s that don't raise a target's HP by 5 points leave
@@ -621,3 +621,21 @@ Bot behaviour still to build, in order.
     To check live: that SM_TRADELIST comes at a coin shop and CM_BUY_ITEM 13 buys there, and how many
     coins the GM-leveled bots hold. Still open: other maps' coin shops (only this map's for now),
     and the campaign-gear half (weighting gear rewards for under-geared bots).
+25. **A healer left its group member to die** (logs/aion-bots-20261127-205750.log, the end: Chanter
+    549 Botvd leading Assassin 529 Botuj, 513 away in the arena). 549 pulled 9081 on the way to its
+    quest 24051; healing 529 15 times took it from 69 to 45 % (03:12:20-52); then "heals don't raise
+    its HP: leaving it a while", it sat down to rest, walked on to its quest and pulled 9250; 529
+    died to 9081 (03:13:14), 9081 came on to 549 (healing itself 67 -> 15 %), dead at 03:13:39.
+    1. Every healer healed with rank I: the skill book knew every rank of a skill, they tie in
+       `choose_heal` (same cast time and cooldown) and `min_by_key` took the first, the lowest id
+       (Healing Light I, 110 HP, for a level-40 Chanter of 4 034 HP; V heals 290+). Buffs went out
+       once per rank (Protectorate's Prayer 1685, 1686, 1687, 1688, 1689 in a row). Fixed (data-
+       tested): `SkillBook::refresh_known` keeps only the highest rank of each skill (same name and
+       group), as the retail client casts. Test `highest_rank_only`. Very likely also the cause of
+       22.7 (549 healing itself at 16 % for hours with rank-I heals).
+    2. The heal guard (21.4) left a member being hit. Fixed: it never leaves a member losing HP, nor
+       ourselves while attacked (`heal_guard_applies`).
+    3. The leader walked off while its member still fought its pull: `group_enemy` counted a member's
+       fight 8 s after its last swing, and 529 was feared / buffing. Fixed: 30 s while the member keeps
+       losing HP (`member_still_fighting`); resting waits for that too.
+    All unit-tested, not live-tested.

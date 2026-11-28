@@ -126,6 +126,10 @@ pub(super) struct HealWatch {
 const HEAL_URGENT: u32 = 35;
 /// A member's target or attacker counts for this long.
 const FIGHT_FRESH: Duration = Duration::from_secs(8);
+/// A member that lost HP this recently is hurt (`group_enemy`)…
+const HURT_FRESH: Duration = Duration::from_secs(3);
+/// … and its last fight counts this long.
+const FIGHT_FRESH_HURT: Duration = Duration::from_secs(30);
 /// Leave a group whose leader has been offline this long.
 const LEADER_GONE: Duration = Duration::from_secs(180);
 /// CM_INSTANCE_LEAVE again after this long if we are still in the instance.
@@ -1548,7 +1552,10 @@ impl Bot<'_> {
         else {
             return Ok(false);
         };
-        if self.heals_wasted(target, hp, now) {
+        // (not a member who is being hit: 2026-11-27 Chanter 549 left its Assassin under 9081 for
+        // that, and the Assassin died; nor ourselves while something attacks us)
+        let attacked = self.world.attacked_by.is_some_and(|(_, at)| at.elapsed() < FIGHT_FRESH);
+        if heal_guard_applies(me, attacked, damage) && self.heals_wasted(target, hp, now) {
             return Ok(false);
         }
         if choice.cast_ms > 0 {
@@ -1609,6 +1616,13 @@ impl Bot<'_> {
             t.filter(|(_, at)| at.elapsed() < FIGHT_FRESH)
                 .map(|(id, _)| id)
         };
+        // a member still losing HP is still in its fight, though it hasn't swung lately (feared,
+        // buffing; 2026-11-27 the leading Chanter walked on while its Assassin died to its pull)
+        let now = Instant::now();
+        let fresh_for = |m: &aion_client::world::Member, t: &Option<(u32, Instant)>| {
+            let hurt = m.damage.iter().map(|(at, _)| *at).max();
+            t.filter(|(_, at)| member_still_fighting(*at, hurt, now)).map(|(id, _)| id)
+        };
         let mut candidates: Vec<u32> = Vec::new();
         // the puller's target first: the party kills a pack in its tank's order
         if let Some(puller) = self.puller().and_then(|p| g.members.get(&p)) {
@@ -1621,8 +1635,8 @@ impl Bot<'_> {
         {
             candidates.extend(fresh(&guide.target));
         }
-        candidates.extend(g.members.values().filter_map(|m| fresh(&m.attacked_by)));
-        candidates.extend(g.members.values().filter_map(|m| fresh(&m.target)));
+        candidates.extend(g.members.values().filter_map(|m| fresh_for(m, &m.attacked_by)));
+        candidates.extend(g.members.values().filter_map(|m| fresh_for(m, &m.target)));
         candidates.extend(fresh(&self.world.attacked_by));
         candidates.into_iter().find_map(|id| {
             let n = self.world.npcs.get(&id)?;
@@ -1799,6 +1813,23 @@ impl Bot<'_> {
 
 /// A member of `level` may be offered `t` (its level range: the server's start conditions turn
 /// down others with 1100003 "You failed to share the quest", 1 153 times on 2026-11-27).
+/// Whether the heal guard (`heals_wasted`) may leave a target: a member only while nothing hurts
+/// it, ourselves only while nothing attacks us (heals that can't keep up are needed most then).
+fn heal_guard_applies(me: bool, attacked: bool, damage: u32) -> bool {
+    if me {
+        !attacked
+    } else {
+        damage == 0
+    }
+}
+
+/// Whether a member's fight seen at `seen` (its target, or what hit it) is still on at `now`:
+/// `FIGHT_FRESH`, or `FIGHT_FRESH_HURT` while it lost HP within `HURT_FRESH` (`hurt`: last loss).
+fn member_still_fighting(seen: Instant, hurt: Option<Instant>, now: Instant) -> bool {
+    let window = if hurt.is_some_and(|h| now.duration_since(h) < HURT_FRESH) { FIGHT_FRESH_HURT } else { FIGHT_FRESH };
+    now.duration_since(seen) < window
+}
+
 fn level_allows(t: &QuestTemplate, level: u8) -> bool {
     t.min_level <= level && (t.max_level == 0 || level <= t.max_level)
 }
@@ -1827,6 +1858,24 @@ mod tests {
         assert!(!member_may_take(&t, 25, Some(&view(&[(29, QuestProgress::Complete), (30, QuestProgress::Active)]))));
         assert!(!member_may_take(&t, 25, Some(&view(&[(29, QuestProgress::Complete), (30, QuestProgress::Complete)]))));
         assert!(member_may_take(&t, 25, None) && !member_may_take(&t, 19, None));
+    }
+
+    /// 2026-11-27: Chanter 549 dropped its Assassin (69 -> 45 % under 9081) as "heals don't raise
+    /// its HP", sat down, then walked on to its quest; the Assassin died, then the Chanter.
+    #[test]
+    fn healers_stay_with_a_member_in_trouble() {
+        // the guard: never for a member losing HP, nor for us while attacked
+        assert!(!heal_guard_applies(false, false, 952));
+        assert!(heal_guard_applies(false, true, 0));
+        assert!(!heal_guard_applies(true, true, 600));
+        assert!(heal_guard_applies(true, false, 600));
+        // a member's fight: 8 s after its last swing, 30 s while it keeps losing HP
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        assert!(!member_still_fighting(t0, None, at(17)));
+        assert!(member_still_fighting(t0, Some(at(16)), at(17)));
+        assert!(!member_still_fighting(t0, Some(at(10)), at(17)), "not hurt lately");
+        assert!(!member_still_fighting(t0, Some(at(30)), at(31)), "30 s is the most");
     }
 
     #[test]
