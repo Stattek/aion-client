@@ -14,7 +14,7 @@
 //! 2. off a quest (just after a hand-in, hunting, idle, no quest): the heaviest job wanted first, or
 //! 3. on a quest, when its place is a short detour (`ERRAND_DETOUR`), or
 //! 4. on a quest, once it has waited long enough: its weight (base + aging × minutes waited) grows
-//!    past `QUEST_PRIORITY` ("job overdue").
+//!    past `QUEST_PRIORITY` ("job overdue"), the heaviest overdue job first.
 //!
 //! One job runs at a time, until `done`. A job not asked for in `FORGOTTEN_AFTER` isn't wanted any
 //! more: its wait starts again the next time.
@@ -84,6 +84,26 @@ impl JobKind {
         let (base, per_min) = self.weights();
         base + per_min * waited.as_secs_f64() / 60.0
     }
+
+    /// How long it waits before it is overdue (its weight reaches `QUEST_PRIORITY`).
+    fn overdue_after(self) -> f64 {
+        let (base, per_min) = self.weights();
+        ((QUEST_PRIORITY - base) / per_min).max(0.0) * 60.0
+    }
+
+    /// Which of two waiting jobs goes first: an overdue one before one that isn't; among overdue
+    /// ones the one overdue longest (first come, first served: none waits past its overdue time
+    /// plus one turn of each other kind); else the heavier. (By weight alone, a slowly aging job
+    /// kept losing to quickly aging ones under a constant load: 101 min for a coin shop in
+    /// `no_job_starves_in_simulated_workloads`.)
+    fn rank(self, waited: Duration) -> (bool, f64) {
+        let past = waited.as_secs_f64() - self.overdue_after();
+        if past >= 0.0 {
+            (true, past)
+        } else {
+            (false, self.weight(waited))
+        }
+    }
 }
 
 /// What a step knows when it asks.
@@ -130,12 +150,19 @@ impl JobQueue {
         let since = self.queued[&kind].0;
         let waited = now.duration_since(since);
         let weight = kind.weight(waited);
+        let mine = kind.rank(waited);
         let heaviest = self
             .queued
             .iter()
             .filter(|(k, (_, last))| **k != kind && now.duration_since(*last) < FORGOTTEN_AFTER)
-            .all(|(k, (s, _))| k.weight(now.duration_since(*s)) <= weight);
-        let overdue = a.on_quest && weight >= QUEST_PRIORITY && a.distance > ERRAND_DETOUR;
+            .all(|(k, (s, _))| {
+                let theirs = k.rank(now.duration_since(*s));
+                (theirs.0, theirs.1) <= (mine.0, mine.1)
+            });
+        // (overdue ones go heaviest first too: in the steps' fixed order the first asked used to
+        // win, and the siege and the merchant, overdue again soon, kept a master waiting 50 min in
+        // the simulation `no_job_starves_in_simulated_workloads`)
+        let overdue = a.on_quest && weight >= QUEST_PRIORITY && a.distance > ERRAND_DETOUR && heaviest;
         let grant = a.must || (!a.on_quest && heaviest) || (a.on_quest && a.distance <= ERRAND_DETOUR) || overdue;
         if !grant {
             if fresh {
@@ -289,6 +316,167 @@ mod tests {
             assert!(!q.ask(JobKind::Broker, mins(t2, m), QUEST), "minute {m} of the new wait");
         }
         assert!(q.ask(JobKind::Broker, mins(t2, 18), QUEST));
+    }
+
+    /// Minutes until `kind` outweighs quest work (its overdue time).
+    fn overdue_min(kind: JobKind) -> f64 {
+        let (base, per_min) = kind.weights();
+        (QUEST_PRIORITY - base) / per_min
+    }
+
+    /// How a bot's time goes in a simulation: questing, with breaks of `break_s` after quests of
+    /// `quest_min` minutes (none: always questing); jobs wanted again `gap_min` after they end and
+    /// taking `dur_min` minutes.
+    #[derive(Clone, Copy)]
+    struct Scenario {
+        name: &'static str,
+        quest_min: (u64, u64),
+        break_s: Option<u64>,
+        gap_min: (u64, u64),
+        dur_min: (u64, u64),
+    }
+
+    /// What a run of the schedule gave, per kind: jobs served, overdue grants, waits (s).
+    #[derive(Default)]
+    struct Outcome {
+        served: HashMap<JobKind, u32>,
+        waits: HashMap<JobKind, Vec<f64>>,
+        overdue: HashMap<JobKind, u32>,
+        /// Seconds jobs ran while a quest was on (the time they took from quests).
+        on_quest_job_s: f64,
+        quest_s: f64,
+        /// Wanted at the end and waiting longer than the bound: starving.
+        starving: Vec<(JobKind, f64)>,
+    }
+
+    /// The order the bot's steps ask in (`Bot::choose_turn`) and how often each asks while it
+    /// waits (the steps' own check intervals).
+    const ASK_ORDER: [(JobKind, u64); 7] = [
+        (JobKind::Siege, 10),
+        (JobKind::Sell, 10),
+        (JobKind::Broker, 30),
+        (JobKind::CoinShop, 30),
+        (JobKind::Train, 30),
+        (JobKind::Gather, 10),
+        (JobKind::WorkOrder, 10),
+    ];
+
+    /// The longest any job may wait: its overdue time, then one turn of every other kind running
+    /// ahead of it (a running job isn't broken off), plus the ask intervals.
+    fn bound_s(kind: JobKind, sc: &Scenario) -> f64 {
+        overdue_min(kind) * 60.0 + (JobKind::ALL.len() - 1) as f64 * sc.dur_min.1 as f64 * 60.0 + 120.0
+    }
+
+    /// Runs the schedule 4 h in 10 s turns with every kind wanted again and again.
+    fn simulate(sc: Scenario, seed: u64) -> Outcome {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(seed);
+        let t0 = Instant::now();
+        let mut q = JobQueue::default();
+        let mut out = Outcome::default();
+        // when each kind is wanted (from), or wanted again (after a gap)
+        let mut wanted: HashMap<JobKind, Instant> = JobKind::ALL.iter().map(|k| (*k, t0 + Duration::from_secs(rng.gen_range(0..600)))).collect();
+        let mut running: Option<(JobKind, Instant)> = None;
+        let mut last_ask: HashMap<JobKind, Instant> = HashMap::new();
+        // the quest pattern: a quest until `quest_end`, then a break of `break_s`, then the next
+        let mut quest_end = t0 + Duration::from_secs(60 * rng.gen_range(sc.quest_min.0..=sc.quest_min.1));
+        let end = t0 + Duration::from_secs(4 * 3600);
+        let mut t = t0;
+        while t < end {
+            let on_quest = match sc.break_s {
+                None => true,
+                Some(b) => {
+                    if t >= quest_end + Duration::from_secs(b) {
+                        quest_end = t + Duration::from_secs(60 * rng.gen_range(sc.quest_min.0..=sc.quest_min.1));
+                    }
+                    t < quest_end
+                }
+            };
+            if on_quest {
+                out.quest_s += 10.0;
+            }
+            // the running job ends: wanted again after a gap
+            if let Some((k, until)) = running {
+                if t >= until {
+                    q.done(k);
+                    running = None;
+                    wanted.insert(k, t + Duration::from_secs(60 * rng.gen_range(sc.gap_min.0..=sc.gap_min.1)));
+                } else if on_quest {
+                    out.on_quest_job_s += 10.0;
+                }
+            }
+            for &(k, every) in &ASK_ORDER {
+                let Some(&since) = wanted.get(&k) else { continue };
+                if t < since || running.is_some_and(|(r, _)| r == k) {
+                    continue;
+                }
+                if last_ask.get(&k).is_some_and(|at| t.duration_since(*at) < Duration::from_secs(every)) {
+                    continue;
+                }
+                last_ask.insert(k, t);
+                if q.ask(k, t, Ask { on_quest, distance: 900.0, must: false }) {
+                    *out.served.entry(k).or_default() += 1;
+                    out.waits.entry(k).or_default().push(t.duration_since(since).as_secs_f64());
+                    let dur = 60 * rng.gen_range(sc.dur_min.0..=sc.dur_min.1);
+                    running = Some((k, t + Duration::from_secs(dur)));
+                    wanted.remove(&k);
+                }
+            }
+            t += Duration::from_secs(10);
+        }
+        for (k, since) in &wanted {
+            let waited = end.saturating_duration_since(*since).as_secs_f64();
+            if waited > bound_s(*k, &sc) {
+                out.starving.push((*k, waited));
+            }
+        }
+        for k in JobKind::ALL {
+            out.overdue.insert(k, q.stats.get(&k).map_or(0, |s| s.overdue));
+        }
+        out
+    }
+
+    const SCENARIOS: [Scenario; 5] = [
+        Scenario { name: "always on a quest", quest_min: (5, 15), break_s: None, gap_min: (0, 10), dur_min: (1, 5) },
+        Scenario { name: "quests with 60 s breaks", quest_min: (5, 15), break_s: Some(60), gap_min: (0, 10), dur_min: (1, 5) },
+        Scenario { name: "every job wanted again at once", quest_min: (5, 15), break_s: None, gap_min: (0, 0), dur_min: (1, 5) },
+        Scenario { name: "long jobs, short quests", quest_min: (2, 5), break_s: Some(60), gap_min: (0, 5), dur_min: (3, 10) },
+        Scenario { name: "like a run: jobs every 20-60 min", quest_min: (5, 15), break_s: Some(60), gap_min: (20, 60), dur_min: (1, 3) },
+    ];
+
+    /// Simulated workloads (20 seeds × 4 scenarios × 4 h): every kind of job is served again and
+    /// again, none waits past its bound (overdue time + one turn of each other kind), and none is
+    /// left starving at the end. Prints a table per scenario (`--nocapture`).
+    #[test]
+    fn no_job_starves_in_simulated_workloads() {
+        for sc in SCENARIOS {
+            let mut served: HashMap<JobKind, u32> = HashMap::new();
+            let mut waits: HashMap<JobKind, Vec<f64>> = HashMap::new();
+            let mut overdue: HashMap<JobKind, u32> = HashMap::new();
+            let (mut job_s, mut quest_s) = (0.0, 0.0);
+            for seed in 0..20 {
+                let out = simulate(sc, seed);
+                assert!(out.starving.is_empty(), "{}: seed {seed}: starving {:?}", sc.name, out.starving.iter().map(|(k, w)| (k.name(), *w as u64)).collect::<Vec<_>>());
+                for k in JobKind::ALL {
+                    *served.entry(k).or_default() += out.served.get(&k).copied().unwrap_or(0);
+                    *overdue.entry(k).or_default() += out.overdue[&k];
+                    waits.entry(k).or_default().extend(out.waits.get(&k).into_iter().flatten());
+                }
+                job_s += out.on_quest_job_s;
+                quest_s += out.quest_s;
+            }
+            eprintln!("\n{} (20 runs x 4 h): jobs took {:.0} % of quest time", sc.name, 100.0 * job_s / quest_s.max(1.0));
+            eprintln!("  {:<11} {:>6} {:>8} {:>9} {:>9} {:>9}", "job", "served", "overdue", "avg wait", "max wait", "bound");
+            for k in JobKind::ALL {
+                let w = &waits[&k];
+                let max = w.iter().cloned().fold(0.0, f64::max);
+                let avg = w.iter().sum::<f64>() / w.len().max(1) as f64;
+                let bound = bound_s(k, &sc);
+                eprintln!("  {:<11} {:>6} {:>8} {:>7.1}m {:>7.1}m {:>7.1}m", k.name(), served[&k], overdue[&k], avg / 60.0, max / 60.0, bound / 60.0);
+                assert!(served[&k] > 20, "{}: {} served only {} times", sc.name, k.name(), served[&k]);
+                assert!(max <= bound, "{}: {} waited {:.0} s, bound {:.0} s", sc.name, k.name(), max, bound);
+            }
+        }
     }
 
     #[test]

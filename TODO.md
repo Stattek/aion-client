@@ -706,3 +706,9 @@ Bot behaviour still to build, in order.
     a time; it ends when its plan does (`release_jobs`); a job not asked for in 2 min starts its wait
     again. Following a group's driver counts as being on a quest. Every 5 min a "jobs" line: per
     kind run/overdue, average/longest wait, what waits now.
+    Simulated (`no_job_starves_in_simulated_workloads`: 5 workloads x 20 seeds x 4 h, every kind
+    wanted again and again): no kind starves; every wait stays under its bound (overdue time + one
+    turn of each other kind). The simulation found two flaws, fixed: overdue jobs went to whichever
+    step asked first (a master waited 50 min behind siege and merchant), and by weight alone a slowly
+    aging job lost to quickly aging ones under constant load (a coin shop 101 min); now an overdue
+    job goes before any that isn't, the longest overdue first.
