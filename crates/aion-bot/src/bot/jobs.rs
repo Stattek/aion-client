@@ -347,6 +347,9 @@ mod tests {
         quest_s: f64,
         /// Wanted at the end and waiting longer than the bound: starving.
         starving: Vec<(JobKind, f64)>,
+        /// Seconds each kind ran, and the run's length.
+        ran_s: HashMap<JobKind, f64>,
+        total_s: f64,
     }
 
     /// The order the bot's steps ask in (`Bot::choose_turn`) and how often each asks while it
@@ -397,6 +400,9 @@ mod tests {
             }
             // the running job ends: wanted again after a gap
             if let Some((k, until)) = running {
+                if t < until {
+                    *out.ran_s.entry(k).or_default() += 10.0;
+                }
                 if t >= until {
                     q.done(k);
                     running = None;
@@ -423,6 +429,7 @@ mod tests {
                 }
             }
             t += Duration::from_secs(10);
+            out.total_s += 10.0;
         }
         for (k, since) in &wanted {
             let waited = end.saturating_duration_since(*since).as_secs_f64();
@@ -454,6 +461,8 @@ mod tests {
             let mut waits: HashMap<JobKind, Vec<f64>> = HashMap::new();
             let mut overdue: HashMap<JobKind, u32> = HashMap::new();
             let (mut job_s, mut quest_s) = (0.0, 0.0);
+            let mut ran_s: HashMap<JobKind, f64> = HashMap::new();
+            let mut total_s = 0.0;
             for seed in 0..20 {
                 let out = simulate(sc, seed);
                 assert!(out.starving.is_empty(), "{}: seed {seed}: starving {:?}", sc.name, out.starving.iter().map(|(k, w)| (k.name(), *w as u64)).collect::<Vec<_>>());
@@ -464,8 +473,18 @@ mod tests {
                 }
                 job_s += out.on_quest_job_s;
                 quest_s += out.quest_s;
+                total_s += out.total_s;
+                for (k, v) in &out.ran_s {
+                    *ran_s.entry(*k).or_default() += v;
+                }
             }
             eprintln!("\n{} (20 runs x 4 h): jobs took {:.0} % of quest time", sc.name, 100.0 * job_s / quest_s.max(1.0));
+            let all_jobs: f64 = ran_s.values().sum();
+            eprintln!("  time spent (of {:.0} h simulated): quests {:.1} h ({:.0} %), jobs {:.1} h ({:.0} %)", total_s / 3600.0, (total_s - all_jobs) / 3600.0, 100.0 * (total_s - all_jobs) / total_s, all_jobs / 3600.0, 100.0 * all_jobs / total_s);
+            for k in JobKind::ALL {
+                let r = ran_s.get(&k).copied().unwrap_or(0.0);
+                eprintln!("  TIME {:<11} {:>6.1} h {:>5.1} %", k.name(), r / 3600.0, 100.0 * r / total_s);
+            }
             eprintln!("  {:<11} {:>6} {:>8} {:>9} {:>9} {:>9}", "job", "served", "overdue", "avg wait", "max wait", "bound");
             for k in JobKind::ALL {
                 let w = &waits[&k];
