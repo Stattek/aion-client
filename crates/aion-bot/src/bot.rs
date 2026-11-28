@@ -2090,8 +2090,10 @@ impl Bot<'_> {
             WorldEvent::LootListOpened(corpse) => {
                 if let Some((c, items)) = self.world.open_loot.take() {
                     debug!(corpse = c, items = items.len(), "looting");
-                    for index in items {
-                        s.send(cm::loot_item(c, index))?;
+                    // no room for all of it: our least valuable stacks go for drops worth more
+                    self.room_for_loot(s, &items)?;
+                    for item in items {
+                        s.send(cm::loot_item(c, item.index))?;
                         Stats::inc(&self.stats.loots);
                     }
                 }
@@ -2351,6 +2353,8 @@ impl Bot<'_> {
                 if q.status == quest_status::COMPLETE {
                     Stats::inc(&self.stats.quests_done);
                     self.on_quest_done(q.quest_id);
+                    // errands may go further now (`bags::ERRAND_WINDOW`)
+                    self.bags.quest_done_at = Some(Instant::now());
                 }
                 if let Some(b) = self.brain.as_mut() {
                     b.progressed(&q);

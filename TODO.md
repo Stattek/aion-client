@@ -649,3 +649,27 @@ Bot behaviour still to build, in order.
     skipped the CLOSE. Fixed (unit-tested, not live-tested): `Bot::loot_open` + `close_left_loot` at
     every step sends the CLOSE once we aren't at that corpse's loot any more; opening a corpse clears
     it from `loot_taken`.
+27. **Errands break quests; rare loot isn't kept** (logs/aion-bots-20261127-213928.log, 27 min): 270
+    trips (149 merchant, 121 broker), 170 of them < 90 s after quest work; 68 broker trips for <= 2
+    stacks, 11 of those > 500 m (Botvd went 1 494 m for one stack and died on the way). A merchant
+    trip is due at <= 4 free slots wherever the merchant is; the broker is "urgent" at 6 stacks or any
+    stack with <= 4 free. Throwing away happens only without a merchant, cheapest first, rarity never
+    counted; a full cube leaves a better drop on the corpse.
+    Wanted (the user): finish the quest first, keep the rarest and most valuable, throw away the less
+    valuable to make room.
+    Fixed (unit-tested, not live-tested): a stack's `value` = merchant price x count x rarity
+    (`quality_factor`: JUNK 0.5 … RARE 3, LEGEND 8, UNIQUE 20, EPIC 50, MYTHIC 100), x2 broker-worthy;
+    throwing away goes least valuable first. On a quest (`Bot::on_quest`: a quest task, not within
+    60 s of a hand-in) a merchant or broker trip starts only within `ERRAND_DETOUR` 100 m, when
+    passing one, or when the cube is stuck (`sell_trip_due`, `broker_trip_due`); otherwise, at <= 2
+    free, common and junk stacks are thrown away to get 4 back (`make_room`, rare ones never). With too
+    few slots for a corpse's drops, our least valuable stacks go for drops worth more, and what an
+    active quest wants is worth the most (`room_for_loot` / `room_for_drops`). Off a quest the broker
+    no longer goes across the map for 1-2 stacks (urgent: 6 stacks, or 3 with the cube nearly full).
+28. **Bots walk into packs and don't see aggro coming** (same run: Botvd 68 -> 31 % in a second).
+    The server aggroes within the template's `srange` (5-10 m mostly, 1 600+ monsters 15/20/50 m) in
+    front within `sangle`, and broadcasts SM_LOOKATOBJECT 40 {npc, target, heading} on the target
+    change (`NpcController.onTargetChanged`), which is how a client knows; the bot reads neither and
+    uses fixed 10 / 8 m radii. The pack detour is planned once at the walk's start, so packs that come
+    into view on a long walk are walked into; `path_threat` never takes packs apart (monsters don't
+    call for help, only guards, so a member pulled from outside the others' aggro range comes alone).

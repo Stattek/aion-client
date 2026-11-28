@@ -37,6 +37,15 @@ const NEAR: f32 = 40.0;
 /// No merchant to sell to and this few slots left: throw away junk until `DISCARD_TO` are free.
 const DISCARD_AT: usize = 2;
 const DISCARD_TO: usize = 5;
+/// On a quest, a shop this far away (or nearer) is worth a detour; farther ones wait for the quest
+/// to be handed in (2026-11-27: 170 of 270 trips broke off quest work, one 1.5 km for one stack).
+pub(super) const ERRAND_DETOUR: f32 = 100.0;
+/// On a quest with this few slots left and no shop within the detour: throw away the least valuable
+/// until `ROOM_TARGET` are free.
+const ROOM_MIN: usize = 2;
+const ROOM_TARGET: usize = 4;
+/// After a quest is handed in, errands may take us across the map for this long.
+const ERRAND_WINDOW: Duration = Duration::from_secs(60);
 /// Potions to carry of each kind (HP, and MP for casters); restock below `RESTOCK_BELOW`.
 const POTIONS: u64 = 20;
 const RESTOCK_BELOW: u64 = 10;
@@ -90,6 +99,8 @@ pub(super) struct BagPlan {
     last_sale: Option<Instant>,
     /// When the server last said the cube is full.
     server_full: Option<Instant>,
+    /// When we last handed in a quest (`ERRAND_WINDOW`).
+    pub(super) quest_done_at: Option<Instant>,
 }
 
 impl BagPlan {
@@ -112,6 +123,67 @@ pub(super) struct Stack {
     why: Option<&'static str>,
     /// Worth more on the broker than at the merchant.
     pub(super) broker: bool,
+    /// What it is worth to us (`item_value`): what to keep when room is short.
+    pub(super) value: u64,
+    /// Rarer than common (`quality_factor` > 1): never thrown away to make room on the way.
+    pub(super) rare: bool,
+}
+
+/// Stacks to throw away so better drops fit (`Bot::room_for_loot`): `drops` are the values of the
+/// drops that need a slot of their own; with `free` slots the best of them fit, each one more takes
+/// the slot of our least valuable stack we may throw away, if that is worth less.
+fn room_for_drops(stacks: &[Stack], free: usize, drops: &[u64]) -> Vec<u32> {
+    let mut drops = drops.to_vec();
+    drops.sort_unstable_by(|a, b| b.cmp(a));
+    let mut ours = to_discard(stacks, stacks.len()).into_iter().filter_map(|id| stacks.iter().find(|s| s.object_id == id)).peekable();
+    let mut out = Vec::new();
+    for (i, value) in drops.into_iter().enumerate() {
+        if i < free {
+            continue;
+        }
+        match ours.peek() {
+            Some(s) if s.value < value => {
+                out.push(s.object_id);
+                ours.next();
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// Stacks to throw away on the way (`make_room`): common and junk ones only, least valuable first.
+fn to_drop_on_the_way(stacks: &[Stack], need: usize) -> Vec<u32> {
+    let common: Vec<Stack> = stacks.iter().filter(|s| !s.rare).cloned().collect();
+    to_discard(&common, need)
+}
+
+/// How much rarer is worth more than the merchant price says (`quality`): a rare drop is kept over
+/// a stack of common ones, a mythic over almost anything.
+pub(super) fn quality_factor(quality: &str) -> f64 {
+    match quality {
+        "JUNK" => 0.5,
+        "RARE" => 3.0,
+        "LEGEND" => 8.0,
+        "UNIQUE" => 20.0,
+        "EPIC" => 50.0,
+        "MYTHIC" => 100.0,
+        _ => 1.0,
+    }
+}
+
+/// What `count` of an item are worth to us: merchant price x count x rarity, twice that for what
+/// sells on the broker.
+pub(super) fn item_value(price: u64, count: u64, quality: &str, broker: bool) -> u64 {
+    let v = price.max(1) as f64 * count as f64 * quality_factor(quality) * if broker { 2.0 } else { 1.0 };
+    v.min(u64::MAX as f64) as u64
+}
+
+/// Whether to set out for a merchant now. `on_quest`: a quest is in progress (not just handed in);
+/// `near`: the merchant is within `NEAR` and we haven't just sold; `stuck`: no room and nothing left
+/// to throw away.
+pub(super) fn sell_trip_due(test: bool, on_quest: bool, free: usize, distance: f32, near: bool, stuck: bool) -> bool {
+    test || (near && free <= NEAR_FREE) || (free <= LOW_FREE && (!on_quest || distance <= ERRAND_DETOUR)) || (free == 0 && stuck)
 }
 
 /// The broker stacks held for the next broker visit: the `BROKER_HOLD` most valuable.
@@ -130,12 +202,12 @@ fn to_sell(stacks: &[Stack], hold_for_broker: bool) -> Vec<(u32, u64)> {
     rows.into_iter().take(36).map(|s| (s.object_id, s.count)).collect()
 }
 
-/// Stacks to throw away to get `need` slots back: what isn't kept and may be broken, cheapest
-/// first, what is held for the broker last.
+/// Stacks to throw away to get `need` slots back: what isn't kept and may be broken, least
+/// valuable first (`Stack::value`: rarity counts), what is held for the broker last.
 fn to_discard(stacks: &[Stack], need: usize) -> Vec<u32> {
     let hold = held(stacks);
     let mut rows: Vec<&Stack> = stacks.iter().filter(|s| !s.keep && s.breakable).collect();
-    rows.sort_by_key(|s| (hold.contains(&s.object_id), s.price * s.count));
+    rows.sort_by_key(|s| (hold.contains(&s.object_id), s.value));
     rows.into_iter().take(need).map(|s| s.object_id).collect()
 }
 
@@ -239,6 +311,7 @@ impl Bot<'_> {
                 };
                 let keep = why.is_some();
                 let soul_bound = self.world.item_states.get(&object_id).is_some_and(|st| st.soul_bound);
+                let broker = !keep && !soul_bound && !self.market.merchant_only(item_id) && t.is_some_and(|t| broker_worthy(t, buffs));
                 Stack {
                     object_id,
                     item_id,
@@ -248,7 +321,9 @@ impl Bot<'_> {
                     breakable: t.is_some_and(|t| t.breakable()),
                     keep,
                     why,
-                    broker: !keep && !soul_bound && !self.market.merchant_only(item_id) && t.is_some_and(|t| broker_worthy(t, buffs)),
+                    broker,
+                    value: t.map_or(count, |t| item_value(t.price, count, &t.quality, broker)),
+                    rare: t.is_some_and(|t| quality_factor(&t.quality) > 1.0),
                 }
             })
             .collect()
@@ -283,15 +358,24 @@ impl Bot<'_> {
         if self.bags.pending.is_some_and(|(_, since)| since.elapsed() > PLAN_FOR) {
             self.bags.pending = None;
         }
+        let on_quest = self.on_quest();
         if self.bags.pending.is_none() && (test || free <= NEAR_FREE) {
-            let sell = self.stacks().iter().any(|s| !s.keep && s.sellable);
+            let stacks = self.stacks();
+            let sell = stacks.iter().any(|s| !s.keep && s.sellable);
+            let stuck = to_drop_on_the_way(&stacks, 1).is_empty();
             if let Some(m) = self.nearest_merchant().filter(|_| sell || test) {
-                let near = m.spot.distance(&self.world.position) <= NEAR && self.bags.last_sale.is_none_or(|t| t.elapsed() > NEAR_AGAIN_AFTER);
-                if test || free <= LOW_FREE || near {
-                    info!(npc = m.npc, free, distance = m.spot.distance(&self.world.position) as i32, test, "bags filling up: going to sell");
+                let distance = m.spot.distance(&self.world.position);
+                let near = distance <= NEAR && self.bags.last_sale.is_none_or(|t| t.elapsed() > NEAR_AGAIN_AFTER);
+                if sell_trip_due(test, on_quest, free, distance, near, stuck) {
+                    info!(npc = m.npc, free, distance = distance as i32, on_quest, test, "bags filling up: going to sell");
                     self.bags.pending = Some((m, Instant::now()));
                 }
             }
+        }
+        // on a quest and no merchant near: room by throwing away the least valuable, the quest
+        // goes on (the sale waits for the hand-in)
+        if self.bags.pending.is_none() && on_quest && free <= ROOM_MIN && self.make_room(s, ROOM_TARGET - free)? {
+            return Ok(true);
         }
         if self.bags.pending.is_none() || self.bags.failed_sales >= 2 {
             if free <= DISCARD_AT {
@@ -330,6 +414,67 @@ impl Bot<'_> {
         self.bags.server_full = None;
         self.state = State::Idle { until: Instant::now() + Duration::from_secs(1) };
         Ok(true)
+    }
+
+    /// On a quest, out of room: throws away the `need` least valuable stacks it may (`to_discard`).
+    /// True when something went.
+    fn make_room(&mut self, s: &Session, need: usize) -> Result<bool, ClientError> {
+        let stacks = self.stacks();
+        let rows = to_drop_on_the_way(&stacks, need);
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        let items = self.brain.as_ref().map(|b| &b.data().items);
+        for object_id in &rows {
+            let st = stacks.iter().find(|s| s.object_id == *object_id);
+            let name = st.and_then(|st| items.and_then(|d| d.get(st.item_id))).map(|t| t.name.as_str()).unwrap_or("?");
+            info!(object_id, item = name, count = st.map(|s| s.count), value = st.map(|s| s.value), free = self.free_slots(), "on a quest, cube nearly full: throwing away the least valuable");
+            s.send(cm::delete_item(*object_id))?;
+        }
+        self.bags.server_full = None;
+        self.state = State::Idle { until: Instant::now() + Duration::from_secs(1) };
+        Ok(true)
+    }
+
+    /// Before taking a corpse's items: when they need more slots than are free, throws away our
+    /// least valuable stacks for drops worth more (`room_for_drops`), as a player would.
+    pub(super) fn room_for_loot(&mut self, s: &Session, items: &[aion_proto::game::sm::LootItem]) -> Result<(), ClientError> {
+        let Some(brain) = self.brain.as_ref() else { return Ok(()) };
+        let data = brain.data();
+        let free = if self.server_full() { 0 } else { self.free_slots() };
+        // drops that need a slot of their own: not kinah, not for the special cube, not stacking
+        // onto one of ours
+        let stacks_of: HashMap<u32, u64> = self.cube_stacks().map(|(_, item, n)| (item, n)).collect();
+        // (what a quest of ours still wants is worth more than anything: the quest needs it)
+        let wanted = self.quest_items();
+        let mut drops: Vec<(u64, String)> = Vec::new();
+        for i in items {
+            let Some(t) = data.items.get(i.item_id) else { continue };
+            if i.item_id == KINAH || t.special_cube() || stacks_of.get(&i.item_id).is_some_and(|&n| n + i.count as u64 <= t.max_stack) {
+                continue;
+            }
+            let value = if wanted.contains(&i.item_id) { u64::MAX / 2 } else { item_value(t.price, i.count as u64, &t.quality, false) };
+            drops.push((value, t.name.clone()));
+        }
+        if drops.len() <= free {
+            return Ok(());
+        }
+        let stacks = self.stacks();
+        let values: Vec<u64> = drops.iter().map(|d| d.0).collect();
+        let rows = room_for_drops(&stacks, free, &values);
+        let best = drops.iter().max_by_key(|d| d.0).map(|d| d.1.clone()).unwrap_or_default();
+        for object_id in rows {
+            let st = stacks.iter().find(|s| s.object_id == object_id);
+            let name = st.and_then(|st| data.items.get(st.item_id)).map(|t| t.name.clone()).unwrap_or_default();
+            info!(object_id, item = %name, value = st.map(|s| s.value), for_item = %best, free, "cube full: throwing away the least valuable for a better drop");
+            s.send(cm::delete_item(object_id))?;
+        }
+        Ok(())
+    }
+
+    /// A quest is in progress, not just handed in (`ERRAND_WINDOW`): errands keep to detours.
+    pub(super) fn on_quest(&self) -> bool {
+        self.quest_task.as_ref().is_some_and(|t| t.quest() != 0) && self.bags.quest_done_at.is_none_or(|t| t.elapsed() > ERRAND_WINDOW)
     }
 
     pub(super) fn merchant_failed(&mut self) {
@@ -489,7 +634,54 @@ mod tests {
     use super::*;
 
     fn stack(object_id: u32, price: u64, sellable: bool, breakable: bool, keep: bool) -> Stack {
-        Stack { object_id, item_id: object_id, count: 1, price, sellable, breakable, keep, why: keep.then_some("test"), broker: false }
+        Stack { object_id, item_id: object_id, count: 1, price, sellable, breakable, keep, why: keep.then_some("test"), broker: false, value: price, rare: false }
+    }
+
+    /// A stack worth `value`, `rare` or not, that may be thrown away.
+    fn worth(object_id: u32, value: u64, rare: bool) -> Stack {
+        Stack { value, rare, ..stack(object_id, value, true, true, false) }
+    }
+
+    /// Rarity counts: one rare drop is worth more than a stack of common ones at the same price.
+    #[test]
+    fn rarity_raises_the_value() {
+        assert!(item_value(100, 1, "RARE", false) > item_value(100, 2, "COMMON", false));
+        assert!(item_value(100, 1, "MYTHIC", false) > item_value(100, 50, "COMMON", false));
+        assert!(item_value(100, 1, "COMMON", true) > item_value(100, 1, "COMMON", false), "broker-worthy");
+        assert!(item_value(0, 1, "COMMON", false) > 0, "no price still counts");
+        // the least valuable go first when throwing away
+        let stacks = [worth(1, 500, false), worth(2, 50, false), worth(3, 300, true)];
+        assert_eq!(to_discard(&stacks, 2), vec![2, 3]);
+        // on the way only common ones go, rare ones stay
+        assert_eq!(to_drop_on_the_way(&stacks, 3), vec![2, 1]);
+    }
+
+    /// On a quest the merchant waits unless it is a short detour, or the cube is stuck; off a quest
+    /// (or just after a hand-in) as before. 2026-11-27: 170 of 270 trips broke off quest work.
+    #[test]
+    fn errands_wait_for_the_quest() {
+        // (test, on_quest, free, distance, near, stuck)
+        assert!(sell_trip_due(false, false, 4, 900.0, false, false), "off a quest: as before");
+        assert!(!sell_trip_due(false, true, 4, 900.0, false, false), "on a quest: waits");
+        assert!(sell_trip_due(false, true, 4, 80.0, false, false), "a short detour");
+        assert!(sell_trip_due(false, true, 10, 30.0, true, false), "passing a merchant");
+        assert!(sell_trip_due(false, true, 0, 900.0, false, true), "stuck: nothing left to throw away");
+        assert!(!sell_trip_due(false, true, 0, 900.0, false, false), "room can be made on the way");
+        assert!(!sell_trip_due(false, false, 8, 900.0, false, false));
+    }
+
+    /// With the cube full, a better drop takes the slot of our least valuable stack; a worse one is
+    /// left on the corpse; free slots go to the best drops first.
+    #[test]
+    fn better_drops_take_the_place_of_worse_stacks() {
+        let stacks = [worth(1, 500, false), worth(2, 50, false), worth(3, 300, true), Stack { keep: true, ..worth(4, 1, false) }];
+        assert_eq!(room_for_drops(&stacks, 0, &[1000]), vec![2]);
+        assert_eq!(room_for_drops(&stacks, 0, &[10]), Vec::<u32>::new(), "worth less than all of ours");
+        assert_eq!(room_for_drops(&stacks, 0, &[1000, 400]), vec![2, 3], "two drops, the two cheapest go");
+        assert_eq!(room_for_drops(&stacks, 1, &[1000, 400]), vec![2], "one fits, the other takes the cheapest's slot");
+        assert_eq!(room_for_drops(&stacks, 2, &[1000, 400]), Vec::<u32>::new());
+        // a kept stack (quest, upgrade, …) is never thrown away
+        assert!(!room_for_drops(&stacks, 0, &[u64::MAX / 2; 4]).contains(&4));
     }
 
     #[test]

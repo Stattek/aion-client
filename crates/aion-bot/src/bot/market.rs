@@ -259,6 +259,20 @@ fn pick_buys(listings: &[Listing], wants: &HashMap<u32, Want>, mut budget: u64, 
     out
 }
 
+/// Whether to set out for the broker now: what waits there (`worth`) when it is near, a lot to list
+/// (`LIST_AT` stacks with the cube nearly full, or 6) or sales to collect from anywhere. On a quest
+/// only within `ERRAND_DETOUR` (2026-11-27: Botvd walked 1 494 m for one stack and died on the way).
+fn broker_trip_due(test: bool, on_quest: bool, stacks: usize, free: usize, distance: f32, worth: bool, settle: bool) -> bool {
+    if test {
+        return true;
+    }
+    if on_quest {
+        return distance <= super::bags::ERRAND_DETOUR && (worth || settle);
+    }
+    let urgent = stacks >= 6 || (stacks >= LIST_AT && free <= LOW_FREE);
+    urgent || settle || (worth && distance <= NEAR_BROKER)
+}
+
 impl Bot<'_> {
     fn kinah_now(&self) -> u64 {
         self.world.item_count(KINAH)
@@ -305,19 +319,18 @@ impl Bot<'_> {
             };
             let stacks = self.broker_stacks().len();
             let free = self.free_slots();
-            let urgent = stacks >= 6 || (stacks > 0 && free <= LOW_FREE);
             let worth = stacks >= LIST_AT
                 || (stacks > 0 && free <= NEAR_FREE)
                 || self.market.settle_waiting
                 || self.market.own.iter().any(|l| self.market.relist_due(l))
                 || (self.market.last_buy_check.is_none_or(|t| t.elapsed() > BUY_EVERY) && self.kinah_now() > KINAH_RESERVE);
-            let near = b.spot.distance(&here) <= NEAR_BROKER;
-            // what waits at the broker is worth the walk across the map
-            if !(test || urgent || self.market.settle_waiting || (worth && near)) {
+            let distance = b.spot.distance(&here);
+            let on_quest = self.on_quest();
+            if !broker_trip_due(test, on_quest, stacks, free, distance, worth, self.market.settle_waiting) {
                 return Ok(false);
             }
             self.market.test = false;
-            info!(npc = b.npc, stacks, free, kinah = self.kinah_now(), distance = b.spot.distance(&here) as i32, test, "going to the broker");
+            info!(npc = b.npc, stacks, free, kinah = self.kinah_now(), distance = distance as i32, on_quest, test, "going to the broker");
             self.market.pending = Some((b, Instant::now()));
         }
         let Some((b, _)) = self.market.pending else { return Ok(false) };
@@ -691,6 +704,20 @@ mod tests {
 
     fn listing(id: u32, item_id: u32, total_price: u64, count: u64, seller: &str, split: bool) -> Listing {
         Listing { id, item_id, total_price, avg_price: 0, count, seller: seller.into(), split }
+    }
+
+    /// On a quest the broker waits unless it is a short detour; off a quest it is visited for a lot
+    /// to list, sales to collect, or what is worth it when near - not 1.5 km for one stack.
+    #[test]
+    fn broker_trips_wait_for_the_quest() {
+        // (test, on_quest, stacks, free, distance, worth, settle)
+        assert!(!broker_trip_due(false, true, 6, 2, 1494.0, true, false), "on a quest, far");
+        assert!(broker_trip_due(false, true, 2, 2, 60.0, true, false), "on a quest, a short detour");
+        assert!(!broker_trip_due(false, false, 1, 4, 1494.0, true, false), "one stack across the map");
+        assert!(broker_trip_due(false, false, 6, 10, 1494.0, true, false), "a lot to list");
+        assert!(broker_trip_due(false, false, 3, 4, 1494.0, true, false), "the cube nearly full");
+        assert!(broker_trip_due(false, false, 0, 20, 1494.0, false, true), "sales to collect");
+        assert!(broker_trip_due(false, false, 1, 20, 300.0, true, false), "near");
     }
 
     #[test]

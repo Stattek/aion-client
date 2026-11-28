@@ -107,8 +107,9 @@ pub struct World {
     pub dead: bool,
     pub npcs: HashMap<u32, Npc>,
     pub target: Option<u32>,
-    /// Corpse whose drop list is open, with the item indices still to take.
-    pub open_loot: Option<(u32, Vec<u8>)>,
+    /// Corpse whose drop list is open, with the items still to take (those that need no
+    /// confirmation).
+    pub open_loot: Option<(u32, Vec<aion_proto::game::sm::LootItem>)>,
     /// Corpses whose drop list was already handled (most recent last).
     pub loot_taken: Vec<u32>,
     /// Set when the server moved us (spawn/teleport); the bot must send CM_LEVEL_READY again
@@ -757,7 +758,7 @@ impl World {
                 if self.loot_taken.len() > 64 {
                     self.loot_taken.remove(0);
                 }
-                let take = items.iter().filter(|i| !i.needs_confirmation).map(|i| i.index).collect();
+                let take = items.iter().filter(|i| !i.needs_confirmation).cloned().collect();
                 self.open_loot = Some((*corpse, take));
                 return Some(WorldEvent::LootListOpened(*corpse));
             }
