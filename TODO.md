@@ -639,3 +639,13 @@ Bot behaviour still to build, in order.
        fight 8 s after its last swing, and 529 was feared / buffing. Fixed: 30 s while the member keeps
        losing HP (`member_still_fighting`); resting waits for that too.
     All unit-tested, not live-tested.
+26. **Bots walk on in the looting animation** (seen by the user in game, 2026-11-27). Observers end
+    another player's looting animation only on SM_EMOTION 41 END_LOOT, which the server broadcasts
+    from `DropService.closeDropList` (CM_START_LOOT CLOSE); the client's SM_EMOTION handler takes 40/41
+    on its no-payload path (RE skill address-map, `0x1036c110`). The bot left loots open: a corpse
+    opened a second time gave no `LootListOpened` (`World::loot_taken` drops lists of corpses seen,
+    the server re-sends them after every item), so only the 3 s timeout in `State::Looting` closed
+    it, and anything that took the bot out of that state first (a heal, the group, the corpse gone)
+    skipped the CLOSE. Fixed (unit-tested, not live-tested): `Bot::loot_open` + `close_left_loot` at
+    every step sends the CLOSE once we aren't at that corpse's loot any more; opening a corpse clears
+    it from `loot_taken`.

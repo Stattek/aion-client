@@ -883,6 +883,19 @@ fn exp_gain(old: Option<(u64, u64)>, new: (u64, u64)) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    /// A corpse's list opens it once (the server re-sends it after every item taken); cleared from
+    /// `loot_taken` (as the bot does when it opens the corpse again), it opens it again.
+    #[test]
+    fn loot_list_opens_again_after_a_new_open() {
+        use aion_proto::game::sm::LootItem;
+        let mut w = World::new(1, 1, Position::default());
+        let list = ServerPacket::LootItemList { corpse: 50, items: vec![LootItem { index: 0, item_id: 1, count: 1, needs_confirmation: false }] };
+        assert!(matches!(w.apply(&list), Some(WorldEvent::LootListOpened(50))));
+        assert!(w.apply(&list).is_none(), "re-sent after an item");
+        w.loot_taken.retain(|c| *c != 50);
+        assert!(matches!(w.apply(&list), Some(WorldEvent::LootListOpened(50))));
+    }
+
     #[test]
     fn service_prices_follow_sm_prices() {
         let mut w = World::new(1, 1, Position::default());

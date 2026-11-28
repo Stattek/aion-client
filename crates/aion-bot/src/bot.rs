@@ -66,6 +66,11 @@ const WANDER_RADIUS: f32 = 15.0;
 /// stand on a bit of navmesh cut off from the rest. Forget the spots and quests given up as out
 /// of reach, wander farther and let wandering leap off.
 const STUCK_AFTER: u32 = 5;
+/// Whether we are still at the loot of `corpse` (opened, waiting for its list): then it stays open.
+fn loot_still_open(state: &State, corpse: u32) -> bool {
+    matches!(state, State::Looting { corpse: c, .. } if *c == corpse)
+}
+
 /// Stuck this soon after arriving: the server put us somewhere off the navmesh (2026-11-27: the
 /// Asmodian exit of the Triniel arena, 320090000, is the arena's own start point in Pandaemonium,
 /// (275.9, 295.7, 163.5); bots logging in there waited 5 min for `escape::TRAPPED_FOR`).
@@ -744,6 +749,8 @@ struct Bot<'a> {
     kill_watch: Option<(u32, (u8, u32), u64, u32)>,
     /// Paths not found in a row, and where the first of them started (`STUCK_AFTER`).
     no_paths: (u32, Position),
+    /// A corpse we sent CM_START_LOOT OPEN for and no CLOSE yet (`close_left_loot`).
+    loot_open: Option<u32>,
     /// When we last came into the world or onto a map (login, teleport, revive): stuck right
     /// after that is a bad landing (`LANDED_STUCK`).
     arrived_at: Instant,
@@ -828,6 +835,7 @@ async fn play(
         stranded: None,
         kill_watch: None,
         no_paths: (0, Position::default()),
+        loot_open: None,
         arrived_at: Instant::now(),
         solo_deaths: HashMap::new(),
         next_log_drop: Instant::now(),
@@ -1640,6 +1648,27 @@ impl Bot<'_> {
         self.no_paths.0 >= STUCK_AFTER
     }
 
+    /// CM_START_LOOT CLOSE for a corpse we opened, unless we are still looting it. The server keeps
+    /// us LOOTING until then, and everyone around sees the looting animation go on while we walk
+    /// and fight (2026-11-27): left open when the bot went on before the list came (a heal, the
+    /// group, the corpse gone) or a corpse opened again gave no `LootListOpened`.
+    fn close_left_loot(&mut self, s: &Session) -> Result<(), ClientError> {
+        let Some(corpse) = self.loot_open else { return Ok(()) };
+        if loot_still_open(&self.state, corpse) {
+            return Ok(());
+        }
+        debug!(corpse, "loot left open: closing it");
+        self.send_loot_close(s, corpse)
+    }
+
+    fn send_loot_close(&mut self, s: &Session, corpse: u32) -> Result<(), ClientError> {
+        s.send(cm::start_loot(corpse, true))?;
+        if self.loot_open == Some(corpse) {
+            self.loot_open = None;
+        }
+        Ok(())
+    }
+
     /// With the quest log full (`Brain::quest_to_drop`), gives one quest up (CM_DELETE_QUEST), at
     /// most one every `LOG_DROP_EVERY` (the server's quest update comes in between).
     fn log_room_step(&mut self, s: &Session) -> Result<(), ClientError> {
@@ -2066,7 +2095,7 @@ impl Bot<'_> {
                         Stats::inc(&self.stats.loots);
                     }
                 }
-                s.send(cm::start_loot(corpse, true))?;
+                self.send_loot_close(s, corpse)?;
                 if let Some(npc) = self.world.npcs.get_mut(&corpse) {
                     npc.lootable = false;
                 }
@@ -2839,6 +2868,7 @@ impl Bot<'_> {
             return Ok(());
         }
         let now = Instant::now();
+        self.close_left_loot(s)?;
         if let Some((movie, due)) = self.movie {
             if now >= due {
                 s.send(cm::play_movie_end(&movie))?;
@@ -3047,6 +3077,9 @@ impl Bot<'_> {
                         }
                         Goal::Loot(corpse) => {
                             s.send(cm::start_loot(corpse, false))?;
+                            self.loot_open = Some(corpse);
+                            // (a corpse looted before: its list counts as an opening again)
+                            self.world.loot_taken.retain(|c| *c != corpse);
                             State::Looting { corpse, since: now }
                         }
                         Goal::Wander => State::Idle { until: now + Duration::from_millis(rand::thread_rng().gen_range(1000..4000)) },
@@ -3461,7 +3494,7 @@ impl Bot<'_> {
             State::Looting { corpse, since } => {
                 if since.elapsed() > Duration::from_secs(3) {
                     let corpse = *corpse;
-                    s.send(cm::start_loot(corpse, true))?;
+                    self.send_loot_close(s, corpse)?;
                     if let Some(npc) = self.world.npcs.get_mut(&corpse) {
                         npc.lootable = false;
                     }
@@ -3989,6 +4022,17 @@ mod tests {
     /// which the navmesh doesn't join to the city (seen 2026-11-15: every Asmodian shelved 2945).
     /// No walk joins it in the server geodata either: it is an arena entered through Garm's
     /// dialog (`therf_through_the_arena_teleports`); the straight stretch is the fallback.
+    /// An opened loot stays open only while we are at that corpse's loot; anything else (a fight,
+    /// a heal, a walk) closes it (2026-11-27: bots walked on in the looting animation).
+    #[test]
+    fn loot_left_open_gets_closed() {
+        let now = Instant::now();
+        assert!(loot_still_open(&State::Looting { corpse: 7, since: now }, 7));
+        assert!(!loot_still_open(&State::Looting { corpse: 8, since: now }, 7));
+        assert!(!loot_still_open(&State::Idle { until: now }, 7));
+        assert!(!loot_still_open(&State::Attacking { target: 9, since: now, next_hit: now }, 7));
+    }
+
     #[test]
     fn into_and_out_of_the_pandaemonium_training_ground() {
         let navdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav");
