@@ -812,3 +812,41 @@ Bot behaviour still to build, in order.
        `QuestScript::counter_npcs` (`(npc, var, value)` from `getQuestVarById(var) == value` in an
        NPC's dialog case; 2947: Garm 4 == 10); a full count goes to that NPC first. Test as above.
     Still open: fighting a whole cell of 4 alone at level 25-26 (Bards); gear for GM-leveled bots (24).
+
+32. **Spiritmaster spirits; buffs saved for fights** (the user, 2026-11-28). Built (unit/data-tested, NOT
+    live-tested).
+    Found: the 7 Spiritmasters of logs/aion-bots-20261128-040519.log never summoned: `SkillBook::usable`
+    took only ATTACK/DEBUFF on an enemy, self heals/buffs and friend heals, so summons (`SUMMON`), spirit
+    commands (`NONE` + `<petorderuseultraskill>`) and the spirit's heals/buffs (`MYPET`) were never
+    cast: 123 of 301 active Asmodian Spiritmaster skills. Buffs went out whenever ready (max(cooldown,
+    120 s) since the last), mostly out of fights: 753 of the active self-buffs last 30 s or less.
+    Server (aion-server): a spirit is the client's to drive. It moves on CM_SUMMON_MOVE, hits on
+    CM_SUMMON_ATTACK (one per attack speed), casts a spirit command's skill when SM_SUMMON_USESKILL is
+    answered with CM_SUMMON_CASTSPELL, and is let go past 50 m. Without a spirit a command is cast to
+    no effect. Client layouts checked with objdump (RE skill address-map.md "Summons"; CM_SUMMON_CASTSPELL
+    ends in a float, server-differences.md). aion-proto's opcode 73 was misnamed SM_SUMMON_PANEL_REMOVE
+    (it is SM_RESET_SKILL_COOLDOWN; there is no such remove packet).
+    Built:
+    - aion-proto: SM_SUMMON_PANEL/UPDATE/OWNER_REMOVE/USESKILL, `cm::summon_command/summon_move/
+      summon_attack/summon_cast_spell`, `NpcInfo.creator/speed/attack_speed` (SM_NPC_INFO's creator,
+      speed and attack speed). `Mover::start_summon` walks the spirit with CM_SUMMON_MOVE.
+    - World: `summon: Option<OwnSummon>`, events `SummonUp/SummonGone/SummonOrder`.
+    - aion-data: `SkillTemplate.summon (npc, Spirit)` (`Spirit` by group: Lava = FIRE and Tempest =
+      WATER by element), `pet_order/pet_release/unsummons`, `buff_ms`; `is_spirit_command/is_pet_heal/
+      is_pet_buff/is_long_buff` (5 min, `LONG_BUFF_MS`); SUMMONHOMING servants count as offensive;
+      `NpcTemplate.attack_range`; `SkillData::spirit_of_npc`.
+    - SkillBook: Context `in_fight/summon_hp/buff_left` (from `World.effects`). Buffs: long ones kept
+      up (missing or < 30 s left), short ones only in fights and not while on (`buff_due`, guard half
+      their time). Spirit commands only with a spirit out; the spirit's heal below 50 %, its buffs by
+      timer; `summon_choice`, `spirits`; never Spirit's Empowerment or Kamikaze. Stigma value 2.5.
+    - `bot/summon.rs`: `pick_spirit` (the user's rule: Lava/Tempest once learned; else Wind with
+      `--pvp` on an Abyss/Balaurea map, Fire in a group, Earth alone; else the first learned),
+      `summon_step` out of fights (a wrong spirit is let go after 20 s out, RELEASE), `summon_tick`
+      every step (follow 2 m behind past 4 m, ATTACK command + walk to the target + one attack per its
+      attack speed, orders cast once in range). Stats `summons`, `spirit_orders`; botctl detail
+      "spirit" line.
+    Tests: `spirit_skills_and_buff_times` (data), `buffs_kept_up_or_saved_for_fights`,
+    `spirit_skills_need_a_spirit`, `which_spirit`, `summon_layouts`, `summon_packets`.
+    To check live: the spirit follows (CM_SUMMON_MOVE accepted, no 50 m releases), its attacks land (no
+    AuditLogger "speed up summon auto-attack"), orders are carried out, Spiritmaster deaths per kill.
+    Not done: Ranger traps (SUMMONTRAP), Gladiator banners; the spirit's own effects (not tracked).

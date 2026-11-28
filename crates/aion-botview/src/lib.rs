@@ -324,6 +324,9 @@ pub struct BotDetail {
     pub on_transport: bool,
     /// The obelisk the bot revives at: map name and position.
     pub bind_point: Option<String>,
+    /// A Spiritmaster's spirit: which, its HP, what it does (TODO 32).
+    #[serde(default)]
+    pub spirit: Option<String>,
     pub kinah: u64,
     pub free_slots: u32,
     pub quests_active: u32,

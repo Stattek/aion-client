@@ -263,7 +263,7 @@ pub mod sm {
     pub const ACTION_ANIMATION: u16 = 70;
     pub const QUEST_LIST: u16 = 71;
     pub const KEY: u16 = 72;
-    pub const SUMMON_PANEL_REMOVE: u16 = 73;
+    pub const RESET_SKILL_COOLDOWN: u16 = 73;
     pub const EXCHANGE_REQUEST: u16 = 74;
     pub const EXCHANGE_ADD_ITEM: u16 = 75;
     pub const EXCHANGE_ADD_KINAH: u16 = 77;
@@ -699,7 +699,7 @@ pub fn sm_name(index: u16) -> Option<&'static str> {
         70 => "SM_ACTION_ANIMATION",
         71 => "SM_QUEST_LIST",
         72 => "SM_KEY",
-        73 => "SM_SUMMON_PANEL_REMOVE",
+        73 => "SM_RESET_SKILL_COOLDOWN",
         74 => "SM_EXCHANGE_REQUEST",
         75 => "SM_EXCHANGE_ADD_ITEM",
         77 => "SM_EXCHANGE_ADD_KINAH",

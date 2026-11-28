@@ -56,6 +56,7 @@ mod pvp;
 mod rest;
 mod rolls;
 mod status_view;
+mod summon;
 use aion_data::FlyPath;
 use crate::stats::Stats;
 use crate::status::STATUS;
@@ -849,6 +850,8 @@ struct Bot<'a> {
     /// "Keeps dying" holds per quest so far, and our level at the last one (`SOLO_DEATHS_HOLD`
     /// doubles with each).
     solo_death_holds: HashMap<u32, (u32, u8)>,
+    /// Our spirit, when we are a Spiritmaster (`summon`).
+    summons: summon::SummonPlan,
     /// The quest we are on in a solo instance and its vars as last seen there (`InstanceRun`).
     instance_run: Option<InstanceRun>,
     /// No quest given up for room in the log before then (`log_room_step`).
@@ -943,6 +946,7 @@ async fn play(
         arrived_at: Instant::now(),
         solo_deaths: HashMap::new(),
         solo_death_holds: HashMap::new(),
+        summons: Default::default(),
         instance_run: None,
         next_log_drop: Instant::now(),
         trap: escape::Trap::new(escape_now),
@@ -1193,6 +1197,14 @@ impl Bot<'_> {
 
     /// Picks and sends a skill for the current situation. Returns true if one was cast.
     fn try_skill(&mut self, s: &Session, target: Option<(u32, f32)>) -> Result<bool, ClientError> {
+        // a fight on: a target engaged, or something hitting us or turned on us
+        let in_fight = target.is_some()
+            || matches!(self.state, State::Attacking { .. })
+            || self.world.attacked_by.is_some_and(|(_, t)| t.elapsed() < FIGHT_FRESH)
+            || self.world.targeting_me(Duration::from_secs(10)).next().is_some();
+        let now = Instant::now();
+        let effects = &self.world.effects;
+        let buff_left = |skill: u16| effects.iter().find(|e| e.skill == skill && !e.is_debuff()).map(|e| e.left(now).unwrap_or(Duration::MAX));
         let ctx = Context {
             hp_percent: self.world.hp_percent(),
             mp: self.world.stats.mp,
@@ -1201,6 +1213,9 @@ impl Bot<'_> {
             target_max_distance: target.and_then(|(id, _)| self.world.npcs.get(&id)).map(|n| n.max_distance(&self.world.position)),
             attack_range: self.attack_range(),
             inventory: &self.world.inventory,
+            in_fight,
+            summon_hp: self.world.summon.map(|s| s.hp_percent()),
+            buff_left: &buff_left,
         };
         let Some(book) = self.skills.as_mut() else { return Ok(false) };
         let Some(choice) = book.choose(&ctx) else { return Ok(false) };
@@ -1208,6 +1223,7 @@ impl Bot<'_> {
             SkillTarget::Me => self.world.me,
             SkillTarget::Enemy => target.map(|(id, _)| id).unwrap_or(self.world.me),
             SkillTarget::Friend => self.world.me,
+            SkillTarget::Pet => self.world.summon.map_or(self.world.me, |s| s.object_id),
         };
         debug!(skill = choice.skill_id, name = choice.name, hit = choice.hit_time_ms, cast = choice.cast_ms, ?choice.target, mp = self.world.stats.mp, dp = self.world.dp, "cast");
         if self.rest.sitting() {
@@ -2268,6 +2284,9 @@ impl Bot<'_> {
                 self.state = State::Dead { since: Instant::now(), revive_sent: None, res_taken: None };
                 self.chat_died();
             }
+            WorldEvent::SummonUp(id) => self.on_summon_up(id),
+            WorldEvent::SummonGone(id) => self.on_summon_gone(id),
+            WorldEvent::SummonOrder { skill, level, target, .. } => self.on_summon_order(skill, level, target),
             WorldEvent::NpcDied(id) => {
                 self.on_siege_npc_died(id);
                 self.seen_targets.remove(&id);
@@ -3230,6 +3249,8 @@ impl Bot<'_> {
         }
         // a closed door on our way: open it, or stop in front of it
         self.door_step(s)?;
+        // our spirit: after us, at our target, its orders
+        self.summon_tick(s)?;
         // heal out: back to the enemy before the next attack or offensive skill
         if self.retarget.is_some() && !self.skills.as_ref().is_some_and(|b| b.busy()) {
             if let Some(enemy) = self.retarget.take().filter(|e| self.world.npcs.get(e).is_some_and(|n| !n.dead)) {
@@ -3854,6 +3875,10 @@ impl Bot<'_> {
             if let Some((id, pos)) = path_threat(&self.world, &self.blacklist, 0, &[]) {
                 debug!(target = id, "attacked: fighting back");
                 return self.engage(s, id, pos);
+            }
+            // a Spiritmaster's spirit, before anything else out of a fight
+            if self.summon_step(s)? {
+                return Ok(());
             }
             if self.wants_rest() {
                 tracing::trace!(hp = self.world.stats.hp, max = self.world.stats.max_hp, dead = self.world.dead, "idle: resting");
@@ -4559,7 +4584,7 @@ mod tests {
         use aion_proto::game::sm::NpcInfo;
         let p = |x: f32, y: f32| Position { x, y, z: 0.0, heading: 0 };
         let npc = |id: u32, at: Position, creature_type: u8, level: u8| Npc {
-            info: NpcInfo { object_id: id, template_id: 1, creature_type, state: 0, position: at, hp_percent: 100, max_hp: 100, level, player: false },
+            info: NpcInfo { object_id: id, template_id: 1, creature_type, state: 0, position: at, hp_percent: 100, max_hp: 100, level, player: false, creator: 0, speed: 0.0, attack_speed: 0 },
             position: at,
             destination: None,
             hp_percent: 100,

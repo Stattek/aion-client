@@ -179,6 +179,29 @@ pub struct World {
     pub effects: Vec<Effect>,
     /// The `AbnormalState` bit set from the last SM_ABNORMAL_STATE (stun, root, sleep, …).
     pub abnormals: u64,
+    /// Our summon (a Spiritmaster's spirit), from SM_SUMMON_PANEL until SM_SUMMON_OWNER_REMOVE.
+    pub summon: Option<OwnSummon>,
+}
+
+/// Our summon. It is also in `npcs` (SM_NPC_INFO with us as the creator) while in sight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnSummon {
+    pub object_id: u32,
+    /// Its NPC template (0 until its SM_NPC_INFO came).
+    pub npc_id: u32,
+    pub level: u16,
+    pub hp: u32,
+    pub max_hp: u32,
+}
+
+impl OwnSummon {
+    pub fn hp_percent(&self) -> u32 {
+        if self.max_hp == 0 {
+            100
+        } else {
+            (self.hp as u64 * 100 / self.max_hp as u64) as u32
+        }
+    }
 }
 
 /// One of our own effects (SM_ABNORMAL_STATE).
@@ -251,6 +274,12 @@ pub enum WorldEvent {
     /// An NPC turned on us (SM_LOOKATOBJECT with us as its target).
     TargetedBy(u32),
     NpcDied(u32),
+    /// Our summon is out (SM_SUMMON_PANEL).
+    SummonUp(u32),
+    /// Our summon is gone (SM_SUMMON_OWNER_REMOVE, or we changed maps).
+    SummonGone(u32),
+    /// A spirit command queued a skill for our summon (SM_SUMMON_USESKILL): carry it out.
+    SummonOrder { summon: u32, skill: u16, level: u8, target: u32 },
     NpcRemoved(u32),
     LootAvailable(u32),
     LootListOpened(u32),
@@ -615,7 +644,7 @@ impl World {
             // level is 0 when the packet's tail didn't check out
             ServerPacket::PlayerInfo { object_id, position, details: Some(d) } => {
                 if d.enemy {
-                    let info = NpcInfo { object_id: *object_id, template_id: 0, creature_type: 0, state: d.state, position: *position, hp_percent: d.hp_percent, max_hp: 0, level: d.level, player: true };
+                    let info = NpcInfo { object_id: *object_id, template_id: 0, creature_type: 0, state: d.state, position: *position, hp_percent: d.hp_percent, max_hp: 0, level: d.level, player: true, creator: 0, speed: 0.0, attack_speed: 0 };
                     let dead = d.dead() || d.hp_percent == 0;
                     self.npcs.insert(*object_id, Npc { info, position: *position, destination: None, hp_percent: d.hp_percent, dead, lootable: false, seen: Instant::now() });
                 } else if self.npcs.get(object_id).is_some_and(|n| n.info.player) {
@@ -624,6 +653,11 @@ impl World {
                 }
             }
             ServerPacket::NpcInfo(info) => {
+                if info.creator == self.me && self.me != 0 {
+                    if let Some(own) = self.summon.as_mut().filter(|s| s.object_id == info.object_id) {
+                        own.npc_id = info.template_id;
+                    }
+                }
                 self.npcs.insert(
                     info.object_id,
                     Npc {
@@ -685,6 +719,27 @@ impl World {
             ServerPacket::AbnormalState { abnormals, slots, effects } => {
                 self.abnormals = *abnormals;
                 apply_effects(&mut self.effects, *slots, effects, Instant::now());
+            }
+            ServerPacket::SummonPanel { object_id, level, hp, max_hp } => {
+                let npc_id = self.npcs.get(object_id).map_or(0, |n| n.info.template_id);
+                self.summon = Some(OwnSummon { object_id: *object_id, npc_id, level: *level, hp: *hp, max_hp: *max_hp });
+                return Some(WorldEvent::SummonUp(*object_id));
+            }
+            ServerPacket::SummonUpdate { level, hp, max_hp } => {
+                if let Some(own) = self.summon.as_mut() {
+                    own.level = *level as u16;
+                    own.hp = *hp;
+                    own.max_hp = *max_hp;
+                }
+            }
+            ServerPacket::SummonRemoved { object_id } => {
+                if self.summon.is_some_and(|s| s.object_id == *object_id) {
+                    self.summon = None;
+                }
+                return Some(WorldEvent::SummonGone(*object_id));
+            }
+            ServerPacket::SummonUseSkill { summon, skill, level, target } => {
+                return Some(WorldEvent::SummonOrder { summon: *summon, skill: *skill, level: *level, target: *target });
             }
             ServerPacket::Emotion { sender, emotion: emotion::FLY, speed, .. } if *sender == self.me => {
                 self.flying = true;
@@ -863,6 +918,9 @@ impl World {
                     // the old map's list; the server sends this map's after CM_LEVEL_READY
                     self.nearby_quests.clear();
                     self.nearby_quests_map = None;
+                    // (a summon doesn't come along to another map: the server lets it go for the
+                    // distance, `SummonController.notKnow`)
+                    self.summon = None;
                 }
                 self.world_id = *world_id;
                 self.client_world_id = *client_world_id;
@@ -962,7 +1020,7 @@ mod tests {
     #[test]
     fn monsters_turning_on_us() {
         let mut w = World::new(1, 1, Position::default());
-        let info = NpcInfo { object_id: 70, template_id: 0, creature_type: 8, state: 0, position: Position::default(), hp_percent: 100, max_hp: 0, level: 20, player: false };
+        let info = NpcInfo { object_id: 70, template_id: 0, creature_type: 8, state: 0, position: Position::default(), hp_percent: 100, max_hp: 0, level: 20, player: false, creator: 0, speed: 0.0, attack_speed: 0 };
         w.npcs.insert(70, Npc { info, position: Position::default(), destination: None, hp_percent: 100, dead: false, lootable: false, seen: Instant::now() });
         let look = |target| ServerPacket::LookAt { object_id: 70, target, heading: 45 };
         assert!(matches!(w.apply(&look(1)), Some(WorldEvent::TargetedBy(70))));

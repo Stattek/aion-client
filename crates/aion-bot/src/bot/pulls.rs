@@ -587,7 +587,7 @@ mod tests {
         let mut world = World::default();
         let mut add = |id: u32, x: f32, aggressive: bool| {
             let position = Position { x, y: 0.0, z: 0.0, heading: 0 };
-            let info = NpcInfo { object_id: id, template_id: 1, creature_type: if aggressive { 8 } else { 2 }, state: 0, position, hp_percent: 100, max_hp: 100, level: 10, player: false };
+            let info = NpcInfo { object_id: id, template_id: 1, creature_type: if aggressive { 8 } else { 2 }, state: 0, position, hp_percent: 100, max_hp: 100, level: 10, player: false, creator: 0, speed: 0.0, attack_speed: 0 };
             world.npcs.insert(id, aion_client::world::Npc { info, position, destination: None, hp_percent: 100, dead: false, lootable: false, seen: Instant::now() });
         };
         add(1, 0.0, true);

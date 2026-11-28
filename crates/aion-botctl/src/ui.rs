@@ -483,6 +483,9 @@ fn detail_lines(d: &BotDetail, row: &BotSummary) -> Vec<Line<'static>> {
     if let Some(b) = &d.bind_point {
         l.push(kv("bound at", b.clone()));
     }
+    if let Some(sp) = &d.spirit {
+        l.push(kv("spirit", sp.clone()));
+    }
     let total: f64 = d.activity_s.values().sum();
     if total > 0.0 {
         let mut a: Vec<(&Activity, &f64)> = d.activity_s.iter().filter(|(_, s)| **s >= 1.0).collect();

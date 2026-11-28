@@ -212,6 +212,7 @@ mod tests {
             monster: true,
             aggro_range: 20,
             aggro_angle: 240,
+            attack_range: 2,
         };
         assert_eq!(aggro_reach(Some(&t)), 20.0);
         t.aggro_angle = 0;

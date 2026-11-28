@@ -329,6 +329,53 @@ pub fn cast_spell(skill_id: u16, level: u8, target: u32, hit_time_ms: u16) -> Ve
     w.into_inner()
 }
 
+/// `SummonMode` (CM_SUMMON_COMMAND).
+pub mod summon_mode {
+    pub const ATTACK: u8 = 0;
+    pub const GUARD: u8 = 1;
+    pub const REST: u8 = 2;
+    pub const RELEASE: u8 = 3;
+}
+
+/// CM_SUMMON_COMMAND (121, `Send_CM_SUMMON_COMMAND` 0x10347ea0): u8 mode, 8 zero bytes, u32 target.
+pub fn summon_command(mode: u8, target: u32) -> Vec<u8> {
+    let mut w = client_packet(cm::SUMMON_COMMAND);
+    w.u8(mode).u32(0).u32(0).u32(target);
+    w.into_inner()
+}
+
+/// CM_SUMMON_MOVE (201, builder at 0x101f4581): u32 summon, then the CM_MOVE body (f x,y,z, u8
+/// heading, u8 type), with the destination xyz only for POSITION | MANUAL | ABSOLUTE (the
+/// server's `CM_SUMMON_MOVE` reads no direction vector).
+pub fn summon_move(summon: u32, pos: &Position, move_type: u8, dest: Option<(f32, f32, f32)>) -> Vec<u8> {
+    use move_type::*;
+    let mut w = client_packet(cm::SUMMON_MOVE);
+    w.u32(summon).f32(pos.x).f32(pos.y).f32(pos.z).u8(pos.heading).u8(move_type);
+    if move_type & (POSITION | MANUAL | ABSOLUTE) == POSITION | MANUAL | ABSOLUTE {
+        let (a, b, c) = dest.unwrap_or((pos.x, pos.y, pos.z));
+        w.f32(a).f32(b).f32(c);
+    }
+    w.into_inner()
+}
+
+/// CM_SUMMON_ATTACK (203, `Send_CM_SUMMON_ATTACK` 0x103521d0): u32 summon, u32 target, u8 attack
+/// number, u16 hit time ms, u8 type. The server drops attacks faster than the summon's attack
+/// speed (50 ms tolerance).
+pub fn summon_attack(summon: u32, target: u32, attack_no: u8, hit_ms: u16) -> Vec<u8> {
+    let mut w = client_packet(cm::SUMMON_ATTACK);
+    w.u32(summon).u32(target).u8(attack_no).u16(hit_ms).u8(0);
+    w.into_inner()
+}
+
+/// CM_SUMMON_CASTSPELL (205, `Send_CM_SUMMON_CASTSPELL` 0x103523a0): u32 summon, u16 skill, u8
+/// level, u32 target, f32 (the client's hit time in seconds, likely; the server reads it as an
+/// unused u32). Carries out the order SM_SUMMON_USESKILL announced.
+pub fn summon_cast_spell(summon: u32, skill: u16, level: u8, target: u32, hit_s: f32) -> Vec<u8> {
+    let mut w = client_packet(cm::SUMMON_CASTSPELL);
+    w.u32(summon).u16(skill).u8(level).u32(target).f32(hit_s);
+    w.into_inner()
+}
+
 /// CM_START_LOOT: u32 corpse id, u8 action (0 open, 1 close).
 pub fn start_loot(corpse: u32, close: bool) -> Vec<u8> {
     let mut w = client_packet(cm::START_LOOT);
@@ -769,6 +816,27 @@ mod tests {
         assert_eq!(group_loot(&offer, false, 0)[5 + 24..5 + 28], [0; 4]);
         assert_eq!(instance_info(1).len() - 5, 5);
         assert_eq!(instance_info(1)[5 + 4], 1);
+    }
+
+    /// The lengths the retail builders store (length word = body + 2): CM_SUMMON_COMMAND 0x14,
+    /// CM_SUMMON_MOVE 0x19 / 0x25 with the destination, CM_SUMMON_ATTACK 0x13,
+    /// CM_SUMMON_CASTSPELL 0x16.
+    #[test]
+    fn summon_layouts() {
+        let at = Position { x: 1.0, y: 2.0, z: 3.0, heading: 7 };
+        assert_eq!(summon_command(summon_mode::ATTACK, 99).len() + 2, 0x14);
+        assert_eq!(&summon_command(summon_mode::ATTACK, 99)[5 + 9..], &99u32.to_le_bytes());
+        assert_eq!(summon_move(5, &at, move_type::START_TO_POINT, Some((4.0, 5.0, 6.0))).len() + 2, 0x25);
+        assert_eq!(summon_move(5, &at, move_type::UPDATE_TO_POINT, None).len() + 2, 0x19);
+        assert_eq!(summon_move(5, &at, move_type::STOP, None).len() + 2, 0x19);
+        let attack = summon_attack(5, 99, 3, 700);
+        assert_eq!(attack.len() + 2, 0x13);
+        let mut r = Reader::new(&attack[5..]);
+        assert_eq!((r.u32().unwrap(), r.u32().unwrap(), r.u8().unwrap(), r.u16().unwrap(), r.u8().unwrap()), (5, 99, 3, 700, 0));
+        let cast = summon_cast_spell(5, 18000, 2, 99, 0.5);
+        assert_eq!(cast.len() + 2, 0x16);
+        let mut r = Reader::new(&cast[5..]);
+        assert_eq!((r.u32().unwrap(), r.u16().unwrap(), r.u8().unwrap(), r.u32().unwrap(), r.f32().unwrap()), (5, 18000, 2, 99, 0.5));
     }
 
     #[test]

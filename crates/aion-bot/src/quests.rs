@@ -3663,7 +3663,7 @@ mod tests {
                 rating: "NORMAL".into(),
                 rank: 1,
                 max_hp: 3000,
-                monster: true, aggro_range: 10, aggro_angle: 240,
+                monster: true, aggro_range: 10, aggro_angle: 240, attack_range: 2,
             },
         );
         data.quests.spawns.insert(700, (0..5).map(|i| Spot { map_id: 1, x: 90.0 + 5.0 * i as f32, y: 100.0, z: 0.0 }).collect());

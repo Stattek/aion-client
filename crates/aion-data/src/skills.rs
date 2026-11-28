@@ -88,6 +88,47 @@ pub struct SkillTemplate {
     pub ride_robot: bool,
     /// Gets the Aethertech into the mech (`<effects><riderobot>`: Embark, a toggle).
     pub mounts_robot: bool,
+    /// A Spiritmaster's summon (`<effects><summon npc_id>`, `skillsubtype="SUMMON"`): the spirit's
+    /// NPC template and which spirit it is.
+    pub summon: Option<(u32, Spirit)>,
+    /// A spirit command (`<petorderuseultraskill>`): the spirit casts a skill (SM_SUMMON_USESKILL →
+    /// CM_SUMMON_CASTSPELL). Without a spirit the server casts it to no effect, silently.
+    pub pet_order: bool,
+    /// The spirit command uses the spirit up (`release="true"`: Command: Kamikaze).
+    pub pet_release: bool,
+    /// Gives the spirit up for the effect (`<petorderunsummon>`: Spirit's Empowerment).
+    pub unsummons: bool,
+    /// How long the effect lasts, ms: the largest `duration`/`duration2` in `<effects>` (0 = none
+    /// given). Buffs of 5 min and more are kept up; shorter ones go out in fights.
+    pub buff_ms: u32,
+}
+
+/// A Spiritmaster's spirit, by its summon skill's `group` (Lava is FIRE and Tempest WATER by
+/// element, so the element doesn't tell them apart).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Spirit {
+    Earth,
+    Fire,
+    Water,
+    Wind,
+    /// Lava (Asmodians), level 50.
+    Magma,
+    /// Elyos, level 50.
+    Tempest,
+}
+
+impl Spirit {
+    pub fn from_group(group: &str) -> Option<Self> {
+        Some(match group {
+            "EL_SUMMON_EARTHELEMENTAL" => Spirit::Earth,
+            "EL_SUMMON_FIREELEMENTAL" => Spirit::Fire,
+            "EL_SUMMON_WATERELEMENTAL" => Spirit::Water,
+            "EL_SUMMON_WINDELEMENTAL" => Spirit::Wind,
+            "EL_SUMMON_MAGMAELEMENTAL" => Spirit::Magma,
+            "EL_SUMMON_TEMPESTELEMENTAL" => Spirit::Tempest,
+            _ => return None,
+        })
+    }
 }
 
 /// What a counter skill waits for (`counter_skill`; `AttackStatus.getBaseStatus`).
@@ -141,11 +182,37 @@ impl SkillTemplate {
             ride_robot: false,
             mounts_robot: false,
             items: Vec::new(),
+            summon: None,
+            pet_order: false,
+            pet_release: false,
+            unsummons: false,
+            buff_ms: 0,
         }
     }
 
     pub fn is_offensive(&self) -> bool {
-        self.target_relation == "ENEMY" && self.first_target == "TARGET" && matches!(self.sub_type.as_str(), "ATTACK" | "DEBUFF")
+        // (SUMMONHOMING: Wind/Cyclone Servant, servants the server runs that go for the target)
+        self.target_relation == "ENEMY" && self.first_target == "TARGET" && matches!(self.sub_type.as_str(), "ATTACK" | "DEBUFF" | "SUMMONHOMING")
+    }
+
+    /// A spirit command at an enemy: our spirit casts its skill at the target.
+    pub fn is_spirit_command(&self) -> bool {
+        self.pet_order && !self.pet_release && self.target_relation == "ENEMY" && self.first_target == "TARGET"
+    }
+
+    /// A heal for our spirit (`first_target="MYPET"`).
+    pub fn is_pet_heal(&self) -> bool {
+        self.sub_type == "HEAL" && self.first_target == "MYPET" && !self.pet_order
+    }
+
+    /// A buff for our spirit (`first_target="MYPET"`).
+    pub fn is_pet_buff(&self) -> bool {
+        self.sub_type == "BUFF" && self.first_target == "MYPET" && !self.pet_order
+    }
+
+    /// A buff that lasts 5 min or more: kept up, in fights or not.
+    pub fn is_long_buff(&self) -> bool {
+        self.buff_ms >= LONG_BUFF_MS
     }
 
     pub fn is_self_heal(&self) -> bool {
@@ -166,6 +233,9 @@ impl SkillTemplate {
         self.cooldown_id.map(|c| 0x1_0000 | c as u32).unwrap_or(self.id as u32)
     }
 }
+
+/// Buffs lasting this long (ms) or more are kept up; shorter ones go out in fights.
+pub const LONG_BUFF_MS: u32 = 5 * 60 * 1000;
 
 /// What a mastery passive allows (`wpnmastery weapon=…`, `armormastery armor=…`, `shieldmastery`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,6 +298,15 @@ impl SkillData {
                         continue;
                     }
                     let Some(s) = cur.as_mut() else { continue };
+                    // how long the effects last (`duration`: buffs and debuffs; `duration2`: the
+                    // shield of Stone Skin and the like)
+                    if section == b"effects" {
+                        for key in [&b"duration"[..], b"duration2"] {
+                            if let Some(ms) = attr(&e, key).and_then(|v| v.parse::<u32>().ok()) {
+                                s.buff_ms = s.buff_ms.max(ms);
+                            }
+                        }
+                    }
                     match tag.as_slice() {
                         b"startconditions" | b"useconditions" | b"endconditions" | b"effects" | b"actions" if is_start => section = tag.clone(),
                         b"properties" => {
@@ -280,6 +359,16 @@ impl SkillData {
                                 s.items.push((item, attr(&e, b"count").and_then(|v| v.parse().ok()).unwrap_or(1)));
                             }
                         }
+                        b"summon" if section == b"effects" => {
+                            if let Some(npc) = attr(&e, b"npc_id").and_then(|v| v.parse().ok()) {
+                                s.summon = Spirit::from_group(&s.group).map(|spirit| (npc, spirit));
+                            }
+                        }
+                        b"petorderuseultraskill" if section == b"effects" => {
+                            s.pet_order = true;
+                            s.pet_release = attr(&e, b"release").as_deref() == Some("true");
+                        }
+                        b"petorderunsummon" if section == b"effects" => s.unsummons = true,
                         b"ride_robot" if section == b"useconditions" => s.ride_robot = true,
                         b"riderobot" if section == b"effects" => s.mounts_robot = true,
                         _ if section == b"useconditions" && tag == b"move_casting" => {
@@ -328,6 +417,11 @@ impl SkillData {
 
     pub fn iter(&self) -> impl Iterator<Item = &SkillTemplate> {
         self.skills.values()
+    }
+
+    /// Which spirit an NPC template is (the summon skill that brings it out).
+    pub fn spirit_of_npc(&self, npc: u32) -> Option<Spirit> {
+        self.skills.values().find_map(|t| t.summon.filter(|(n, _)| *n == npc).map(|(_, s)| s))
     }
 
     pub fn get(&self, id: u16) -> Option<&SkillTemplate> {

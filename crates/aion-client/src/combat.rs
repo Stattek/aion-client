@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aion_data::{weapon_key, Activation, BodyType, Counter, GameData, SkillTemplate};
+use aion_data::{weapon_key, Activation, BodyType, Counter, GameData, SkillTemplate, Spirit};
 use tracing::debug;
 
 /// Starting weapon group per class (`player_initial_data.xml`); specializations inherit it.
@@ -94,6 +94,26 @@ pub enum SkillUse {
     FriendHeal,
     SelfHeal,
     Attack,
+    /// A spirit command, or a heal or buff for the spirit (Spiritmasters).
+    Spirit,
+}
+
+/// Whether a buff should go out now. `left`: how long it still runs on its target (`None`: not on,
+/// or not known); `since`: since we last cast it. A long one (`SkillTemplate::is_long_buff`, 5 min
+/// and more) is kept up: missing or under `BUFF_REFRESH` left. A short one only in a fight and
+/// only when it isn't on (2026-11-28: bots cast 15-30 s buffs while walking about, gone before the
+/// next fight). Either way not again before half its time (or 10 s) since the last cast, in case
+/// it never shows as an effect.
+fn buff_due(t: &SkillTemplate, left: Option<Duration>, since: Option<Duration>, in_fight: bool) -> bool {
+    let guard = Duration::from_millis((t.buff_ms as u64 / 2).max(10_000));
+    if since.is_some_and(|s| s < guard) {
+        return false;
+    }
+    if t.is_long_buff() {
+        left.is_none_or(|l| l < BUFF_REFRESH)
+    } else {
+        in_fight && left.is_none()
+    }
 }
 
 /// What a chosen skill is aimed at.
@@ -103,6 +123,8 @@ pub enum SkillTarget {
     Enemy,
     /// Another player (a group member being healed).
     Friend,
+    /// Our summon (`first_target="MYPET"`: a spirit's heal or buff).
+    Pet,
 }
 
 #[derive(Debug, Clone)]
@@ -124,7 +146,7 @@ pub const COUNTER_WINDOW: Duration = Duration::from_millis(4000);
 pub const MOUNT_WAIT: Duration = Duration::from_secs(5);
 
 /// Situation the skill choice depends on.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Context<'a> {
     pub hp_percent: u32,
     pub mp: u32,
@@ -139,7 +161,17 @@ pub struct Context<'a> {
     pub attack_range: f32,
     /// Inventory (object id → (template id, count)): skills that use up items need them.
     pub inventory: &'a HashMap<u32, (u32, u64)>,
+    /// In a fight (a target engaged or something hitting us): short buffs go out only then.
+    pub in_fight: bool,
+    /// Our summon's HP percent, `None` without one: spirit commands need it.
+    pub summon_hp: Option<u32>,
+    /// How long one of our own effects (by skill id) still runs (`World.effects`; `None`: not on
+    /// us, `Duration::MAX`: on with no end shown).
+    pub buff_left: &'a dyn Fn(u16) -> Option<Duration>,
 }
+
+/// A long buff is cast again once it has less than this left.
+pub const BUFF_REFRESH: Duration = Duration::from_secs(30);
 
 /// Whether the inventory holds what a skill uses up.
 fn has_items(t: &SkillTemplate, inventory: &HashMap<u32, (u32, u64)>) -> bool {
@@ -256,7 +288,12 @@ impl SkillBook {
         t.activation == Activation::Active
             && t.unsupported_condition.is_none()
             && t.weapons.as_ref().is_none_or(|w| w.iter().any(|g| g == weapon_group))
-            && (t.is_offensive() || t.is_self_heal() || t.is_self_buff() || t.is_friend_heal())
+            && (t.is_offensive() || t.is_self_heal() || t.is_self_buff() || t.is_friend_heal() || t.is_spirit_command() || t.is_pet_heal() || t.is_pet_buff())
+            // (giving the spirit up for an effect, or using it up: never; summons have their own
+            // way, `summon_choice`)
+            && !t.unsummons
+            && !t.pet_release
+            && t.summon.is_none()
     }
 
     /// What we would cast a skill for with the weapon in hand, if anything.
@@ -264,7 +301,9 @@ impl SkillBook {
         if !self.usable(t) {
             return None;
         }
-        Some(if t.is_offensive() {
+        Some(if t.is_spirit_command() || t.is_pet_heal() || t.is_pet_buff() {
+            SkillUse::Spirit
+        } else if t.is_offensive() {
             SkillUse::Attack
         } else if t.is_self_heal() {
             SkillUse::SelfHeal
@@ -426,18 +465,66 @@ impl SkillBook {
                 return Some(make(t, SkillTarget::Me, 0.0));
             }
         }
-        let buff_due = |t: &&&SkillTemplate| {
-            self.last_buff.get(&t.id).is_none_or(|at| at.elapsed() > Duration::from_secs((t.cooldown as u64 / 10).max(120)))
-        };
-        if let Some(t) = candidates.iter().filter(|t| t.is_self_buff()).find(buff_due) {
+        if let Some(t) = candidates.iter().filter(|t| t.is_self_buff()).find(|t| buff_due(t, (ctx.buff_left)(t.id), self.since_buff(t.id, now), ctx.in_fight)) {
             return Some(make(t, SkillTarget::Me, 0.0));
+        }
+        // the spirit: healed below half, its buffs kept up like ours (no effect list for it: by
+        // the time since the last one)
+        if ctx.summon_hp.is_some_and(|hp| hp < 50) {
+            if let Some(t) = candidates.iter().find(|t| t.is_pet_heal()) {
+                return Some(make(t, SkillTarget::Pet, 0.0));
+            }
+        }
+        if ctx.summon_hp.is_some() {
+            let since = |t: &SkillTemplate| self.since_buff(t.id, now);
+            if let Some(t) = candidates.iter().filter(|t| t.is_pet_buff()).find(|t| buff_due(t, None, since(t), ctx.in_fight)) {
+                return Some(make(t, SkillTarget::Pet, 0.0));
+            }
         }
         let dist = ctx.target_distance?;
         let in_range = |t: &SkillTemplate| dist <= t.range.unwrap_or(ctx.attack_range) + 1.0;
+        // spirit commands only with a spirit out: without one the server casts them to no
+        // effect (`PetOrderUseUltraSkillEffect`)
+        let attack = |t: &SkillTemplate| t.is_offensive() || (t.is_spirit_command() && ctx.summon_hp.is_some());
         // chain follow-ups first (they expire), then the skill with the longest cooldown
-        let offensive = candidates.iter().filter(|t| t.is_offensive() && in_range(t));
+        let offensive = candidates.iter().filter(|t| attack(t) && in_range(t));
         let best = offensive.max_by_key(|t| (t.chain.as_ref().is_some_and(|c| c.precategory.is_some()), t.cooldown, t.id))?;
         Some(make(best, SkillTarget::Enemy, ctx.target_max_distance.unwrap_or(dist).max(dist)))
+    }
+
+    fn since_buff(&self, id: u16, now: Instant) -> Option<Duration> {
+        self.last_buff.get(&id).map(|at| now.duration_since(*at))
+    }
+
+    /// The spirits we can summon (Spiritmasters), from the summon skills learned.
+    pub fn spirits(&self) -> Vec<Spirit> {
+        let mut v: Vec<Spirit> = self.learned.iter().filter_map(|&(id, _)| self.data.skills.get(id)).filter_map(|t| t.summon.map(|(_, s)| s)).collect();
+        v.sort_by_key(|s| *s as u8);
+        v.dedup();
+        v
+    }
+
+    /// The highest rank of `spirit`'s summon, when learned, ready and paid for (4.5 s cast: out of
+    /// fights). Call [`Self::on_sent`] after sending it.
+    pub fn summon_choice(&self, spirit: Spirit, mp: u32) -> Option<Choice> {
+        if self.busy() {
+            return None;
+        }
+        let now = Instant::now();
+        let (t, level) = self
+            .learned
+            .iter()
+            .filter_map(|&(id, level)| self.data.skills.get(id).map(|t| (t, level)))
+            .filter(|(t, _)| t.summon.is_some_and(|(_, s)| s == spirit))
+            .filter(|(t, _)| self.ready(t, now) && t.mp_cost <= mp)
+            .max_by_key(|(t, _)| (t.level, t.id))?;
+        Some(Choice { skill_id: t.id, level, name: t.name.clone(), target: SkillTarget::Me, hit_time_ms: 0, cast_ms: t.cast_ms, range: 0.0 })
+    }
+
+    /// A new spirit came out: its buffs aren't on it yet.
+    pub fn spirit_summoned(&mut self) {
+        let data = self.data.clone();
+        self.last_buff.retain(|id, _| !data.skills.get(*id).is_some_and(|t| t.is_pet_buff()));
     }
 
     /// Whether we know a heal that can be cast on others.
@@ -475,7 +562,7 @@ impl SkillBook {
         let now = Instant::now();
         self.pending = Some(Pending { skill_id: choice.skill_id, sent: now, cast_ms: choice.cast_ms });
         if let Some(t) = self.data.skills.get(choice.skill_id) {
-            if t.is_self_buff() {
+            if t.is_self_buff() || t.is_pet_buff() {
                 self.last_buff.insert(t.id, now);
             }
             if t.mounts_robot {
@@ -621,6 +708,64 @@ mod tests {
         // a rank learned later (a level up) replaces the one before
         book.learn(&[(1843, 1)]);
         assert_eq!(book.choose_heal(10_000, 10.0, false, &HashMap::new()).map(|c| c.skill_id), Some(1843));
+    }
+
+    /// Against the server data (TODO 32): a long buff (Stone Skin, 5 min) is kept up, in fights
+    /// or not, and cast again only when it is about to run out; a short one (Soaring Sonnet, 15 s)
+    /// only in a fight and only when it isn't on.
+    #[test]
+    fn buffs_kept_up_or_saved_for_fights() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let long = data.skills.get(1155).unwrap();
+        let short = data.skills.get(4580).unwrap();
+        let s = Duration::from_secs;
+        // long: missing or nearly out → yes; on with time left → no; just cast → no (guard)
+        assert!(buff_due(long, None, None, false));
+        assert!(buff_due(long, Some(s(20)), Some(s(280)), false));
+        assert!(!buff_due(long, Some(s(200)), Some(s(100)), true));
+        assert!(!buff_due(long, None, Some(s(30)), false), "never shows as an effect: not again at once");
+        // short: only in a fight, only when it isn't on
+        assert!(!buff_due(short, None, None, false));
+        assert!(buff_due(short, None, None, true));
+        assert!(!buff_due(short, Some(s(5)), Some(s(10)), true));
+        assert!(buff_due(short, None, Some(s(16)), true));
+    }
+
+    /// Against the server data: Spirit Erosion only with a spirit out (without one the server
+    /// casts it to no effect); summons and Spirit's Empowerment never from `choose`; the spirit's
+    /// heal below half; the summon picked by spirit, highest rank.
+    #[test]
+    fn spirit_skills_need_a_spirit() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let mut book = SkillBook::new(data, true, false, 8);
+        // Spirit Erosion, Summon: Fire Spirit I/II, Summon: Earth Spirit, Spirit's Empowerment,
+        // Replenish Element
+        book.learn(&[(3643, 1), (3707, 1), (3709, 1), (3645, 1), (3541, 1), (3630, 1)]);
+        let known: Vec<u16> = book.known().map(|t| t.id).collect();
+        assert!(known.contains(&3643) && !known.contains(&3707) && !known.contains(&3541), "{known:?}");
+        let inv = HashMap::new();
+        let none = |_: u16| None;
+        let ctx = |summon_hp| Context {
+            hp_percent: 100,
+            mp: 10_000,
+            dp: 0,
+            target_distance: Some(10.0),
+            target_max_distance: None,
+            attack_range: 2.0,
+            inventory: &inv,
+            in_fight: true,
+            summon_hp,
+            buff_left: &none,
+        };
+        assert!(book.choose(&ctx(None)).is_none_or(|c| c.skill_id != 3643));
+        assert_eq!(book.choose(&ctx(Some(100))).map(|c| c.skill_id), Some(3643));
+        let heal = book.choose(&ctx(Some(30))).unwrap();
+        assert_eq!((heal.skill_id, heal.target), (3630, SkillTarget::Pet));
+        assert_eq!(book.spirits(), vec![Spirit::Earth, Spirit::Fire]);
+        assert_eq!(book.summon_choice(Spirit::Fire, 10_000).map(|c| c.skill_id), Some(3709));
+        assert!(book.summon_choice(Spirit::Water, 10_000).is_none());
     }
 
     fn data_skill(book: &SkillBook, id: u16) -> &SkillTemplate {

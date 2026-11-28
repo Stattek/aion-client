@@ -47,6 +47,13 @@ pub struct NpcInfo {
     /// where the monsters are so that a fight with one works like any other. Template id and max
     /// HP are 0; the level comes from the packet's tail (0 when unknown).
     pub player: bool,
+    /// Who made it (`creatorId`): the master of a summon (our spirit has our object id), a kisk's
+    /// owner, … 0 for ordinary NPCs.
+    pub creator: u32,
+    /// Movement speed (m/s) and attack speed (ms) as the packet gives them; 0 when the packet's tail
+    /// wasn't read (NPCs with override gear).
+    pub speed: f32,
+    pub attack_speed: u16,
 }
 
 impl NpcInfo {
@@ -364,6 +371,16 @@ pub enum ServerPacket {
     /// every shown effect each time, `PlayerEffectController.updatePlayerEffectIcons`).
     /// `abnormals`: the `AbnormalState` bit set (stun, root, sleep, …).
     AbnormalState { abnormals: u64, slots: u8, effects: Vec<AbnormalEffect> },
+    /// SM_SUMMON_PANEL (153, S_ADD_PET): our summon is out (`SM_SUMMON_PANEL.writeImpl`: u32 obj,
+    /// u16 level, 2 × u32 0, u32 hp, u32 max hp, …; client handler 0x10377b40).
+    SummonPanel { object_id: u32, level: u16, hp: u32, max_hp: u32 },
+    /// SM_SUMMON_UPDATE (155): our summon's level and HP (after every hit it takes).
+    SummonUpdate { level: u8, hp: u32, max_hp: u32 },
+    /// SM_SUMMON_OWNER_REMOVE (154, S_REMOVE_PET): our summon is gone.
+    SummonRemoved { object_id: u32 },
+    /// SM_SUMMON_USESKILL (162, S_ALLOW_PET_USE_SKILL): a spirit command was queued; carry it out
+    /// with CM_SUMMON_CASTSPELL (client handler 0x100133c0).
+    SummonUseSkill { summon: u32, skill: u16, level: u8, target: u32 },
     LootStatus { object_id: u32, status: u8 },
     LootItemList { corpse: u32, items: Vec<LootItem> },
     GroupLoot(GroupLoot),
@@ -569,11 +586,18 @@ impl ServerPacket {
                 let creature_type = r.u8()?;
                 let state = r.u16()?;
                 let heading = r.u8()?;
-                r.skip(4 + 4 + 2 + 1 + 4 + 4)?; // l10n, title, unk, creator
+                r.skip(4 + 4 + 2 + 1 + 4)?; // l10n, title, unk
+                let creator = r.u32()?;
                 r.str_z()?; // master name
                 let hp_percent = r.u8()?;
                 let max_hp = r.u32()?;
                 let level = r.u8()?;
+                // no override gear (summons never have any): bound radius, speed, attack speed
+                let (mut speed, mut attack_speed) = (0.0, 0);
+                if r.u32().ok() == Some(0) && r.skip(8).is_ok() {
+                    speed = r.f32().unwrap_or(0.0);
+                    attack_speed = r.u16().unwrap_or(0);
+                }
                 ServerPacket::NpcInfo(NpcInfo {
                     object_id,
                     template_id,
@@ -584,6 +608,9 @@ impl ServerPacket {
                     max_hp,
                     level,
                     player: false,
+                    creator,
+                    speed,
+                    attack_speed,
                 })
             }
             sm::DELETE => ServerPacket::Delete { object_id: r.u32()?, animation: r.u8()? },
@@ -611,6 +638,19 @@ impl ServerPacket {
                 ServerPacket::StatsInfo(StatsInfo { object_id, level, max_hp, hp, max_mp, mp, attack_range, attack_speed, class_id })
             }
             sm::FLY_TIME => ServerPacket::FlyTime { current: r.u32()?, max: r.u32()? },
+            sm::SUMMON_PANEL => {
+                let object_id = r.u32()?;
+                let level = r.u16()?;
+                r.skip(8)?;
+                ServerPacket::SummonPanel { object_id, level, hp: r.u32()?, max_hp: r.u32()? }
+            }
+            sm::SUMMON_UPDATE => {
+                let level = r.u8()?;
+                r.skip(2 + 8)?; // visible mode, 2 × u32 0
+                ServerPacket::SummonUpdate { level, hp: r.u32()?, max_hp: r.u32()? }
+            }
+            sm::SUMMON_OWNER_REMOVE => ServerPacket::SummonRemoved { object_id: r.u32()? },
+            sm::SUMMON_USESKILL => ServerPacket::SummonUseSkill { summon: r.u32()?, skill: r.u16()?, level: r.u8()?, target: r.u32()? },
             sm::ABNORMAL_STATE => {
                 // u64 abnormal mask, 4 bytes the client skips, u8 slot mask, i16 count, entries
                 let abnormals = r.u64()?;
@@ -1333,6 +1373,35 @@ mod tests {
     use crate::codec::Writer;
 
     #[test]
+    fn summon_packets() {
+        // SM_NPC_INFO of our spirit (`SM_NPC_INFO(Summon, Player)`): the creator is its master
+        let mut w = Writer::new();
+        w.f32(1.0).f32(2.0).f32(3.0).u32(0x5000).u32(833287).u32(833287).u8(38).u16(0).u8(10);
+        w.u32(0).u32(0).u16(0).u8(0).u32(0).u32(0x77).str_z("Bottj").u8(100).u32(1200).u8(16);
+        w.u32(0).f32(0.5).f32(1.7).f32(6.0).u16(1500).u16(1500);
+        let p = ServerPacket::decode(sm::NPC_INFO, &w.into_inner()).unwrap();
+        let ServerPacket::NpcInfo(n) = p else { panic!("{p:?}") };
+        assert_eq!((n.object_id, n.creator, n.level, n.speed, n.attack_speed), (0x5000, 0x77, 16, 6.0, 1500));
+        // SM_SUMMON_PANEL: D obj, H level, D 0, D 0, D hp, D max hp, D patk, D pdef, D mdef, H 0, D life time
+        let mut w = Writer::new();
+        w.u32(0x5000).u16(16).u32(0).u32(0).u32(900).u32(1200).u32(50).u32(60).u32(70).u16(0).u32(0);
+        let p = ServerPacket::decode(sm::SUMMON_PANEL, &w.into_inner()).unwrap();
+        assert!(matches!(p, ServerPacket::SummonPanel { object_id: 0x5000, level: 16, hp: 900, max_hp: 1200 }), "{p:?}");
+        // SM_SUMMON_UPDATE: C level, H visible mode, D 0, D 0, D hp, D max hp, …
+        let mut w = Writer::new();
+        w.u8(16).u16(0).u32(0).u32(0).u32(400).u32(1200).u32(50);
+        let p = ServerPacket::decode(sm::SUMMON_UPDATE, &w.into_inner()).unwrap();
+        assert!(matches!(p, ServerPacket::SummonUpdate { level: 16, hp: 400, max_hp: 1200 }), "{p:?}");
+        let mut w = Writer::new();
+        w.u32(0x5000).u16(18001).u8(2).u32(77);
+        let p = ServerPacket::decode(sm::SUMMON_USESKILL, &w.into_inner()).unwrap();
+        assert!(matches!(p, ServerPacket::SummonUseSkill { summon: 0x5000, skill: 18001, level: 2, target: 77 }), "{p:?}");
+        let mut w = Writer::new();
+        w.u32(0x5000);
+        assert!(matches!(ServerPacket::decode(sm::SUMMON_OWNER_REMOVE, &w.into_inner()).unwrap(), ServerPacket::SummonRemoved { object_id: 0x5000 }));
+    }
+
+    #[test]
     fn abnormal_state() {
         // SM_ABNORMAL_STATE.writeImpl: D abnormals, D 0, D 0, C slot, H n, n × {D effector, H skill, C level, C slot, D ms}
         let mut w = Writer::new();
@@ -1429,7 +1498,7 @@ mod tests {
         // cut short: the position and id still come through
         let p = ServerPacket::decode(sm::PLAYER_INFO, &packet(true, 1, None, None)[..20]).unwrap();
         assert!(matches!(p, ServerPacket::PlayerInfo { object_id: 0x1234, details: None, .. }));
-        let npc = |player, creature_type| NpcInfo { object_id: 1, template_id: 0, creature_type, state: 0, position: Position::default(), hp_percent: 100, max_hp: 0, level: 0, player };
+        let npc = |player, creature_type| NpcInfo { object_id: 1, template_id: 0, creature_type, state: 0, position: Position::default(), hp_percent: 100, max_hp: 0, level: 0, player, creator: 0, speed: 0.0, attack_speed: 0 };
         assert!(npc(false, 0).is_attackable() && !npc(false, 0).is_enemy_player());
         assert!(!npc(true, 0).is_attackable() && npc(true, 0).is_enemy_player());
         assert!(!npc(true, 0x26).is_enemy_player());

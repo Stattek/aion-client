@@ -31,6 +31,8 @@ pub struct Mover {
     /// When walking at `speed` from the start would have got us where we are now.
     started: Instant,
     last_update: Instant,
+    /// Moving our summon, not ourselves: CM_SUMMON_MOVE with its object id instead of CM_MOVE.
+    summon: Option<u32>,
 }
 
 impl Mover {
@@ -43,6 +45,15 @@ impl Mover {
     /// the ground height near `z`, used every couple of meters so reported positions follow
     /// the terrain.
     pub fn start_path(from: Position, corners: &[Position], speed: f32, ground: impl Fn(f32, f32, f32) -> Option<f32>) -> (Self, Vec<u8>) {
+        Self::start_path_of(None, from, corners, speed, ground)
+    }
+
+    /// `start_path` for our summon `summon` (its packets are CM_SUMMON_MOVE).
+    pub fn start_summon(summon: u32, from: Position, corners: &[Position], speed: f32, ground: impl Fn(f32, f32, f32) -> Option<f32>) -> (Self, Vec<u8>) {
+        Self::start_path_of(Some(summon), from, corners, speed, ground)
+    }
+
+    fn start_path_of(summon: Option<u32>, from: Position, corners: &[Position], speed: f32, ground: impl Fn(f32, f32, f32) -> Option<f32>) -> (Self, Vec<u8>) {
         let mut points = vec![from];
         let mut along = vec![0.0];
         let mut corner_idx = Vec::with_capacity(corners.len());
@@ -72,7 +83,7 @@ impl Mover {
         }
         let now = Instant::now();
         let speed = speed.max(0.5);
-        let mut mover = Self { points, along, corners: corner_idx, leg: 0, nominal: speed, speed, started: now, last_update: now };
+        let mut mover = Self { points, along, corners: corner_idx, leg: 0, nominal: speed, speed, started: now, last_update: now, summon };
         let packet = mover.leg_packet(from);
         (mover, packet)
     }
@@ -81,7 +92,14 @@ impl Mover {
     fn leg_packet(&mut self, mut here: Position) -> Vec<u8> {
         let to = self.points[self.corners[self.leg]];
         here.heading = here.heading_towards(&to);
-        cm::move_packet(&here, move_type::START_TO_POINT, Some((to.x, to.y, to.z)))
+        self.packet(&here, move_type::START_TO_POINT, Some((to.x, to.y, to.z)))
+    }
+
+    fn packet(&self, pos: &Position, move_type: u8, dest: Option<(f32, f32, f32)>) -> Vec<u8> {
+        match self.summon {
+            Some(id) => cm::summon_move(id, pos, move_type, dest),
+            None => cm::move_packet(pos, move_type, dest),
+        }
     }
 
     pub fn destination(&self) -> Position {
@@ -158,7 +176,7 @@ impl Mover {
     /// else a periodic position update. Returns `(packet, finished)`.
     pub fn tick(&mut self) -> (Option<Vec<u8>>, bool) {
         if self.arrived() {
-            return (Some(cm::move_packet(&self.destination(), move_type::STOP, None)), true);
+            return (Some(self.packet(&self.destination(), move_type::STOP, None)), true);
         }
         let d = self.travelled();
         let leg = self.corners.iter().position(|&c| self.along[c] > d).unwrap_or(self.corners.len() - 1);
@@ -170,7 +188,7 @@ impl Mover {
         }
         if self.last_update.elapsed() >= UPDATE_INTERVAL {
             self.last_update = Instant::now();
-            return (Some(cm::move_packet(&self.position(), move_type::UPDATE_TO_POINT, None)), false);
+            return (Some(self.packet(&self.position(), move_type::UPDATE_TO_POINT, None)), false);
         }
         (None, false)
     }
@@ -178,7 +196,7 @@ impl Mover {
     /// Stops where we are now.
     pub fn stop_here(&self) -> (Position, Vec<u8>) {
         let p = self.position();
-        (p, cm::move_packet(&p, move_type::STOP, None))
+        (p, self.packet(&p, move_type::STOP, None))
     }
 }
 

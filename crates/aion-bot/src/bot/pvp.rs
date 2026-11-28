@@ -473,7 +473,7 @@ mod tests {
 
     #[test]
     fn without_pvp_bots_never_fight_players() {
-        let npc = |player| aion_proto::game::sm::NpcInfo { object_id: 1, template_id: 0, creature_type: 0, state: 0, position: Position::default(), hp_percent: 100, max_hp: 0, level: 30, player };
+        let npc = |player| aion_proto::game::sm::NpcInfo { object_id: 1, template_id: 0, creature_type: 0, state: 0, position: Position::default(), hp_percent: 100, max_hp: 0, level: 30, player, creator: 0, speed: 0.0, attack_speed: 0 };
         for leader_near in [false, true] {
             assert_eq!(choose(false, leader_near, Decision::Fight, || 10.0, 100, 10), Decision::Run);
         }

@@ -571,3 +571,36 @@ fn door_unlocks() {
     assert_eq!(d.unlocks(300190000, 48), [aion_data::Unlock::Kill(215467)]);
     assert!(keyed_known > 0 && script_known > 0);
 }
+
+/// Spiritmaster skills (TODO 32): the summons carry their spirit, spirit commands are marked, and
+/// buff durations come from the effects.
+#[test]
+fn spirit_skills_and_buff_times() {
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        eprintln!("AION_STATIC_DATA not set, skipping");
+        return;
+    };
+    use aion_data::Spirit;
+    let skills = aion_data::SkillData::load(&dir.join("skills/skill_templates.xml")).unwrap();
+    let get = |id: u16| skills.get(id).unwrap();
+    // Summon: Earth Spirit I (Elyos) / Fire Spirit (Asmodian, level 10); Lava (FIRE element) and
+    // Tempest (WATER) told apart by group
+    assert_eq!(get(3644).summon, Some((833287, Spirit::Earth)));
+    assert_eq!(get(3707).summon.map(|s| s.1), Some(Spirit::Fire));
+    assert_eq!(get(3783).summon, Some((833366, Spirit::Magma)));
+    assert_eq!(get(3782).summon, Some((833365, Spirit::Tempest)));
+    // Spirit Erosion: a spirit command at an enemy; Command: Kamikaze lets the spirit go;
+    // Spirit's Empowerment gives it up; Replenish Element heals it
+    assert!(get(3643).is_spirit_command() && !get(3643).is_offensive());
+    assert!(get(3838).pet_order && get(3838).pet_release && !get(3838).is_spirit_command());
+    assert!(get(3541).unsummons);
+    assert!(get(3630).is_pet_heal() && get(3855).is_pet_buff());
+    // Wind Servant goes for the target on its own (server AI): offensive
+    assert!(get(3810).is_offensive());
+    // Stone Skin: 5 min shield (`duration2`), a long buff, as Etude (1 h); Berserking (30 s) and
+    // Soaring Sonnet (15 s) are short: for fights
+    assert_eq!(get(1155).buff_ms, 300_000);
+    assert!(get(1155).is_long_buff() && get(4444).is_long_buff());
+    assert_eq!((get(598).buff_ms, get(4580).buff_ms), (30_000, 15_000));
+    assert!(!get(598).is_long_buff());
+}

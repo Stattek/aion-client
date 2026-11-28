@@ -90,6 +90,8 @@ fn use_value(u: SkillUse) -> f32 {
         SkillUse::SelfHeal => 2.0,
         SkillUse::FriendHeal => 1.5,
         SkillUse::Buff => 1.0,
+        // (a spirit command hits through the spirit: as good as an attack)
+        SkillUse::Spirit => 2.5,
     }
 }
 

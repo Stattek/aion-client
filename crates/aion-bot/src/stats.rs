@@ -64,6 +64,10 @@ pub struct Stats {
     /// Fights with elites and bosses a party started together, and times a bot sat down to rest.
     pub pulls: AtomicU64,
     pub rests: AtomicU64,
+    /// Spirits summoned (TODO 32).
+    pub summons: AtomicU64,
+    /// Spirit commands carried out by our spirit (CM_SUMMON_CASTSPELL).
+    pub spirit_orders: AtomicU64,
     /// Experience all bots gained.
     pub xp: AtomicU64,
     pub packets_in: AtomicU64,
@@ -120,6 +124,8 @@ impl Stats {
             ("rolls_won", self.rolls_won.load(Relaxed) as i64),
             ("pulls", self.pulls.load(Relaxed) as i64),
             ("rests", self.rests.load(Relaxed) as i64),
+            ("summons", self.summons.load(Relaxed) as i64),
+            ("spirit_orders", self.spirit_orders.load(Relaxed) as i64),
             ("xp", self.xp.load(Relaxed) as i64),
             ("packets_in", self.packets_in.load(Relaxed) as i64),
         ]

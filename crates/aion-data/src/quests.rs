@@ -325,6 +325,8 @@ pub struct NpcTemplate {
     pub aggro_range: u16,
     /// `sangle`: the cone in front it sees in, in degrees (240 mostly; 0 = blind).
     pub aggro_angle: u16,
+    /// `arange`: how far it hits from, metres (spirits 2: melee).
+    pub attack_range: u16,
 }
 
 impl NpcTemplate {
@@ -1241,6 +1243,7 @@ fn load_npcs(path: &Path) -> Result<HashMap<u32, NpcTemplate>> {
                             monster: attr(&e, b"type").as_deref() == Some("MONSTER"),
                             aggro_range: attr(&e, b"srange").and_then(|v| v.parse().ok()).unwrap_or(0),
                             aggro_angle: attr(&e, b"sangle").and_then(|v| v.parse().ok()).unwrap_or(0),
+                            attack_range: attr(&e, b"arange").and_then(|v| v.parse().ok()).unwrap_or(0),
                         },
                     );
                 }
