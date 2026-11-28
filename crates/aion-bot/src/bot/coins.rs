@@ -23,10 +23,13 @@ use aion_proto::game::types::{Position, Race};
 use tracing::{info, warn};
 
 use super::gear::worth_it;
+use super::jobs::{Ask, JobKind};
 use super::{Bot, Goal};
 
 /// How often to look for something to buy with coins.
 const LOOK_EVERY: Duration = Duration::from_secs(5 * 60);
+/// While a purchase waits for the quest (`jobs`), looked at again this often.
+const WAIT_LOOK: Duration = Duration::from_secs(30);
 /// A purchase still not done after this long is given up.
 const PENDING_FOR: Duration = Duration::from_secs(10 * 60);
 /// An item whose purchase failed (or a shop out of reach) is left alone this long.
@@ -49,6 +52,11 @@ pub(super) struct CoinPlan {
 }
 
 impl CoinPlan {
+    /// A visit is planned (`jobs`).
+    pub(super) fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub(super) fn new() -> Self {
         // (not all at once after a mass login)
         Self { next_look: Instant::now() + Duration::from_secs(60), pending: None, refused: HashMap::new() }
@@ -122,7 +130,13 @@ impl Bot<'_> {
         }
         if self.coins.pending.is_none() && now >= self.coins.next_look {
             self.coins.next_look = now + LOOK_EVERY;
-            if let Some(b) = self.coin_buy() {
+            // a job (`jobs`): after the quest; while it waits, look again soon so the wait counts
+            let wanted = self.coin_buy();
+            let distance = wanted.map_or(0.0, |b| b.spot.distance(&self.world.position));
+            let on_quest = self.on_quest();
+            if wanted.is_some() && !self.jobs.ask(JobKind::CoinShop, now, Ask { on_quest, distance, must: false }) {
+                self.coins.next_look = now + WAIT_LOOK;
+            } else if let Some(b) = wanted {
                 let name = self.brain.as_ref().and_then(|br| br.data().items.get(b.item)).map(|t| t.name.clone()).unwrap_or_default();
                 info!(item = b.item, name, npc = b.npc, coin = b.price.0, price = b.price.1, have = self.world.item_count(b.price.0),
                     distance = b.spot.distance(&self.world.position) as i32, "buying gear with coins");

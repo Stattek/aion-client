@@ -23,6 +23,7 @@ use aion_proto::game::cm;
 use aion_proto::game::types::{Position, Race};
 use tracing::{debug, info, warn};
 
+use super::jobs::{Ask, JobKind};
 use super::{pack_exposure, AirRoute, Bot, Goal, State, BASE_FLY_TIME, FP_MARGIN};
 use crate::quests::Task;
 use aion_client::movement::Mover;
@@ -110,6 +111,11 @@ pub(super) struct GatherPlan {
 }
 
 impl GatherPlan {
+    /// A master planned or a trip to one (`jobs`).
+    pub(super) fn training(&self) -> bool {
+        self.pending.is_some() || self.trip.is_some()
+    }
+
     pub(super) fn new(essence: bool, aether: bool, craft: Option<u16>, test: bool) -> Self {
         let now = Instant::now();
         Self {
@@ -343,6 +349,13 @@ impl Bot<'_> {
             }
             return Ok(false);
         };
+        // a job (`jobs`), a short one: granted as a detour, else after the quest or once overdue
+        let ask = Ask { on_quest: self.on_quest(), distance: pos.distance(&self.world.position), must: false };
+        if !self.jobs.ask(JobKind::Gather, Instant::now(), ask) {
+            return Ok(false);
+        }
+        // (over as soon as it starts: the node is near, and a running job would hold up the others)
+        self.jobs.done(JobKind::Gather);
         debug!(object_id, template = self.world.gatherables.get(&object_id).map(|g| g.0), "gathering for the skill");
         self.move_to(s, pos, 1.0, Goal::Gather { object_id, quest: 0 })?;
         if !self.on_the_way() {
@@ -462,6 +475,12 @@ impl Bot<'_> {
             let masters = self.masters_of(skill);
             let (map, here) = (self.world.world_id, self.world.position);
             let near = masters.iter().filter(|(_, m, _)| *m == map).min_by(|a, b| a.2.distance(&here).total_cmp(&b.2.distance(&here)));
+            // a job (`jobs`): after the quest, or a short detour, or once it has waited long enough
+            let distance = near.map_or(f32::MAX, |(_, _, spot)| spot.distance(&here));
+            let ask = Ask { on_quest: self.on_quest(), distance, must: self.gathering.test };
+            if !self.jobs.ask(JobKind::Train, now, ask) {
+                return Ok(false);
+            }
             match near {
                 Some(&(master, map, spot)) => {
                     info!(skill = professions::name(skill), npc = master.npc, price, kinah = self.kinah_on_hand(), "going to the master");

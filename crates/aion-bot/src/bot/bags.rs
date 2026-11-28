@@ -26,6 +26,7 @@ use aion_proto::game::types::{Position, Race};
 use tracing::{debug, info, warn};
 
 use super::market::broker_worthy;
+use super::jobs::{Ask, JobKind};
 use super::{Bot, Goal, State};
 
 pub(super) const KINAH: u32 = 182_400_001;
@@ -107,6 +108,11 @@ impl BagPlan {
     pub(super) fn new(test: bool) -> Self {
         Self { test, ..Default::default() }
     }
+
+    /// A sale is planned (`jobs`).
+    pub(super) fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
 }
 
 /// One stack in the cube, as the bag rules see it.
@@ -179,11 +185,11 @@ pub(super) fn item_value(price: u64, count: u64, quality: &str, broker: bool) ->
     v.min(u64::MAX as f64) as u64
 }
 
-/// Whether to set out for a merchant now. `on_quest`: a quest is in progress (not just handed in);
-/// `near`: the merchant is within `NEAR` and we haven't just sold; `stuck`: no room and nothing left
-/// to throw away.
-pub(super) fn sell_trip_due(test: bool, on_quest: bool, free: usize, distance: f32, near: bool, stuck: bool) -> bool {
-    test || (near && free <= NEAR_FREE) || (free <= LOW_FREE && (!on_quest || distance <= ERRAND_DETOUR)) || (free == 0 && stuck)
+/// Whether a sale is wanted: few slots left, or a merchant passed (`near`: within `NEAR`, not just
+/// sold) with some filled, or no room and nothing left to throw away (`stuck`). When it may set
+/// out is the job schedule's call (`jobs`: after the quest, or a detour, or overdue).
+pub(super) fn sell_wanted(test: bool, free: usize, near: bool, stuck: bool) -> bool {
+    test || (near && free <= NEAR_FREE) || free <= LOW_FREE || (free == 0 && stuck)
 }
 
 /// The broker stacks held for the next broker visit: the `BROKER_HOLD` most valuable.
@@ -366,7 +372,8 @@ impl Bot<'_> {
             if let Some(m) = self.nearest_merchant().filter(|_| sell || test) {
                 let distance = m.spot.distance(&self.world.position);
                 let near = distance <= NEAR && self.bags.last_sale.is_none_or(|t| t.elapsed() > NEAR_AGAIN_AFTER);
-                if sell_trip_due(test, on_quest, free, distance, near, stuck) {
+                let must = test || (free == 0 && stuck);
+                if sell_wanted(test, free, near, stuck) && self.jobs.ask(JobKind::Sell, Instant::now(), Ask { on_quest, distance, must }) {
                     info!(npc = m.npc, free, distance = distance as i32, on_quest, test, "bags filling up: going to sell");
                     self.bags.pending = Some((m, Instant::now()));
                 }
@@ -472,9 +479,11 @@ impl Bot<'_> {
         Ok(())
     }
 
-    /// A quest is in progress, not just handed in (`ERRAND_WINDOW`): errands keep to detours.
+    /// A quest is in progress, not just handed in (`ERRAND_WINDOW`), or we follow the group's
+    /// driver: jobs wait for the break (`jobs`).
     pub(super) fn on_quest(&self) -> bool {
-        self.quest_task.as_ref().is_some_and(|t| t.quest() != 0) && self.bags.quest_done_at.is_none_or(|t| t.elapsed() > ERRAND_WINDOW)
+        let questing = self.quest_task.as_ref().is_some_and(|t| t.quest() != 0) && self.bags.quest_done_at.is_none_or(|t| t.elapsed() > ERRAND_WINDOW);
+        questing || (self.guide.is_some() && self.world.group.is_some())
     }
 
     pub(super) fn merchant_failed(&mut self) {
@@ -656,18 +665,15 @@ mod tests {
         assert_eq!(to_drop_on_the_way(&stacks, 3), vec![2, 1]);
     }
 
-    /// On a quest the merchant waits unless it is a short detour, or the cube is stuck; off a quest
-    /// (or just after a hand-in) as before. 2026-11-27: 170 of 270 trips broke off quest work.
+    /// When a sale is wanted at all (when it may set out is `jobs`' call).
     #[test]
-    fn errands_wait_for_the_quest() {
-        // (test, on_quest, free, distance, near, stuck)
-        assert!(sell_trip_due(false, false, 4, 900.0, false, false), "off a quest: as before");
-        assert!(!sell_trip_due(false, true, 4, 900.0, false, false), "on a quest: waits");
-        assert!(sell_trip_due(false, true, 4, 80.0, false, false), "a short detour");
-        assert!(sell_trip_due(false, true, 10, 30.0, true, false), "passing a merchant");
-        assert!(sell_trip_due(false, true, 0, 900.0, false, true), "stuck: nothing left to throw away");
-        assert!(!sell_trip_due(false, true, 0, 900.0, false, false), "room can be made on the way");
-        assert!(!sell_trip_due(false, false, 8, 900.0, false, false));
+    fn when_a_sale_is_wanted() {
+        // (test, free, near, stuck)
+        assert!(sell_wanted(false, 4, false, false), "few slots left");
+        assert!(!sell_wanted(false, 8, false, false));
+        assert!(sell_wanted(false, 10, true, false), "passing a merchant");
+        assert!(sell_wanted(false, 0, false, true));
+        assert!(sell_wanted(true, 20, false, false), "test");
     }
 
     /// With the cube full, a better drop takes the slot of our least valuable stack; a worse one is

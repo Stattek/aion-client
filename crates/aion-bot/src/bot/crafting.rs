@@ -21,6 +21,7 @@ use aion_proto::game::cm;
 use aion_proto::game::sm::quest_status;
 use tracing::{debug, info, warn};
 
+use super::jobs::{Ask, JobKind};
 use super::{Bot, State};
 use crate::stats::Stats;
 
@@ -191,6 +192,17 @@ impl Bot<'_> {
                 return Ok(false);
             }
         }
+        // a new order is a job (`jobs`): after the quest, or with the master a short detour away, or
+        // once it has waited long enough; one taken already goes on
+        let pick = match (active, pick) {
+            (None, Some(quest)) => {
+                let here = self.world.position;
+                let distance = masters.iter().filter(|(_, m, _)| *m == map).map(|(_, _, spot)| spot.distance(&here)).fold(f32::MAX, f32::min);
+                let ask = Ask { on_quest: self.on_quest(), distance, must: self.crafting.test };
+                self.jobs.ask(JobKind::WorkOrder, Instant::now(), ask).then_some(quest)
+            }
+            (_, pick) => pick,
+        };
         let order = active.or(pick);
         if let Some(b) = self.brain.as_mut() {
             if b.work_order() != order {
@@ -212,6 +224,9 @@ impl Bot<'_> {
         }
         Stats::inc(&self.stats.work_orders);
         self.crafting.test = false;
+        // the order's job is over: the next one queues like any other job (a waiting errand that
+        // weighs more goes first)
+        self.jobs.done(JobKind::WorkOrder);
         if let Some((_, n)) = self.crafting.visit.as_mut() {
             *n += 1;
         }

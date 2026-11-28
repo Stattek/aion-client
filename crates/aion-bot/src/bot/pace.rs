@@ -149,6 +149,11 @@ impl Bot<'_> {
             self.pace.logged = now;
             let to_level = self.world.exp.map_or(0, |(shown, need)| need.saturating_sub(shown));
             info!(level, xp_gained = gained, xp_per_hour = overall, xp_per_hour_10min = recent, to_level, dps = view.dps as u32, overhead = view.overhead as u32, task = ?self.quest_task, "experience");
+            // the job schedule so far: per kind run/overdue average/longest wait, and what waits
+            let (ran, waiting) = self.jobs.summary(now);
+            if !ran.is_empty() || !waiting.is_empty() {
+                info!(running = ?self.jobs.running().map(|k| k.name()), %ran, %waiting, "jobs");
+            }
         }
     }
 

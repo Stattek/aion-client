@@ -688,3 +688,21 @@ Bot behaviour still to build, in order.
     Not done: running away from several at once (the PvP flee needs a refuge; for monsters it
     would want its own rules), pulling with a ranged skill on purpose (the stand point is at our
     engage range, so casters pull from afar, melee only where the pack leaves room).
+29. **A job schedule: quests first, errands after, none starved** (the user, 2026-11-28). Measured in
+    logs/aion-bots-20261127-222324.log (87 bots, 100 min ≈ 8 700 bot-minutes, TODO 27 in): errands
+    took ≈ 2 300 bot-minutes. Work orders 622 (1 058 min, picked by the brain ahead of quests),
+    broker 273 (462 min, 99 right after quest work), merchant 431 (457 min, 190), coin shop 89
+    (182 min, 25), binding 19 (151 min), plus skill-up gathering and master trips. Each errand step
+    in `choose_turn` runs before quests and decides alone. Wanted: long-running jobs (a walk to an
+    NPC or place, maybe far) wait for the quest's end, and gain weight while they wait until they may
+    interrupt; anything needing action now (fights, heals, rest, escape, looting by us, room in the
+    cube, the group, binding) stays immediate. Sieges are jobs too.
+    Built (unit-tested, not live-tested): `bot/jobs.rs` `JobQueue` (the rule also in CLAUDE.md).
+    Jobs: siege, merchant, broker, coin shop, master, skill-up gathering, work orders (binding stays
+    immediate). A step asks right before it sets out; granted when it must, off a quest (just after
+    a hand-in, hunting, no quest, the heaviest waiting job first), as a detour of <= 100 m, or once
+    its weight (base + aging x minutes waited) passes the quests' 100: siege after ~7 min, merchant
+    8, work order ~13, master 17, broker 18, gathering ~23, coin shop ~32 ("job overdue"). One job at
+    a time; it ends when its plan does (`release_jobs`); a job not asked for in 2 min starts its wait
+    again. Following a group's driver counts as being on a quest. Every 5 min a "jobs" line: per
+    kind run/overdue, average/longest wait, what waits now.

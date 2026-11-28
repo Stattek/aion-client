@@ -26,6 +26,7 @@ use aion_proto::game::sm::{BrokerPacket, Listing, OwnListing, ServerPacket};
 use aion_proto::game::types::{Position, Race};
 use tracing::{debug, info, warn};
 
+use super::jobs::{Ask, JobKind};
 use super::bags::{buffs_for, KINAH, LOW_FREE, NEAR_FREE};
 use super::gear::worth_it;
 use super::{Bot, Goal, State};
@@ -145,6 +146,11 @@ pub(super) struct MarketPlan {
 }
 
 impl MarketPlan {
+    /// A visit is planned (`jobs`).
+    pub(super) fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub(super) fn new(test: bool, price_factor: f32, relist_hours: u32, relist_percent: u32, name: String) -> Self {
         Self { test, price_factor, relist_hours, relist_percent, name, ..Default::default() }
     }
@@ -262,15 +268,9 @@ fn pick_buys(listings: &[Listing], wants: &HashMap<u32, Want>, mut budget: u64, 
 /// Whether to set out for the broker now: what waits there (`worth`) when it is near, a lot to list
 /// (`LIST_AT` stacks with the cube nearly full, or 6) or sales to collect from anywhere. On a quest
 /// only within `ERRAND_DETOUR` (2026-11-27: Botvd walked 1 494 m for one stack and died on the way).
-fn broker_trip_due(test: bool, on_quest: bool, stacks: usize, free: usize, distance: f32, worth: bool, settle: bool) -> bool {
-    if test {
-        return true;
-    }
-    if on_quest {
-        return distance <= super::bags::ERRAND_DETOUR && (worth || settle);
-    }
+fn broker_wanted(test: bool, stacks: usize, free: usize, distance: f32, worth: bool, settle: bool) -> bool {
     let urgent = stacks >= 6 || (stacks >= LIST_AT && free <= LOW_FREE);
-    urgent || settle || (worth && distance <= NEAR_BROKER)
+    test || urgent || settle || (worth && distance <= NEAR_BROKER)
 }
 
 impl Bot<'_> {
@@ -326,7 +326,8 @@ impl Bot<'_> {
                 || (self.market.last_buy_check.is_none_or(|t| t.elapsed() > BUY_EVERY) && self.kinah_now() > KINAH_RESERVE);
             let distance = b.spot.distance(&here);
             let on_quest = self.on_quest();
-            if !broker_trip_due(test, on_quest, stacks, free, distance, worth, self.market.settle_waiting) {
+            let wanted = broker_wanted(test, stacks, free, distance, worth, self.market.settle_waiting);
+            if !wanted || !self.jobs.ask(JobKind::Broker, Instant::now(), Ask { on_quest, distance, must: test }) {
                 return Ok(false);
             }
             self.market.test = false;
@@ -710,14 +711,14 @@ mod tests {
     /// to list, sales to collect, or what is worth it when near - not 1.5 km for one stack.
     #[test]
     fn broker_trips_wait_for_the_quest() {
-        // (test, on_quest, stacks, free, distance, worth, settle)
-        assert!(!broker_trip_due(false, true, 6, 2, 1494.0, true, false), "on a quest, far");
-        assert!(broker_trip_due(false, true, 2, 2, 60.0, true, false), "on a quest, a short detour");
-        assert!(!broker_trip_due(false, false, 1, 4, 1494.0, true, false), "one stack across the map");
-        assert!(broker_trip_due(false, false, 6, 10, 1494.0, true, false), "a lot to list");
-        assert!(broker_trip_due(false, false, 3, 4, 1494.0, true, false), "the cube nearly full");
-        assert!(broker_trip_due(false, false, 0, 20, 1494.0, false, true), "sales to collect");
-        assert!(broker_trip_due(false, false, 1, 20, 300.0, true, false), "near");
+        // when a visit is wanted at all (when it may set out is `jobs`' call): (test, stacks, free,
+        // distance, worth, settle)
+        assert!(!broker_wanted(false, 1, 4, 1494.0, true, false), "one stack across the map");
+        assert!(broker_wanted(false, 6, 10, 1494.0, true, false), "a lot to list");
+        assert!(broker_wanted(false, 3, 4, 1494.0, true, false), "the cube nearly full");
+        assert!(broker_wanted(false, 0, 20, 1494.0, false, true), "sales to collect");
+        assert!(broker_wanted(false, 1, 20, 300.0, true, false), "near");
+        assert!(broker_wanted(true, 0, 20, 1494.0, false, false), "test");
     }
 
     #[test]

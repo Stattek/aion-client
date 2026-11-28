@@ -49,6 +49,7 @@ mod market;
 mod stigma;
 mod group;
 mod instance;
+mod jobs;
 mod pace;
 mod pulls;
 mod pvp;
@@ -722,6 +723,8 @@ struct Bot<'a> {
     bind: BindPlan,
     /// Selling loot before the cube fills up.
     bags: BagPlan,
+    /// The long-running errands, after the quests (`jobs`).
+    jobs: jobs::JobQueue,
     /// Gear to buy with coins (`coins`).
     coins: coins::CoinPlan,
     /// The broker.
@@ -862,6 +865,7 @@ async fn play(
         race,
         bind: BindPlan::new(bind_now),
         bags: BagPlan::new(sell_now),
+        jobs: jobs::JobQueue::default(),
         coins: coins::CoinPlan::new(),
         market: MarketPlan::new(broker_now, args.broker_price_factor, args.broker_relist_hours, args.broker_relist_percent.clamp(1, 100), name.clone()),
         consumables: ConsumablePlan::default(),
@@ -3573,6 +3577,7 @@ impl Bot<'_> {
     }
 
     fn choose_turn(&mut self, s: &Session) -> Result<(), ClientError> {
+        self.release_jobs();
         let mut rng = rand::thread_rng();
         if self.behavior == Behavior::Idle {
             self.state = State::Idle { until: Instant::now() + Duration::from_secs(10) };

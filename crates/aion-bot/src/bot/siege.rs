@@ -25,6 +25,7 @@ use aion_proto::game::sm::SiegeLoc;
 use aion_proto::game::types::{Position, Race};
 use tracing::{debug, info, warn};
 
+use super::jobs::{Ask, JobKind};
 use super::{Bot, Goal};
 use crate::quests::Location;
 use crate::stats::Stats;
@@ -69,6 +70,11 @@ pub(super) struct SiegePlan {
 impl SiegePlan {
     pub(super) fn new(test: bool) -> Self {
         Self { test, ..Default::default() }
+    }
+
+    /// In a siege (`jobs`).
+    pub(super) fn busy(&self) -> bool {
+        self.joined.is_some()
     }
 
     pub(super) fn died(&mut self) {
@@ -368,6 +374,12 @@ impl Bot<'_> {
         let Some(loc) = pick_fortress(&self.world.sieges, forts, race, level, self.siege.test, &self.siege.gave_up, &members_on, self.world.world_id, self.world.position, now) else {
             return false;
         };
+        // a job (`jobs`): after the quest, or once it has waited long enough (a siege lasts an hour)
+        // (never a short detour: a fortress is a long way, or another map)
+        let ask = Ask { on_quest: self.on_quest(), distance: f32::MAX, must: self.siege.test };
+        if !self.jobs.ask(JobKind::Siege, now, ask) {
+            return false;
+        }
         info!(loc, level, test = self.siege.test, with_group = members_on.contains(&loc), "joining the siege");
         Stats::inc(&self.stats.siege_joins);
         SIEGERS.lock().unwrap().insert(self.world.me, loc);
