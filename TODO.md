@@ -712,3 +712,6 @@ Bot behaviour still to build, in order.
     step asked first (a master waited 50 min behind siege and merchant), and by weight alone a slowly
     aging job lost to quickly aging ones under constant load (a coin shop 101 min); now an overdue
     job goes before any that isn't, the longest overdue first.
+    Sieges first (the user): a siege is overdue after 2 min on a quest (60 + 20/min) and goes ahead
+    of every other waiting job, overdue ones too; only a job overdue for 20 min (starving) goes
+    before it (with sieges wanted back to back the simulation starved every other job, ~3.9 h).

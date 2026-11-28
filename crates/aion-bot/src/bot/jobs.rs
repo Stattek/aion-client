@@ -16,6 +16,10 @@
 //! 4. on a quest, once it has waited long enough: its weight (base + aging × minutes waited) grows
 //!    past `QUEST_PRIORITY` ("job overdue"), the heaviest overdue job first.
 //!
+//! Among waiting jobs a siege goes first (the user: sieges come before the other jobs), then
+//! overdue ones, longest overdue first, then the heaviest; a job overdue for `STARVING_AFTER` goes
+//! before everything, a siege too, so none starves.
+//!
 //! One job runs at a time, until `done`. A job not asked for in `FORGOTTEN_AFTER` isn't wanted any
 //! more: its wait starts again the next time.
 //!
@@ -35,6 +39,8 @@ pub(super) const QUEST_PRIORITY: f64 = 100.0;
 pub(super) const ERRAND_DETOUR: f32 = super::bags::ERRAND_DETOUR;
 /// Not asked for this long: no longer wanted (its wait starts again).
 const FORGOTTEN_AFTER: Duration = Duration::from_secs(120);
+/// A job overdue this long is starving: it goes before everything, a siege too.
+const STARVING_AFTER: Duration = Duration::from_secs(20 * 60);
 /// A running job not `done` after this long is taken as over (a step that lost track of it).
 const RUNNING_FOR: Duration = Duration::from_secs(30 * 60);
 
@@ -52,12 +58,12 @@ pub(super) enum JobKind {
 impl JobKind {
     pub(super) const ALL: [JobKind; 7] = [JobKind::Siege, JobKind::Sell, JobKind::Broker, JobKind::CoinShop, JobKind::Train, JobKind::Gather, JobKind::WorkOrder];
 
-    /// (base weight, weight gained per minute waited). Past `QUEST_PRIORITY` after: a siege ~7 min
-    /// (it lasts about an hour), the merchant 8, a work order ~13, a master 17, the broker 18,
-    /// gathering ~23, a coin shop ~32.
+    /// (base weight, weight gained per minute waited). Past `QUEST_PRIORITY` after: a siege 2 min
+    /// (it lasts about an hour, and is the most important job), the merchant 8, a work order ~13, a
+    /// master 17, the broker 18, gathering ~23, a coin shop ~32.
     fn weights(self) -> (f64, f64) {
         match self {
-            JobKind::Siege => (30.0, 10.0),
+            JobKind::Siege => (60.0, 20.0),
             JobKind::Sell => (20.0, 10.0),
             JobKind::WorkOrder => (20.0, 6.0),
             JobKind::Train => (15.0, 5.0),
@@ -91,17 +97,30 @@ impl JobKind {
         ((QUEST_PRIORITY - base) / per_min).max(0.0) * 60.0
     }
 
-    /// Which of two waiting jobs goes first: an overdue one before one that isn't; among overdue
-    /// ones the one overdue longest (first come, first served: none waits past its overdue time
-    /// plus one turn of each other kind); else the heavier. (By weight alone, a slowly aging job
-    /// kept losing to quickly aging ones under a constant load: 101 min for a coin shop in
-    /// `no_job_starves_in_simulated_workloads`.)
-    fn rank(self, waited: Duration) -> (bool, f64) {
+    /// Jobs of a higher tier go before all of a lower one: a siege before everything else (the
+    /// user, 2026-11-28: sieges come first; they are over within the hour, so nothing starves).
+    fn tier(self) -> u8 {
+        match self {
+            JobKind::Siege => 1,
+            _ => 0,
+        }
+    }
+
+    /// Which of two waiting jobs goes first: the higher tier (a siege); then an overdue one before
+    /// one that isn't; among overdue ones the one overdue longest (first come, first served: none
+    /// waits past its overdue time plus one turn of each other kind, and of a siege); else the
+    /// heavier. (By weight alone, a slowly aging job kept losing to quickly aging ones under a
+    /// constant load: 101 min for a coin shop in `no_job_starves_in_simulated_workloads`.)
+    fn rank(self, waited: Duration) -> (bool, u8, bool, f64) {
         let past = waited.as_secs_f64() - self.overdue_after();
-        if past >= 0.0 {
-            (true, past)
+        // starving (overdue for `STARVING_AFTER`): before everything, a siege too, the oldest first
+        // (sieges wanted back to back starved all other jobs in the simulation)
+        if past >= STARVING_AFTER.as_secs_f64() {
+            (true, 0, true, past)
+        } else if past >= 0.0 {
+            (false, self.tier(), true, past)
         } else {
-            (false, self.weight(waited))
+            (false, self.tier(), false, self.weight(waited))
         }
     }
 }
@@ -157,7 +176,7 @@ impl JobQueue {
             .filter(|(k, (_, last))| **k != kind && now.duration_since(*last) < FORGOTTEN_AFTER)
             .all(|(k, (s, _))| {
                 let theirs = k.rank(now.duration_since(*s));
-                (theirs.0, theirs.1) <= (mine.0, mine.1)
+                theirs.partial_cmp(&mine).is_none_or(|o| o != std::cmp::Ordering::Greater)
             });
         // (overdue ones go heaviest first too: in the steps' fixed order the first asked used to
         // win, and the siege and the merchant, overdue again soon, kept a master waiting 50 min in
@@ -365,9 +384,14 @@ mod tests {
     ];
 
     /// The longest any job may wait: its overdue time, then one turn of every other kind running
-    /// ahead of it (a running job isn't broken off), plus the ask intervals.
+    /// ahead of it (a running job isn't broken off), plus the ask intervals; anything but a siege
+    /// also lets a siege go ahead between each of those turns (sieges come first).
     fn bound_s(kind: JobKind, sc: &Scenario) -> f64 {
-        overdue_min(kind) * 60.0 + (JobKind::ALL.len() - 1) as f64 * sc.dur_min.1 as f64 * 60.0 + 120.0
+        let turn = sc.dur_min.1 as f64 * 60.0;
+        let others = (JobKind::ALL.len() - 1) as f64 * turn;
+        // (sieges go ahead of the rest until a job is starving)
+        let sieges = if kind == JobKind::Siege { 0.0 } else { STARVING_AFTER.as_secs_f64() + turn };
+        overdue_min(kind) * 60.0 + others + sieges + 120.0
     }
 
     /// Runs the schedule 4 h in 10 s turns with every kind wanted again and again.
@@ -498,9 +522,36 @@ mod tests {
         }
     }
 
+    /// Sieges come first: overdue after 2 min on a quest, and ahead of every other waiting job,
+    /// overdue ones too, unless one of those is starving (overdue for `STARVING_AFTER`).
+    #[test]
+    fn sieges_come_first() {
+        let m = |n: u64| Duration::from_secs(n * 60);
+        // a fresh siege ranks above an overdue merchant trip and an overdue coin shop
+        assert!(JobKind::Siege.rank(m(0)) > JobKind::Sell.rank(m(9)));
+        assert!(JobKind::Siege.rank(m(0)) > JobKind::CoinShop.rank(m(33)));
+        // a merchant trip overdue for 20 min (waited 28) is starving: it goes before the siege
+        assert!(JobKind::Sell.rank(m(29)) > JobKind::Siege.rank(m(5)));
+        // in the queue: the merchant overdue on a quest, a siege comes up; 2 min later both ask
+        // (the merchant first, as `choose_turn` does): the siege gets it
+        let t0 = Instant::now();
+        let mut q = JobQueue::default();
+        let t = mins(t0, 9);
+        q.queued.insert(JobKind::Sell, (t0, t));
+        assert!(!q.ask(JobKind::Siege, t, QUEST), "not at once on a quest");
+        // (the steps ask every turn; one not asked for 2 min counts as no longer wanted)
+        assert!(!q.ask(JobKind::Sell, t + m(1), QUEST), "the siege waiting outranks it");
+        assert!(!q.ask(JobKind::Siege, t + m(1), QUEST));
+        let t2 = t + m(2);
+        assert!(!q.ask(JobKind::Sell, t2, QUEST), "the siege waits too, and comes first");
+        assert!(q.ask(JobKind::Siege, t2, QUEST), "overdue after 2 min, first in line");
+        q.done(JobKind::Siege);
+        assert!(q.ask(JobKind::Sell, t2 + m(1), QUEST), "then the merchant (overdue since minute 8)");
+    }
+
     #[test]
     fn weights_grow() {
-        assert!(JobKind::Siege.weight(Duration::from_secs(7 * 60)) >= QUEST_PRIORITY);
+        assert!(JobKind::Siege.weight(Duration::from_secs(2 * 60)) >= QUEST_PRIORITY);
         assert!(JobKind::CoinShop.weight(Duration::from_secs(30 * 60)) < QUEST_PRIORITY);
         assert!(JobKind::CoinShop.weight(Duration::from_secs(32 * 60)) >= QUEST_PRIORITY);
     }
