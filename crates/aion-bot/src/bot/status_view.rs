@@ -366,6 +366,7 @@ impl Bot<'_> {
             conn: Conn::InWorld,
             map_id: w.world_id,
             map_name: self.map_label(w.world_id),
+            map_type: self.view_data().and_then(|d| d.travel.maps.get(&w.world_id)).map(|m| m.world_type.clone()).unwrap_or_default(),
             x: w.position.x,
             y: w.position.y,
             z: w.position.z,

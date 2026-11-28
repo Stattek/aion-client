@@ -146,6 +146,25 @@ fn name_span(b: &BotSummary) -> Span<'static> {
     }
 }
 
+/// Maps by region: Asmodae blue and Elysea green (as the races), the Abyss pink, Balaurea red;
+/// others (Panesterra, most instances) in the default color.
+pub fn map_color(map_type: &str) -> Option<Color> {
+    match map_type {
+        "ASMODAE" => Some(ASMODIAN),
+        "ELYSEA" => Some(ELYOS),
+        "ABYSS" => Some(Color::Indexed(211)),
+        "BALAUREA" => Some(Color::Red),
+        _ => None,
+    }
+}
+
+fn map_span(b: &BotSummary, text: String) -> Span<'static> {
+    match map_color(&b.map_type) {
+        Some(c) => Span::styled(text, Style::new().fg(c)),
+        None => Span::raw(text),
+    }
+}
+
 /// Classes by their starting class: warriors blue, scouts green, mages purple, priests gold,
 /// engineers orange, artists pink.
 pub fn class_color(class: &str) -> Option<Color> {
@@ -255,7 +274,7 @@ fn draw_table(f: &mut Frame, state: &mut TableState, sort: &str, reverse: bool, 
             Cell::from(Line::from(race)),
             Cell::from(Line::from(class_span(&b.class, 0))),
             Cell::from(format!("{:>3}", b.level)),
-            Cell::from(b.map_name.clone()),
+            Cell::from(Line::from(map_span(b, b.map_name.clone()))),
             Cell::from(if offline { Line::raw("") } else { bar(hp, 6, hp_color(hp)) }),
             Cell::from(if offline { Line::raw("") } else { bar(b.mp_pct(), 6, MANA) }),
             Cell::from(fp),
@@ -318,7 +337,11 @@ fn summary_lines(b: &BotSummary) -> Vec<Line<'static>> {
                 c => c.label().to_string(),
             },
         ),
-        kv("where", format!("{} ({}) {:.0}, {:.0}, {:.0}", b.map_name, b.map_id, b.x, b.y, b.z)),
+        Line::from(vec![
+            Span::styled(format!("{:<9}", "where"), DIM),
+            map_span(b, b.map_name.clone()),
+            Span::raw(format!(" ({}) {:.0}, {:.0}, {:.0}", b.map_id, b.x, b.y, b.z)),
+        ]),
     ];
     l.push(Line::from(vec![
         Span::styled(format!("{:<9}", "HP"), DIM),
@@ -642,6 +665,16 @@ mod tests {
         assert_eq!(starts.len(), 6, "a color per starting class");
         assert_eq!(class_color(""), None);
         assert_eq!(class_span("SPIRIT_MASTER", 0).content, "Spiritmaster");
+    }
+
+    #[test]
+    fn maps_are_colored_by_region() {
+        assert_eq!(map_color("ASMODAE"), Some(ASMODIAN));
+        assert_eq!(map_color("ELYSEA"), Some(ELYOS));
+        assert_eq!(map_color("BALAUREA"), Some(Color::Red));
+        assert!(map_color("ABYSS").is_some());
+        assert_eq!(map_color("PANESTERRA"), None);
+        assert_eq!(map_color(""), None);
     }
 
     #[test]

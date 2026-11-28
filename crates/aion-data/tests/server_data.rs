@@ -205,6 +205,9 @@ fn solo_quests() {
     assert_eq!(data.travel.instance_cooltime(300030000), Some(8));
     assert_eq!(data.travel.instance_of_cooltime(8), Some(300030000));
     assert_eq!((data.travel.maps[&320100000].cooltime_id, data.travel.maps[&320100000].max_entries), (3, 0));
+    // regions (`world_type`): Altgard Asmodae, Verteron Elysea, Reshanta Abyss, Inggison Balaurea; Griffoen none
+    let region = |id: u32| data.travel.maps[&id].world_type.as_str();
+    assert_eq!((region(220030000), region(210030000), region(400010000), region(210050000), region(210080000)), ("ASMODAE", "ELYSEA", "ABYSS", "BALAUREA", ""));
     assert_eq!(data.travel.instance_cooltime(320100000), None);
     assert!(!data.travel.solo_instance(300040000) && !data.travel.solo_instance(210010000));
     // quests that teleport the player into an instance of their own

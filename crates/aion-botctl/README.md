@@ -58,7 +58,8 @@ quests done, experience, memory used, and how old the data is.
 
 The table on the left has one row per bot: index, name (the account before a character is
 chosen; gold for a group leader, aqua for another group member), race (Elyos green, Asmodian blue), class (colored by starting class: warriors blue, scouts
-green, mages purple, priests gold, engineers orange, artists pink), level, map, HP and MP bars, flight time (✈ while flying), the current
+green, mages purple, priests gold, engineers orange, artists pink), level, map (by the server's region: Asmodae blue, Elysea
+green, the Abyss pink, Balaurea red, others such as Panesterra and most instances uncolored), HP and MP bars, flight time (✈ while flying), the current
 activity (each activity in its own color, the same as on the Time tab) and what the bot is doing
 right now. Red rows are dead bots, grey rows are offline
 (logging in, or waiting to reconnect).

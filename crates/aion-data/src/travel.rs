@@ -174,6 +174,9 @@ pub struct MapInfo {
     /// Instances: entries allowed until the cooldown resets (`maxcount`); 0 = no limit (the
     /// server keeps no cooldown for them, `calculateInstanceEntranceCooltime`).
     pub max_entries: u32,
+    /// The region (`world_type`): `ELYSEA`, `ASMODAE`, `ABYSS`, `BALAUREA`, `PANESTERRA`; empty
+    /// when the server gives none (most instances, housing, Griffoen/Habrok).
+    pub world_type: String,
 }
 
 /// A polygon zone: inside when `bottom <= z <= top` and (x, y) is in the polygon (`PolyArea`).
@@ -392,7 +395,8 @@ impl TravelData {
                 if let Some(id) = parse(e, b"id") {
                     let name = attr(e, b"name").or_else(|| attr(e, b"cName")).unwrap_or_default();
                     let fly = attr(e, b"flags").is_some_and(|f| f.split_whitespace().any(|f| f == "FLY"));
-                    d.maps.insert(id, MapInfo { name, instance: attr(e, b"instance").as_deref() == Some("true"), fly, max_members: None, enter_levels: [(0, 0); 2], cooltime_id: 0, max_entries: 0 });
+                    let world_type = attr(e, b"world_type").unwrap_or_default();
+                    d.maps.insert(id, MapInfo { name, instance: attr(e, b"instance").as_deref() == Some("true"), fly, max_members: None, enter_levels: [(0, 0); 2], cooltime_id: 0, max_entries: 0, world_type });
                 }
             }
         })?;

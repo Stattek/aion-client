@@ -195,6 +195,10 @@ pub struct BotSummary {
     pub conn: Conn,
     pub map_id: u32,
     pub map_name: String,
+    /// The map's region as the server names it (`ELYSEA`, `ASMODAE`, `ABYSS`, `BALAUREA`,
+    /// `PANESTERRA`), empty when it gives none.
+    #[serde(default)]
+    pub map_type: String,
     pub x: f32,
     pub y: f32,
     pub z: f32,
