@@ -16,7 +16,7 @@ use aion_client::world::Dialog;
 use aion_client::World;
 use aion_data::{GameData, QuestProgress, QuestRace, QuestReq, QuestTemplate};
 use aion_proto::game::cm::{self, dialog_action as act};
-use aion_proto::game::sm::{quest_status, QuestEntry};
+use aion_proto::game::sm::{at_step, quest_status, QuestEntry};
 use aion_proto::game::types::{Position, Race};
 use tracing::{debug, info};
 
@@ -651,7 +651,7 @@ impl Brain {
 
     /// Holds a quest back for `d` without counting it as a failure (a party run given up).
     pub fn hold(&mut self, quest: u32, why: &str, d: Duration) {
-        self.shelve_for(quest, why, d);
+        self.shelve_for(quest, why, d, false);
     }
 
     /// Our quests in progress that happen in this instance.
@@ -979,15 +979,24 @@ impl Brain {
     }
 
     pub fn shelve(&mut self, quest: u32, why: &str) {
-        self.shelve_for(quest, why, SHELVE_FOR);
+        self.shelve_for(quest, why, SHELVE_FOR, true);
     }
 
-    /// Shelves `quest` for `d` (never shortening a longer shelving).
-    fn shelve_for(&mut self, quest: u32, why: &str, d: Duration) {
+    /// Shelves `quest` for a while without counting a give-up: nothing to do for it from here
+    /// right now ("nothing left to try"), no attempt failed.
+    fn set_aside(&mut self, quest: u32, why: &str) {
+        self.shelve_for(quest, why, SHELVE_FOR, false);
+    }
+
+    /// Shelves `quest` for `d` (never shortening a longer shelving). `gave_up`: count it in the
+    /// ledger (`Ledger::hopeless`), once per shelving: not again while it is shelved already.
+    fn shelve_for(&mut self, quest: u32, why: &str, d: Duration, gave_up: bool) {
         if quest == 0 {
             return;
         }
-        self.ledger.lock().unwrap().gave_up(quest);
+        if gave_up && !self.shelved(quest) {
+            self.ledger.lock().unwrap().gave_up(quest);
+        }
         debug!(quest, name = self.name(quest), why, "shelving quest");
         let until = Instant::now() + d;
         let e = self.shelved.entry(quest).or_insert(until);
@@ -1384,7 +1393,7 @@ impl Brain {
         for q in quests {
             match self.active_task(world, &q) {
                 Some(task) => return Some(task),
-                None => self.shelve(q.quest_id, "nothing left to try"),
+                None => self.set_aside(q.quest_id, "nothing left to try"),
             }
         }
         None
@@ -1482,7 +1491,7 @@ impl Brain {
                     let e = self.estimate(world, &pace, &task, 0.0);
                     found.push((e.per_hour() * weight(self, q.quest_id), e, task));
                 }
-                None => self.shelve(q.quest_id, "nothing left to try"),
+                None => self.set_aside(q.quest_id, "nothing left to try"),
             }
         }
         for (_, _, quest, npc) in self.offers(world, &|_| false, &|t| !t.is_campaign()) {
@@ -1804,7 +1813,7 @@ impl Brain {
             (a.tried_npcs.clone(), a.reported, a.visited.clone(), a.used_items.clone(), a.rings, a.windstreams.clone(), a.skills.clone())
         };
         let var0 = q.var(0);
-        let hinted: Vec<u32> = s.npc_vars.iter().filter(|(_, v)| v.contains(&var0)).map(|(n, _)| *n).collect();
+        let hinted: Vec<u32> = s.npc_vars.iter().filter(|(_, v)| v.iter().any(|&step| q.at_step(step))).map(|(n, _)| *n).collect();
         let quest = q.quest_id;
 
         if q.status == quest_status::START {
@@ -1812,12 +1821,12 @@ impl Brain {
             // it on but a GM
             if let Some(last) = t.script.max_step.filter(|&last| var0 > last) {
                 tracing::warn!(quest, name = %t.name, var = var0, last, "quest stuck past its last step: needs a GM (//quest <name> <id> set START <step> 0)");
-                self.shelve_for(quest, "stuck past its last step", SHELVE_LONG);
+                self.shelve_for(quest, "stuck past its last step", SHELVE_LONG, true);
                 return None;
             }
             if self.gathering_beyond_us(world, t) {
                 info!(quest, name = %t.name, "gathering beyond our skill: leaving the quest alone");
-                self.shelve_for(quest, "gathering beyond our skill", SHELVE_LONG);
+                self.shelve_for(quest, "gathering beyond our skill", SHELVE_LONG, true);
                 return None;
             }
         }
@@ -1825,8 +1834,7 @@ impl Brain {
         // the step that waits for an item to be equipped (`onEquipItemEvent`); steps past 63
         // are the whole var value (`changeQuestStep` with varNum -1)
         if q.status == quest_status::START {
-            let at = |from: u8| if from > 0x3f { q.vars & 0x00ff_ffff == from as u32 } else { var0 == from };
-            if s.equip_vars.iter().any(|&(from, _)| at(from)) {
+            if s.equip_vars.iter().any(|&(from, _)| q.at_step(from)) {
                 if let Some(&item) = s.equip_items.iter().find(|i| world.item_count(**i) > 0 && !used_items.contains(i)) {
                     return Some(Task::EquipItem { quest, item });
                 }
@@ -2309,6 +2317,8 @@ pub struct TalkRun {
     buttons: Vec<(u16, Vec<u8>)>,
     /// Quest var 0 now.
     var: u8,
+    /// All quest vars now (steps past 63 are the whole value).
+    vars: u32,
     /// Last real page (not an echo of a button).
     page: u16,
     selected: bool,
@@ -2339,6 +2349,8 @@ pub struct QuestTalk {
     pub reward_choices: u8,
     pub buttons: Vec<(u16, Vec<u8>)>,
     pub var: u8,
+    /// All quest vars (0: only `var` is known).
+    pub vars: u32,
     pub has_items: bool,
     pub reward_index: u16,
     pub avoid: Vec<u16>,
@@ -2355,6 +2367,7 @@ impl TalkRun {
             reward_choices,
             buttons,
             var,
+            vars: var as u32,
             page: 0,
             selected: false,
             sent: Vec::new(),
@@ -2377,6 +2390,7 @@ impl TalkRun {
         self.reward_choices = t.reward_choices;
         self.buttons = t.buttons;
         self.var = t.var;
+        self.vars = if t.vars == 0 { t.var as u32 } else { t.vars };
         self.has_items = t.has_items;
         self.reward_index = t.reward_index;
         self.avoid = t.avoid;
@@ -2404,6 +2418,11 @@ impl TalkRun {
         TalkStep::Send(cm::dialog_select(self.object_id, action, ext, self.page, self.quest))
     }
 
+    /// Whether the quest is at one of the handler's steps `steps` (`at_step`).
+    fn at_any(&self, steps: &[u8]) -> bool {
+        steps.iter().any(|&s| at_step(self.vars, s))
+    }
+
     /// Presses the next untried button on the current page.
     fn next(&mut self, status: u8) -> TalkStep {
         if self.sent.len() >= MAX_ACTIONS {
@@ -2414,11 +2433,11 @@ impl TalkRun {
             // buttons the handler takes at this var first, then the others it takes for this NPC
             // (sub-pages like SELECT1_1_1, SET_SUCCEED), then guesses; those it takes only at
             // other vars last
-            let at = |a: &u16, now: bool| self.buttons.iter().any(|(b, v)| b == a && v.contains(&self.var) == now);
+            let at = |a: &u16, now: bool| self.buttons.iter().any(|(b, v)| b == a && self.at_any(v) == now);
             let (mut first, rest): (Vec<u16>, Vec<u16>) = order.into_iter().partition(|a| at(a, true));
             let (mut last, rest): (Vec<u16>, Vec<u16>) = rest.into_iter().partition(|a| at(a, false));
             for (b, v) in &self.buttons {
-                if v.contains(&self.var) && !first.contains(b) {
+                if self.at_any(v) && !first.contains(b) {
                     first.push(*b);
                 }
             }
@@ -2522,6 +2541,7 @@ impl TalkRun {
         if q.quest_id == self.quest {
             self.progressed = true;
             self.var = q.var(0);
+            self.vars = q.vars;
         }
     }
 
@@ -2821,6 +2841,42 @@ mod tests {
         assert_ne!(brain.next_task(&world).map(|t| t.quest()), Some(70));
         assert_eq!(brain.take_stuck_order(), Some(70));
         assert_eq!(brain.work_order(), None);
+    }
+
+    /// Only real give-ups reach the ledger: a quest set aside for having nothing to do here, or
+    /// held back, isn't one, and a shelved quest isn't counted again (2026-11-27: 416 of 526 quests
+    /// "hopeless" from bulk "nothing left to try").
+    #[test]
+    fn ledger_counts_real_give_ups_once() {
+        let (mut brain, _) = world_quests();
+        let ledger = SharedLedger::default();
+        brain.set_ledger(ledger.clone());
+        for _ in 0..5 {
+            brain.set_aside(80, "nothing left to try");
+            brain.hold(81, "party run given up", Duration::from_secs(60));
+        }
+        assert_eq!(ledger.lock().unwrap().to_text(), "");
+        for _ in 0..5 {
+            brain.shelve(82, "no target");
+        }
+        assert_eq!(ledger.lock().unwrap().to_text(), "82 1 \n");
+    }
+
+    /// Against the server data: 1929's handler takes SELECT5_3 (2546) at Ecus at the whole var
+    /// value 98 and SELECT6_1_1_1_1 (2720) at 96, and the talk presses 2546 first at 98.
+    #[test]
+    fn stigma_mission_buttons_past_63() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let brain = Brain::new(data, QuestFocus::CampaignFirst, Race::Elyos, 11);
+        let buttons = brain.buttons(1929, 205111);
+        assert!(buttons.iter().any(|(b, v)| *b == 2546 && v.contains(&98)), "{buttons:?}");
+        assert!(buttons.iter().any(|(b, v)| *b == 2720 && v.contains(&96)), "{buttons:?}");
+        let q = QuestEntry { quest_id: 1929, status: quest_status::START, vars: 98 };
+        let (mut run, _) = TalkRun::start(6, 205111, 1929, 0, vec![], 0);
+        run.set_quest_talk(QuestTalk { buttons, var: q.var(0), vars: q.vars, actions: brain.npc_actions(1929, 205111), ..Default::default() });
+        let s = run.on_page(Dialog { object_id: 6, page: 2375, quest_id: 1929 }, &|_| quest_status::START);
+        assert_eq!(action_of(&s), 2546);
     }
 
     /// Against the server data: missions the server hands out itself have no starter to fetch.
@@ -3740,6 +3796,21 @@ mod tests {
         let (mut run, _) = TalkRun::start(8, 730008, 1002, 0, vec![(act::SETPRO1 + 4, vec![3])], 14);
         let s = run.on_page(Dialog { object_id: 8, page: 2461, quest_id: 1002 }, &st);
         assert_ne!(action_of(&s), act::SETPRO1 + 4);
+    }
+
+    /// 1929, Ecus at the whole var value 98 (var 0 shows 34): SELECT5_3 (2546), the handler's button
+    /// for 98, comes first on its page 2375 (2026-11-27: never pressed, compared with 34).
+    #[test]
+    fn button_for_a_step_past_63() {
+        let st = |_| quest_status::START;
+        let (mut run, _) = TalkRun::start(6, 205111, 1929, 0, vec![], 0);
+        let q = QuestEntry { quest_id: 1929, status: quest_status::START, vars: 98 };
+        assert_eq!(q.var(0), 34);
+        run.set_quest_talk(QuestTalk { buttons: vec![(2546, vec![98]), (2720, vec![96])], var: q.var(0), vars: q.vars, actions: vec![2546, 2720], ..Default::default() });
+        let s = run.on_page(Dialog { object_id: 6, page: 2375, quest_id: 1929 }, &st);
+        assert_eq!(action_of(&s), 2546);
+        // steps of 63 or less are var 0 alone
+        assert!(q.at_step(98) && q.at_step(34) && !q.at_step(96));
     }
 
     #[test]

@@ -508,3 +508,34 @@ Bot behaviour still to build, in order.
         10 %, then dead). Fixed: a monster that killed us isn't picked as an on-the-way fight for
         10 min (unless it is at us); any own HP loss in the last 3 s counts as being attacked for
         sitting and standing up.
+22. **Bugs from the run of 2026-11-27** (logs/aion-bots-20261127-173603.log: 87 bots, 36 min on b016fb5,
+    50 quests and 3 levels in all). Seen working live: Aethertech casts no longer cancelled, 548 enters the
+    world, at most 4-5 bots per grind spot, no leave loop. Most costly first.
+    1. Quest vars above 63 never match: 1929's handler uses 93-98 (`getQuestVars()`, the whole int), the bot
+       compares 6-bit `var(0)` (98 shows as 34), so `TalkRun::next` never presses SELECT5_3 (2546) at Ecus
+       (205111); bots now get into 310070000 but stall there at 98.
+       Fixed (unit/data-tested, not live-tested): `sm::at_step` (steps past 63 are the whole value, as
+       the equip step already did) for talk buttons, the avoid list and the NPC hints; `TalkRun` keeps
+       all vars. Test `stigma_mission_buttons_past_63`: 2546 first at 98 on page 2375.
+    2. Every shelving counts as a give-up in the ledger (`shelve_for` calls `gave_up`, `hold()` too though it
+       says it doesn't): 416 of 526 quests in xp-ledger.txt are "hopeless" (gain x 0.25), mostly from the 3 297
+       bulk "nothing left to try" shelvings (1002: 372 give-ups, 8 runs).
+       Fixed (unit-tested): "nothing left to try" is `set_aside` and `hold()` doesn't count either; a quest
+       already shelved isn't counted again. The give-up column of xp-ledger.txt was zeroed (old file:
+       xp-ledger.txt.bak-20261127).
+    3. Quest sharing almost never lands: of ~2 750 shares 1 493 got 1100000 (no member within group range),
+       1 153 got 1100003 (member fails the start conditions), 107 worked (CM_QUEST_SHARE.runImpl).
+       Fixed (unit-tested, not live-tested): shares only while an online bot member is on our map within
+       90 m (server range 100), and only quests whose level range takes such a member (`level_allows`).
+       Other start conditions (prerequisites) we can't see for members still fail.
+    4. 2947 loops var 5 <-> 6 (~12 Asmodians, 555 23 times): Garm's SETPRO3 starts the kill-10 timer in the arena
+       (320090000), the bot goes to Aegir (acts only at 7) instead, the timer ends at 6, back to Garm.
+    5. Logging in after 320090000 puts the bot at Pandaemonium (275.9, 295.7, 163.5), a navmesh island
+       (501, 507, 539: 742 "no path", ~7 min each; 507's 59 "merchant out of reach" in the run before).
+    6. The 620 s wait for an instance to go isn't always enough (538 came back inside 310070000 and stopped
+       again); the stop is logged as "bot stopped: unexpected packet".
+    7. Chanter 549 logs in at 16 % HP and stays at 15-18 % all run, Healing Light every 3 s, ~690 recent damage
+       with no attacker, never follows its group (leader 513 died 9 times). The heal guard (21.4) only throttles
+       it and also fires for Bards in ordinary fights (401, 503, 509). Trace run with 549 still to do.
+    8. Elyos work orders 5400/5500/5100 are refused at the NPC (page 4), 6 tries per bot (15 bots) before
+       "work order out of reach".

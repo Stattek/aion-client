@@ -42,6 +42,7 @@ use aion_client::combat::SkillTarget;
 use aion_client::{ClientError, Session, WorldEvent};
 use aion_proto::game::cm::{self, find_group};
 use aion_proto::game::sm::{Application, Recruitment};
+use aion_data::QuestTemplate;
 use aion_proto::game::types::Position;
 use rand::Rng;
 use tracing::{debug, info, warn};
@@ -85,6 +86,9 @@ const WAIT_FOR_GROUP: Duration = Duration::from_secs(30);
 /// Members under this HP % get healed; under `HEAL_URGENT` the lowest goes first.
 /// A quest shared before isn't shared again within this, even for a member who joined since.
 const RESHARE_AFTER: Duration = Duration::from_secs(5 * 60);
+/// The server shares a quest only with members this close (`gameserver.playergroup.maxdistance`
+/// 100, CM_QUEST_SHARE), a little less for the members' positions lagging.
+const SHARE_RANGE: f32 = 90.0;
 /// Between two leave requests for the same group (`group_tick`).
 const LEAVE_RETRY: Duration = Duration::from_secs(10);
 const HEAL_BELOW: u32 = 75;
@@ -1334,12 +1338,22 @@ impl Bot<'_> {
             .members
             .values()
             .any(|m| m.info.name.as_deref().is_some_and(|n| COORD.is_bot_name(n)));
+        // the bots the server would share with now: online, on our map, in range (2026-11-27: 1 493
+        // of ~2 750 shares answered "no group members to share the quest with")
+        let (map, pos) = (self.world.world_id, self.world.position);
+        let near: Vec<u8> = g
+            .members
+            .values()
+            .filter(|m| m.online && m.info.map_id == map && m.info.position.distance(&pos) <= SHARE_RANGE)
+            .filter(|m| m.info.name.as_deref().is_some_and(|n| COORD.is_bot_name(n)))
+            .map(|m| m.info.level)
+            .collect();
         let p = &mut self.group_plan;
         if size > p.members_seen {
             p.joined_at = Some(now);
         }
         p.members_seen = size;
-        if !bots || now < p.next_share || self.behavior != Behavior::Quest {
+        if !bots || near.is_empty() || now < p.next_share || self.behavior != Behavior::Quest {
             return Ok(());
         }
         let Some(brain) = self.brain.as_ref() else {
@@ -1359,7 +1373,7 @@ impl Bot<'_> {
             .values()
             .filter(|q| q.status == aion_proto::game::sm::quest_status::START && due(q.quest_id))
             .map(|q| q.quest_id)
-            .filter(|&id| data.quests.get(id).is_some_and(|t| !t.cannot_share) && !data.solo(id) && brain.worth_sharing(&self.world, id))
+            .filter(|&id| data.quests.get(id).is_some_and(|t| !t.cannot_share && near.iter().any(|&l| level_allows(t, l))) && !data.solo(id) && brain.worth_sharing(&self.world, id))
             .min();
         if let Some(quest) = next {
             info!(quest, name = brain.name(quest), "sharing quest");
@@ -1771,9 +1785,24 @@ impl Bot<'_> {
     }
 }
 
+/// A member of `level` may be offered `t` (its level range: the server's start conditions turn
+/// down others with 1100003 "You failed to share the quest", 1 153 times on 2026-11-27).
+fn level_allows(t: &QuestTemplate, level: u8) -> bool {
+    t.min_level <= level && (t.max_level == 0 || level <= t.max_level)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shares_only_within_the_quest_levels() {
+        let mut t = QuestTemplate::new(1);
+        t.min_level = 20;
+        assert!(!level_allows(&t, 19) && level_allows(&t, 20) && level_allows(&t, 45));
+        t.max_level = 30;
+        assert!(level_allows(&t, 30) && !level_allows(&t, 31));
+    }
 
     #[test]
     fn a_member_a_player_attacks_is_healed_before_the_tank() {

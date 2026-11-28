@@ -231,6 +231,21 @@ impl QuestEntry {
     pub fn var(&self, n: u8) -> u8 {
         ((self.vars & 0x00ff_ffff) >> (6 * n as u32) & 0x3f) as u8
     }
+
+    /// Whether the quest is at a handler's step `step` (see [`at_step`]).
+    pub fn at_step(&self, step: u8) -> bool {
+        at_step(self.vars, step)
+    }
+}
+
+/// Whether quest vars `vars` are at a handler's step `step`: steps past 63 are the whole var
+/// value (`changeQuestStep(env, 2, 93)` sets all vars at once, 1929's 93-98), lower ones var 0.
+pub fn at_step(vars: u32, step: u8) -> bool {
+    if step > 0x3f {
+        vars & 0x00ff_ffff == step as u32
+    } else {
+        (vars & 0x3f) as u8 == step
+    }
 }
 
 /// `QuestStatus` values.

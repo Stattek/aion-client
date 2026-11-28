@@ -12,7 +12,7 @@ use aion_proto::game::cm;
 use aion_data::{Counter, GameData};
 use aion_nav::{query::path_len, Leap, LeapKind, LeapLimits, NavMap, NavRegistry};
 use aion_proto::game::cm::{dialog_action, emotion_type, move_type};
-use aion_proto::game::sm::{counter_flag, quest_status, PlayMovie, ServerPacket};
+use aion_proto::game::sm::{at_step, counter_flag, quest_status, PlayMovie, ServerPacket};
 use aion_proto::game::types::{Gender, Position, Race, StartClass};
 use rand::Rng;
 use tokio::sync::watch;
@@ -1070,6 +1070,7 @@ impl Bot<'_> {
             reward_choices: b.reward_choices(quest),
             buttons: b.buttons(quest, npc),
             var: self.world.quest(quest).map(|q| q.var(0)).unwrap_or(0),
+            vars: self.world.quest(quest).map(|q| q.vars).unwrap_or(0),
             has_items: b.collect_done(&self.world, quest),
             reward_index: self.best_reward(quest),
             avoid: Vec::new(),
@@ -1079,7 +1080,7 @@ impl Bot<'_> {
         // without them, into a step nothing handles)
         if b.step_items_missing(&self.world, quest) {
             let var = t.var;
-            t.avoid.extend(t.buttons.iter().filter(|(a, v)| (cm::dialog_action::SETPRO1..=cm::dialog_action::SETPRO1 + 255).contains(a) && v.contains(&var)).map(|(a, _)| *a));
+            t.avoid.extend(t.buttons.iter().filter(|(a, v)| (cm::dialog_action::SETPRO1..=cm::dialog_action::SETPRO1 + 255).contains(a) && v.iter().any(|&step| at_step(t.vars, step))).map(|(a, _)| *a));
             debug!(quest, var, avoid = ?t.avoid, "items of this step still to loot");
         }
         if let Some(target) = self.advanced_class {
