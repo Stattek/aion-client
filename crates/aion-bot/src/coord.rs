@@ -105,11 +105,32 @@ pub struct Coordinator {
     groups: Mutex<HashMap<u32, GroupCoord>>,
     /// Character names of this process's bots (everyone else is a player).
     bot_names: Mutex<std::collections::HashSet<String>>,
+    /// Character name → bot index (`--bots`), for log lines that name another bot (`BotName`).
+    bot_indexes: Mutex<HashMap<String, u32>>,
     chat: Mutex<ChatBoard>,
     /// Hunting spots taken: (map, spot rounded to `GRIND_CELL` m) → bot (object id) → when.
     grind: Mutex<HashMap<(u32, i32, i32), HashMap<u32, Instant>>>,
     /// Each bot's quests by character name (`publish_quests`), for quest sharing.
     quest_views: Mutex<HashMap<String, QuestView>>,
+}
+
+/// A character name in a log line: one of our bots shows its index too (`Bottt(n=513)`, as
+/// its own lines show `bot{n=513 name=Bottt}`), a player just the name.
+pub struct BotName<'a>(pub &'a str);
+
+impl std::fmt::Display for BotName<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match COORD.bot_index(self.0) {
+            Some(n) => write!(f, "{}(n={n})", self.0),
+            None => f.write_str(self.0),
+        }
+    }
+}
+
+impl std::fmt::Debug for BotName<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 /// A published `QuestView` older than this is no use.
@@ -253,6 +274,15 @@ impl Coordinator {
     /// A bot's quests, if it published them lately.
     pub fn quest_view(&self, name: &str) -> Option<QuestView> {
         self.quest_views.lock().unwrap().get(name).filter(|v| v.at.elapsed() < QUEST_VIEW_FRESH).cloned()
+    }
+
+    /// The index of the bot playing `name` (logged next to the name, `BotName`).
+    pub fn note_bot_index(&self, name: &str, index: u32) {
+        self.bot_indexes.lock().unwrap().insert(name.to_string(), index);
+    }
+
+    pub fn bot_index(&self, name: &str) -> Option<u32> {
+        self.bot_indexes.lock().unwrap().get(name).copied()
     }
 
     pub fn add_bot_name(&self, name: &str) {
@@ -486,6 +516,15 @@ mod tests {
     }
 
     use super::*;
+
+    /// Another bot's name in a log line carries its index; a player's doesn't.
+    #[test]
+    fn bot_names_show_their_index() {
+        COORD.note_bot_index("Bottt", 513);
+        assert_eq!(BotName("Bottt").to_string(), "Bottt(n=513)");
+        assert_eq!(format!("{:?}", BotName("Bottt")), "Bottt(n=513)");
+        assert_eq!(BotName("SomePlayer").to_string(), "SomePlayer");
+    }
 
     fn want(quest: u32, map: u32, x: f32) -> Option<Want> {
         Some(Want { quest, map, at: Position { x, y: 0.0, z: 0.0, heading: 0 }, progress: 0, quests: vec![quest], solo: false, party: false, instance: None, inside: false, leaves: false, distance: x })

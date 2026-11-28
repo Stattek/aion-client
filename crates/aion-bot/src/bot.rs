@@ -346,6 +346,9 @@ async fn session(
     };
 
     let advanced_class = crate::quests::planned_advanced_class(&args.advanced_class, character.class_id, class_slot(args.race, args.class, index));
+    // (the bot's span: from here on every line shows the name next to the index)
+    tracing::Span::current().record("name", tracing::field::display(&character.name));
+    crate::coord::COORD.note_bot_index(&character.name, index);
     info!(%account, name = %character.name, object_id = character.object_id, level = character.level, race = ?character.race, class = character.class_id, ascend_as = ?advanced_class, map = character.map_id, "character");
     let brain = match (&data, args.behavior) {
         (Some(d), Behavior::Quest) => {
@@ -2109,7 +2112,7 @@ impl Bot<'_> {
             }
             // a legion invite: always taken (the server asks only who is in no legion)
             WorldEvent::LegionInvite { legion, inviter, sender_id } => {
-                info!(%legion, %inviter, "legion invite: accepting");
+                info!(%legion, inviter = %crate::coord::BotName(&inviter), "legion invite: accepting");
                 Stats::inc(&self.stats.legion_joins);
                 s.send(cm::question_response(aion_client::world::LEGION_INVITE, true, sender_id))?;
             }

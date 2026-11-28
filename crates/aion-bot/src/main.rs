@@ -318,7 +318,9 @@ async fn main() -> anyhow::Result<()> {
     let mut handles = Vec::new();
     for &index in &indices {
         let (bot_args, bot_stats, stop, bot_data, bot_nav) = (args.clone(), stats.clone(), stop_rx.clone(), data.clone(), nav.clone());
-        let span = tracing::info_span!("bot", n = index);
+        // every line of a bot carries its index and, once a character is chosen, its name
+        // (`bot{n=400 name=Botpk}`): the index for us, the name as players and GMs see it
+        let span = tracing::info_span!("bot", n = index, name = tracing::field::Empty);
         handles.push(tokio::spawn(tracing::Instrument::instrument(
             async move { bot::run(bot_args, index, bot_data, bot_nav, bot_stats, stop).await },
             span,
@@ -369,6 +371,36 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bot's lines show its index and, once recorded, its character name (`bot{n=400 name=Botpk}`).
+    #[test]
+    fn bot_lines_carry_index_and_name() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let out = buf.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_target(false).with_writer(move || out.clone()).finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("bot", n = 400u32, name = tracing::field::Empty);
+            let _in = span.enter();
+            tracing::info!("logged in");
+            tracing::Span::current().record("name", tracing::field::display(&String::from("Botpk")));
+            tracing::info!("entered world");
+        });
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("bot{n=400}: logged in"), "{text}");
+        assert!(text.contains("bot{n=400 name=Botpk}: entered world"), "{text}");
+    }
 
     #[test]
     fn bot_index_lists() {

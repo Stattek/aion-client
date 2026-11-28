@@ -195,7 +195,7 @@ impl Bot<'_> {
         if from_me {
             return;
         }
-        debug!(from = %name, channel = chat_type, %text, "heard");
+        debug!(from = %crate::coord::BotName(name), channel = chat_type, %text, "heard");
         if *chat_type == chat::WHISPER {
             return self.on_whisper(name, text);
         }
@@ -238,7 +238,7 @@ impl Bot<'_> {
         };
         let channel = if matches!(*chat_type, chat::GROUP | chat::ALLIANCE) { chat::GROUP } else { chat::SAY };
         let reply = fill(line, name, &plan.me, level);
-        debug!(to = %name, topic, depth, %reply, "answering");
+        debug!(to = %crate::coord::BotName(name), topic, depth, %reply, "answering");
         plan.last_reply = Some(now);
         plan.queue(channel, line, reply, depth + 1, Duration::ZERO, &mut rng);
         Stats::inc(&self.stats.chat_replies);
@@ -253,7 +253,7 @@ impl Bot<'_> {
             return;
         }
         if level < WHISPER_LEVEL {
-            debug!(from = %name, level, "whispered, too low to whisper back");
+            debug!(from = %crate::coord::BotName(name), level, "whispered, too low to whisper back");
             return;
         }
         let now = Instant::now();
@@ -264,7 +264,7 @@ impl Bot<'_> {
         let mut rng = rand::thread_rng();
         let line = pick(pool, &mut rng, |l| COORD.chat().is_recent(l));
         let reply = fill(line, name, &plan.me, level);
-        debug!(to = %name, topic, %reply, "answering whisper");
+        debug!(to = %crate::coord::BotName(name), topic, %reply, "answering whisper");
         plan.last_reply = Some(now);
         plan.queue_to(chat::WHISPER, Some(name.to_string()), line, reply, 1, Duration::ZERO, &mut rng);
         Stats::inc(&self.stats.chat_replies);

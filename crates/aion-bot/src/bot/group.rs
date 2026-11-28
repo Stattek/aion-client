@@ -48,7 +48,7 @@ use rand::Rng;
 use tracing::{debug, info, warn};
 
 use super::{AirRoute, Bot, Goal, State};
-use crate::coord::{QuestView, Want, COORD};
+use crate::coord::{BotName, QuestView, Want, COORD};
 use crate::quests::{Brain, Location, Task};
 use crate::Behavior;
 
@@ -949,7 +949,7 @@ impl Bot<'_> {
         let (name, map, online) = leader.unwrap_or_default();
         let p = &mut self.group_plan;
         let since = *p.held_since.get_or_insert_with(|| {
-            info!(leader = %name, map, online, waiting, lock = ?p.leader_lock, "can't reach the leader");
+            info!(leader = %BotName(&name), map, online, waiting, lock = ?p.leader_lock, "can't reach the leader");
             now
         });
         let tell = online
@@ -991,7 +991,7 @@ impl Bot<'_> {
                     && self.grouping_allowed()
                     && (player
                         || (!self.solo_now() && Instant::now() >= self.group_plan.no_group_until));
-                info!(%inviter, yes, alliance, "group invite");
+                info!(inviter = %BotName(&inviter), yes, alliance, "group invite");
                 s.send(cm::question_response(code, yes, sender_id))?;
             }
             WorldEvent::GroupChanged => {
@@ -1021,7 +1021,7 @@ impl Bot<'_> {
                         let names: Vec<String> = g
                             .members
                             .values()
-                            .filter_map(|m| m.info.name.clone())
+                            .filter_map(|m| m.info.name.as_deref().map(|n| BotName(n).to_string()))
                             .collect();
                         info!(leader, members = ?names, "group");
                     }
@@ -1106,7 +1106,7 @@ impl Bot<'_> {
             })
             .collect();
         for a in fresh.into_iter().take(GROUP_SIZE.saturating_sub(size)) {
-            info!(name = %a.name, level = a.level, "inviting applicant");
+            info!(name = %BotName(&a.name), level = a.level, "inviting applicant");
             s.send(cm::invite_to_group(&a.name))?;
             p.invited.insert(a.name.clone(), Instant::now());
         }
@@ -1150,10 +1150,10 @@ impl Bot<'_> {
         match pick {
             Some(r) => {
                 if p.recruiting.take().is_some() {
-                    debug!(other = %r.name, "joining another recruitment instead of ours");
+                    debug!(other = %BotName(&r.name), "joining another recruitment instead of ours");
                     s.send(find_group::remove_recruitment(me))?;
                 }
-                info!(recruiter = %r.name, message = %r.message, "applying to a recruitment");
+                info!(recruiter = %BotName(&r.name), message = %r.message, "applying to a recruitment");
                 s.send(find_group::apply(
                     me,
                     &apply_text,
