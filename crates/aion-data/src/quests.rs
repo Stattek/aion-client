@@ -382,6 +382,9 @@ pub struct QuestData {
     /// Item → NPCs that sell it for kinah (`npc_trade_list.xml` lists without an `npc_type`,
     /// contents in `goodslists/goodslists.xml`).
     pub sold_by: HashMap<u32, Vec<u32>>,
+    /// Item → NPCs that sell it for coins (`npc_type="REWARD"` lists; the price is the item's
+    /// `ItemTemplate::coin_price`).
+    pub coin_sold_by: HashMap<u32, Vec<u32>>,
     /// Items made by crafting (`recipe/recipe_templates.xml` products).
     pub crafted: std::collections::HashSet<u32>,
     pub npcs: HashMap<u32, NpcTemplate>,
@@ -408,14 +411,16 @@ impl QuestData {
         }
         let (gather_sources, gather_skill, gather_limits) = load_gather_sources(&static_data.join("gatherables/gatherable_templates.xml"))?;
         let npcs = load_npcs(&static_data.join("npcs/npc_templates.xml"))?;
-        let mut sold_by = load_shops(static_data)?;
+        let (mut sold_by, mut coin_sold_by) = load_shops(static_data)?;
         // a trade list alone makes no shop: the NPC must offer BUY (2026-11-27: broker 798056 has
         // one, the server never sent its list, `purchase failed stage=List`); unknown NPCs and ones
         // without `func_dialogs` stay
-        for sellers in sold_by.values_mut() {
-            sellers.retain(|n| npcs.get(n).is_none_or(|t| t.func_dialogs.is_empty() || t.sells()));
+        for shops in [&mut sold_by, &mut coin_sold_by] {
+            for sellers in shops.values_mut() {
+                sellers.retain(|n| npcs.get(n).is_none_or(|t| t.func_dialogs.is_empty() || t.sells()));
+            }
+            shops.retain(|_, sellers| !sellers.is_empty());
         }
-        sold_by.retain(|_, sellers| !sellers.is_empty());
         Ok(Self {
             quests,
             spawns,
@@ -424,6 +429,7 @@ impl QuestData {
             gather_skill,
             gather_limits,
             sold_by,
+            coin_sold_by,
             crafted: load_crafted(&static_data.join("recipe/recipe_templates.xml"))?,
             npcs,
             zones: load_zones(&static_data.join("zones"))?,
@@ -1067,7 +1073,8 @@ fn load_crafted(path: &Path) -> Result<std::collections::HashSet<u32>> {
     Ok(crafted)
 }
 
-fn load_shops(static_data: &Path) -> Result<HashMap<u32, Vec<u32>>> {
+/// `(kinah shops, coin shops)`: item → the NPCs whose trade lists have it.
+fn load_shops(static_data: &Path) -> Result<(HashMap<u32, Vec<u32>>, HashMap<u32, Vec<u32>>)> {
     let path = static_data.join("goodslists/goodslists.xml");
     let text = read(&path)?;
     let mut reader = Reader::from_str(&text);
@@ -1092,18 +1099,25 @@ fn load_shops(static_data: &Path) -> Result<HashMap<u32, Vec<u32>>> {
     let text = read(&path)?;
     let mut reader = Reader::from_str(&text);
     let mut sold_by: HashMap<u32, Vec<u32>> = HashMap::new();
-    // only kinah shops: ABYSS / REWARD lists cost abyss points or medals
+    let mut coin_sold_by: HashMap<u32, Vec<u32>> = HashMap::new();
+    // kinah shops (no npc_type) and coin shops (REWARD); ABYSS lists cost abyss points
     let mut npc = None;
+    let mut coins = false;
     loop {
         match reader.read_event().map_err(|e| xml_error(&path, e))? {
             Event::Eof => break,
             Event::Start(e) | Event::Empty(e) => match e.name().as_ref() {
-                b"tradelist_template" => npc = attr(&e, b"npc_id").and_then(|v| v.parse::<u32>().ok()).filter(|_| attr(&e, b"npc_type").is_none()),
+                b"tradelist_template" => {
+                    let kind = attr(&e, b"npc_type");
+                    coins = kind.as_deref() == Some("REWARD");
+                    npc = attr(&e, b"npc_id").and_then(|v| v.parse::<u32>().ok()).filter(|_| kind.is_none() || coins);
+                }
                 b"purchase_template" => npc = None,
                 b"tradelist" => {
                     if let Some(items) = npc.and_then(|_| attr(&e, b"id")).and_then(|v| v.parse().ok()).and_then(|l: u32| lists.get(&l)) {
+                        let shops = if coins { &mut coin_sold_by } else { &mut sold_by };
                         for &item in items {
-                            push_unique(sold_by.entry(item).or_default(), npc);
+                            push_unique(shops.entry(item).or_default(), npc);
                         }
                     }
                 }
@@ -1112,7 +1126,7 @@ fn load_shops(static_data: &Path) -> Result<HashMap<u32, Vec<u32>>> {
             _ => {}
         }
     }
-    Ok(sold_by)
+    Ok((sold_by, coin_sold_by))
 }
 
 /// Item → gatherables it comes from, each gatherable's (skill, skill level), and its other limits.

@@ -3024,6 +3024,19 @@ mod tests {
         assert_eq!(brain.route(&world, &[320090000]), Some((700368, Hop::Portal { dialog: None })));
     }
 
+    /// Against the server data: coin shops (TODO 24). Bronze-coin gear has its coin price, and
+    /// both capitals have coin shops.
+    #[test]
+    fn coin_shops() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = GameData::load(std::path::Path::new(&dir)).unwrap();
+        let priced: Vec<u32> = data.quests.coin_sold_by.keys().copied().filter(|i| data.items.get(*i).is_some_and(|t| t.coin_price.is_some())).collect();
+        let bronze = priced.iter().filter(|i| data.items.get(**i).is_some_and(|t| t.coin_price.is_some_and(|(c, _)| c == 186000002 || c == 186000007))).count();
+        let on = |map: u32| data.quests.coin_sold_by.values().flatten().any(|n| data.quests.spots(*n, map).next().is_some());
+        eprintln!("{} coin-shop items, {} priced, {} in bronze coins", data.quests.coin_sold_by.len(), priced.len(), bronze);
+        assert!(bronze > 0 && on(110010000) && on(120010000));
+    }
+
     /// Against the server data: only NPCs that offer BUY sell. Broker 798056 in Pandaemonium has
     /// a trade list too but no BUY (2026-11-27: 567 waited for its list for 2960's 169300005).
     #[test]

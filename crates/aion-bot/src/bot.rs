@@ -35,6 +35,7 @@ mod bags;
 mod bind;
 mod chat;
 mod chat_lines;
+mod coins;
 mod commands;
 mod consumables;
 mod crafting;
@@ -708,6 +709,8 @@ struct Bot<'a> {
     bind: BindPlan,
     /// Selling loot before the cube fills up.
     bags: BagPlan,
+    /// Gear to buy with coins (`coins`).
+    coins: coins::CoinPlan,
     /// The broker.
     market: MarketPlan,
     /// Potion and scroll cooldowns.
@@ -840,6 +843,7 @@ async fn play(
         race,
         bind: BindPlan::new(bind_now),
         bags: BagPlan::new(sell_now),
+        coins: coins::CoinPlan::new(),
         market: MarketPlan::new(broker_now, args.broker_price_factor, args.broker_relist_hours, args.broker_relist_percent.clamp(1, 100), name.clone()),
         consumables: ConsumablePlan::default(),
         retarget: None,
@@ -3353,11 +3357,18 @@ impl Bot<'_> {
                 let (object_id, quest) = (*object_id, *quest);
                 let got = self.world.item_count(*item) > *had;
                 if got || since.elapsed() > Duration::from_secs(6) {
+                    let item = *item;
                     if !got {
-                        warn!(quest, item = *item, ?stage, "purchase failed");
-                        if let Some(b) = self.brain.as_mut() {
+                        warn!(quest, item, ?stage, "purchase failed");
+                        // (quest 0: a coin purchase; `failed(0)` would give up a hunting spot)
+                        if let Some(b) = self.brain.as_mut().filter(|_| quest != 0) {
                             b.failed(quest, "purchase failed");
                         }
+                    } else if quest == 0 {
+                        info!(item, "bought with coins");
+                    }
+                    if quest == 0 {
+                        self.coins.done(item, got);
                     }
                     s.send(cm::close_dialog(object_id))?;
                     self.state = State::Idle { until: now + Duration::from_millis(700) };
@@ -3533,6 +3544,10 @@ impl Bot<'_> {
             }
             // sell loot before the cube fills up
             if errands && self.bag_step(s)? {
+                return Ok(());
+            }
+            // gear the coins in the cube buy
+            if errands && self.coin_step(s)? {
                 return Ok(());
             }
             // bind near where we keep dying, before going back to it

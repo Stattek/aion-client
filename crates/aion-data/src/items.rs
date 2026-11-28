@@ -158,6 +158,9 @@ pub struct ItemTemplate {
     /// `<inventory id>`: 1 and 2 go to the special (quest) cube, which doesn't take the 27
     /// cube slots (`ItemStorage.getSpecialCubeItems`: extra inventory id > 0).
     pub extra_inventory: Option<u8>,
+    /// `<acquisition type="REWARD" item count>`: the price in a coin shop (`npc_type="REWARD"`
+    /// trade lists): `count` of item `item` (Bronze Coin 186000002, …) instead of kinah.
+    pub coin_price: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -361,6 +364,7 @@ impl ItemData {
                             use_delay_id: 0,
                             stigma: None,
                             extra_inventory: None,
+                            coin_price: None,
                         });
                     }
                     b"stigma" => {
@@ -377,6 +381,15 @@ impl ItemData {
                     b"inventory" => {
                         if let Some(t) = cur.as_mut() {
                             t.extra_inventory = attr(&e, b"id").and_then(|v| v.parse().ok());
+                        }
+                    }
+                    // (an `ap` on a REWARD price isn't charged: `TradeList.calculateAbyssRewardBuyList`
+                    // counts abyss points for AP and ABYSS prices only)
+                    b"acquisition" if attr(&e, b"type").as_deref() == Some("REWARD") => {
+                        if let (Some(t), Some(item), Some(count)) =
+                            (cur.as_mut(), attr(&e, b"item").and_then(|v| v.parse().ok()), attr(&e, b"count").and_then(|v| v.parse().ok()))
+                        {
+                            t.coin_price = Some((item, count));
                         }
                     }
                     b"uselimits" => {
@@ -466,6 +479,7 @@ mod tests {
             use_delay_id: 0,
             stigma: None,
             extra_inventory: None,
+            coin_price: None,
         };
         assert!(t.wearable_by(0, 10, false) && !t.wearable_by(0, 9, false) && !t.wearable_by(0, 10, true));
         t.restrict[0] = 0;

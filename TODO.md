@@ -611,5 +611,13 @@ Bot behaviour still to build, in order.
     - buy gear from the coin merchants with the bronze, silver, gold and platinum coins picked up while
       leveling: the best piece per slot the coins in the cube afford, compared by gear score (as
       `best_reward` / `bot/gear.rs` choose rewards).
-    Needs: coin-priced trade lists (`load_shops` skips them today: "only kinah shops"), a measure of
-    being under-geared (gear score against level), and a shopping trip like selling (`bags.rs`).
+    Coin shops built (unit/data-tested, not live-tested): `npc_type="REWARD"` trade lists load into
+    `QuestData::coin_sold_by` (17 906 items; 7 247 with a price, `ItemTemplate::coin_price` from
+    `<acquisition type="REWARD">`; the server charges just that, no kinah, and no abyss points for
+    REWARD prices). `bot/coins.rs`: every 5 min the item on this map's coin shops (our race) that
+    improves its slot most (`gear_gain`/`worth_it`) and that the cube's coins pay for (not in a
+    currency an active quest wants); bought through the shopping flow with quest 0, put on by
+    `gear_tick`; a failed one is left 1 h. Logs "buying gear with coins" / "bought with coins".
+    To check live: that SM_TRADELIST comes at a coin shop and CM_BUY_ITEM 13 buys there, and how many
+    coins the GM-leveled bots hold. Still open: other maps' coin shops (only this map's for now),
+    and the campaign-gear half (weighting gear rewards for under-geared bots).
