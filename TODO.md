@@ -551,3 +551,28 @@ Bot behaviour still to build, in order.
        it and also fires for Bards in ordinary fights (401, 503, 509). Trace run with 549 still to do.
     8. Elyos work orders 5400/5500/5100 are refused at the NPC (page 4), 6 tries per bot (15 bots) before
        "work order out of reach".
+23. **Bugs from the run of 2026-11-27 evening** (logs/aion-bots-20261127-192940.log: 87 bots, 30 min on
+    1f1f99f, 46 quests, 2 levels, ~10.5 M XP/h as before). Seen working live: 1929 done by 574 (2546 and
+    2720 pressed), ledger only 3 "hopeless" quests, "no members in range" shares 1 493 -> 178 and
+    successful ones 107 -> 239, 2947 bots go into the arena, 4 of the 5 bots landing off Pandaemonium's
+    ground cast Return within ~1 min. 22.6 (instance wait) didn't come up.
+    1. 2947 arena: 24 of 34 finished attempts ended in death. Bots of level 25-27 (mostly Bards and
+       Clerics) go in alone (one player only) against packs of 4-5 level-25 spirits (11 in all, three
+       spots); 2 bots (505, 555) reached the 10 kills by the end of the log.
+    2. Back into the arena within 10 min: the same instance, its dead monsters don't come back; 4
+       attempts walked between empty spots the whole four minutes (519, 501, 509, 553: 0 kills).
+       Fixed (not live-tested): every spawn spot of a solo instance checked with nothing left, the
+       instance is refused and the quest held for `INSTANCE_DESTROY_WAIT`.
+    3. Talks with walking NPCs fail: "You are too far to have a conversation" (1300346, 22 times; 6 of
+       them 1929 at Ludina 203852, who walks a route in Sanctum). Fixed (not live-tested): a talk goal
+       paths again when its NPC moved `TALK_DRIFT` from where the walk ends, and on arrival when the NPC
+       is more than `NPC_REACH` + 1 m away.
+    4. Quest shares refused for start conditions: 2 147 times 1100003 for 1 546 shares. Members already
+       have the quest or lack its prerequisites; the bots could tell each other their quests (COORD).
+    5. 529 landed off Pandaemonium's ground but cast Return only after 5 min: something cleared
+       `Trap::landed` before the minute was up.
+    6. 567 couldn't buy 169300005 (quest 2960) from stall merchant 798056 in Pandaemonium (z 209.8):
+       no list came back (`purchase failed stage=List`, 6 tries in 42 s), no system message.
+    7. 556 with a full cube took 10 min to reach a merchant 938 m away (fights on the way, 6 "cube full"
+       refusals of loot meanwhile).
+    Still open from 22: 7 (Chanter 549: 0 XP again, 12 heal warnings) and 8 (work orders).

@@ -2670,7 +2670,7 @@ impl Bot<'_> {
     }
 
     /// No target in sight: walk to an unchecked spawn spot here, or travel to a map they spawn on.
-    fn go_to_spawns(&mut self, s: &Session, brain: &Brain, quest: u32, npcs: &[u32]) -> Result<bool, ClientError> {
+    fn go_to_spawns(&mut self, s: &Session, brain: &mut Brain, quest: u32, npcs: &[u32]) -> Result<bool, ClientError> {
         let now = Instant::now();
         if let Some(spot) = self.unvisited_spot(brain, npcs) {
             self.move_to(s, spot, 3.0, Goal::Reach { quest, npc: None })?;
@@ -2682,7 +2682,16 @@ impl Bot<'_> {
         }
         let here = npcs.iter().any(|&n| brain.data().quests.spots(n, self.world.world_id).next().is_some());
         if here {
-            // every spot checked: wait for respawns
+            // every spot checked: wait for respawns. Not in a solo instance: nothing comes back
+            // there until the server destroys it (2026-11-27: back into the Triniel arena for 2947
+            // within 10 min, bots walked between empty spots for the whole four-minute timer)
+            let map = self.world.world_id;
+            if quest != 0 && brain.data().travel.solo_instance(map) {
+                info!(quest, map, "every spawn spot of this instance checked, nothing left: not back in until it is gone");
+                let gone = Duration::from_secs(INSTANCE_DESTROY_WAIT);
+                brain.refuse_instance(map, gone);
+                brain.hold(quest, "instance cleared", gone);
+            }
             self.visited_spots.clear();
             return Ok(false);
         }
@@ -2911,6 +2920,17 @@ impl Bot<'_> {
                         return self.engage(s, id, pos);
                     }
                 }
+                // an NPC who walks a route (Ludina, 203852 in Sanctum): after them, or the server
+                // answers "You are too far to have a conversation" (1300346, 6 talks of 1929 on
+                // 2026-11-27 ended so)
+                if let Goal::Talk { object_id, .. } = goal {
+                    let at = self.world.npcs.get(object_id).map(|n| n.position);
+                    if let Some(to) = at.filter(|to| to.distance_2d(&mover.destination()) > TALK_DRIFT && self.last_path.elapsed() >= Duration::from_secs(2)) {
+                        let goal = std::mem::replace(goal, Goal::Wander);
+                        self.world.position = mover.position();
+                        return self.move_to(s, to, 2.0, goal);
+                    }
+                }
                 // keep up with a leader that moved on
                 if matches!(goal, Goal::Follow) && self.last_path.elapsed() >= Duration::from_secs(2) {
                     let map = self.world.world_id;
@@ -2959,6 +2979,11 @@ impl Bot<'_> {
                         Goal::Talk { object_id, npc, quest } => {
                             if let Some(n) = self.world.npcs.get(&object_id) {
                                 let p = n.position;
+                                // walked on meanwhile (the last path ended where they were)
+                                if p.distance(&self.world.position) > NPC_REACH + 1.0 && self.last_path.elapsed() >= Duration::from_secs(1) {
+                                    debug!(npc, quest, dist = p.distance(&self.world.position), "the NPC walked on: after them");
+                                    return self.move_to(s, p, 2.0, Goal::Talk { object_id, npc, quest });
+                                }
                                 self.face(s, &p)?;
                             }
                             let (mut run, packet) = TalkRun::start(object_id, npc, quest, 0, Vec::new(), 0);
@@ -3626,6 +3651,9 @@ fn leap_key(leap: &Leap) -> [i32; 6] {
 /// How near an NPC's spot is near enough to talk to it: the server allows the template's talk
 /// distance + 1 m (`PositionUtil.isInTalkRange`; 5 m and up, so 6 m), without a line of sight.
 const NPC_REACH: f32 = 5.0;
+/// A talk partner this far from where our walk ends has walked on: path to them again (a walk
+/// may end up to `NPC_REACH` short of them on purpose, `within_reach`).
+const TALK_DRIFT: f32 = NPC_REACH + 3.0;
 
 /// A path to a point of the navmesh within `reach` m of `at` (`at` itself off the walkable
 /// mesh: an NPC on a booth, a counter, a step), nearest rings first.
