@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use aion_client::world::Dialog;
 use aion_client::World;
-use aion_data::{GameData, QuestProgress, QuestRace, QuestReq, QuestTemplate};
+use aion_data::{GameData, QuestProgress, QuestRace, QuestReq, QuestScript, QuestTemplate};
 use aion_proto::game::cm::{self, dialog_action as act};
 use aion_proto::game::sm::{at_step, quest_status, QuestEntry};
 use aion_proto::game::types::{Position, Race};
@@ -97,6 +97,8 @@ const CAMPAIGN_BEHIND: u8 = 2;
 const CAMPAIGN_WEIGHT: f64 = 2.0;
 /// `fastest`: what we are doing is kept until something else pays this much more.
 const SWITCH_GAIN: f64 = 1.25;
+/// The walk counted on another map when we don't know where its hop leaves us (metres).
+const OTHER_MAP_WALK: f32 = 500.0;
 /// `fastest`: a hunting spot is kept at least this long (or until a level-up).
 const GRIND_MIN: Duration = Duration::from_secs(300);
 /// A hunting spot we couldn't hunt at is left alone this long.
@@ -437,6 +439,9 @@ pub struct Brain {
     /// Quests one of which opens the way to the player leading us (`locked_by`): while set,
     /// `next_task` works only towards them (`unlock_task`).
     unlock: Vec<u32>,
+    /// On the group leader's map without a way to them: our own quests stay on this map
+    /// (`set_stay`; 2026-11-29: 576 teleported off for a quest and back to the leader 109 times).
+    stay: Option<u32>,
     /// Quest → (NPC whose talk last advanced it, talks in a row that did). Survives the var
     /// change, unlike `Attempts`.
     talk_streaks: HashMap<u32, (u32, u32)>,
@@ -524,6 +529,7 @@ impl Brain {
             craft: None,
             work_order: None,
             unlock: Vec::new(),
+            stay: None,
             stuck_order: None,
             party: Party::default(),
             refused_instances: HashMap::new(),
@@ -682,6 +688,16 @@ impl Brain {
     }
 
     /// `locked_by`'s quests while the way to the player leading us is shut (empty: none).
+    /// Keeps our own quests on map `map` (none: anywhere).
+    pub fn set_stay(&mut self, map: Option<u32>) {
+        if map != self.stay {
+            if let Some(map) = map {
+                info!(map, "can't reach the leader: own quests on this map only");
+            }
+            self.stay = map;
+        }
+    }
+
     pub fn set_unlock(&mut self, opens: Vec<u32>) {
         if opens != self.unlock {
             if !opens.is_empty() {
@@ -1246,6 +1262,9 @@ impl Brain {
         if maps.contains(&from) {
             return None;
         }
+        if entry == Entry::Own && self.stay == Some(from) {
+            return None;
+        }
         let level = world.stats.level.min(255) as u8;
         let kinah = world.item_count(KINAH);
         let party = match entry {
@@ -1685,7 +1704,25 @@ impl Brain {
                 *from = position;
                 secs
             }
-            Some(Location::Travel { .. }) => 2.0 * xp::HOP_SECS,
+            // on another map: the hops, then the walk from where they leave us to the NPC, and
+            // on from there (2026-11-29: a flat 180 s from wherever we stood made the quest on the
+            // other map always the cheaper one; 556 teleported back and forth 173 times)
+            Some(Location::Travel { hop, .. }) => {
+                let Some(spot) = self.data.quests.spawns.get(&npc).into_iter().flatten().find(|s| s.map_id != world.world_id) else {
+                    return 2.0 * xp::HOP_SECS;
+                };
+                let at = Position { x: spot.x, y: spot.y, z: spot.z, heading: 0 };
+                let arrival = match hop {
+                    Hop::Teleporter { loc_id } => self.data.travel.teleport_locations.get(&loc_id).filter(|p| p.map_id == spot.map_id),
+                    Hop::Portal { .. } => None,
+                };
+                let walk = match arrival {
+                    Some(p) => pace.walk_secs(Position { x: p.x, y: p.y, z: p.z, heading: 0 }.distance(&at)),
+                    None => pace.walk_secs(OTHER_MAP_WALK),
+                };
+                *from = at;
+                2.0 * xp::HOP_SECS + walk
+            }
             None => xp::STEP_SECS,
         }
     }
@@ -1871,6 +1908,36 @@ impl Brain {
         offers
     }
 
+    /// The rings of `s` on this map, as a task.
+    fn rings_task(&self, world: &World, quest: u32, s: &QuestScript) -> Option<Task> {
+        let rings: Vec<([f32; 3], [f32; 3])> = s
+            .rings
+            .iter()
+            .filter_map(|name| self.data.travel.rings.get(name))
+            .filter(|r| r.map_id == world.world_id)
+            .map(|r| (r.center, r.normal))
+            .collect();
+        (!rings.is_empty()).then_some(Task::Rings { quest, rings })
+    }
+
+    /// A timed quest at one of its ring steps (`QuestScript::ring_vars`): the rings, now.
+    fn ring_run(&self, world: &World, q: &QuestEntry, s: &QuestScript, rings_done: bool) -> Option<Task> {
+        if q.status != quest_status::START || rings_done || !s.timed() || !s.ring_vars.iter().any(|&v| q.at_step(v)) {
+            return None;
+        }
+        let Some(Task::Rings { quest, mut rings }) = self.rings_task(world, q.quest_id, s) else { return None };
+        // one ring per step, in order: from the ring of the step we are at (a run cut short
+        // goes on where it stopped, the earlier rings no longer count)
+        let mut steps = s.ring_vars.clone();
+        steps.sort_unstable();
+        if steps.len() == rings.len() {
+            if let Some(k) = steps.iter().position(|&v| q.at_step(v)) {
+                rings.drain(..k);
+            }
+        }
+        Some(Task::Rings { quest, rings })
+    }
+
     fn active_task(&mut self, world: &World, q: &QuestEntry) -> Option<Task> {
         let data = self.data.clone();
         let t = data.quests.get(q.quest_id)?;
@@ -1906,6 +1973,12 @@ impl Brain {
                     return Some(Task::EquipItem { quest, item });
                 }
             }
+        }
+        // a ring run on the clock (1044/2042: 70 s from the talk): straight into the air, before
+        // any talk, the hinted NPC's too (its page only says "hurry") (2026-11-29: bots talked to the other NPCs first, took off 50 s late and timed
+        // out at the 5th of 6 rings, 41 Asmodians 14-166 times each)
+        if let Some(task) = self.ring_run(world, q, s, rings_done) {
+            return Some(task);
         }
 
         if q.status == quest_status::REWARD {
@@ -2045,15 +2118,8 @@ impl Brain {
             return Some(task);
         }
         if !s.rings.is_empty() && !rings_done {
-            let rings: Vec<([f32; 3], [f32; 3])> = s
-                .rings
-                .iter()
-                .filter_map(|name| data.travel.rings.get(name))
-                .filter(|r| r.map_id == world.world_id)
-                .map(|r| (r.center, r.normal))
-                .collect();
-            if !rings.is_empty() {
-                return Some(Task::Rings { quest, rings });
+            if let Some(task) = self.rings_task(world, quest, s) {
+                return Some(task);
             }
         }
         if let Some(&skill) = s.skills.iter().find(|sk| !cast.contains(sk)) {
@@ -3096,6 +3162,59 @@ mod tests {
         let auto = data.quests.quests.values().filter(|t| auto_started(t)).count();
         let dropped = data.quests.quests.values().filter(|t| auto_started(t) && (t.is_campaign() || t.is_side())).count();
         eprintln!("auto-started java quests: {auto} ({dropped} campaign/side)");
+    }
+
+    /// Against the server data: 2042's ring run (70 s timer) goes before any talk, from the
+    /// ring of the step we are at; not before the talk that starts it, nor after a time-out.
+    #[test]
+    fn ring_runs_go_first_on_the_clock() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let s = &data.quests.get(2042).unwrap().script;
+        assert!(s.timed());
+        let mut steps = s.ring_vars.clone();
+        steps.sort_unstable();
+        assert_eq!(steps, vec![2, 3, 4, 5, 6, 7]);
+        let mut brain = Brain::new(data.clone(), QuestFocus::CampaignFirst, Race::Asmodian, 11);
+        let mut world = World::new(1, 220020000, Position { x: 263.0, y: 2290.0, z: 450.0, heading: 0 });
+        world.stats.level = 25;
+        let at = |vars: u32| QuestEntry { quest_id: 2042, status: quest_status::START, vars };
+        let rings = |task: Option<Task>| match task {
+            Some(Task::Rings { rings, .. }) => Some(rings.len()),
+            _ => None,
+        };
+        assert_eq!(rings(brain.active_task(&world, &at(2))), Some(6));
+        assert_eq!(rings(brain.active_task(&world, &at(4))), Some(4), "on from the third ring");
+        assert_eq!(rings(brain.active_task(&world, &at(1))), None, "the talk starts the clock");
+        assert_eq!(rings(brain.active_task(&world, &at(9))), None, "timed out: the talk again");
+        // flown at this step already: the rest of the quest's ways
+        world.quests.insert(2042, at(2));
+        brain.rings_flown(&world, 2042);
+        assert_eq!(rings(brain.ring_run(&world, &at(2), s, true)), None);
+    }
+
+    /// Against the server data: an NPC on another map costs the hops and the walk from where they
+    /// leave us, and the walk on goes from there (556 ping-ponged Eltnen <-> Heiron).
+    #[test]
+    fn other_map_legs_count_the_walk_there() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let brain = Brain::new(data.clone(), QuestFocus::Fastest, Race::Elyos, 11);
+        // at Eltnen's teleporter, as 556 after its hop
+        let mut world = World::new(1, 210020000, Position { x: 344.6, y: 2725.9, z: 264.2, heading: 0 });
+        world.stats.level = 39;
+        world.inventory.insert(7, (KINAH, 10_000_000));
+        for t in data.quests.quests.values().filter(|t| t.min_level < 30) {
+            world.completed.insert(t.id, 1);
+        }
+        let pace = PaceView::prior(39);
+        // 205229 stands in Heiron
+        assert!(matches!(brain.locate(&world, 205229), Some(Location::Travel { .. })));
+        let mut from = world.position;
+        let far = brain.leg(&world, &pace, &mut from, 205229);
+        let spot = data.quests.spots(205229, 210040000).next().unwrap();
+        assert_eq!((from.x, from.y), (spot.x, spot.y), "the walk on starts at the NPC");
+        assert!(far > 2.0 * xp::HOP_SECS + 1.0, "{far}");
     }
 
     #[test]

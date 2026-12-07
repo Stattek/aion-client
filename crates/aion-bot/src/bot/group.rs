@@ -256,6 +256,8 @@ pub(super) enum FollowerTurn {
 
 #[derive(Debug)]
 pub(super) struct GroupPlan {
+    /// This turn: our own quests stay on this map (the leader's, out of reach).
+    stay: Option<u32>,
     deaths: Vec<Instant>,
     /// Our recruitment is up since (solo), or we keep one up as leader.
     recruiting: Option<Instant>,
@@ -380,6 +382,7 @@ impl GroupPlan {
             rand::thread_rng().gen_range(5..30)
         };
         Self {
+            stay: None,
             // as if it had died enough already
             deaths: if recruit_now {
                 vec![now; STRUGGLE_DEATHS]
@@ -741,8 +744,11 @@ impl Bot<'_> {
             .world
             .quest(quest)
             .map_or(0, |q| (q.status as u64) << 32 | q.vars as u64);
+        // (rings are flown alone, and on a timer for the Abyss entry quests: 2026-11-29 a member
+        // talked the 70 s timer on and went back to following, 166 times)
         let solo = self.brain.as_ref().is_some_and(|b| b.data().solo(quest))
-            || self.in_solo_instance(self.world.world_id);
+            || self.in_solo_instance(self.world.world_id)
+            || matches!(task, Task::Rings { .. });
         let need = self.brain.as_ref().and_then(|b| b.data().group_need(quest));
         let distance = at.distance(&self.world.position);
         Some(Want {
@@ -810,8 +816,16 @@ impl Bot<'_> {
         self.party_goal().and_then(|(instance, _)| instance)
     }
 
-    /// In a group: who drives our quests now, and what we do this turn.
+    /// In a group: who drives our quests now, and what we do this turn. (Our own quests stay
+    /// on this map only when this turn says so: `GroupPlan::stay`.)
     pub(super) fn group_turn(&mut self, s: &Session) -> Result<GroupTurn, ClientError> {
+        self.group_plan.stay = None;
+        let turn = self.group_turn_inner(s);
+        self.set_stay(self.group_plan.stay);
+        turn
+    }
+
+    fn group_turn_inner(&mut self, s: &Session) -> Result<GroupTurn, ClientError> {
         let Some((gid, leader, mut members)) = self.world.group.as_ref().map(|g| {
             (
                 g.id,
@@ -919,11 +933,27 @@ impl Bot<'_> {
                 };
                 return Ok(GroupTurn::Busy);
             }
-            FollowerTurn::LeaderOutOfReach => GroupTurn::Free,
+            // among bots: our own things meanwhile, here when we are on the leader's map (a quest
+            // elsewhere and the way back to the leader make a loop)
+            FollowerTurn::LeaderOutOfReach => {
+                let leader_map = self.world.group.as_ref().and_then(|g| g.members.get(&g.leader)).map(|m| m.info.map_id);
+                let here = self.world.world_id;
+                self.group_plan.held_since = None;
+                self.set_unlock(Vec::new());
+                self.group_plan.stay = Some(here).filter(|m| leader_map == Some(*m));
+                return Ok(GroupTurn::Free);
+            }
         };
         self.group_plan.held_since = None;
         self.set_unlock(Vec::new());
         Ok(turn)
+    }
+
+    /// Our own quests anywhere again (`Brain::set_stay`).
+    pub(super) fn set_stay(&mut self, map: Option<u32>) {
+        if let Some(brain) = self.brain.as_mut() {
+            brain.set_stay(map);
+        }
     }
 
     /// Our quests work only towards these (`Brain::set_unlock`; empty: as usual).

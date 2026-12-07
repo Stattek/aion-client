@@ -150,6 +150,9 @@ pub struct QuestScript {
     pub equip_vars: Vec<(u8, u8)>,
     /// Flying rings to pass (`registerOnPassFlyingRings`).
     pub rings: Vec<String>,
+    /// Quest var 0 steps a ring pass takes us on from (`onPassFlyingRingEvent` →
+    /// `changeQuestStep(env, from, …)`): the steps of a ring run (1044/2042: 2-7, on a timer).
+    pub ring_vars: Vec<u8>,
     /// Windstream ids (path × 1000 + n) whose entry the handler checks (`onEnterWindStreamEvent`).
     pub windstreams: Vec<u32>,
     /// Instances the handler sends the player into on their own
@@ -947,6 +950,14 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
                 let to = if &c[3] == "<=" { hi.saturating_add(1) } else { hi };
                 if from < to && !s.kill_vars.contains(&(from, to)) {
                     s.kill_vars.push((from, to));
+                }
+            }
+        }
+        if let Some(body) = method_body(&text, "onPassFlyingRingEvent") {
+            for c in RE_KILL_STEP.captures_iter(body) {
+                let Ok(from) = c[1].parse::<u8>() else { continue };
+                if !s.ring_vars.contains(&from) {
+                    s.ring_vars.push(from);
                 }
             }
         }

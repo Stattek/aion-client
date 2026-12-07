@@ -192,6 +192,33 @@ pub(super) fn sell_wanted(test: bool, free: usize, near: bool, stuck: bool) -> b
     test || (near && free <= NEAR_FREE) || free <= LOW_FREE || (free == 0 && stuck)
 }
 
+/// Potion kinds of each sort (`Consumable` HP, MP, HP+MP) worth a slot.
+const POTION_KINDS: usize = 2;
+
+/// Of the potions we hold `(item id, sort, item level)`, the ones to keep: per sort the
+/// `POTION_KINDS` strongest we can drink at `level` (`consumables` drinks the strongest).
+/// The weaker and the ones not drinkable yet go to the merchant.
+fn potions_to_keep(level: u8, held: impl Iterator<Item = (u32, Consumable, u8)>) -> HashSet<u32> {
+    let mut by_sort: HashMap<Consumable, Vec<(u8, u32)>> = HashMap::new();
+    for (item, sort, item_level) in held {
+        if item_level <= level {
+            by_sort.entry(sort).or_default().push((item_level, item));
+        }
+    }
+    let mut keep = HashSet::new();
+    for mut rows in by_sort.into_values() {
+        rows.sort_unstable_by(|a, b| b.cmp(a));
+        rows.dedup();
+        keep.extend(rows.into_iter().take(POTION_KINDS).map(|(_, item)| item));
+    }
+    keep
+}
+
+/// A stigma whose skill groups we wear already.
+fn worn(t: &aion_data::ItemTemplate, worn_groups: &[String]) -> bool {
+    t.stigma.as_ref().is_some_and(|s| !s.groups.is_empty() && s.groups.iter().all(|g| worn_groups.contains(g)))
+}
+
 /// The broker stacks held for the next broker visit: the `BROKER_HOLD` most valuable.
 fn held(stacks: &[Stack]) -> HashSet<u32> {
     let mut rows: Vec<&Stack> = stacks.iter().filter(|s| s.broker && !s.keep).collect();
@@ -293,7 +320,23 @@ impl Bot<'_> {
         let buffs = buffs_for(magical);
         // cube full by the server's count: keep only what we can't do without
         let tight = self.server_full();
-        self.cube_stacks()
+        let level = self.world.stats.level.min(255) as u8;
+        // the potions worth carrying: the strongest we can drink, a couple of kinds each (2026-11-29:
+        // 10-15 kinds kept, outgrown ones too, and sale trips sold nothing)
+        let potions = potions_to_keep(
+            level,
+            self.cube_stacks().filter_map(|(_, item, _)| items.get(item)).filter_map(|t| match t.consumable() {
+                Some(Consumable::Buff(_)) | None => None,
+                Some(kind) => Some((t.id, kind, t.level)),
+            }),
+        );
+        // one of each stigma, and none for skill groups we already wear
+        let worn_groups = self.worn_stigma_groups();
+        let mut stigmas_seen: HashSet<u32> = HashSet::new();
+        let mut stacks: Vec<(u32, u32, u64)> = self.cube_stacks().collect();
+        stacks.sort_unstable();
+        stacks
+            .into_iter()
             .map(|(object_id, item_id, count)| {
                 let t = items.get(item_id);
                 // quest items (182…, not sellable) never sell; the 182… monster junk (`junk_*`,
@@ -303,16 +346,19 @@ impl Bot<'_> {
                     Some("quest")
                 } else if item_id / 1_000_000 == 182 && !t.is_some_and(|t| t.sellable()) {
                     Some("182")
-                } else if t.is_some_and(|t| self.stigma_of_our_class(t) || super::stigma::gives_stigmas(brain.data(), t.id, 1)) {
+                } else if t.is_some_and(|t| super::stigma::gives_stigmas(brain.data(), t.id, 1)) {
                     Some("stigma")
+                } else if t.is_some_and(|t| self.stigma_of_our_class(t) && !worn(t, &worn_groups)) {
+                    stigmas_seen.insert(item_id).then_some("stigma")
                 } else if t.is_none() {
                     (!tight).then_some("unknown")
                 } else {
                     t.and_then(|t| match t.consumable() {
                         Some(Consumable::Buff(b)) => (!tight && buffs.contains(&b)).then_some("buff"),
-                        Some(Consumable::Mp) if tight => magical.then_some("potion"),
-                        Some(_) => Some("potion"),
-                        None => self.gear_gain(t).is_some_and(|(_, new, current)| current.is_none_or(|c| new > c)).then_some("upgrade"),
+                        Some(Consumable::Mp) if tight => (magical && potions.contains(&t.id)).then_some("potion"),
+                        Some(_) => potions.contains(&t.id).then_some("potion"),
+                        // (what `gear_tick` would put on, not every small gain it never swaps for)
+                        None => self.gear_gain(t).is_some_and(|(_, new, current)| super::gear::worth_it(new, current)).then_some("upgrade"),
                     })
                 };
                 let keep = why.is_some();
@@ -367,7 +413,10 @@ impl Bot<'_> {
         let on_quest = self.on_quest();
         if self.bags.pending.is_none() && (test || free <= NEAR_FREE) {
             let stacks = self.stacks();
-            let sell = stacks.iter().any(|s| !s.keep && s.sellable);
+            // what the sale would take, not just anything sellable: stacks held for the broker
+            // and price-less ones stay (2026-11-29: 141 trips sold nothing, 507 tried 3 merchants
+            // in a row)
+            let sell = !to_sell(&stacks, !self.server_full()).is_empty();
             let stuck = to_drop_on_the_way(&stacks, 1).is_empty();
             if let Some(m) = self.nearest_merchant().filter(|_| sell || test) {
                 let distance = m.spot.distance(&self.world.position);
@@ -688,6 +737,14 @@ mod tests {
         assert_eq!(room_for_drops(&stacks, 2, &[1000, 400]), Vec::<u32>::new());
         // a kept stack (quest, upgrade, …) is never thrown away
         assert!(!room_for_drops(&stacks, 0, &[u64::MAX / 2; 4]).contains(&4));
+    }
+
+    /// Per sort the two strongest potions we can drink stay; weaker and too-high ones go.
+    #[test]
+    fn only_the_best_potions_are_kept() {
+        let held = [(1, Consumable::Hp, 10), (2, Consumable::Hp, 20), (3, Consumable::Hp, 30), (4, Consumable::Hp, 45), (5, Consumable::Mp, 10), (2, Consumable::Hp, 20)];
+        let keep = potions_to_keep(32, held.into_iter());
+        assert_eq!(keep, HashSet::from([3, 2, 5]));
     }
 
     #[test]

@@ -188,6 +188,8 @@ const QUEST_RELOG: &str = "relogging to reset quest";
 /// leaves the fly area or runs out of flight time, and refuses a take-off within 10 s of the last.
 const ASCENSION_QUESTS: [u32; 2] = [1006, 2008];
 const FLY_REUSE: Duration = Duration::from_secs(11);
+/// A flight for an object (`Bot::fly_then`) that ends this close to it gets to it.
+const FLY_THEN_REACH: f32 = 6.0;
 /// Cruise heights above the higher end tried, highest first.
 const CRUISE_HEIGHTS: [f32; 4] = [25.0, 15.0, 8.0, 4.0];
 /// Falls shorter than 10 m do no damage (`PlayerMoveController.MIN_FALL_DAMAGE_HEIGHT`): the
@@ -605,6 +607,16 @@ impl Goal {
     }
 }
 
+/// The object goal a flight to it keeps for its end (`Bot::fly_then`): a portal, a talk, a use.
+fn then_goal(goal: &Goal) -> Option<Goal> {
+    match *goal {
+        Goal::Hop { object_id, hop, quest } => Some(Goal::Hop { object_id, hop, quest }),
+        Goal::Talk { object_id, npc, quest } => Some(Goal::Talk { object_id, npc, quest }),
+        Goal::Use { object_id, quest } => Some(Goal::Use { object_id, quest }),
+        _ => None,
+    }
+}
+
 /// When a fight last got anywhere: `TARGET_TIMEOUT` counts from here.
 #[derive(Debug, Clone, Copy)]
 struct FightClock {
@@ -786,6 +798,9 @@ struct Bot<'a> {
     fly_ready_at: Instant,
     /// Standing still until then for flight time to come back, before a flight a walk needs.
     fly_wait_until: Option<Instant>,
+    /// What a flight is for when it flies to an object no walk reaches (a portal up in the air,
+    /// 730061's Heiron gate 47 m up): that goal, and where it is. Taken at the flight's end.
+    fly_then: Option<(Goal, Position)>,
     /// Our flying speed without slows, worked out at the last take-off.
     fly_base: Option<f32>,
     /// The chain of flights we are on (island hopping).
@@ -954,6 +969,7 @@ async fn play(
         quest_walk: None,
         fly_ready_at: Instant::now(),
         fly_wait_until: None,
+        fly_then: None,
         fly_base: None,
         air_plan: airways::AirPlan::default(),
         took_off_at: None,
@@ -2020,6 +2036,12 @@ impl Bot<'_> {
                         match self.air_route(from, to) {
                             Some(AirRoute::Go(corners)) => {
                                 info!(quest, ?to, "no path: flying");
+                                // the object we fly to is used up there, not landed under
+                                // (2026-11-29: 552 flew to the floating Heiron gate 65 times, hovered,
+                                // landed, and walked back to fly again)
+                                // (on the ground the landing and a last walk do; up in the air
+                                // there is nothing to walk on)
+                                self.fly_then = then_goal(&goal).filter(|_| self.in_the_air(to)).map(|g| (g, to));
                                 // (quest 0: sieges, which plan their own way)
                                 if quest == 0 {
                                     return self.take_off(s, corners, Goal::FlyTo { quest });
@@ -3021,6 +3043,13 @@ impl Bot<'_> {
                 self.state = State::Idle { until: now + Duration::from_secs(3) };
             }
             Task::Rings { quest, rings } => {
+                // just landed: wait out the few seconds rather than wander off hunting (a ring
+                // run is on a timer; 2026-11-29 that cost 20-30 s per try)
+                if self.is_daeva() && !self.world.flying && now < self.fly_ready_at {
+                    info!(quest, wait_ms = (self.fly_ready_at - now).as_millis() as u64, "rings: waiting to take off");
+                    self.state = State::Idle { until: self.fly_ready_at };
+                    return Ok(true);
+                }
                 if !self.can_take_off() {
                     return Ok(false);
                 }
@@ -3397,6 +3426,17 @@ impl Bot<'_> {
                 if finished {
                     self.world.position = mover.destination();
                     let goal = std::mem::replace(goal, Goal::Wander);
+                    // a flight that was for an object: that object's goal now, if we got to it
+                    let goal = match goal {
+                        Goal::FlyTo { quest } => match self.fly_then.take() {
+                            Some((then, at)) if at.distance(&self.world.position) <= FLY_THEN_REACH => {
+                                debug!(quest, goal = ?then, "flown to the goal");
+                                then
+                            }
+                            _ => Goal::FlyTo { quest },
+                        },
+                        goal => goal,
+                    };
                     self.state = match goal {
                         Goal::Attack(target) => return self.start_attacking(s, target),
                         Goal::Loot(corpse) => {
@@ -3958,8 +3998,9 @@ impl Bot<'_> {
                     return Ok(());
                 }
             } else {
-                // (out of the party: no leader to open a way to)
+                // (out of the party: no leader to open a way to, nor to stay near)
                 self.set_unlock(Vec::new());
+                self.set_stay(None);
             }
             // `--instance-first`: with a party, to the instance
             if self.instance_first_step(s)? {

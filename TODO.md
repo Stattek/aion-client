@@ -850,3 +850,37 @@ Bot behaviour still to build, in order.
     To check live: the spirit follows (CM_SUMMON_MOVE accepted, no 50 m releases), its attacks land (no
     AuditLogger "speed up summon auto-attack"), orders are carried out, Spiritmaster deaths per kill.
     Not done: Ranger traps (SUMMONTRAP), Gladiator banners; the spirit's own effects (not tracked).
+
+33. **Run review 2026-11-29** (logs/aion-bots-20261129-172841.log, 87 bots, 3 h 56 min, master 742a99d).
+    Built on branch `run-fixes-1129` (unit/data-tested, NOT live-tested):
+    1. Abyss entry ring quests 1044/2042 never handed in (41 Asmodians timed out of 2042 14-166 times;
+       Elyos 1044 the same). After the timer talk the bot talked to the hinted NPC (page 3143) and
+       the other NPCs first, then the Rings task failed during FLY_REUSE and it went hunting: it
+       took off ~50 s late and timed out at ring 5 of 6. Group members went back to following.
+       Fix: aion-data `QuestScript.ring_vars` (`onPassFlyingRingEvent` steps); `Brain::ring_run`
+       goes first in `active_task` for a timed quest at a ring step, from that step's ring on;
+       the Rings task waits out FLY_REUSE ("rings: waiting to take off"); a Rings want is `solo`
+       (members step away). Test `ring_runs_go_first_on_the_clock`.
+    2. The floating Heiron Abyss gate 730061 (47 m up) was flown to ~200 times (552: 65) and never
+       used: no walk path → `FlyTo`, which dropped the Hop goal; it hovered, landed, walked back.
+       Fix: `Bot.fly_then` keeps a Hop/Talk/Use goal for a flight to a spot in the air; the flight's
+       end within `FLY_THEN_REACH` (6 m) runs that goal's arrival.
+    3. Followers ping-ponged between the leader's map and their own quest's map (576: 109 teleport
+       pairs, 504: 52), every 9 s, paying each time: no walk path to the leader → `Free` → own quest
+       on another map. Fix: `Brain::set_stay` (own routes off this map shut) while on the leader's
+       map with the leader out of reach (`GroupPlan.stay`, cleared every other turn / out of a group).
+    4. `--quests fastest` ping-ponged between quests on two maps (556: 173 teleports; 516, 548):
+       `leg` priced another map's NPC at a flat 180 s and didn't move `from`. Fix: the hops + the walk
+       from the teleport's arrival point (`teleport_locations`; else `OTHER_MAP_WALK` 500 m) to the
+       NPC, and the walk on starts there. Test `other_map_legs_count_the_walk_there`.
+    5. 141 merchant trips sold nothing (507: 3 merchants in a row), 2994 throw-aways, 122 cube-full:
+       the sale trigger counted stacks `to_sell` leaves out (held for the broker, price 0), and the
+       keep rules kept every potion kind (10-15), every stigma copy and every small upgrade. Fix:
+       trigger = `!to_sell(..).is_empty()`; `potions_to_keep` (2 strongest drinkable per sort), one
+       of each stigma and none for worn groups, "upgrade" only if `gear::worth_it`. Test
+       `only_the_best_potions_are_kept`.
+    Not fixed: 263 of 366 spirit losses follow a teleport (fewer with 2-4); 26/399 summons brought no
+    spirit; quest-share refusals 1100002/1100003 ~1300 each; deaths 465 (350 to monsters at or below
+    our level: combat tuning).
+    Live checks: 2042/1044 `status=4`; a portal use at 730061 (552); no repeated `teleport select`
+    pairs (556, 576 + leader); no `selling stacks=0`.

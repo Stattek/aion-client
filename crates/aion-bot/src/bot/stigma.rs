@@ -147,7 +147,7 @@ impl Bot<'_> {
     }
 
     /// Skill groups of the stigmas we wear.
-    fn worn_stigma_groups(&self) -> Vec<String> {
+    pub(super) fn worn_stigma_groups(&self) -> Vec<String> {
         self.world
             .equipped
             .iter()
