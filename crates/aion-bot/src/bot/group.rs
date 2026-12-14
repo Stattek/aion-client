@@ -1572,15 +1572,17 @@ impl Bot<'_> {
         self.heal_skip.retain(|_, until| now < *until);
         wounded.retain(|w| !self.heal_skip.contains_key(&w.0));
         let puller = self.puller();
-        let pick = pick_wounded(&wounded, puller);
-        let Some(&(target, hp, damage, distance, _)) = pick else {
-            return Ok(false);
-        };
-        let me = target == self.world.me;
-        let Some(choice) =
-            book.choose_heal(self.world.stats.mp, distance, me, &self.world.inventory)
-        else {
-            return Ok(false);
+        // the most needy one our heals reach: one out of range (heals reach 25 m, members count
+        // to 40 m) no longer stops every heal, ours included (TODO 34.8)
+        let (target, hp, damage, me, choice) = loop {
+            let Some(&(target, hp, damage, distance, _)) = pick_wounded(&wounded, puller) else {
+                return Ok(false);
+            };
+            let me = target == self.world.me;
+            if let Some(choice) = book.choose_heal(self.world.stats.mp, distance, me, &self.world.inventory) {
+                break (target, hp, damage, me, choice);
+            }
+            wounded.retain(|w| w.0 != target);
         };
         // (not a member who is being hit: 2026-11-27 Chanter 549 left its Assassin under 9081 for
         // that, and the Assassin died; nor ourselves while something attacks us)

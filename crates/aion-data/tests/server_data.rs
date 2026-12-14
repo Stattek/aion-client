@@ -111,6 +111,8 @@ fn poeta_quests() {
     assert!(plot.button_vars.contains(&(203668, 39, vec![5])), "{:?}", plot.button_vars);
     assert!(plot.button_vars.contains(&(203668, 10002, vec![1, 5])), "{:?}", plot.button_vars);
     assert_eq!(plot.max_step, Some(5));
+    // 2288's hand-in at var 4 is an inline `qs.getQuestVarById(0) == 4` (TODO 34.7)
+    assert_eq!(q.get(2288).unwrap().script.max_step, Some(4));
 
     // side quests: XML scripts
     let hunt = q.get(1102).unwrap();
@@ -118,6 +120,11 @@ fn poeta_quests() {
     assert_eq!(hunt.script.kind, "monster_hunt");
     assert_eq!(hunt.script.start_npcs, vec![203057]);
     assert_eq!(hunt.kills[0].npc_ids, vec![210133, 210134]);
+    // data-driven kills: 20031 counts 10 in var 1 at step 8 only; seq replaces var; counts past 255
+    let gelk = q.get(20031).unwrap();
+    assert!(gelk.data_driven);
+    assert_eq!((gelk.kills[0].step, gelk.kills[0].var, gelk.kills[0].count), (8, 1, 10));
+    assert!(q.quests.values().flat_map(|t| &t.kills).any(|k| k.count == 500), "count 500 parsed");
     let collect = q.get(1103).unwrap();
     assert_eq!(collect.script.end_npcs, vec![203057]);
     assert_eq!(collect.drops, vec![aion_data::QuestDrop { npc: 700105, item: 182200201, step: None }]);

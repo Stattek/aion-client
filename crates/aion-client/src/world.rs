@@ -773,7 +773,8 @@ impl World {
                     self.ground_speed = Some(*speed);
                 }
             }
-            ServerPacket::Emotion { sender, speed, .. } if *sender == self.me && !self.on_transport && *speed > 0.0 => {
+            // (not DIE: it carries the speed too, and has its own arm below)
+            ServerPacket::Emotion { sender, emotion: e, speed, .. } if *sender == self.me && *e != emotion::DIE && !self.on_transport && *speed > 0.0 => {
                 if self.flying {
                     self.fly_speed = Some(*speed);
                 } else {
@@ -856,6 +857,7 @@ impl World {
             }
             ServerPacket::Die { .. } => {
                 self.dead = true;
+                self.resting = false;
                 return Some(WorldEvent::IDied);
             }
             ServerPacket::LootStatus { object_id, status } => {
@@ -1032,6 +1034,17 @@ mod tests {
         w.apply(&look(1));
         w.npcs.get_mut(&70).unwrap().dead = true;
         assert_eq!(w.targeting_me(Duration::from_secs(20)).count(), 0, "dead");
+    }
+
+    /// Our own death emotion carries our speed (the server sends it on every SM_EMOTION); it is
+    /// still a death, not a speed change (TODO 34.2).
+    #[test]
+    fn own_death_emotion_with_speed_is_a_death() {
+        let mut w = World::new(1, 1, Position::default());
+        w.resting = true;
+        let die = ServerPacket::Emotion { sender: 1, emotion: emotion::DIE, speed: 6.0, target: None };
+        assert!(matches!(w.apply(&die), Some(WorldEvent::IDied)));
+        assert!(w.dead && !w.resting);
     }
 
     #[test]

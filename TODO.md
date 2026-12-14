@@ -890,34 +890,41 @@ Bot behaviour still to build, in order.
     Found clean: packet layouts vs the server's readImpl/writeImpl, crypto and framing, `Reader` bounds
     (server input can't panic), `.nav` v1/v2, tile maths and coordinate swaps, start-condition OR/AND,
     route visited-sets, float sorts (`total_cmp`), `Instant` maths, chat rate limits, driver choice.
-    Tier 1 (bots stuck, dying or wasting hours):
+    Tier 1 (bots stuck, dying or wasting hours) - all fixed, `make test` green, NOT live-tested:
     1. **Dead bot never revives after dying mid identify/soul-bind.** `bot.rs` step: `gear_tick`, the only
        place that times `gear.using` out, is skipped while Dead, and `gear.busy()` returns early every step.
-       Fix: clear `gear.using` on `IDied`; no busy check while Dead.
+       Fixed: `GearPlan::cancel` on `IDied`; no busy check while Dead.
     2. **Our own DIE emotion never handled.** `aion-client/src/world.rs`: the catch-all own-speed `Emotion`
        arm comes before the `emotion::DIE` arm (DIE carries the speed), so `dead`/`resting`/`IDied` only
        come from SM_DIE (500 ms later, none with a pending auto-revive teleport); `Die` doesn't clear
-       `resting`. Fix: DIE arm first; `Die` sets `resting = false`.
+       `resting`. Fixed: the own-speed arm skips DIE; `Die` sets `resting = false`. Test
+       `own_death_emotion_with_speed_is_a_death`.
     3. **Sell job never ends after 2 failed sales.** `bot/bags.rs` `bag_step`: `failed_sales >= 2` with
        free > `DISCARD_AT` returns with `pending` still set → Sell stays running, every other job starves.
-       Fix: give the plan up there.
+       Fixed: the plan is dropped there, and no new one is made while `failed_sales >= 2`.
     4. **Potions sold below level 10** (dd984ad). `bags.rs` `potions_to_keep` keeps `item_level <= level`;
        every potion is level 10+, `restock` buys at `level.max(10)` → bought and sold every visit.
-       Fix: the same `level.max(10)`.
+       Fixed: the same `level.max(10)`. Test `only_the_best_potions_are_kept` (level 5).
     5. **Kill objectives ignore `step`/`seq`.** aion-data `QuestKill` has only var/count; the server counts
        kills only at var0 == step and `seq > 0` replaces the var (MonsterHunt). 10031/10034/10035/
        20031-20035/20504 hunt kills that never count, shelve, repeat. Var 4 read without `counter()`.
-       Fix: parse both, chase only at `step == 0 || var0 == step`, var 4 via the counter.
+       Fixed: `QuestKill.step`, `seq` → var, `count` u16 (one is 500: it parsed as 1), `QuestTemplate.data_driven`;
+       `QuestKill::counts_now`/`progress`/`left` (next vars as higher digits, var 4 from the top byte);
+       active_task chases only kills that count now, the estimate counts earlier steps done. Tests
+       `kill_counters_like_the_server`, server_data 20031.
     6. **Fallback routes skip the shut-door and enemy-shield checks.** `bot.rs` move_to_at: only the first
        path is checked; `within_reach`, leaps, `last_stretch`/`first_stretch`, `walk_then_leap`, way-off
-       paths can walk through a fortress shield (kills) or a shut door. Fix: check every route used.
+       paths can walk through a fortress shield (kills) or a shut door. Fixed: `Bot::route_blocked` /
+       `leap_blocked` (walk + leap segment) on within_reach, both leaps, the stretches and `way_off`.
     7. **`max_step` misses `qs.getQuestVarById(0) == N`.** aion-data quests.rs: 2288, 30227, 30327 are
-       shelved an hour as "stuck past its last step". Fix: count those comparisons too.
+       shelved an hour as "stuck past its last step". Fixed: `RE_VAR_CMP` takes them. Tests `max_steps`,
+       server_data 2288.
     8. **Healer heals no one when the lowest member is out of range.** `bot/group.rs` try_heal_group:
-       candidates to 40 m, heal range 25 m → `Ok(false)` every step. Fix: only members in heal range.
+       candidates to 40 m, heal range 25 m → `Ok(false)` every step. Fixed: the neediest one a heal
+       reaches (out-of-reach picks dropped in turn).
     9. **Stale `stranded` logs out bots already out of the instance.** `bot.rs`: cleared only in the brain
        block of choose_turn; after the 30 s leave a long sale/rest/follow → STRANDED relog at 180 s and
-       675 s offline. Fix: clear it whenever the map isn't an instance.
+       675 s offline. Fixed: the play tick clears it whenever the map isn't an instance.
     Tier 2 (wrong behaviour):
     10. **Phantom own damage from SM_ATTACK_STATUS.** world.rs sets own HP from a truncated percent and
         records the drop as damage → `attacked_now()` blocks resting. Fix: own HP only from SM_STATUPDATE_HP.

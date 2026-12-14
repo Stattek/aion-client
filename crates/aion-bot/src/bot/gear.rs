@@ -191,6 +191,11 @@ impl GearPlan {
         self.using.is_some()
     }
 
+    /// Forgets the identify / soul bind under way (we died: the server cancels it).
+    pub(super) fn cancel(&mut self) {
+        self.using = None;
+    }
+
     /// Counts a failed identify / soul bind; the last allowed one marks the item refused.
     fn failed(&mut self, obj: u32, now: Instant) {
         let tries = self.tries.entry(obj).or_insert(0);

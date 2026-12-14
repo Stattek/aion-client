@@ -17,12 +17,47 @@ use regex::Regex;
 use crate::motion::attr;
 use crate::{read, DataError, Result};
 
-/// `quest_kill`: kill `count` of `npc_ids`; progress is quest var `var`.
+/// `quest_kill`: kill `count` of `npc_ids`; progress is quest var `var` (and the next ones when
+/// `count` doesn't fit 6 bits). As the server registers it (`MonsterHuntData.register`): `seq`,
+/// when above 0, replaces `var`; a data-driven quest counts the kills only while var 0 is `step`
+/// (`MonsterHunt.onKillEvent`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuestKill {
     pub var: u8,
-    pub count: u8,
+    pub count: u16,
     pub npc_ids: Vec<u32>,
+    pub step: u8,
+}
+
+impl QuestKill {
+    /// Whether kills count now: always for old-style quests, at var 0 == `step` for data-driven
+    /// ones (`var0` read whole, as `getQuestVarById(0)`).
+    pub fn counts_now(&self, data_driven: bool, var0: u8) -> bool {
+        !data_driven || self.step == var0
+    }
+
+    /// Kills counted so far from the packed quest vars (`QuestEntry::vars`): var `var` and, for
+    /// counts past 63, the following vars as higher 6-bit digits (`MonsterHunt.onKillEvent`).
+    pub fn progress(&self, vars: u32) -> u16 {
+        let var_at = |n: u32| if n > 4 { 0 } else { (vars >> (6 * n)) & 0x3f };
+        let mut total = 0u32;
+        let mut end = self.count as u32;
+        let mut n = self.var as u32;
+        loop {
+            total += var_at(n) << ((n - self.var as u32) * 6);
+            end >>= 6;
+            n += 1;
+            if end == 0 {
+                break;
+            }
+        }
+        total.min(u16::MAX as u32) as u16
+    }
+
+    /// Kills still to make (0 when done).
+    pub fn left(&self, vars: u32) -> u16 {
+        self.count.saturating_sub(self.progress(vars))
+    }
 }
 
 /// One `<start_conditions>` block of a quest template (`XMLStartCondition`).
@@ -188,6 +223,8 @@ pub struct QuestTemplate {
     pub cannot_share: bool,
     /// `cannot_giveup`: CM_DELETE_QUEST is refused for it.
     pub cannot_giveup: bool,
+    /// `data_driven`: the server's MonsterHunt counts each `quest_kill` only at its `step`.
+    pub data_driven: bool,
     pub kills: Vec<QuestKill>,
     /// `(item id, count)` to bring.
     pub collect: Vec<(u32, u32)>,
@@ -242,6 +279,7 @@ impl QuestTemplate {
             combine_skillpoint: 0,
             cannot_share: false,
             cannot_giveup: false,
+            data_driven: false,
             kills: Vec::new(),
             collect: Vec::new(),
             drops: Vec::new(),
@@ -512,6 +550,7 @@ fn load_templates(path: &Path) -> Result<HashMap<u32, QuestTemplate>> {
                 q.crafting = q.combine_skill.is_some();
                 q.cannot_share = attr(&e, b"cannot_share").as_deref() == Some("true");
                 q.cannot_giveup = attr(&e, b"cannot_giveup").as_deref() == Some("true");
+                q.data_driven = attr(&e, b"data_driven").as_deref() == Some("true");
                 if let Some(old) = cur.replace(q) {
                     quests.insert(old.id, old);
                 }
@@ -542,11 +581,17 @@ fn load_templates(path: &Path) -> Result<HashMap<u32, QuestTemplate>> {
                     b"noacquired" if in_start_conditions => id_list = Some(1),
                     b"acquired" if in_start_conditions => id_list = Some(2),
                     b"required_title" if in_start_conditions => id_list = Some(3),
-                    b"quest_kill" => q.kills.push(QuestKill {
-                        var: attr(&e, b"var").and_then(|v| v.parse().ok()).unwrap_or(0),
-                        count: attr(&e, b"count").and_then(|v| v.parse().ok()).unwrap_or(1),
-                        npc_ids: attr(&e, b"npc_ids").map(|v| ids(&v)).unwrap_or_default(),
-                    }),
+                    b"quest_kill" => {
+                        let num = |name: &[u8]| attr(&e, name).and_then(|v| v.parse::<u16>().ok());
+                        let seq = num(b"seq").unwrap_or(0);
+                        let var = if seq > 0 { seq } else { num(b"var").unwrap_or(0) };
+                        q.kills.push(QuestKill {
+                            var: var.min(5) as u8,
+                            count: num(b"count").unwrap_or(1),
+                            npc_ids: attr(&e, b"npc_ids").map(|v| ids(&v)).unwrap_or_default(),
+                            step: num(b"step").unwrap_or(0).min(255) as u8,
+                        });
+                    }
                     b"collect_item" if !in_start_conditions => {
                         if let Some(item) = attr(&e, b"item_id").and_then(|v| v.parse().ok()) {
                             q.collect.push((item, attr(&e, b"count").and_then(|v| v.parse().ok()).unwrap_or(1)));
@@ -742,7 +787,8 @@ static RE_BUTTON_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
 
 /// See `QuestScript::max_step`.
 fn max_step(text: &str) -> Option<u8> {
-    static RE_VAR_CMP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bvar\w*\s*(==|>=|<=|!=|>|<)\s*(\d+)").unwrap());
+    // (`qs.getQuestVarById(0) == 4` inline too: 2288's hand-in, TODO 34.7)
+    static RE_VAR_CMP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:\bvar\w*|getQuestVarById\(\s*0\s*\))\s*(==|>=|<=|!=|>|<)\s*(\d+)").unwrap());
     static RE_VAR_SET: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?:setQuestVarById\(\s*0\s*,\s*|setQuestVar\(\s*|(?:changeQuestStep|defaultCloseDialog|checkQuestItems|useQuestObject|defaultOnKillEvent|checkItemExistence)\(env,\s*(?:new\s+int\[\]\s*)?(?:\{[^}]*\},\s*|\w+,\s*)?)(\d+)(?:\s*,\s*(\d+))?").unwrap()
     });
@@ -1332,6 +1378,24 @@ fn load_zones(dir: &Path) -> Result<HashMap<String, ZoneCenter>> {
 
 #[cfg(test)]
 mod tests {
+    /// `MonsterHunt.onKillEvent`: data-driven kills count at their step only; counts past 63 go on
+    /// in the next var; var 4 sits in the top byte (TODO 34.5).
+    #[test]
+    fn kill_counters_like_the_server() {
+        let at_8 = QuestKill { var: 1, count: 10, npc_ids: vec![1], step: 8 };
+        assert!(at_8.counts_now(true, 8) && !at_8.counts_now(true, 7) && at_8.counts_now(false, 0));
+        // var0 8, var1 4
+        let vars = 8 | 4 << 6;
+        assert_eq!((at_8.progress(vars), at_8.left(vars)), (4, 6));
+        // 80 kills in var 2 + var 3: 17 + 1 * 64 = 81 counted
+        let big = QuestKill { var: 2, count: 80, npc_ids: vec![1], step: 0 };
+        assert_eq!(big.progress(17 << 12 | 1 << 18), 81);
+        assert_eq!(big.left(17 << 12 | 1 << 18), 0);
+        // var 4 above bit 24
+        let v4 = QuestKill { var: 4, count: 10, npc_ids: vec![1], step: 0 };
+        assert_eq!(v4.progress(9 << 24), 9);
+    }
+
     #[test]
     fn start_conditions_count_like_the_server() {
         use QuestProgress::*;
@@ -1395,6 +1459,9 @@ mod tests {
         // whole-var values (Ascension)
         assert_eq!(max_step("if (var == 54) changeQuestStep(env, 54, 55, false, -1)"), Some(55));
         assert_eq!(max_step("if (var == 1) qs.setQuestVar(160)"), None);
+        // an inline check of var 0 (2288: the hand-in at 4, the kills move 3 -> 4); other vars don't count
+        assert_eq!(max_step("if (qs.getQuestVarById(0) == 4) x; if (var == 3) qs.setQuestVarById(0, qs.getQuestVarById(0) + 1);"), Some(4));
+        assert_eq!(max_step("if (var == 2) x; if (qs.getQuestVarById(1) == 9) y;"), Some(2));
     }
 
     #[test]

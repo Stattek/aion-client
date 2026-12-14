@@ -1044,7 +1044,10 @@ async fn play(
                     bot.publish_status();
                 }
                 // (not while we are in there with someone we follow: a player's party, a driver)
-                if bot.with_guide_in_instance() {
+                // (nor once out of the instance: the brain block that also clears it may not run
+                // for minutes after the leave, a sale or a rest first, TODO 34.9)
+                let out = bot.travel.as_ref().is_some_and(|t| !t.data.travel.is_instance(bot.world.world_id));
+                if out || bot.with_guide_in_instance() {
                     bot.stranded = None;
                 }
                 if bot.stranded.is_some_and(|(since, _)| since.elapsed() > STRANDED_RELOG) {
@@ -1982,6 +1985,20 @@ impl Bot<'_> {
         Ok(())
     }
 
+    /// A walk from `from` along `path` runs into a door shut for us or an enemy fortress shield
+    /// (the navmesh has neither). Every route we take is checked, not only the first path
+    /// (TODO 34.6).
+    pub(super) fn route_blocked(&mut self, from: Position, path: &[[f32; 3]]) -> bool {
+        self.shut_door_on(from, path).is_some() || self.shield_on(from, path)
+    }
+
+    /// The same for a walk to a leap and the leap itself.
+    pub(super) fn leap_blocked(&mut self, from: Position, path: &[[f32; 3]], leap: &Leap) -> bool {
+        let mut all = path.to_vec();
+        all.extend([leap.from, leap.to]);
+        self.route_blocked(from, &all)
+    }
+
     fn move_to_at(&mut self, s: &Session, to: Position, stop_short: f32, goal: Goal, speed: f32) -> Result<(), ClientError> {
         self.stand_up(s)?;
         if let Some(nav) = self.nav_map() {
@@ -2016,7 +2033,7 @@ impl Bot<'_> {
                 // an NPC we only have to talk to: close enough is enough (a broker on a booth the
                 // navmesh doesn't reach was jumped at from 900 m away, ~600 times, 2026-11-22)
                 if raw.is_none() && goal.talks_to_npc() {
-                    if let Some(path) = within_reach(&nav, from, to, NPC_REACH) {
+                    if let Some(path) = within_reach(&nav, from, to, NPC_REACH).filter(|p| !self.route_blocked(from, p)) {
                         debug!(?goal, ?to, "no path to the NPC's spot: to the nearest point within reach");
                         raw = Some(path);
                     }
@@ -2097,7 +2114,7 @@ impl Bot<'_> {
                     // a jump, drop or glide (Daevas) between pieces of navmesh walking doesn't join
                     if goal.leaps(from.distance(&to)) || (matches!(goal, Goal::Wander) && self.stuck()) {
                         let glide = (self.is_daeva() && Instant::now() >= self.fly_ready_at).then_some(GLIDE_LIMITS);
-                        if let Some((path, leap)) = nav.find_leap([from.x, from.y, from.z], [to.x, to.y, to.z], &LeapLimits { glide, ..Default::default() }).filter(|(_, l)| !self.leap_refused(l)) {
+                        if let Some((path, leap)) = nav.find_leap([from.x, from.y, from.z], [to.x, to.y, to.z], &LeapLimits { glide, ..Default::default() }).filter(|(p, l)| !self.leap_refused(l) && !self.leap_blocked(from, p, l)) {
                             info!(kind = ?leap.kind, from = ?leap.from, to = ?leap.to, ?goal, "no path: leaping");
                             let quest = goal.fly_quest();
                             return self.walk_then_leap(s, &nav, from, path, leap, quest);
@@ -2105,7 +2122,7 @@ impl Bot<'_> {
                         // stuck where nothing joins: most likely ground the navmesh builder missed (a
                         // slope players walk down); walk straight across a gap of up to STUCK_GAP
                         if self.stuck() {
-                            if let Some((path, leap)) = nav.find_leap([from.x, from.y, from.z], [to.x, to.y, to.z], &LeapLimits { gap: STUCK_GAP, ..Default::default() }).filter(|(_, l)| !self.leap_refused(l)) {
+                            if let Some((path, leap)) = nav.find_leap([from.x, from.y, from.z], [to.x, to.y, to.z], &LeapLimits { gap: STUCK_GAP, ..Default::default() }).filter(|(p, l)| !self.leap_refused(l) && !self.leap_blocked(from, p, l)) {
                                 info!(from = ?leap.from, to = ?leap.to, ?goal, "stuck: walking straight off this piece");
                                 let leap = Leap { kind: LeapKind::Drop, ..leap };
                                 return self.walk_then_leap(s, &nav, from, path, leap, goal.fly_quest());
@@ -2120,9 +2137,9 @@ impl Bot<'_> {
                     // the goal stands on a bit of navmesh cut off from the rest (stairs or a ramp
                     // the builder missed): walk to the nearest reachable point, then straight on
                     if goal.detour_quest().is_some() {
-                        if let Some(route) = last_stretch(&nav, from, to) {
+                        if let Some(route) = last_stretch(&nav, from, to).filter(|r| !self.route_blocked(from, r)) {
                             stretch = Some((route, "no path: walking the last stretch straight"));
-                        } else if let Some(route) = first_stretch(&nav, from, to) {
+                        } else if let Some(route) = first_stretch(&nav, from, to).filter(|r| !self.route_blocked(from, r)) {
                             stretch = Some((route, "no path: walking straight off this piece first"));
                         }
                     }
@@ -2292,6 +2309,8 @@ impl Bot<'_> {
                 }
                 self.stop_moving(s)?;
                 self.weapon_drawn = false;
+                // an identify or soul bind dies with us
+                self.gear.cancel();
                 Stats::inc(&self.stats.deaths);
                 STATUS.note_death(self.index);
                 if let Some((killer, at)) = self.world.attacked_by.filter(|(_, at)| at.elapsed() < KILLER_FRESH) {
@@ -3265,8 +3284,9 @@ impl Bot<'_> {
             self.gear_tick(s)?;
             self.profession_tick();
         }
-        // identifying or soul-binding an item: stand still (moving, attacking or casting cancels it)
-        if self.gear.busy() {
+        // identifying or soul-binding an item: stand still (moving, attacking or casting cancels it;
+        // never while dead: gear_tick, which times it out, doesn't run then - TODO 34.1)
+        if self.gear.busy() && !matches!(self.state, State::Dead { .. }) {
             return Ok(());
         }
         if matches!(self.state, State::Idle { .. } | State::Moving { .. } | State::Attacking { .. } | State::Looting { .. }) && self.try_heal_group(s)? {

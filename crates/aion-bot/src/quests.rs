@@ -1765,7 +1765,13 @@ impl Brain {
             (kills * aion_data::xp::kill_xp(n, level, multi) as f64, walk + kills * pace.kill_secs(n.max_hp as f32))
         };
         for k in &t.kills {
-            let left = k.count.saturating_sub(entry.map_or(0, |q| q.var(k.var))) as f64;
+            // data-driven: earlier steps' kills are behind us, later ones still all to do (TODO 34.5)
+            let left = match entry {
+                None => k.count,
+                Some(q) if t.data_driven && k.step < q.var(0) => 0,
+                Some(q) if t.data_driven && k.step > q.var(0) => k.count,
+                Some(q) => k.left(q.vars),
+            } as f64;
             let Some(&npc) = k.npc_ids.iter().find(|n| self.data.quests.npc(**n).is_some()) else { continue };
             if left > 0.0 {
                 let (x, s) = fight(self, &mut from, npc, left);
@@ -1992,7 +1998,8 @@ impl Brain {
 
         // kill counters (quest_kill) and items to collect, while the quest is at their step
         for k in &t.kills {
-            if q.var(k.var) < k.count && self.located(world, &k.npc_ids) {
+            // (only kills the server counts now: a data-driven quest's at their step, TODO 34.5)
+            if k.counts_now(t.data_driven, var0) && k.left(q.vars) > 0 && self.located(world, &k.npc_ids) {
                 return Some(Task::Kill { quest, npcs: k.npc_ids.clone() });
             }
         }
@@ -3769,7 +3776,7 @@ mod tests {
             data.quests.quests.insert(id, t);
             data.quests.spawns.insert(npc, vec![Spot { map_id: 1, x, y: 0.0, z: 0.0 }]);
         }
-        data.quests.quests.get_mut(&52).unwrap().kills = vec![QuestKill { var: 0, count: 5, npc_ids: vec![700] }];
+        data.quests.quests.get_mut(&52).unwrap().kills = vec![QuestKill { var: 0, count: 5, npc_ids: vec![700], step: 0 }];
         data.quests.npcs.insert(
             700,
             NpcTemplate {

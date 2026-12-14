@@ -231,6 +231,11 @@ impl Bot<'_> {
             self.trap.blocked(now);
             return Ok(false);
         };
+        // (not through a shut door or an enemy shield, TODO 34.6)
+        if self.leap_blocked(at, &path, &leap) {
+            self.trap.no_way_off_at = Some(now);
+            return Ok(false);
+        }
         let leads = !nav.confined(leap.to, CONFINED_REACH);
         info!(map = self.world.world_id, kind = ?leap.kind, from = ?leap.from, to = ?leap.to, leads, fp, why, "on a piece of navmesh that leads nowhere: leaping off");
         self.walk_then_leap(s, nav, at, path, leap, None)?;

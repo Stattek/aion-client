@@ -200,8 +200,10 @@ const POTION_KINDS: usize = 2;
 /// The weaker and the ones not drinkable yet go to the merchant.
 fn potions_to_keep(level: u8, held: impl Iterator<Item = (u32, Consumable, u8)>) -> HashSet<u32> {
     let mut by_sort: HashMap<Consumable, Vec<(u8, u32)>> = HashMap::new();
+    // (as `restock` buys them: no potion is below level 10, and level isn't required to drink one,
+    // TODO 34.4)
     for (item, sort, item_level) in held {
-        if item_level <= level {
+        if item_level <= level.max(10) {
             by_sort.entry(sort).or_default().push((item_level, item));
         }
     }
@@ -411,7 +413,8 @@ impl Bot<'_> {
             self.bags.pending = None;
         }
         let on_quest = self.on_quest();
-        if self.bags.pending.is_none() && (test || free <= NEAR_FREE) {
+        // (sales that free nothing: no new plan until throwing away resets the count, TODO 34.3)
+        if self.bags.pending.is_none() && (test || (free <= NEAR_FREE && self.bags.failed_sales < 2)) {
             let stacks = self.stacks();
             // what the sale would take, not just anything sellable: stacks held for the broker
             // and price-less ones stay (2026-11-29: 141 trips sold nothing, 507 tried 3 merchants
@@ -434,6 +437,11 @@ impl Bot<'_> {
             return Ok(true);
         }
         if self.bags.pending.is_none() || self.bags.failed_sales >= 2 {
+            // a plan left from before the second failed sale ends here, or the Sell job never does
+            // and every other errand waits (TODO 34.3)
+            if !test {
+                self.bags.pending = None;
+            }
             if free <= DISCARD_AT {
                 return self.discard(s, DISCARD_TO - free);
             }
@@ -745,6 +753,9 @@ mod tests {
         let held = [(1, Consumable::Hp, 10), (2, Consumable::Hp, 20), (3, Consumable::Hp, 30), (4, Consumable::Hp, 45), (5, Consumable::Mp, 10), (2, Consumable::Hp, 20)];
         let keep = potions_to_keep(32, held.into_iter());
         assert_eq!(keep, HashSet::from([3, 2, 5]));
+        // below level 10 the level-10 potions `restock` buys are kept (TODO 34.4)
+        let keep = potions_to_keep(5, held.into_iter());
+        assert_eq!(keep, HashSet::from([1, 5]));
     }
 
     #[test]
