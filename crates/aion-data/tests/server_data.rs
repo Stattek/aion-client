@@ -125,6 +125,8 @@ fn poeta_quests() {
     assert!(gelk.data_driven);
     assert_eq!((gelk.kills[0].step, gelk.kills[0].var, gelk.kills[0].count), (8, 1, 10));
     assert!(q.quests.values().flat_map(|t| &t.kills).any(|k| k.count == 500), "count 500 parsed");
+    // 1762 hangs on 1761's reward choice (TODO 34.35)
+    assert!(q.get(1762).unwrap().reward_dependent() && !q.get(1761).unwrap().reward_dependent());
     let collect = q.get(1103).unwrap();
     assert_eq!(collect.script.end_npcs, vec![203057]);
     assert_eq!(collect.drops, vec![aion_data::QuestDrop { npc: 700105, item: 182200201, step: None }]);

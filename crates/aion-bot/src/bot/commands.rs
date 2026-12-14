@@ -39,16 +39,26 @@ pub(super) fn parse(text: &str) -> Option<Command> {
     })
 }
 
+/// Whispered commands waiting for the next step, at most.
+pub(super) const QUEUE_MAX: usize = 4;
+
 const HELP: &str = "commands: !leaveparty (leaves my group so u can inv me)";
 
 impl Bot<'_> {
     /// Carries out the commands whispered since the last step.
     pub(super) fn command_step(&mut self, s: &Session) -> Result<(), ClientError> {
+        // one leave per step: the group is still ours until the server answers, and ten queued
+        // `!leave`s sent ten leave packets at once (TODO 34.28)
+        let mut left = false;
         while let Some((from, command)) = self.commands.pop_front() {
             info!(%from, ?command, "whisper command");
             let answer = match command {
                 Command::Help => HELP.to_string(),
-                Command::LeaveParty => self.leave_party_for(s, &from)?,
+                Command::LeaveParty if left => continue,
+                Command::LeaveParty => {
+                    left = true;
+                    self.leave_party_for(s, &from)?
+                }
             };
             self.answer(s, &from, &answer)?;
         }

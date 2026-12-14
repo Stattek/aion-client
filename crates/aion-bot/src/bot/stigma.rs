@@ -23,7 +23,7 @@ use aion_data::{slot, GameData, ItemTemplate};
 use aion_proto::game::cm;
 use aion_proto::game::sm::{quest_status, ServerPacket};
 use aion_proto::game::types::Race;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use super::bags::KINAH;
 use super::{Bot, State};
@@ -35,6 +35,8 @@ const FEE_RESERVE: u64 = 2000;
 pub(super) const MSG_NOT_ENOUGH_MONEY: u32 = 1300413;
 /// A bundle is used again no sooner than this.
 const REOPEN_AFTER: Duration = Duration::from_secs(20);
+/// Uses of one bundle that open nothing before it is left alone (TODO 34.31).
+const OPEN_TRIES: u32 = 3;
 /// Waiting for kinah after a refusal for money.
 const MONEY_WAIT: Duration = Duration::from_secs(10 * 60);
 /// Standing still while a bundle opens (its `casting_delay` is 1 s).
@@ -44,6 +46,9 @@ const OPEN_WAIT: Duration = Duration::from_millis(2000);
 pub(super) struct StigmaPlan {
     /// Bundles used (object id → when).
     opened: HashMap<u32, Instant>,
+    /// Uses per bundle (object id → (stack count then, uses)): one whose stack doesn't shrink
+    /// after `OPEN_TRIES` is left alone.
+    tries: HashMap<u32, (u64, u32)>,
     /// No equips before this (the server wanted more kinah).
     money_wait: Option<Instant>,
 }
@@ -209,10 +214,10 @@ impl Bot<'_> {
             .world
             .inventory
             .iter()
-            .filter(|(obj, (_, n))| *n > 0 && !self.stigma.opened.contains_key(obj))
+            .filter(|(obj, (_, n))| *n > 0 && !self.stigma.opened.contains_key(obj) && self.stigma.tries.get(obj).is_none_or(|&(at, t)| at != *n || t < OPEN_TRIES))
             .find(|(_, (id, _))| data.items.get(*id).is_some_and(|t| t.level <= level) && gives_stigmas(data, *id, 1))
-            .map(|(&obj, &(id, _))| (obj, id));
-        let Some((obj, id)) = bundle else { return Ok(false) };
+            .map(|(&obj, &(id, n))| (obj, id, n));
+        let Some((obj, id, count)) = bundle else { return Ok(false) };
         if self.free_slots() == 0 {
             return Ok(false);
         }
@@ -220,6 +225,15 @@ impl Bot<'_> {
         self.stop_moving(s)?;
         s.send(cm::use_item(obj))?;
         self.stigma.opened.insert(obj, now);
+        // (a stack that shrank opened fine: count again)
+        let tries = self.stigma.tries.entry(obj).or_insert((count, 0));
+        if tries.0 != count {
+            *tries = (count, 0);
+        }
+        tries.1 += 1;
+        if tries.1 == OPEN_TRIES {
+            warn!(item = id, "a stigma bundle that doesn't open: leaving it be");
+        }
         self.state = State::Idle { until: now + OPEN_WAIT };
         Ok(true)
     }

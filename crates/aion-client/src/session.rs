@@ -155,13 +155,15 @@ impl Session {
                 "SM_PLAYER_SPAWN",
                 STEP,
                 |_, p| match p {
-                    ServerPacket::PlayerSpawn { world_id, position, .. } => Some((*world_id, *position)),
-                    ServerPacket::EnterWorldCheck { msg } if *msg != 0 => None,
+                    ServerPacket::PlayerSpawn { world_id, position, .. } => Some(Ok((*world_id, *position))),
+                    // refused (TODO 34.22): fail now, not with a timeout 30 s later
+                    ServerPacket::EnterWorldCheck { msg } if *msg != 0 => Some(Err(*msg)),
                     _ => None,
                 },
                 |i| backlog.push(i.clone()),
             )
-            .await?;
+            .await?
+            .map_err(|msg| ClientError::LoginFailed(format!("entering the world refused (SM_ENTER_WORLD_CHECK {msg})")))?;
         tokio::time::sleep(map_load).await;
         self.conn.send(cm::level_ready())?;
         self.conn.entered_world();

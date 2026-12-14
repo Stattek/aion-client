@@ -15,8 +15,24 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 
 /// `GET path` from `addr`: the body of a 200 response.
 pub fn get(addr: &str, path: &str) -> Result<Vec<u8>> {
-    let sock = addr.to_socket_addrs()?.next().ok_or_else(|| anyhow!("{addr}: no address"))?;
-    let mut c = TcpStream::connect_timeout(&sock, TIMEOUT)?;
+    // every address the name gives, in turn: `localhost` is `::1` first, the API on 127.0.0.1
+    // (TODO 34.36)
+    let mut last = None;
+    let mut conn = None;
+    for sock in addr.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&sock, TIMEOUT) {
+            Ok(c) => {
+                conn = Some(c);
+                break;
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    let mut c = match (conn, last) {
+        (Some(c), _) => c,
+        (None, Some(e)) => return Err(e.into()),
+        (None, None) => bail!("{addr}: no address"),
+    };
     c.set_read_timeout(Some(TIMEOUT))?;
     c.set_write_timeout(Some(TIMEOUT))?;
     write!(c, "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n")?;
@@ -86,21 +102,24 @@ pub struct Wants {
 pub fn spawn_poller(addr: String, every: Duration, wants: Arc<Wants>, snap: Arc<Mutex<Snapshot>>) {
     std::thread::spawn(move || loop {
         let started = Instant::now();
+        // each part kept as it comes: one endpoint failing doesn't freeze the bot list (TODO 34.36)
         let result = (|| -> Result<()> {
             let bots: Vec<BotSummary> = get_json(&addr, "/api/bots")?;
-            let process: ProcessView = get_json(&addr, "/api/process")?;
             let selected = wants.selected.load(Relaxed);
             let detail = if selected == u32::MAX { None } else { get_json::<BotDetail>(&addr, &format!("/api/bots/{selected}")).ok() };
-            let time = if wants.time.load(Relaxed) { Some(get_json::<TimeView>(&addr, "/api/time")?) } else { None };
-            let mut s = snap.lock().unwrap_or_else(|e| e.into_inner());
-            s.bots = bots;
-            s.process = Some(process);
-            s.detail = detail;
-            if time.is_some() {
-                s.time = time;
+            {
+                let mut s = snap.lock().unwrap_or_else(|e| e.into_inner());
+                s.bots = bots;
+                s.detail = detail;
+                s.fetched_at = Some(Instant::now());
             }
-            s.error = None;
-            s.fetched_at = Some(Instant::now());
+            let process: ProcessView = get_json(&addr, "/api/process")?;
+            snap.lock().unwrap_or_else(|e| e.into_inner()).process = Some(process);
+            if wants.time.load(Relaxed) {
+                let time = get_json::<TimeView>(&addr, "/api/time")?;
+                snap.lock().unwrap_or_else(|e| e.into_inner()).time = Some(time);
+            }
+            snap.lock().unwrap_or_else(|e| e.into_inner()).error = None;
             Ok(())
         })();
         if let Err(e) = result {

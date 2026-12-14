@@ -283,6 +283,7 @@ pub async fn run(
             Err(ClientError::Unexpected(m)) if m == STRANDED => {
                 info!(account = %identity.account, wait_s = INSTANCE_DESTROY_WAIT, "logged out until the instance is gone")
             }
+            Err(ClientError::Unexpected(m)) if m.starts_with(QUEST_RELOG) => info!(account = %identity.account, "logged out to relog"),
             Err(e) => warn!(account = %identity.account, "bot stopped: {e}"),
         }
         if *stop.borrow() || !args.reconnect {
@@ -295,7 +296,15 @@ pub async fn run(
             Err(ClientError::Unexpected(m)) if m == STRANDED => INSTANCE_DESTROY_WAIT,
             _ => 10,
         };
-        quick_failures = if started.elapsed() < QUICK_FAILURE { quick_failures + 1 } else { 0 };
+        // (a logout on purpose is no failure)
+        let planned = matches!(&result, Err(ClientError::Unexpected(m)) if m == STRANDED || m.starts_with(QUEST_RELOG));
+        quick_failures = if planned {
+            quick_failures
+        } else if started.elapsed() < QUICK_FAILURE {
+            quick_failures + 1
+        } else {
+            0
+        };
         let wait = backoff(base, quick_failures);
         if wait > base {
             warn!(account = %identity.account, failures = quick_failures, wait_s = wait, "failing again and again: waiting longer");
@@ -464,6 +473,13 @@ async fn session(
         }
         Err(ClientError::Unexpected(m)) if m == STRANDED => {
             info!(%account, wait_s = INSTANCE_DESTROY_WAIT, "nothing to do in this instance: logging out until it is destroyed");
+            s.quit(false).await?;
+            Err(ClientError::Unexpected(m))
+        }
+        // a relog on purpose: a proper logout, so the play key is gone at the next login, and no
+        // disconnect (TODO 34.26)
+        Err(ClientError::Unexpected(m)) if m.starts_with(QUEST_RELOG) => {
+            info!(%account, "{m}: logging out");
             s.quit(false).await?;
             Err(ClientError::Unexpected(m))
         }
@@ -2007,6 +2023,9 @@ impl Bot<'_> {
         }
         let from = self.world.position;
         self.last_path = Instant::now();
+        // a new move: an old wait for flight time (cut short by a fight) is no longer one; the
+        // waits below set it again (TODO 34.27)
+        self.fly_wait_until = None;
         let (mover, packet) = match self.nav_map() {
             None => Mover::start(from, approach_point(&from, &to, stop_short), speed),
             Some(nav) => {

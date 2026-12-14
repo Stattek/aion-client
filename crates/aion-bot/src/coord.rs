@@ -350,7 +350,9 @@ impl Coordinator {
                 }
                 // walking to the goal (not just wandering around it) also counts
                 match g.driver_closest {
-                    Some((pd, k, best, _)) if pd == d && k == key && w.distance > best - CLOSER => {}
+                    // (a goal on another map is `f32::MAX` away, and `MAX - CLOSER == MAX`: that
+                    // was "closer" on every call, TODO 34.25)
+                    Some((pd, k, best, _)) if pd == d && k == key && (w.distance > best - CLOSER || w.distance == f32::MAX) => {}
                     _ => g.driver_closest = Some((d, key, w.distance, Instant::now())),
                 }
             }

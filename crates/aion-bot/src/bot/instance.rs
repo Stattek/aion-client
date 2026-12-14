@@ -42,6 +42,8 @@ pub(super) const PAGE_NO_RIGHT: u16 = 27;
 const AT_THE_DOOR: f32 = 30.0;
 /// The driver waits this long at the door for members still on their way.
 const RALLY_WAIT: Duration = Duration::from_secs(3 * 60);
+/// A door rally not looked at for this long is over (as COORD's).
+const RALLY_STALE: Duration = Duration::from_secs(30);
 /// A quest whose party didn't gather at the door waits this long.
 const NO_PARTY_HOLD: Duration = Duration::from_secs(10 * 60);
 /// A run is given up after this many wipes (everyone in the instance dead at once) …
@@ -128,6 +130,8 @@ pub(super) struct InstancePlan {
     first: First,
     /// Waiting at the door of this instance since.
     rally: Option<(u32, Instant)>,
+    /// When `rally` last ran: a rally not looked at for `RALLY_STALE` is over (TODO 34.30).
+    rally_seen: Option<Instant>,
     run: Option<Run>,
     /// The map of the player we follow, last time we looked.
     leader_map: Option<u32>,
@@ -139,7 +143,7 @@ pub(super) struct InstancePlan {
 
 impl InstancePlan {
     pub(super) fn new(enabled: bool, first: bool) -> Self {
-        Self { enabled, first: if first { First::Pick } else { First::No }, rally: None, run: None, leader_map: None, left_to_get_out: None, asked_entries: None }
+        Self { enabled, first: if first { First::Pick } else { First::No }, rally: None, rally_seen: None, run: None, leader_map: None, left_to_get_out: None, asked_entries: None }
     }
 
     /// The instance `--instance-first` sends us to, while we aren't in it.
@@ -164,7 +168,12 @@ impl Bot<'_> {
     /// We or a member of our group are on an instance run, or the group gathers at a door.
     pub(super) fn party_run(&self) -> bool {
         let Some(g) = self.world.group.as_ref() else { return false };
-        self.in_group_instance() || self.instance.rally.is_some() || COORD.rallying(g.id) || g.members.values().any(|m| m.online && self.group_instance(m.info.map_id))
+        self.in_group_instance() || self.rallying() || COORD.rallying(g.id) || g.members.values().any(|m| m.online && self.group_instance(m.info.map_id))
+    }
+
+    /// Waiting at an instance's door now: the rally was looked at lately.
+    fn rallying(&self) -> bool {
+        self.instance.rally.is_some() && self.instance.rally_seen.is_some_and(|t| t.elapsed() < RALLY_STALE)
     }
 
     /// In a group instance with the member we follow (the party's driver, or the player who
@@ -219,10 +228,12 @@ impl Bot<'_> {
         let present = expected.iter().filter(|m| m.info.hp > 0 && m.info.map_id == self.world.world_id && m.info.position.distance(&here) <= AT_THE_DOOR).count();
         let expected = expected.len();
         let now = Instant::now();
-        if self.instance.rally.is_none_or(|(m, _)| m != map) {
+        // (a rally left for a while, for a fight or another goal, starts again on arrival)
+        if !self.rallying() || self.instance.rally.is_none_or(|(m, _)| m != map) {
             info!(map, present, expected, no_entries_left = ?shut_out, "at the instance's door: waiting for the party");
             self.instance.rally = Some((map, now));
         }
+        self.instance.rally_seen = Some(now);
         COORD.set_rally(gid, true);
         let waited = self.instance.rally.map_or(Duration::ZERO, |(_, t)| now.duration_since(t));
         let decision = rally_decision(present, expected, waited, !shut_out.is_empty());

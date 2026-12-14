@@ -392,11 +392,17 @@ impl Location {
     }
 }
 
+/// The quest state attempts are kept for: status and every var, var 4's top byte included (2947
+/// counts its arena kills there: Garm, tried before the kills, was skipped after them, TODO 34.34).
+fn attempts_key(q: &QuestEntry) -> u64 {
+    (q.status as u64) << 32 | q.vars as u64
+}
+
 /// Per-quest memory of what didn't work in the current quest state.
 #[derive(Debug, Default)]
 struct Attempts {
-    /// `status << 24 | vars` the entries are for; reset when the quest moves on.
-    key: u32,
+    /// `attempts_key` the entries are for; reset when the quest moves on.
+    key: u64,
     tried_npcs: Vec<u32>,
     reported: bool,
     visited: Vec<String>,
@@ -458,8 +464,8 @@ pub struct Brain {
     /// Quest → (NPC whose talk last advanced it, talks in a row that did). Survives the var
     /// change, unlike `Attempts`.
     talk_streaks: HashMap<u32, (u32, u32)>,
-    /// (quest, map) → when we were on the map and the server's SM_NEARBY_QUESTS left the quest
-    /// out although our data says we could start it there: `world_offer` doesn't send us back.
+    /// (quest, map) → until when: we were on the map and the server's SM_NEARBY_QUESTS left the
+    /// quest out although our data says we could start it there: `world_offer` doesn't send us back.
     not_offered: HashMap<(u32, u32), Instant>,
     /// Map and time of the last `note_offers` pass.
     offers_checked: Option<(u32, Instant)>,
@@ -491,6 +497,9 @@ pub struct Brain {
 
 /// A quest the server didn't offer on its map isn't fetched from other maps for this long.
 const NOT_OFFERED_FOR: Duration = Duration::from_secs(30 * 60);
+/// The same for a quest that hangs on an earlier quest's reward choice: that won't change
+/// (1762/1763 after 1761's reward 0 or 1; TODO 34.35).
+const NOT_OFFERED_REWARD_FOR: Duration = Duration::from_secs(12 * 3600);
 /// How often the server's offer list is compared with the pickups of this map.
 const OFFERS_EVERY: Duration = Duration::from_secs(5);
 
@@ -887,7 +896,7 @@ impl Brain {
             return;
         }
         self.offers_checked = Some((map, now));
-        self.not_offered.retain(|_, at| now.duration_since(*at) < NOT_OFFERED_FOR);
+        self.not_offered.retain(|_, until| now < *until);
         let level = world.stats.level.min(255) as u8;
         for p in &self.pickups {
             if !p.starters.iter().any(|(_, m)| *m == map) || p.min_level > level || (p.max_level != 0 && level > p.max_level) {
@@ -900,9 +909,10 @@ impl Brain {
             if world.nearby_quests.iter().any(|(q, _)| *q == id) || self.not_offered.contains_key(&(id, map)) {
                 continue;
             }
-            if self.data.quests.get(id).is_some_and(|t| startable(world, t)) {
+            if let Some(t) = self.data.quests.get(id).filter(|t| startable(world, t)) {
                 debug!(quest = id, name = self.name(id), map, "the server doesn't offer this quest here: not coming back for it");
-                self.not_offered.insert((id, map), now);
+                let d = if t.reward_dependent() { NOT_OFFERED_REWARD_FOR } else { NOT_OFFERED_FOR };
+                self.not_offered.insert((id, map), now + d);
             }
         }
     }
@@ -1156,7 +1166,7 @@ impl Brain {
     }
 
     fn attempts(&mut self, q: &QuestEntry) -> &mut Attempts {
-        let key = (q.status as u32) << 24 | (q.vars & 0x00ff_ffff);
+        let key = attempts_key(q);
         let a = self.attempts.entry(q.quest_id).or_default();
         if a.key != key {
             *a = Attempts { key, ..Default::default() };
@@ -1388,7 +1398,7 @@ impl Brain {
     /// Object instances (id, position) the quest's current step has used up.
     fn worn_objects(&self, world: &World, quest: u32) -> Vec<(u32, Position)> {
         let Some(q) = world.quest(quest) else { return Vec::new() };
-        let key = (q.status as u32) << 24 | (q.vars & 0x00ff_ffff);
+        let key = attempts_key(q);
         self.attempts
             .get(&quest)
             .filter(|a| a.key == key)

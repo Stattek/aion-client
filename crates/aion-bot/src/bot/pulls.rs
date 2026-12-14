@@ -318,11 +318,16 @@ impl Bot<'_> {
     pub(super) fn pull_gate(&mut self, id: u32, at: Position) -> Pull {
         let pack = pack_of(&self.world, id);
         let (tough, count) = self.pack_toughness(&pack);
+        let key = pack.iter().copied().min().unwrap_or(id);
         if tough == Toughness::Normal || pack.iter().any(|&m| self.fight_is_on(m)) {
             self.pulls.waiting = None;
+            // a call for this pack is over too: resting members kept it alive past the fight, and
+            // every later call waited behind it (TODO 34.29)
+            if let Some(group) = self.world.group.as_ref().map(|g| g.id) {
+                COORD.end_pull(group, key, false);
+            }
             return Pull::Go;
         }
-        let key = pack.iter().copied().min().unwrap_or(id);
         let now = Instant::now();
         let party = self.party_now();
         let first = self.pulls.waiting.is_none_or(|(k, _)| k != key);

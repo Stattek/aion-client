@@ -134,7 +134,16 @@ impl GameConn {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let inc = timeout(left, self.recv()).await.map_err(|_| ClientError::Timeout(what))??;
-            let packet = inc.decode()?;
+            // a packet we can't read isn't the one we wait for: the play loop only logs those, and
+            // one (an empty SM_QUEST_ACTION) failed the whole login step (TODO 34.21)
+            let packet = match inc.decode() {
+                Ok(packet) => packet,
+                Err(e) => {
+                    tracing::debug!(what, "undecodable packet while waiting: {e}");
+                    other(&inc);
+                    continue;
+                }
+            };
             if let Some(t) = f(&inc, &packet) {
                 return Ok(t);
             }

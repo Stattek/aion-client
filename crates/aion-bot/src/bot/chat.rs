@@ -182,7 +182,8 @@ impl Bot<'_> {
         let ServerPacket::Message { chat_type, race, sender, name, text } = packet else { return };
         // a player's whispered command (`commands`), with or without small talk
         if *chat_type == chat::WHISPER && *sender != self.world.me && !COORD.is_bot_name(name) {
-            if let Some(command) = commands::parse(text) {
+            // (a few at most: whispers come faster than steps, TODO 34.28)
+            if let Some(command) = commands::parse(text).filter(|_| self.commands.len() < commands::QUEUE_MAX) {
                 self.commands.push_back((name.clone(), command));
                 return;
             }

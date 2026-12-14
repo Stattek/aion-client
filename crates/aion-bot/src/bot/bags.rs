@@ -216,9 +216,10 @@ fn potions_to_keep(level: u8, held: impl Iterator<Item = (u32, Consumable, u8)>)
     keep
 }
 
-/// A stigma whose skill groups we wear already.
+/// A stigma one of whose skill groups we wear already: `spare_stigmas` never puts it on (it was
+/// `all` here, so a two-group stigma half worn was kept for good, TODO 34.33).
 fn worn(t: &aion_data::ItemTemplate, worn_groups: &[String]) -> bool {
-    t.stigma.as_ref().is_some_and(|s| !s.groups.is_empty() && s.groups.iter().all(|g| worn_groups.contains(g)))
+    t.stigma.as_ref().is_some_and(|s| s.groups.iter().any(|g| worn_groups.contains(g)))
 }
 
 /// The broker stacks held for the next broker visit: the `BROKER_HOLD` most valuable.
@@ -360,7 +361,8 @@ impl Bot<'_> {
                         Some(Consumable::Mp) if tight => (magical && potions.contains(&t.id)).then_some("potion"),
                         Some(_) => potions.contains(&t.id).then_some("potion"),
                         // (what `gear_tick` would put on, not every small gain it never swaps for)
-                        None => self.gear_gain(t).is_some_and(|(_, new, current)| super::gear::worth_it(new, current)).then_some("upgrade"),
+                        // (nor one the server keeps refusing: it held a slot for good, TODO 34.32)
+                        None => (!self.gear.refused.contains_key(&object_id) && self.gear_gain(t).is_some_and(|(_, new, current)| super::gear::worth_it(new, current))).then_some("upgrade"),
                     })
                 };
                 let keep = why.is_some();

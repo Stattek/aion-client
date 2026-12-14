@@ -952,28 +952,35 @@ Bot behaviour still to build, in order.
     19. **Shield ↔ off-hand weapon swap loop; two-hander judged against the main hand only.** `gear.rs`.
         Fixed: a dual wielder never swaps an off-hand weapon for a shield; a two-hander's `current` adds the
         off-hand's score. Test `shield_and_off_hand_weapon_dont_take_turns`.
-    Tier 3 (low):
+    Tier 3 (low) - all fixed, `make test` green, NOT live-tested:
     20. world.rs PlayerSpawn keeps `attacked_by`/`damage`/`targeted_by`; teleported dead player set alive.
         Fixed with 34.11: cleared on PlayerSpawn; own PLAYER_INFO takes `dead` from its state bits.
-    21. `game.rs` `expect`: a decode error on an unrelated packet aborts login.
-    22. `session.rs`: a refused SM_ENTER_WORLD_CHECK waits 30 s and reports a timeout.
-    23. Mover panics on empty corners (`movement.rs`; callers guard today).
+    21. `game.rs` `expect`: a decode error on an unrelated packet aborts login. Fixed: logged, passed on.
+    22. `session.rs`: a refused SM_ENTER_WORLD_CHECK waits 30 s and reports a timeout. Fixed: LoginFailed.
+    23. Mover panics on empty corners (`movement.rs`; callers guard today). Fixed: a move to `from`. Test
+        `empty_path_is_already_there`.
     24. aion-nav `find_path`'s first corner is the start point (doc says after); untrimmed users send a
-        START to our own position.
-    25. `coord.rs` `driver_closest` refreshed on every call for a goal on another map (`f32::MAX`).
-    26. QUEST_RELOG drops the connection without CM_QUIT and counts as a disconnect (backoff).
-    27. `fly_wait_until` never cleared → `on_the_way()` true for stale waits.
-    28. Queued `!leave` whispers each send a leave packet in one step.
-    29. `pulls.rs` early `Pull::Go` never ends the COORD pull call.
+        START to our own position. Fixed: leading corners within 0.3 m of `from` dropped.
+    25. `coord.rs` `driver_closest` refreshed on every call for a goal on another map (`f32::MAX`). Fixed.
+    26. QUEST_RELOG drops the connection without CM_QUIT and counts as a disconnect (backoff). Fixed: logs
+        out like STRANDED; planned logouts leave the failure count alone.
+    27. `fly_wait_until` never cleared → `on_the_way()` true for stale waits. Fixed: cleared by move_to_at.
+    28. Queued `!leave` whispers each send a leave packet in one step. Fixed: one per step, queue max 4.
+    29. `pulls.rs` early `Pull::Go` never ends the COORD pull call. Fixed: `end_pull` for the pack's key.
     30. `instance.rs` door rally flag never goes stale → leave rules off, old timestamp at the next door.
-    31. `stigma.rs` bundle that can't be opened is used again forever.
-    32. `bags.rs` keeps gear the server refused as an "upgrade".
-    33. `bags.rs` `worn()` uses `all` groups, `spare_stigmas` `any`.
-    34. `quests.rs` per-step tried key ignores var 4 (2947 Garm skipped after the kills).
+        Fixed: `rally_seen` + `RALLY_STALE` 30 s (`Bot::rallying`); a stale rally restarts on arrival.
+    31. `stigma.rs` bundle that can't be opened is used again forever. Fixed: `OPEN_TRIES` 3 per stack count.
+    32. `bags.rs` keeps gear the server refused as an "upgrade". Fixed: `gear.refused` skipped.
+    33. `bags.rs` `worn()` uses `all` groups, `spare_stigmas` `any`. Fixed: `any`.
+    34. `quests.rs` per-step tried key ignores var 4 (2947 Garm skipped after the kills). Fixed:
+        `attempts_key` (u64: status + all 32 var bits).
     35. aion-data ignores `<finished reward=>` start conditions (57 blocks) → trips to unoffered quests.
+        Fixed (the reward given isn't visible to us): `StartCondition.reward_dependent`, such quests not
+        offered are left 12 h (`NOT_OFFERED_REWARD_FOR`), not 30 min. Server-data test 1762.
     36. botctl `http.rs` tries only the first resolved address (`localhost` → ::1); one failing endpoint
-        drops the fetched bot list.
+        drops the fetched bot list. Fixed: every address in turn; parts stored as they arrive.
     37. aion-nav `NavRegistry::get` loads a map under the global mutex; a panic poisons it for every bot.
+        Fixed: one `OnceLock` cell per map, loaded outside the lock; poisoned lock recovered.
     Deferred (design work): escort speed lost on re-plan; job aging resets during long walks
     (`FORGOTTEN_AFTER`); `leg()` cross-map `from`; timed ring quests with computed steps (1354); nav build
     instance box clamp; nav build validation loop's last pass.

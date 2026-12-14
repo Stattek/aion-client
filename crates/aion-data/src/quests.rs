@@ -74,6 +74,9 @@ pub struct StartCondition {
     pub acquired: Vec<u32>,
     /// `<required_title>`: the title shown (bots show none, so such a block never passes).
     pub required_title: u32,
+    /// A `<finished reward=…>`: the earlier quest's reward choice counts too, which we can't see
+    /// (the block is checked as if any reward did; TODO 34.35).
+    pub reward_dependent: bool,
 }
 
 /// What a player has of a quest, as far as start conditions care.
@@ -302,6 +305,11 @@ impl QuestTemplate {
         let mandatory = self.start_conditions.len() - optional;
         let required = optional.min(1) + mandatory;
         self.start_conditions.iter().filter(|c| c.check(&progress)).count() >= required
+    }
+
+    /// Whether starting it may hang on which reward an earlier quest gave (`<finished reward>`).
+    pub fn reward_dependent(&self) -> bool {
+        self.start_conditions.iter().any(|c| c.reward_dependent)
     }
 
     pub fn is_campaign(&self) -> bool {
@@ -574,6 +582,7 @@ fn load_templates(path: &Path) -> Result<HashMap<u32, QuestTemplate>> {
                             q.requires.push(id);
                             if let Some(c) = q.start_conditions.last_mut() {
                                 c.finished.push(id);
+                                c.reward_dependent |= attr(&e, b"reward").is_some();
                             }
                         }
                     }

@@ -214,6 +214,10 @@ impl NavMap {
                 PathStep::AnimationLink { .. } => None,
             })
             .collect();
+        // landmass starts the list with the start point itself: the corners are the ones after
+        // `from` (a Mover sent START to our own spot first, TODO 34.24)
+        let first_away = corners.iter().position(|c| (c[0] - from[0]).powi(2) + (c[1] - from[1]).powi(2) > 0.09).unwrap_or(corners.len());
+        corners.drain(..first_away);
         let end = end.point().to_array();
         if corners.last().is_none_or(|l| dist2(*l, end) > 0.01) {
             corners.push(end);
@@ -240,7 +244,8 @@ pub fn path_len(from: [f32; 3], corners: &[[f32; 3]]) -> f32 {
 /// Navmeshes by map id, loaded from `<dir>/<mapId>.nav` on first use and shared by all bots.
 pub struct NavRegistry {
     dir: PathBuf,
-    maps: Mutex<HashMap<u32, Option<Arc<NavMap>>>>,
+    /// One cell per map, loaded outside the registry's lock (TODO 34.37).
+    maps: Mutex<HashMap<u32, Arc<std::sync::OnceLock<Option<Arc<NavMap>>>>>>,
     /// Door boxes by map (`doors.txt`), read on first use.
     doors: std::sync::OnceLock<HashMap<u32, Vec<crate::doors::DoorBox>>>,
     /// Fortress shield meshes by map (`shields.txt`), read on first use.
@@ -281,17 +286,18 @@ impl NavRegistry {
     }
 
     /// The map's navmesh, or `None` if it has no (readable) `.nav` file.
+    /// (A map loads under its own cell, not the registry's lock: other bots' maps aren't held up
+    /// meanwhile, and a panic while loading poisons nothing, TODO 34.37.)
     pub fn get(&self, map_id: u32) -> Option<Arc<NavMap>> {
-        let mut maps = self.maps.lock().unwrap();
-        maps.entry(map_id)
-            .or_insert_with(|| match self.load(map_id) {
-                Ok(m) => Some(Arc::new(m)),
-                Err(e) => {
-                    warn!(map_id, "no navmesh, moving in straight lines: {e}");
-                    None
-                }
-            })
-            .clone()
+        let cell = self.maps.lock().unwrap_or_else(|e| e.into_inner()).entry(map_id).or_default().clone();
+        cell.get_or_init(|| match self.load(map_id) {
+            Ok(m) => Some(Arc::new(m)),
+            Err(e) => {
+                warn!(map_id, "no navmesh, moving in straight lines: {e}");
+                None
+            }
+        })
+        .clone()
     }
 
     fn load(&self, map_id: u32) -> Result<NavMap> {

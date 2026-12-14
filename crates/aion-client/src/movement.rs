@@ -54,6 +54,10 @@ impl Mover {
     }
 
     fn start_path_of(summon: Option<u32>, from: Position, corners: &[Position], speed: f32, ground: impl Fn(f32, f32, f32) -> Option<f32>) -> (Self, Vec<u8>) {
+        // no corners: a move to where we stand (indexing `corners` below would panic, TODO 34.23)
+        if corners.is_empty() {
+            return Self::start_path_of(summon, from, &[from], speed, ground);
+        }
         let mut points = vec![from];
         let mut along = vec![0.0];
         let mut corner_idx = Vec::with_capacity(corners.len());
@@ -228,6 +232,15 @@ mod tests {
         assert_eq!(a.heading_towards(&b), 0);
         let c = Position { x: 0.0, y: 10.0, z: 0.0, heading: 0 };
         assert_eq!(a.heading_towards(&c), 30);
+    }
+
+    /// No corners: no panic, and we are there at once (TODO 34.23).
+    #[test]
+    fn empty_path_is_already_there() {
+        let a = Position { x: 5.0, y: 5.0, z: 1.0, heading: 0 };
+        let (mut m, _) = Mover::start_path(a, &[], 6.0, |_, _, _| None);
+        let _ = m.tick();
+        assert!(m.arrived());
     }
 
     #[test]
