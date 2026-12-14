@@ -151,11 +151,24 @@ impl Wearer<'_> {
     pub(super) fn gain(&self, t: &ItemTemplate) -> Option<(u64, f32, Option<f32>)> {
         let magical = is_magical_class(self.class);
         let slots = self.wear_slots(t)?;
-        // a weapon going to the off-hand counts a shield there as nothing (dual wielders)
-        let weapon = matches!(t.gear(), Some((_, Gear::Weapon { .. })));
-        let (bit, current) = pick_slot(slots, |b| {
+        // a weapon going to the off-hand counts a shield there as nothing (dual wielders), and the
+        // other way round a shield never takes a dual wielder's off-hand weapon: one-sided, the two
+        // took turns every 15 s (TODO 34.19)
+        let gear = t.gear().map(|(_, g)| g);
+        let weapon = matches!(gear, Some(Gear::Weapon { .. }));
+        let sub_is_weapon = (self.worn)(slot::SUB_HAND).and_then(|w| w.gear()).is_some_and(|(_, g)| matches!(g, Gear::Weapon { .. }));
+        if gear == Some(Gear::Shield) && self.dual && sub_is_weapon {
+            return None;
+        }
+        let (bit, mut current) = pick_slot(slots, |b| {
             (self.worn)(b).filter(|w| !(weapon && b == slot::SUB_HAND && w.gear().is_some_and(|(_, g)| g == Gear::Shield))).map(|w| w.score(magical))
         });
+        // a two-hander takes the off-hand's item off too: it has to beat both (TODO 34.19)
+        if gear == Some(Gear::Weapon { two_hand: true }) {
+            if let Some(sub) = (self.worn)(slot::SUB_HAND).map(|w| w.score(magical)) {
+                current = Some(current.unwrap_or(0.0) + sub);
+            }
+        }
         Some((bit, t.score(magical), current))
     }
 
@@ -572,6 +585,32 @@ mod tests {
         assert_eq!(wearing(26, &[], &[], |w| first_pick(w, &[(10, earrings)])), Some((10, slot::EARRING_LEFT)));
         assert_eq!(wearing(41, &[], &[(slot::EARRING_LEFT, earrings)], |w| first_pick(w, &[(10, earrings), (11, necklace)])), Some((11, slot::NECKLACE)));
         assert_eq!(wearing(40, &[], &[], |w| first_pick(w, &[(11, necklace)])), None, "level 41");
+    }
+
+    #[test]
+    fn shield_and_off_hand_weapon_dont_take_turns() {
+        let sword = item(1, "SWORD", 10, &[("PHYSICAL_ATTACK", 20.0)]);
+        let spare = item(2, "SWORD", 10, &[("PHYSICAL_ATTACK", 20.0)]);
+        let shield = item(3, "SHIELD", 10, &[("PHYSICAL_DEFENSE", 50.0), ("BLOCK", 300.0)]);
+        let great = item(4, "GREATSWORD", 10, &[("PHYSICAL_ATTACK", 22.0)]);
+        let knows = |_: &Mastery| true;
+        let weapon_ok = |_: &ItemTemplate| true;
+        // a dual wielder with two swords: the shield stays in the cube (TODO 34.19)
+        let two = |b: u64| match b {
+            slot::MAIN_HAND => Some(&sword),
+            slot::SUB_HAND => Some(&spare),
+            _ => None,
+        };
+        let w = Wearer { class: 0, level: 20, asmodian: false, knows: &knows, dual: true, weapon_ok: &weapon_ok, worn: &two };
+        assert_eq!(w.gain(&shield), None);
+        // sword and shield: a greatsword a bit better than the sword alone doesn't beat both
+        let with_shield = |b: u64| match b {
+            slot::MAIN_HAND => Some(&sword),
+            slot::SUB_HAND => Some(&shield),
+            _ => None,
+        };
+        let w = Wearer { dual: false, worn: &with_shield, ..w };
+        assert_eq!(first_pick(&w, &[(4, &great)]), None);
     }
 
     #[test]

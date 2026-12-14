@@ -311,6 +311,9 @@ impl Party {
 enum Entry {
     /// Our own goals: group instances take a party (`Party::ready`).
     Own,
+    /// An errand of ours (merchant, master, broker, siege): as `Own`, but `stay` doesn't shut it
+    /// (it keeps our quests near the leader, not our errands, TODO 34.18).
+    Errand,
     /// Following a player who leads our party.
     Following,
     /// As if we had a party.
@@ -372,6 +375,14 @@ pub enum Location {
 }
 
 impl Location {
+    /// Where on this map (not for a hop to another one).
+    pub fn position(&self) -> Option<Position> {
+        match self {
+            Location::Visible { position, .. } | Location::Spot(position) => Some(*position),
+            Location::Travel { .. } => None,
+        }
+    }
+
     /// Distance used to rank candidates; anything on another map comes after everything here.
     pub fn cost(&self, from: &Position) -> f32 {
         match self {
@@ -442,6 +453,8 @@ pub struct Brain {
     /// On the group leader's map without a way to them: our own quests stay on this map
     /// (`set_stay`; 2026-11-29: 576 teleported off for a quest and back to the leader 109 times).
     stay: Option<u32>,
+    /// Quests set aside while `stay` was on: no longer once it is off.
+    stay_shelved: Vec<u32>,
     /// Quest → (NPC whose talk last advanced it, talks in a row that did). Survives the var
     /// change, unlike `Attempts`.
     talk_streaks: HashMap<u32, (u32, u32)>,
@@ -530,6 +543,7 @@ impl Brain {
             work_order: None,
             unlock: Vec::new(),
             stay: None,
+            stay_shelved: Vec::new(),
             stuck_order: None,
             party: Party::default(),
             refused_instances: HashMap::new(),
@@ -695,6 +709,12 @@ impl Brain {
                 info!(map, "can't reach the leader: own quests on this map only");
             }
             self.stay = map;
+            // what had no way only for the stay has one again (TODO 34.18)
+            if map.is_none() {
+                for quest in std::mem::take(&mut self.stay_shelved) {
+                    self.shelved.remove(&quest);
+                }
+            }
         }
     }
 
@@ -1021,6 +1041,9 @@ impl Brain {
     /// Shelves `quest` for a while without counting a give-up: nothing to do for it from here
     /// right now ("nothing left to try"), no attempt failed.
     fn set_aside(&mut self, quest: u32, why: &str) {
+        if self.stay.is_some() && !self.stay_shelved.contains(&quest) {
+            self.stay_shelved.push(quest);
+        }
         self.shelve_for(quest, why, SHELVE_FOR, false);
     }
 
@@ -1181,6 +1204,11 @@ impl Brain {
         self.search(world, maps, Entry::Own, false).map(|w| w.hop)
     }
 
+    /// `route` for an errand (merchant, master, broker, siege): not kept on this map by `stay`.
+    pub fn route_errand(&self, world: &World, maps: &[u32]) -> Option<(u32, Hop)> {
+        self.search(world, maps, Entry::Errand, false).map(|w| w.hop)
+    }
+
     /// `route` to the map of a player who leads our party: any group gets us into the group
     /// instance they are in (the server puts us into theirs), and whether our level may enter is
     /// left to the server.
@@ -1268,7 +1296,7 @@ impl Brain {
         let level = world.stats.level.min(255) as u8;
         let kinah = world.item_count(KINAH);
         let party = match entry {
-            Entry::Own => self.party.ready(),
+            Entry::Own | Entry::Errand => self.party.ready(),
             Entry::Following => world.group.is_some(),
             Entry::AnyParty => true,
         };
@@ -2783,6 +2811,16 @@ mod tests {
         assert_eq!(brain.route(&world, &[3]), None);
         world.inventory.insert(7, (KINAH, 1000));
         let teleporter = (903, Hop::Teleporter { loc_id: 4 });
+        assert_eq!(brain.route(&world, &[3]), Some(teleporter));
+        // staying on the leader's map shuts our quest routes, not our errands' (TODO 34.18), and
+        // what was set aside meanwhile comes back with the stay over
+        brain.set_stay(Some(1));
+        assert_eq!(brain.route(&world, &[3]), None);
+        assert_eq!(brain.route_errand(&world, &[3]), Some(teleporter));
+        brain.set_aside(77, "nothing left to try");
+        assert!(brain.shelved(77));
+        brain.set_stay(None);
+        assert!(!brain.shelved(77));
         assert_eq!(brain.route(&world, &[3]), Some(teleporter));
         // the instance itself: a solo one is open to anyone, a group one takes a group
         assert_eq!(brain.route(&world, &[6]), Some((902, Hop::Portal { dialog: Some(10000) })));

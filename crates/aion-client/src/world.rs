@@ -115,6 +115,9 @@ pub struct World {
     /// Set when the server moved us (spawn/teleport); the bot must send CM_LEVEL_READY again
     /// for SM_PLAYER_SPAWN.
     pub respawned: bool,
+    /// Where SM_PLAYER_SPAWN put us, until the SM_PLAYER_INFO about us that answers our
+    /// CM_LEVEL_READY: that one is no same-map teleport (TODO 34.11).
+    spawn_info_due: Option<Position>,
     /// Quests in progress (status START, REWARD or LOCKED).
     pub quests: HashMap<u32, QuestEntry>,
     /// Completed quests and how often.
@@ -628,10 +631,16 @@ impl World {
             ServerPacket::ItemUsageAnimation { player, item_id, cast_ms } if *player == self.me => {
                 return Some(WorldEvent::ItemUse { item_id: *item_id, cast_ms: *cast_ms });
             }
-            ServerPacket::PlayerInfo { object_id, position, .. } if *object_id == self.me => {
+            ServerPacket::PlayerInfo { object_id, position, details } if *object_id == self.me => {
+                // the answer to CM_LEVEL_READY after a spawn, where the spawn put us: not a move
+                if self.spawn_info_due.take().is_some_and(|at| at.distance(position) < 2.0) {
+                    self.position = Position { heading: self.position.heading, ..*position };
+                    return None;
+                }
                 // moved on the same map (bind point revive, teleport): no map load, no CM_LEVEL_READY
                 self.position = Position { heading: self.position.heading, ..*position };
-                self.dead = false;
+                // (a dead player can be moved too: `teleportDeadTo`, TODO 34.20)
+                self.dead = details.as_ref().is_some_and(|d| d.dead());
                 self.target = None;
                 self.dialog = None;
                 return Some(WorldEvent::Respawned);
@@ -796,6 +805,13 @@ impl World {
                 if *object_id == self.me {
                     // own HP/MP changes (damage, regeneration, heals) arrive as percentages
                     let max = if matches!(kind, 19..=23) { self.stats.max_mp } else { self.stats.max_hp };
+                    let known = if matches!(kind, 19..=23) { self.stats.mp } else { self.stats.hp };
+                    // the server's percent is truncated: when what we know already rounds to it,
+                    // keep it (4990 -> 99 % -> 4950 was "damage" on every regen tick, and the bot
+                    // never sat down, TODO 34.10); SM_STATUPDATE_HP follows with the exact value
+                    if max > 0 && (known as u64 * 100 / max as u64) as u8 == *percent {
+                        return Some(WorldEvent::HpChanged);
+                    }
                     let value = (max as u64 * *percent as u64 / 100) as u32;
                     tracing::trace!(kind, percent, value, was_hp = self.stats.hp, max_hp = self.stats.max_hp, "own hp/mp (SM_ATTACK_STATUS)");
                     if matches!(kind, 19..=23) {
@@ -929,8 +945,13 @@ impl World {
                 self.gatherables.clear();
                 self.doors.clear();
                 self.position = *position;
+                self.spawn_info_due = Some(*position);
                 self.dead = false;
                 self.respawned = true;
+                // the old place's fight is over (TODO 34.20)
+                self.attacked_by = None;
+                self.damage.clear();
+                self.targeted_by.clear();
                 self.on_transport = false;
                 self.npcs.clear();
                 self.target = None;
@@ -1034,6 +1055,37 @@ mod tests {
         w.apply(&look(1));
         w.npcs.get_mut(&70).unwrap().dead = true;
         assert_eq!(w.targeting_me(Duration::from_secs(20)).count(), 0, "dead");
+    }
+
+    /// The SM_PLAYER_INFO about us that answers CM_LEVEL_READY is no second respawn; a later
+    /// one somewhere else (a same-map teleport) is (TODO 34.11).
+    #[test]
+    fn level_ready_answer_is_no_respawn() {
+        let mut w = World::new(1, 1, Position::default());
+        let at = Position { x: 100.0, y: 200.0, z: 50.0, heading: 0 };
+        w.attacked_by = Some((70, Instant::now()));
+        let spawn = ServerPacket::PlayerSpawn { client_world_id: 2, world_id: 2, position: at };
+        assert!(matches!(w.apply(&spawn), Some(WorldEvent::Respawned)));
+        assert!(w.attacked_by.is_none());
+        let info = |position| ServerPacket::PlayerInfo { object_id: 1, position, details: None };
+        assert!(w.apply(&info(at)).is_none());
+        let away = Position { x: 300.0, ..at };
+        assert!(matches!(w.apply(&info(away)), Some(WorldEvent::Respawned)));
+        assert_eq!(w.position.x, 300.0);
+    }
+
+    /// SM_ATTACK_STATUS for us: a truncated percent that matches the HP we know is no damage.
+    #[test]
+    fn own_hp_percent_rounding_is_no_damage() {
+        let mut w = World::new(1, 1, Position::default());
+        w.stats.hp = 4990;
+        w.stats.max_hp = 5000;
+        w.apply(&ServerPacket::AttackStatus { object_id: 1, percent: 99, kind: 0, value: 5 });
+        assert_eq!(w.stats.hp, 4990);
+        assert!(w.recent_damage() == 0);
+        // a real drop still counts
+        w.apply(&ServerPacket::AttackStatus { object_id: 1, percent: 80, kind: 0, value: 950 });
+        assert_eq!(w.stats.hp, 4000);
     }
 
     /// Our own death emotion carries our speed (the server sends it on every SM_EMOTION); it is

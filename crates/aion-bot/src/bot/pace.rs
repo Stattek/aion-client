@@ -163,7 +163,7 @@ impl Bot<'_> {
             .world
             .npcs
             .get(&target)
-            .and_then(|n| self.brain.as_ref().and_then(|b| b.data().quests.npc(n.info.template_id)))
+            .and_then(|n| self.travel.as_ref().and_then(|t| t.data.quests.npc(n.info.template_id)))
             .map_or(0, |t| t.max_hp);
         self.pace.killed(target, max_hp, Instant::now());
     }

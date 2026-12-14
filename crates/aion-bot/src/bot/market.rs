@@ -360,7 +360,7 @@ impl Bot<'_> {
             .filter(|(npc, _)| quests.npc(**npc).is_some_and(|t| t.brokers() && t.serves(race)))
             .flat_map(|(_, spots)| spots.iter().map(|s| s.map_id))
             .collect();
-        let r = match brain.route(&self.world, &maps) {
+        let r = match brain.route_errand(&self.world, &maps) {
             Some((npc, hop)) => {
                 info!(?hop, map = self.world.world_id, "no broker here: travelling to a map with one (--broker-first)");
                 let r = self.go(s, &brain, 0, npc, Location::Travel { npc, hop }, |object_id| (Goal::Hop { object_id, hop, quest: 0 }, 1.5));

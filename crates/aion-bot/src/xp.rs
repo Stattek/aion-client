@@ -168,16 +168,21 @@ pub struct Ledger {
 }
 
 impl Ledger {
+    /// A finished run also halves the give-ups: it shows the quest can be done, and give-ups that
+    /// only ever grew kept a quest "hopeless" for good however often it was finished (TODO 34.17).
     pub fn done(&mut self, quest: u32, secs: u32) {
-        let (runs, _) = self.quests.entry(quest).or_default();
+        let (runs, gave_up) = self.quests.entry(quest).or_default();
         runs.push(secs);
         if runs.len() > LEDGER_KEEP {
             runs.remove(0);
         }
+        *gave_up /= 2;
     }
 
+    /// (at most `LEDGER_KEEP`, like the runs)
     pub fn gave_up(&mut self, quest: u32) {
-        self.quests.entry(quest).or_default().1 += 1;
+        let g = &mut self.quests.entry(quest).or_default().1;
+        *g = (*g + 1).min(LEDGER_KEEP as u32);
     }
 
     /// The median time of the finished runs, once there are enough.
@@ -242,7 +247,10 @@ pub fn save_ledger(path: &Path) -> std::io::Result<()> {
     if text.is_empty() {
         return Ok(());
     }
-    std::fs::write(path, text)
+    // written whole, then renamed: a save cut short never leaves half a ledger (TODO 34.17)
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
 }
 
 #[cfg(test)]
@@ -317,6 +325,16 @@ mod tests {
         assert!(!l.hopeless(11));
         assert_eq!(Ledger::from_text(&l.to_text()), l);
         assert_eq!(Ledger::from_text("junk\n12 x\n"), Ledger::default());
+        // given up a hundred times over many runs: capped, and a few finishes clear it
+        for _ in 0..100 {
+            l.gave_up(13);
+        }
+        assert!(l.hopeless(13));
+        l.done(13, 70);
+        l.done(13, 80);
+        assert!(l.hopeless(13), "5 give-ups left, 2 runs");
+        l.done(13, 90);
+        assert!(!l.hopeless(13));
     }
 
     #[test]

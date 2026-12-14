@@ -94,12 +94,14 @@ pub(super) fn stand_point(target: Position, neighbours: &[(Position, f32)], rang
 
 impl Bot<'_> {
     /// How near this NPC notices us (`aggro_reach` of its template).
+    /// (Templates through `travel`, not the brain: that is taken out during quest tasks, and every
+    /// monster had the 10 m default on quest walks, TODO 34.12.)
     pub(super) fn reach_of(&self, n: &Npc) -> f32 {
-        aggro_reach(self.brain.as_ref().and_then(|b| b.data().quests.npc(n.info.template_id)))
+        aggro_reach(self.travel.as_ref().and_then(|t| t.data.quests.npc(n.info.template_id)))
     }
 
     fn angle_of(&self, n: &Npc) -> f32 {
-        self.brain.as_ref().and_then(|b| b.data().quests.npc(n.info.template_id)).map_or(240.0, |t| t.aggro_angle as f32)
+        self.travel.as_ref().and_then(|t| t.data.quests.npc(n.info.template_id)).map_or(240.0, |t| t.aggro_angle as f32)
     }
 
     /// Where to fight `id` from `engage` away so its pack doesn't come along (`stand_point`): only

@@ -523,7 +523,7 @@ impl Bot<'_> {
         let test = plan.test;
         let maps: Vec<u32> = masters.iter().map(|(_, map, _)| *map).collect();
         let Some(brain) = self.brain.take() else { return Ok(false) };
-        let r = match brain.route(&self.world, &maps) {
+        let r = match brain.route_errand(&self.world, &maps) {
             Some((npc, hop)) => {
                 info!(skill = professions::name(skill), ?hop, map = self.world.world_id, "travelling to a master");
                 let r = self.go(s, &brain, 0, npc, Location::Travel { npc, hop }, |object_id| (Goal::Hop { object_id, hop, quest: 0 }, 1.5));

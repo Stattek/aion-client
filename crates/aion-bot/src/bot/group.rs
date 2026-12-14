@@ -1255,6 +1255,9 @@ impl Bot<'_> {
                         warn!(group = gid, ?reason, "the server doesn't take our leave: dropping the group on our side");
                         self.world.group = None;
                         self.group_plan.leaving = None;
+                        // as if the server had said so: out of COORD (we may have been its driver),
+                        // no guide, no recruiting (TODO 34.15)
+                        self.on_group_event(s, WorldEvent::GroupChanged)?;
                         return Ok(());
                     }
                 }
@@ -1432,6 +1435,11 @@ impl Bot<'_> {
 
     /// Whether we leave the group now, and why (`leave_reason`); keeps the separation timer.
     fn leave_check(&mut self, now: Instant) -> Option<LeaveReason> {
+        // time with nothing to do isn't time stalled: the clock starts with a goal (a follower that
+        // got one after 35 idle minutes left at once, TODO 34.14)
+        if !self.group_plan.has_goal {
+            self.group_plan.progress.1 = now;
+        }
         let g = self.world.group.as_ref()?;
         let me = self.world.me;
         // a player's group is theirs to run: we leave it only when they go offline (`LEADER_GONE`)

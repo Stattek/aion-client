@@ -925,28 +925,36 @@ Bot behaviour still to build, in order.
     9. **Stale `stranded` logs out bots already out of the instance.** `bot.rs`: cleared only in the brain
        block of choose_turn; after the 30 s leave a long sale/rest/follow → STRANDED relog at 180 s and
        675 s offline. Fixed: the play tick clears it whenever the map isn't an instance.
-    Tier 2 (wrong behaviour):
+    Tier 2 (wrong behaviour) - all fixed, `make test` green, NOT live-tested:
     10. **Phantom own damage from SM_ATTACK_STATUS.** world.rs sets own HP from a truncated percent and
-        records the drop as damage → `attacked_now()` blocks resting. Fix: own HP only from SM_STATUPDATE_HP.
+        records the drop as damage → `attacked_now()` blocks resting. Fixed: a percent the known HP already
+        rounds to changes nothing. Test `own_hp_percent_rounding_is_no_damage`.
     11. **`Respawned` twice per map change.** The self SM_PLAYER_INFO answering CM_LEVEL_READY counts as a
-        same-map teleport (escape/revive hooks run twice, 3 s more idle). Fix: not at the spawn position.
+        same-map teleport (escape/revive hooks run twice, 3 s more idle). Fixed: `World.spawn_info_due`
+        (the first own PLAYER_INFO within 2 m of the spawn is no event). Test `level_ready_answer_is_no_respawn`.
     12. **`reach_of`/`angle_of` read `self.brain`** (None during quest tasks) → 10 m / 240° for every monster
-        on quest walks. Fix: templates via `self.travel.data`.
+        on quest walks. Fixed: templates via `self.travel.data` (also flypaths in bot.rs and pace.rs).
     13. **`spot_unreachable` skipped during quest tasks** (brain taken) → `bad_spots` never fills, same
-        unreachable spawn spot again. Fix: `do_task` records it when the walk fails.
+        unreachable spawn spot again. Fixed: Talk/Approach tasks call `spot_unreachable` when the walk
+        doesn't start (`Location::position`).
     14. **Group `Stalled` timer counts time without a goal** → a follower that gets a goal after 35 min
-        leaves at once. Fix: restart the clock while there is no goal.
+        leaves at once. Fixed: `leave_check` restarts the clock while there is no goal.
     15. **Local group drop skips cleanup** (after 2 ignored leaves): no `COORD.leave`, `group_id`, `guide`,
-        `recruiting` reset. Fix: same cleanup as `GroupChanged(None)`.
-    16. **`SIEGERS` outlive the session**; `members_on` ignores `online`. Fix: filter by online, remove on end.
+        `recruiting` reset. Fixed: runs `on_group_event(GroupChanged)` after the drop.
+    16. **`SIEGERS` outlive the session**; `members_on` ignores `online`. Fixed: `siege::session_over` after
+        play, `members_on` online only.
     17. **xp ledger "hopeless" is permanent** (give-ups unbounded, runs capped at 20); non-atomic save.
-        Fix: give-ups capped/decayed with runs; tmp + rename.
+        Fixed: give-ups capped at `LEDGER_KEEP`, halved by every finished run; save via tmp + rename.
+        Test `ledger_medians_and_file`.
     18. **`stay` (dd984ad) shuts errand routes too** (merchant, master, broker, siege) and quests set aside
-        during it stay shelved. Fix: only quest searches.
+        during it stay shelved. Fixed: `Entry::Errand` / `Brain::route_errand` (master, broker, siege
+        trips) ignore `stay`; quests set aside during a stay are unshelved when it ends.
     19. **Shield ↔ off-hand weapon swap loop; two-hander judged against the main hand only.** `gear.rs`.
-        Fix: compare with what the off-hand really holds; two-handers add the sub-hand score.
+        Fixed: a dual wielder never swaps an off-hand weapon for a shield; a two-hander's `current` adds the
+        off-hand's score. Test `shield_and_off_hand_weapon_dont_take_turns`.
     Tier 3 (low):
     20. world.rs PlayerSpawn keeps `attacked_by`/`damage`/`targeted_by`; teleported dead player set alive.
+        Fixed with 34.11: cleared on PlayerSpawn; own PLAYER_INFO takes `dead` from its state bits.
     21. `game.rs` `expect`: a decode error on an unrelated packet aborts login.
     22. `session.rs`: a refused SM_ENTER_WORLD_CHECK waits 30 s and reports a timeout.
     23. Mover panics on empty corners (`movement.rs`; callers guard today).

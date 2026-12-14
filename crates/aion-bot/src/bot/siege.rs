@@ -48,6 +48,12 @@ const SIGHT: f32 = 150.0;
 /// Our bots on a siege, by object id → fortress (one process): group members join theirs.
 static SIEGERS: LazyLock<Mutex<HashMap<u32, u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Our session ended (logout, disconnect, relog): not on any siege any more. The next session's
+/// bot starts without one (TODO 34.16).
+pub(super) fn session_over(me: u32) {
+    SIEGERS.lock().unwrap_or_else(|e| e.into_inner()).remove(&me);
+}
+
 #[derive(Debug)]
 struct Joined {
     loc: u32,
@@ -367,7 +373,7 @@ impl Bot<'_> {
         let forts = &t.data.siege.fortresses;
         let members_on: Vec<u32> = {
             let siegers = SIEGERS.lock().unwrap();
-            self.world.group.as_ref().map(|g| g.members.keys().filter_map(|m| siegers.get(m).copied()).collect()).unwrap_or_default()
+            self.world.group.as_ref().map(|g| g.members.values().filter(|m| m.online).filter_map(|m| siegers.get(&m.info.object_id).copied()).collect()).unwrap_or_default()
         };
         let race = our_siege_race(self.race);
         let level = self.my_level();
@@ -399,7 +405,7 @@ impl Bot<'_> {
             self.leave_siege("no travel planner");
             return Ok(false);
         };
-        let r = match brain.route(&self.world, &[map]) {
+        let r = match brain.route_errand(&self.world, &[map]) {
             Some((npc, hop)) => {
                 debug!(?hop, map = self.world.world_id, "siege: travelling to the Abyss");
                 let r = self.go(s, &brain, 0, npc, Location::Travel { npc, hop }, |object_id| (Goal::Hop { object_id, hop, quest: 0 }, 1.5));

@@ -456,6 +456,7 @@ async fn session(
     let instance = InstancePlan::new(!args.no_instances, args.instance_first && index == first);
     let result = play(args, index, &mut s, world, skills, brain, nav, stats, stop, character.class_id, character.race, recruit_now, bind_now, sell_now, broker_now, escape_now, siege_now, elite_now, gathering, crafting, instance, character.name.clone(), advanced_class).await;
     drop(in_world);
+    siege::session_over(character.object_id);
     match result {
         Ok(()) => {
             info!(%account, "logging out");
@@ -1102,7 +1103,7 @@ impl Bot<'_> {
             return;
         }
         self.took_flight();
-        let template = self.brain.as_ref().and_then(|b| b.data().travel.flypath(*path).cloned());
+        let template = self.travel.as_ref().and_then(|t| t.data.travel.flypath(*path).cloned());
         info!(id = path, secs = template.as_ref().map(|t| t.seconds), "flight transport");
         let now = Instant::now();
         self.state = State::Flying { id: *path, started: now, last_update: now, path: template };
@@ -2863,23 +2864,32 @@ impl Bot<'_> {
                 self.state = State::Idle { until: now + Duration::from_secs(2) };
             }
             Task::Talk { quest, npc, .. } => {
-                let started = match brain.locate_for(&self.world, quest, npc) {
+                let loc = brain.locate_for(&self.world, quest, npc);
+                let at = loc.as_ref().and_then(Location::position);
+                let started = match loc {
                     Some(loc) => self.go(s, brain, quest, npc, loc, |object_id| (Goal::Talk { object_id, npc, quest }, 1.5))?,
                     None => false,
                 };
                 if !started {
-                    // not there and no way there
-                    brain.npc_useless(&self.world, quest, npc);
+                    // not there and no way there: another spot of the NPC first (move_to_at can't
+                    // tell the brain, it is taken out while we are here, TODO 34.13)
+                    if !at.is_some_and(|at| brain.spot_unreachable(&self.world, npc, at)) {
+                        brain.npc_useless(&self.world, quest, npc);
+                    }
                     return Ok(false);
                 }
             }
             Task::Approach { quest, npc } => {
-                let started = match brain.locate(&self.world, npc) {
+                let loc = brain.locate(&self.world, npc);
+                let at = loc.as_ref().and_then(Location::position);
+                let started = match loc {
                     Some(loc) => self.go(s, brain, quest, npc, loc, |_| (Goal::Approach { quest, npc }, 2.0))?,
                     None => false,
                 };
                 if !started {
-                    brain.npc_useless(&self.world, quest, npc);
+                    if !at.is_some_and(|at| brain.spot_unreachable(&self.world, npc, at)) {
+                        brain.npc_useless(&self.world, quest, npc);
+                    }
                     return Ok(false);
                 }
             }
@@ -3587,7 +3597,7 @@ impl Bot<'_> {
                             State::Idle { until: now + Duration::from_millis(1500) }
                         }
                         Goal::WindEntry { quest, id } => {
-                            match self.brain.as_ref().and_then(|b| b.data().travel.flypath(id).cloned()) {
+                            match self.travel.as_ref().and_then(|t| t.data.travel.flypath(id).cloned()) {
                                 Some(path) => {
                                     let entry = path.windstream.iter().position(|p| p.entry).unwrap_or(0) as u32;
                                     let exit = path.windstream.iter().rposition(|p| p.exit).unwrap_or(path.windstream.len().saturating_sub(1)) as u32;
