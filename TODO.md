@@ -884,3 +884,81 @@ Bot behaviour still to build, in order.
     our level: combat tuning).
     Live checks: 2042/1044 `status=4`; a portal use at 730061 (552); no repeated `teleport select`
     pairs (556, 576 + leader); no `selling stacks=0`.
+
+34. **Code review 2026-12-13** (six read-only review agents over the whole workspace on `run-fixes-1129`
+    dd984ad; the top findings re-checked by hand). Fixes on branch `review-fixes-1213`.
+    Found clean: packet layouts vs the server's readImpl/writeImpl, crypto and framing, `Reader` bounds
+    (server input can't panic), `.nav` v1/v2, tile maths and coordinate swaps, start-condition OR/AND,
+    route visited-sets, float sorts (`total_cmp`), `Instant` maths, chat rate limits, driver choice.
+    Tier 1 (bots stuck, dying or wasting hours):
+    1. **Dead bot never revives after dying mid identify/soul-bind.** `bot.rs` step: `gear_tick`, the only
+       place that times `gear.using` out, is skipped while Dead, and `gear.busy()` returns early every step.
+       Fix: clear `gear.using` on `IDied`; no busy check while Dead.
+    2. **Our own DIE emotion never handled.** `aion-client/src/world.rs`: the catch-all own-speed `Emotion`
+       arm comes before the `emotion::DIE` arm (DIE carries the speed), so `dead`/`resting`/`IDied` only
+       come from SM_DIE (500 ms later, none with a pending auto-revive teleport); `Die` doesn't clear
+       `resting`. Fix: DIE arm first; `Die` sets `resting = false`.
+    3. **Sell job never ends after 2 failed sales.** `bot/bags.rs` `bag_step`: `failed_sales >= 2` with
+       free > `DISCARD_AT` returns with `pending` still set → Sell stays running, every other job starves.
+       Fix: give the plan up there.
+    4. **Potions sold below level 10** (dd984ad). `bags.rs` `potions_to_keep` keeps `item_level <= level`;
+       every potion is level 10+, `restock` buys at `level.max(10)` → bought and sold every visit.
+       Fix: the same `level.max(10)`.
+    5. **Kill objectives ignore `step`/`seq`.** aion-data `QuestKill` has only var/count; the server counts
+       kills only at var0 == step and `seq > 0` replaces the var (MonsterHunt). 10031/10034/10035/
+       20031-20035/20504 hunt kills that never count, shelve, repeat. Var 4 read without `counter()`.
+       Fix: parse both, chase only at `step == 0 || var0 == step`, var 4 via the counter.
+    6. **Fallback routes skip the shut-door and enemy-shield checks.** `bot.rs` move_to_at: only the first
+       path is checked; `within_reach`, leaps, `last_stretch`/`first_stretch`, `walk_then_leap`, way-off
+       paths can walk through a fortress shield (kills) or a shut door. Fix: check every route used.
+    7. **`max_step` misses `qs.getQuestVarById(0) == N`.** aion-data quests.rs: 2288, 30227, 30327 are
+       shelved an hour as "stuck past its last step". Fix: count those comparisons too.
+    8. **Healer heals no one when the lowest member is out of range.** `bot/group.rs` try_heal_group:
+       candidates to 40 m, heal range 25 m → `Ok(false)` every step. Fix: only members in heal range.
+    9. **Stale `stranded` logs out bots already out of the instance.** `bot.rs`: cleared only in the brain
+       block of choose_turn; after the 30 s leave a long sale/rest/follow → STRANDED relog at 180 s and
+       675 s offline. Fix: clear it whenever the map isn't an instance.
+    Tier 2 (wrong behaviour):
+    10. **Phantom own damage from SM_ATTACK_STATUS.** world.rs sets own HP from a truncated percent and
+        records the drop as damage → `attacked_now()` blocks resting. Fix: own HP only from SM_STATUPDATE_HP.
+    11. **`Respawned` twice per map change.** The self SM_PLAYER_INFO answering CM_LEVEL_READY counts as a
+        same-map teleport (escape/revive hooks run twice, 3 s more idle). Fix: not at the spawn position.
+    12. **`reach_of`/`angle_of` read `self.brain`** (None during quest tasks) → 10 m / 240° for every monster
+        on quest walks. Fix: templates via `self.travel.data`.
+    13. **`spot_unreachable` skipped during quest tasks** (brain taken) → `bad_spots` never fills, same
+        unreachable spawn spot again. Fix: `do_task` records it when the walk fails.
+    14. **Group `Stalled` timer counts time without a goal** → a follower that gets a goal after 35 min
+        leaves at once. Fix: restart the clock while there is no goal.
+    15. **Local group drop skips cleanup** (after 2 ignored leaves): no `COORD.leave`, `group_id`, `guide`,
+        `recruiting` reset. Fix: same cleanup as `GroupChanged(None)`.
+    16. **`SIEGERS` outlive the session**; `members_on` ignores `online`. Fix: filter by online, remove on end.
+    17. **xp ledger "hopeless" is permanent** (give-ups unbounded, runs capped at 20); non-atomic save.
+        Fix: give-ups capped/decayed with runs; tmp + rename.
+    18. **`stay` (dd984ad) shuts errand routes too** (merchant, master, broker, siege) and quests set aside
+        during it stay shelved. Fix: only quest searches.
+    19. **Shield ↔ off-hand weapon swap loop; two-hander judged against the main hand only.** `gear.rs`.
+        Fix: compare with what the off-hand really holds; two-handers add the sub-hand score.
+    Tier 3 (low):
+    20. world.rs PlayerSpawn keeps `attacked_by`/`damage`/`targeted_by`; teleported dead player set alive.
+    21. `game.rs` `expect`: a decode error on an unrelated packet aborts login.
+    22. `session.rs`: a refused SM_ENTER_WORLD_CHECK waits 30 s and reports a timeout.
+    23. Mover panics on empty corners (`movement.rs`; callers guard today).
+    24. aion-nav `find_path`'s first corner is the start point (doc says after); untrimmed users send a
+        START to our own position.
+    25. `coord.rs` `driver_closest` refreshed on every call for a goal on another map (`f32::MAX`).
+    26. QUEST_RELOG drops the connection without CM_QUIT and counts as a disconnect (backoff).
+    27. `fly_wait_until` never cleared → `on_the_way()` true for stale waits.
+    28. Queued `!leave` whispers each send a leave packet in one step.
+    29. `pulls.rs` early `Pull::Go` never ends the COORD pull call.
+    30. `instance.rs` door rally flag never goes stale → leave rules off, old timestamp at the next door.
+    31. `stigma.rs` bundle that can't be opened is used again forever.
+    32. `bags.rs` keeps gear the server refused as an "upgrade".
+    33. `bags.rs` `worn()` uses `all` groups, `spare_stigmas` `any`.
+    34. `quests.rs` per-step tried key ignores var 4 (2947 Garm skipped after the kills).
+    35. aion-data ignores `<finished reward=>` start conditions (57 blocks) → trips to unoffered quests.
+    36. botctl `http.rs` tries only the first resolved address (`localhost` → ::1); one failing endpoint
+        drops the fetched bot list.
+    37. aion-nav `NavRegistry::get` loads a map under the global mutex; a panic poisons it for every bot.
+    Deferred (design work): escort speed lost on re-plan; job aging resets during long walks
+    (`FORGOTTEN_AFTER`); `leg()` cross-map `from`; timed ring quests with computed steps (1354); nav build
+    instance box clamp; nav build validation loop's last pass.
