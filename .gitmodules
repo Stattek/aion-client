@@ -1,2 +1,5 @@
 [submodule "aion-server"]
+	path = aion-server
+	url = https://github.com/Stattek/aion-server
+	branch = my-server
 	ignore = untracked

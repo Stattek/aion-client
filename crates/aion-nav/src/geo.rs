@@ -227,7 +227,11 @@ impl Instance {
     }
 }
 
-/// Terrain heightmap (`Terrain`): a grid of points 2 m apart, x index = image row.
+/// Bit 0 of a height marks its cell (the one towards +x/+y) as a hole; the height is the rest
+/// (`TerrainHeightmap.CUTOUT_BIT`, server geodata since 2026-12-22; before, a point of 0xFFFF was a hole).
+const CUTOUT_BIT: u16 = 1;
+
+/// Terrain heightmap (`TerrainHeightmap`): a grid of points 2 m apart, x index = image row.
 #[derive(Debug, Clone)]
 pub struct Terrain {
     pub x_size: usize,
@@ -236,8 +240,8 @@ pub struct Terrain {
 }
 
 impl Terrain {
-    /// z of grid point (xi, yi), `None` outside the grid or for a hole. Points on the
-    /// perimeter are always 0, as the client renders them.
+    /// z of grid point (xi, yi), `None` outside the grid. Points on the perimeter are always 0,
+    /// as the client renders them.
     pub fn z(&self, xi: i64, yi: i64) -> Option<f32> {
         let (xs, ys) = (self.x_size as i64, self.y_size as i64);
         if xi < 0 || yi < 0 || xi > xs || yi > ys {
@@ -247,11 +251,17 @@ impl Terrain {
             return Some(0.0);
         }
         let h = *self.heights.get((yi + xi * ys) as usize)?;
-        if h == 0xFFFF {
-            None
-        } else {
-            Some(h as f32 * 2048.0 / 65536.0)
+        Some((h & !CUTOUT_BIT) as f32 * 2048.0 / 65536.0)
+    }
+
+    /// Whether the cell between grid points (xi, yi) and (xi + 1, yi + 1) is a hole or outside.
+    pub fn is_cutout(&self, xi: i64, yi: i64) -> bool {
+        let (xs, ys) = (self.x_size as i64, self.y_size as i64);
+        if xi < 0 || yi < 0 || xi >= xs || yi >= ys {
+            return true;
         }
+        // the perimeter's own samples are ignored, flag included
+        xi > 0 && yi > 0 && self.heights.get((yi + xi * ys) as usize).is_none_or(|h| h & CUTOUT_BIT != 0)
     }
 
     pub fn extent(&self) -> [f32; 2] {
@@ -268,6 +278,9 @@ impl Terrain {
         let p = |xi: i64, yi: i64| self.z(xi, yi).map(|z| [xi as f32 * TERRAIN_STEP, yi as f32 * TERRAIN_STEP, z]);
         for xi in x0..x1 {
             for yi in y0..y1 {
+                if self.is_cutout(xi, yi) {
+                    continue;
+                }
                 let (Some(p2), Some(p3)) = (p(xi, yi + 1), p(xi + 1, yi)) else { continue };
                 if let Some(p1) = p(xi, yi) {
                     out.push([p1, p2, p3], false);
@@ -300,6 +313,9 @@ impl TriSoup {
         self.triangles.is_empty()
     }
 }
+
+/// Flag on a placement's type byte: its scale is 1 and not stored.
+const UNIT_SCALE: u8 = 0x80;
 
 /// Index cell size for instance lookups.
 const GRID: f32 = 64.0;
@@ -354,42 +370,48 @@ impl GeoMap {
 
     fn parse_instances(&mut self, data: &[u8], path: &Path, models: &Models) -> Result<()> {
         let mut c = Cursor::new(data, path);
+        // placements are grouped by model: its name, how many, then each one
         while c.has_remaining() {
             let name = c.name()?;
-            let t = [c.f32()?, c.f32()?, c.f32()?];
-            let mut r = [[0f32; 3]; 3];
-            for row in &mut r {
-                for v in row.iter_mut() {
+            let count = c.u16()?;
+            let model = models.by_name.get(&name);
+            let is_shield = model.is_some_and(|m| m.meshes.iter().any(|m| m.material == crate::shields::SHIELD_MATERIAL))
+                && !crate::shields::ignored(self.map_id, &name);
+            for _ in 0..count {
+                let t = [c.f32()?, c.f32()?, c.f32()?];
+                let mut r = [[0f32; 3]; 3];
+                for v in r.iter_mut().flatten() {
                     *v = c.f32()?;
                 }
-            }
-            let scale = [c.f32()?, c.f32()?, c.f32()?];
-            let kind = c.u8()?;
-            let id = c.u16()?;
-            let _town_level = c.u8()?;
-            if let Some(model) = models.by_name.get(&name) {
-                if model.meshes.iter().any(|m| m.material == crate::shields::SHIELD_MATERIAL) && !crate::shields::ignored(self.map_id, &name) {
-                    let inst = Instance::new(model.clone(), r, scale, t);
+                let kind_and_flags = c.u8()?;
+                let kind = kind_and_flags & !UNIT_SCALE;
+                let scale = if kind_and_flags & UNIT_SCALE != 0 { [1.0; 3] } else { [c.f32()?, c.f32()?, c.f32()?] };
+                let id = c.u16()?;
+                let _town_level = c.u8()?;
+                if kind > 7 {
+                    return Err(NavError::Format { path: path.to_path_buf(), message: format!("despawnable type {kind} of {name}") });
+                }
+                let inst = model.map(|m| Instance::new(m.clone(), r, scale, t));
+                if let (true, Some(inst)) = (is_shield, &inst) {
                     let mut triangles = Vec::new();
-                    for m in model.meshes.iter().filter(|m| m.material == crate::shields::SHIELD_MATERIAL) {
+                    for m in inst.model.meshes.iter().filter(|m| m.material == crate::shields::SHIELD_MATERIAL) {
                         triangles.extend(m.triangles.iter().map(|t| t.map(|i| inst.apply(m.vertices[i as usize]))));
                     }
                     if !triangles.is_empty() {
                         self.shields.push(crate::shields::Shield::new(triangles));
                     }
                 }
-            }
-            if kind > 0 {
-                self.despawnable += 1;
-                if let (6 | 7, Some(model)) = (kind, models.by_name.get(&name)) {
-                    let bounds = Instance::new(model.clone(), r, scale, t).bounds;
-                    self.doors.push(crate::doors::GeoDoor { id: id as u32, open_state: kind == 7, bounds });
+                if kind > 0 {
+                    self.despawnable += 1;
+                    if let (6 | 7, Some(inst)) = (kind, &inst) {
+                        self.doors.push(crate::doors::GeoDoor { id: id as u32, open_state: kind == 7, bounds: inst.bounds });
+                    }
+                    continue;
                 }
-                continue;
-            }
-            match models.by_name.get(&name) {
-                Some(model) => self.instances.push(Instance::new(model.clone(), r, scale, t)),
-                None => self.missing_models += 1,
+                match inst {
+                    Some(inst) => self.instances.push(inst),
+                    None => self.missing_models += 1,
+                }
             }
         }
         Ok(())
@@ -590,23 +612,54 @@ mod tests {
     }
 
     #[test]
+    fn parses_placements_grouped_by_model() {
+        let model = Arc::new(Model { meshes: vec![], bounds: Aabb { min: [0.0; 3], max: [1.0; 3] } });
+        let models = Models { by_name: HashMap::from([("a.cgf".to_string(), model)]) };
+        let mut d = Vec::new();
+        let floats = |d: &mut Vec<u8>, v: &[f32]| v.iter().for_each(|f| d.extend(f.to_be_bytes()));
+        let turn = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        d.extend(5u16.to_be_bytes());
+        d.extend(b"a.cgf");
+        d.extend(2u16.to_be_bytes());
+        // a fixed one with scale 1 (not stored), then an open door scaled by 2
+        floats(&mut d, &[10.0, 20.0, 30.0]);
+        floats(&mut d, &turn);
+        d.extend([UNIT_SCALE, 0, 0, 0]);
+        floats(&mut d, &[1.0, 2.0, 3.0]);
+        floats(&mut d, &turn);
+        d.push(7);
+        floats(&mut d, &[2.0, 2.0, 2.0]);
+        d.extend([0, 9, 0]);
+        let mut map = GeoMap::default();
+        map.parse_instances(&d, Path::new("test"), &models).unwrap();
+        assert_eq!(map.instances.len(), 1);
+        assert_eq!(map.instances[0].bounds.max, [11.0, 21.0, 31.0]);
+        assert_eq!((map.doors.len(), map.doors[0].id, map.doors[0].open_state), (1, 9, true));
+        assert_eq!(map.doors[0].bounds.max, [3.0, 4.0, 5.0]);
+        // a cut-off file is an error, not a map with less on it
+        assert!(GeoMap::default().parse_instances(&d[..d.len() - 1], Path::new("test"), &models).is_err());
+    }
+
+    #[test]
     fn terrain_edges_holes_and_triangles() {
-        // 4x4 grid, all inner points at 0x8000 (1024 m), one hole at (2, 2)
+        // 4x4 grid, all inner points at 0x8000 (1024 m), the cell at (2, 2) cut out; the flag on a
+        // perimeter sample counts for nothing
         let mut heights = vec![0x8000u16; 16];
-        heights[2 + 2 * 4] = 0xFFFF;
+        heights[2 + 2 * 4] |= CUTOUT_BIT;
+        heights[2] |= CUTOUT_BIT;
         let t = Terrain { x_size: 4, y_size: 4, heights };
         assert_eq!(t.z(0, 2), Some(0.0));
         assert_eq!(t.z(4, 4), Some(0.0));
         assert_eq!(t.z(5, 1), None);
         assert_eq!(t.z(1, 1), Some(1024.0));
-        assert_eq!(t.z(2, 2), None);
+        assert_eq!(t.z(2, 2), Some(1024.0), "the point stays, its neighbour cells use it");
+        assert!(t.is_cutout(2, 2) && !t.is_cutout(0, 2) && !t.is_cutout(1, 2) && t.is_cutout(4, 0));
         let mut soup = TriSoup::default();
         t.triangles_in([0.0, 0.0], [8.0, 8.0], &mut soup);
-        // 16 cells × 2, minus the 6 triangles that use the hole: (1,1) p4, (1,2) and (2,1) both
-        // (the hole is their p3/p2), (2,2) p1
-        let touching_hole = soup.vertices.chunks(3).filter(|tri| tri.iter().any(|p| p[0] == 4.0 && p[1] == 4.0)).count();
-        assert_eq!(touching_hole, 0);
-        assert_eq!(soup.triangles.len(), 32 - 6);
+        // 16 cells x 2, minus the hole's own two
+        assert_eq!(soup.triangles.len(), 32 - 2);
+        let in_hole = soup.vertices.chunks(3).filter(|tri| tri.iter().all(|p| p[0] >= 4.0 && p[0] <= 6.0 && p[1] >= 4.0 && p[1] <= 6.0)).count();
+        assert_eq!(in_hole, 0);
         assert!(soup.blocker.iter().all(|b| !b));
     }
 }

@@ -71,6 +71,7 @@ API_FLAG := $(if $(API),--api $(API),)
 BOT = ./target/release/aion-bot
 BOTCTL = ./target/release/aion-botctl
 export AION_STATIC_DATA = $(STATIC_DATA)
+export AION_GEO = $(SERVER_DATA)/geo
 
 .PHONY: doors shields help build test watch run run-group run-broker run-escape run-siege run-train run-craft run-instance run-elite audit audit-xp nav
 

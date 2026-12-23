@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use aion_nav::geo::{self, GeoMap, Models};
-use aion_nav::{build, BuildParams, NavFile, TileMesh};
+use aion_nav::{build, BuildParams, NavError, NavFile, TileMesh};
 use anyhow::Context;
 use clap::Parser;
 use tracing::{info, warn};
@@ -58,7 +58,11 @@ fn main() -> anyhow::Result<()> {
     if args.doors {
         let mut out = Vec::new();
         for map_id in maps {
-            let Ok(map) = GeoMap::load_instances(&args.geo, map_id, &models) else { continue };
+            if !args.geo.join(format!("{map_id}.geo")).is_file() {
+                continue; // terrain only
+            }
+            // unreadable geodata must not replace the file with one that lacks the map
+            let map = GeoMap::load_instances(&args.geo, map_id, &models)?;
             let boxes = aion_nav::doors::door_boxes(&map.doors);
             if !boxes.is_empty() {
                 info!(map_id, doors = boxes.len(), meshes = map.doors.len(), "doors");
@@ -72,7 +76,11 @@ fn main() -> anyhow::Result<()> {
     if args.shields {
         let mut out = Vec::new();
         for map_id in maps {
-            let Ok(map) = GeoMap::load_instances(&args.geo, map_id, &models) else { continue };
+            if !args.geo.join(format!("{map_id}.geo")).is_file() {
+                continue; // terrain only
+            }
+            // unreadable geodata must not replace the file with one that lacks the map
+            let map = GeoMap::load_instances(&args.geo, map_id, &models)?;
             if !map.shields.is_empty() {
                 info!(map_id, shields = map.shields.len(), triangles = map.shields.iter().map(|s| s.triangles.len()).sum::<usize>(), "shields");
                 out.push((map_id, map.shields));
@@ -90,10 +98,11 @@ fn main() -> anyhow::Result<()> {
         let t = Instant::now();
         let map = match GeoMap::load(&args.geo, map_id, &models) {
             Ok(m) => m,
-            Err(e) => {
+            Err(e @ NavError::NoGeo(_)) => {
                 warn!(map_id, "skipped: {e}");
                 continue;
             }
+            Err(e) => return Err(e.into()),
         };
         let (grid, tiles) = build::build_map(&map, &params)?;
         let file = NavFile::new(map_id, params, grid, &tiles);
