@@ -477,6 +477,11 @@ impl NpcTemplate {
         self.func_dialogs.contains(&2)
     }
 
+    /// A soul healer (RECOVERY, 35).
+    pub fn heals_souls(&self) -> bool {
+        self.func_dialogs.contains(&35)
+    }
+
     /// A broker (OPEN_VENDOR, 33).
     pub fn brokers(&self) -> bool {
         self.func_dialogs.contains(&33)

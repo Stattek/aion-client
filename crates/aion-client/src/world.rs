@@ -104,6 +104,8 @@ pub struct World {
     /// Experience within the level and what the level takes (SM_STATUPDATE_EXP); `None` until
     /// the server says.
     pub exp: Option<(u64, u64)>,
+    /// Experience lost by dying that a soul healer gives back.
+    pub exp_recoverable: u64,
     /// Experience gained since entering the world (sum of the bar's rises, level-ups included).
     pub exp_gained: u64,
     pub dead: bool,
@@ -728,7 +730,8 @@ impl World {
                 self.stats.max_mp = *max_mp;
             }
             ServerPacket::StatUpdateDp { dp } => self.dp = *dp as u32,
-            ServerPacket::StatUpdateExp { shown, need, .. } => {
+            ServerPacket::StatUpdateExp { shown, recoverable, need } => {
+                self.exp_recoverable = *recoverable;
                 self.exp_gained += exp_gain(self.exp, (*shown, *need));
                 self.exp = Some((*shown, *need));
             }

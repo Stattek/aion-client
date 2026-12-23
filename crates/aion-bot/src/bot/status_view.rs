@@ -33,7 +33,8 @@ impl JobKind {
 /// What a walk to `goal` counts as when nothing more specific says (`Bot::activity`).
 fn goal_activity(goal: &Goal) -> Option<Activity> {
     Some(match goal {
-        Goal::Bind { .. } => Activity::Bind,
+        // (part of getting back on our feet, as binding is)
+        Goal::Bind { .. } | Goal::SoulHeal { .. } => Activity::Bind,
         Goal::Sell { .. } => Activity::Sell,
         Goal::Broker { .. } => Activity::Broker,
         Goal::Warehouse { .. } => Activity::Warehouse,
@@ -60,6 +61,7 @@ fn motion_of(state: &State, flying: bool) -> Motion {
         State::Talking(_)
         | State::Hopping { .. }
         | State::Binding { .. }
+        | State::SoulHealing { .. }
         | State::Shopping { .. }
         | State::Selling { .. }
         | State::Brokering { .. }
@@ -144,7 +146,7 @@ impl Bot<'_> {
         }
         match &self.state {
             State::Returning { .. } => return Activity::Escape,
-            State::Binding { .. } => return Activity::Bind,
+            State::Binding { .. } | State::SoulHealing { .. } => return Activity::Bind,
             State::Selling { .. } => return Activity::Sell,
             State::Brokering { .. } => return Activity::Broker,
             State::Storing { .. } => return Activity::Warehouse,
@@ -212,6 +214,7 @@ impl Bot<'_> {
             Goal::Follow => "following the group".into(),
             Goal::Rally => "to the party's rally point".into(),
             Goal::Bind { .. } => "to an obelisk to bind".into(),
+            Goal::SoulHeal { .. } => "to a soul healer".into(),
             Goal::Sell { object_id } => format!("to sell at {}", if *object_id == 0 { "a merchant".into() } else { self.object_label(*object_id) }),
             Goal::Warehouse { object_id } => format!("to the warehouse{}", if *object_id == 0 { String::new() } else { format!(" {}", self.object_label(*object_id)) }),
             Goal::Broker { object_id } => format!("to the broker{}", if *object_id == 0 { String::new() } else { format!(" {}", self.object_label(*object_id)) }),
@@ -258,6 +261,7 @@ impl Bot<'_> {
             State::Gathering { object_id, since, .. } => (format!("Gathering for {} s", secs(since)), format!("gathering {}", self.object_label(*object_id))),
             State::Windstream(w) => (format!("In windstream {}", w.id), "riding a windstream".into()),
             State::Binding { .. } => ("Binding".into(), "binding at an obelisk".into()),
+            State::SoulHealing { .. } => ("SoulHealing".into(), "at a soul healer".into()),
             State::Leaping { leap, .. } => (format!("Leaping ({:?})", leap.kind), format!("{:?}", leap.kind).to_lowercase()),
             State::TakingOff { goal, .. } => (format!("Taking off {}", self.describe_goal(goal)), "taking off".into()),
             State::Shopping { item, count, stage, .. } => (format!("Shopping ({stage:?})"), format!("buying {count}x item {item}")),

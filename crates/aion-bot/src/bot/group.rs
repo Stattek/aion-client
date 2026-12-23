@@ -1929,9 +1929,23 @@ impl Bot<'_> {
                     return Ok(false);
                 }
                 let people: Vec<Position> = std::iter::once(here).chain(able.iter().map(|(_, p)| *p)).collect();
-                let Some((at, what)) = meeting_point(&people, &self.obelisk_spots()) else {
-                    return Ok(false);
-                };
+                // (somewhere we get to without dying on the way: another place, or no meeting)
+                let mut places = self.obelisk_spots();
+                let mut found = None;
+                for _ in 0..3 {
+                    let Some((at, what)) = meeting_point(&people, &places) else { break };
+                    if !self.walk_too_dangerous(at) {
+                        found = Some((at, what));
+                        break;
+                    }
+                    debug!(what, ?at, "the way to that meeting place is too dangerous");
+                    let before = places.len();
+                    places.retain(|p| p.distance(&at) > 1.0);
+                    if places.len() == before {
+                        break;
+                    }
+                }
+                let Some((at, what)) = found else { return Ok(false) };
                 let Some(m) = COORD.call_meeting(gid, map, at) else { return Ok(false) };
                 self.group_plan.meet = GroupWait::default();
                 info!(far, able = able.len(), what, ?at, distance = at.distance(&here), "the group is spread out: meeting first");
@@ -1973,9 +1987,9 @@ impl Bot<'_> {
         match &self.state {
             State::Moving { goal, .. } => matches!(
                 goal,
-                Goal::Sell { .. } | Goal::Broker { .. } | Goal::Warehouse { .. } | Goal::Train { .. } | Goal::Bind { .. } | Goal::Siege { .. }
+                Goal::Sell { .. } | Goal::Broker { .. } | Goal::Warehouse { .. } | Goal::Train { .. } | Goal::Bind { .. } | Goal::SoulHeal { .. } | Goal::Siege { .. }
             ),
-            State::Selling { .. } | State::Brokering { .. } | State::Storing { .. } | State::Training { .. } | State::Binding { .. } => true,
+            State::Selling { .. } | State::Brokering { .. } | State::Storing { .. } | State::Training { .. } | State::Binding { .. } | State::SoulHealing { .. } => true,
             _ => false,
         }
     }
@@ -2078,6 +2092,15 @@ impl Bot<'_> {
                         && m.info.position.distance(&self.world.position) <= GROUP_SPREAD
                 })
             })
+    }
+
+    /// The way to the group is too dangerous: our own quests for a while (`Chase`).
+    fn own_quests_if_refused(&mut self) {
+        if self.dares.refused && !self.player_led() {
+            info!("the way to the group is too dangerous: own quests meanwhile");
+            self.group_plan.chase.behind = true;
+            self.group_plan.chase.own = Some(Instant::now());
+        }
     }
 
     /// How many group members are close enough to a fight at `at` to help with it: on our map,
@@ -2484,6 +2507,7 @@ impl Bot<'_> {
             debug!(distance, "to the group's meeting");
             self.group_plan.to_meeting = true;
             self.move_to(s, m.at, FOLLOW_DIST / 2.0, Goal::Rally)?;
+            self.own_quests_if_refused();
             return Ok(if self.on_the_way() { FollowerTurn::Busy } else { FollowerTurn::LeaderOutOfReach });
         }
         // (a player who took a flight transport: to where it lands, by the same transport)
@@ -2497,6 +2521,7 @@ impl Bot<'_> {
                 "following the leader"
             );
             self.move_to(s, to, FOLLOW_DIST / 2.0, Goal::Follow)?;
+            self.own_quests_if_refused();
             if self.on_the_way() {
                 return Ok(FollowerTurn::Busy);
             }

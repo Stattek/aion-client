@@ -14,22 +14,29 @@
 //! (`JobQueue::hold`) while the bot does something else; the way is looked at again from wherever it
 //! is then. The deaths rules (`JobQueue::died`, `BagPlan::trip_death`) stay for what this misses.
 //!
+//! Every long walk (quests, following, meetings, errands) goes round the worst spots where the navmesh
+//! has a way (`safer_route`; TODO 43: 61 deaths in the camp 155 m from an obelisk of Beluslan, whose
+//! west side is only 9 m longer). What is still too dangerous then is refused: errands from `LIMIT`
+//! on, the rest from `WALK_LIMIT`. Where a bot died twice (`Dares::places`) counts as 2.5 more monsters
+//! for an hour. With nothing but refused ways for `DARE_AFTER` it goes all the same, once well.
+//!
 //! `Board`: what group members near each other are going for, or would if the way were safer. Two
 //! that want the same place go together, and one who has something to sell goes along with a member
 //! that sets out. Nobody waits for anybody.
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use aion_data::{NpcTemplate, QuestData, QuestRace};
 use aion_nav::query::path_len;
+use aion_nav::NavMap;
 use aion_proto::game::types::{Position, Race};
 use tracing::{debug, info};
 
 use super::aggro::aggro_reach;
 use super::jobs::{JobKind, ERRAND_DETOUR};
-use super::{within_reach, Bot, NPC_REACH};
+use super::{within_reach, Bot, Goal, NPC_REACH};
 
 /// Monsters that notice us within this much of the way are on us together.
 const STRETCH: f32 = 20.0;
@@ -39,6 +46,34 @@ const START: f32 = 30.0;
 /// The worst spot a bot alone walks into: about two monsters of its level at once. One more for each
 /// member coming along (as `aggro::too_many`; not measured: no errand was shared in those runs).
 const LIMIT: f32 = 2.0;
+/// The same for quest walks, following and meetings. (Measured on 449 quest walks of 2026-12-23, 51 of
+/// which ended in a death on the way, once led round: 2 refuses 20 of those and 50 of the others, 3 10 and
+/// 43, 3.5 8 and 27. It tells them apart badly and costs the quest, so only the worst; the rest is up to
+/// the ways round and the deadly places.)
+const WALK_LIMIT: f32 = 3.5;
+/// Walks shorter than this are neither led round nor refused, and the last metres of a quest walk don't
+/// count for refusing it: its targets live there.
+const LONG_WALK: f32 = 100.0;
+const GOAL_CAMP: f32 = 40.0;
+/// Going round a spot: this far from it, leaving and joining the way this far before and after.
+const AROUND: [f32; 3] = [25.0, 45.0, 75.0];
+const LEAVE: f32 = 60.0;
+/// A way round is at most this much longer (m, plus a tenth of the way), and this much safer.
+const LONGER: f32 = 200.0;
+const SAFER: f32 = 0.3;
+/// Spots gone round on one way, at most.
+const ROUNDS: usize = 4;
+/// Two deaths this near each other within `DEADLY_WITHIN` make a deadly place, for `DEADLY_FOR`.
+const DEADLY_NEAR: f32 = 60.0;
+const DEADLY_WITHIN: Duration = Duration::from_secs(30 * 60);
+const DEADLY_FOR: Duration = Duration::from_secs(60 * 60);
+/// … which weighs as much as this many monsters, from this near.
+const DEADLY_WEIGHT: f32 = 2.5;
+/// Refused ways only, for this long: go anyway, during `DARE_FOR`.
+const DARE_AFTER: Duration = Duration::from_secs(5 * 60);
+const DARE_FOR: Duration = Duration::from_secs(3 * 60);
+/// … with at least this much HP (percent).
+const DARE_HP: u32 = 85;
 /// Between two points looked at along the way.
 const STEP: f32 = 5.0;
 /// Added to the aggro range: monsters walk about their spawn spot.
@@ -84,14 +119,51 @@ fn attacks(t: &NpcTemplate, race: QuestRace) -> bool {
 }
 
 /// What a monster weighs for someone of `level`: 1 at the same level, 5% per level more or less.
-fn weight(t: &NpcTemplate, level: u8) -> f32 {
-    let by_level = (1.0 + 0.05 * (t.level as f32 - level as f32)).max(0.5);
-    if matches!(t.rating.as_str(), "" | "NORMAL" | "JUNK") {
-        by_level
-    } else {
+fn weight(monster: u8, elite: bool, level: u8) -> f32 {
+    let by_level = (1.0 + 0.05 * (monster as f32 - level as f32)).max(0.5);
+    if elite {
         by_level * ELITE
+    } else {
+        by_level
     }
 }
+
+/// Something on a map that makes a way dangerous.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Foe {
+    npc: u32,
+    at: [f32; 3],
+    reach: f32,
+    level: u8,
+    elite: bool,
+    /// A deadly place, not a monster: its weight, whatever our level.
+    fixed: Option<f32>,
+}
+
+impl Foe {
+    fn place(at: [f32; 3]) -> Self {
+        Self { npc: 0, at, reach: REACH_MAX, level: 0, elite: false, fixed: Some(DEADLY_WEIGHT) }
+    }
+}
+
+/// The spawns on `map` that attack `race` on sight.
+pub(super) fn foes(data: &QuestData, map: u32, race: QuestRace) -> Vec<Foe> {
+    let mut out = Vec::new();
+    for (&npc, spots) in &data.spawns {
+        let Some(t) = data.npc(npc).filter(|t| attacks(t, race)) else { continue };
+        let reach = aggro_reach(Some(t)).min(REACH_MAX);
+        if reach <= 0.0 {
+            continue;
+        }
+        let elite = !matches!(t.rating.as_str(), "" | "NORMAL" | "JUNK");
+        out.extend(spots.iter().filter(|s| s.map_id == map).map(|s| Foe { npc, at: [s.x, s.y, s.z], reach, level: t.level, elite, fixed: None }));
+    }
+    out
+}
+
+type FoesByMap = HashMap<(u32, bool), Arc<Vec<Foe>>>;
+/// `foes` of the maps walked on so far (map, Asmodian), for all bots.
+static FOES: LazyLock<Mutex<FoesByMap>> = LazyLock::new(Mutex::default);
 
 /// The way as points `STEP` apart: how far along, where.
 fn points(route: &[[f32; 3]]) -> Vec<(f32, [f32; 3])> {
@@ -111,35 +183,33 @@ fn points(route: &[[f32; 3]]) -> Vec<(f32, [f32; 3])> {
     out
 }
 
-/// The worst spot on `route` (its start included) for a player of `level` and `race` on `map`; `None`
-/// when nothing there attacks. One pass over the map's spawns; the way is in cells, so its length
-/// hardly matters.
-pub(super) fn worst_spot(data: &QuestData, map: u32, race: QuestRace, level: u8, route: &[[f32; 3]]) -> Option<Worst> {
+/// The worst spot on `route` for a player of `level`, not counting what notices us in its first
+/// `start` metres; `None` when nothing there attacks. The way is in cells, so its length hardly matters.
+pub(super) fn worst_spot(foes: &[Foe], level: u8, start: f32, route: &[[f32; 3]]) -> Option<Worst> {
     let cell = |x: f32, y: f32| ((x / CELL).floor() as i32, (y / CELL).floor() as i32);
     let mut cells: HashMap<(i32, i32), Vec<(f32, [f32; 3])>> = HashMap::new();
+    let (mut min, mut max) = ([f32::MAX; 2], [f32::MIN; 2]);
     for (along, p) in points(route) {
+        for i in 0..2 {
+            min[i] = min[i].min(p[i] - CELL);
+            max[i] = max[i].max(p[i] + CELL);
+        }
         cells.entry(cell(p[0], p[1])).or_default().push((along, p));
     }
+    let around = |f: &&Foe| (0..2).all(|i| f.at[i] >= min[i] && f.at[i] <= max[i]);
     // where along the way each notices us first: (along, weight, npc)
     let mut noticed: Vec<(f32, f32, u32)> = Vec::new();
-    for (&npc, spots) in &data.spawns {
-        let Some(t) = data.npc(npc).filter(|t| attacks(t, race) && level.saturating_sub(t.level) < 10) else { continue };
-        let reach = aggro_reach(Some(t)).min(REACH_MAX);
-        if reach <= 0.0 {
-            continue;
-        }
-        for s in spots.iter().filter(|s| s.map_id == map) {
-            let (cx, cy) = cell(s.x, s.y);
-            let first = (cx - 1..=cx + 1)
-                .flat_map(|x| (cy - 1..=cy + 1).map(move |y| (x, y)))
-                .filter_map(|c| cells.get(&c))
-                .flatten()
-                .filter(|(_, p)| (p[2] - s.z).abs() <= HEIGHT && (p[0] - s.x).hypot(p[1] - s.y) <= reach + MARGIN)
-                .map(|(along, _)| *along)
-                .min_by(f32::total_cmp);
-            if let Some(along) = first.filter(|a| *a >= START) {
-                noticed.push((along, weight(t, level), npc));
-            }
+    for f in foes.iter().filter(around).filter(|f| f.fixed.is_some() || level.saturating_sub(f.level) < 10) {
+        let (cx, cy) = cell(f.at[0], f.at[1]);
+        let first = (cx - 1..=cx + 1)
+            .flat_map(|x| (cy - 1..=cy + 1).map(move |y| (x, y)))
+            .filter_map(|c| cells.get(&c))
+            .flatten()
+            .filter(|(_, p)| (p[2] - f.at[2]).abs() <= HEIGHT && (p[0] - f.at[0]).hypot(p[1] - f.at[1]) <= f.reach + MARGIN)
+            .map(|(along, _)| *along)
+            .min_by(f32::total_cmp);
+        if let Some(along) = first.filter(|a| *a >= start) {
+            noticed.push((along, f.fixed.unwrap_or_else(|| weight(f.level, f.elite, level)), f.npc));
         }
     }
     noticed.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
@@ -153,11 +223,129 @@ pub(super) fn worst_spot(data: &QuestData, map: u32, race: QuestRace, level: u8,
         .max_by(|a, b| a.weight.total_cmp(&b.weight))
 }
 
+/// `route` led round its worst spots while they weigh `limit` or more: each time the way round one
+/// spot that is the least dangerous itself, then the shortest (what comes later on the way has its own
+/// round). `judge`: the worst spot of a way, leaving out its first metres. `None` when there is nothing
+/// better.
+pub(super) fn safer_route(
+    route: &[[f32; 3]],
+    limit: f32,
+    start: f32,
+    judge: impl Fn(&[[f32; 3]], f32) -> Option<Worst>,
+    path: impl Fn([f32; 3], [f32; 3]) -> Option<Vec<[f32; 3]>>,
+    snap: impl Fn([f32; 3]) -> Option<[f32; 3]>,
+) -> Option<Vec<[f32; 3]>> {
+    let len = |r: &[[f32; 3]]| r.first().map_or(0.0, |f| path_len(*f, &r[1..]));
+    let longest = len(route) * 1.1 + LONGER;
+    let mut best: Option<Vec<[f32; 3]>> = None;
+    for _ in 0..ROUNDS {
+        let now = best.as_deref().unwrap_or(route);
+        let Some(worst) = judge(now, start).filter(|w| w.weight >= limit) else { break };
+        let way = points(now);
+        // (the middle of the bad stretch; the way is left before it and joined again after it)
+        let mid = worst.along + STRETCH / 2.0;
+        let at = |along: f32| way.iter().position(|p| p.0 >= along).unwrap_or(way.len() - 1);
+        let (a, m, b) = (at(mid - LEAVE), at(mid), at(mid + LEAVE));
+        let (from, centre, to) = (way[a].1, way[m].1, way[b].1);
+        let all = way[way.len() - 1].0;
+        let mut found: Option<(f32, f32, Vec<[f32; 3]>)> = None;
+        for d in AROUND {
+            for i in 0..12 {
+                let t = i as f32 / 12.0 * std::f32::consts::TAU;
+                let Some(via) = snap([centre[0] + d * t.cos(), centre[1] + d * t.sin(), centre[2]]) else { continue };
+                let (Some(there), Some(back)) = (path(from, via), path(via, to)) else { continue };
+                let piece: Vec<[f32; 3]> = std::iter::once(from).chain(there).chain(back).collect();
+                let long = len(&piece);
+                if way[a].0 + long + (all - way[b].0) > longest {
+                    continue;
+                }
+                let w = judge(&piece, (start - way[a].0).max(0.0)).map_or(0.0, |w| w.weight);
+                if found.as_ref().is_none_or(|f| (w, long) < (f.0, f.1)) {
+                    found = Some((w, long, piece));
+                }
+            }
+        }
+        match found {
+            Some((w, _, piece)) if w <= worst.weight - SAFER => {
+                best = Some(way[..a].iter().map(|p| p.1).chain(piece).chain(way[b + 1..].iter().map(|p| p.1)).collect());
+            }
+            _ => break,
+        }
+    }
+    best
+}
+
 /// Whether a spot of this `weight` is too much for a bot of `level` with `max_hp` (0: unknown) and
 /// `companions` members coming along.
 pub(super) fn too_dangerous(weight: f32, level: u8, max_hp: u32, companions: usize) -> bool {
-    let frail = if max_hp == 0 { 1.0 } else { (HP_PER_LEVEL * level as f32 / max_hp as f32).clamp(0.75, 1.4) };
-    weight * frail >= LIMIT + companions as f32
+    weight * frailty(level, max_hp) >= LIMIT + companions as f32
+}
+
+fn frailty(level: u8, max_hp: u32) -> f32 {
+    if max_hp == 0 {
+        1.0
+    } else {
+        (HP_PER_LEVEL * level as f32 / max_hp as f32).clamp(0.75, 1.4)
+    }
+}
+
+/// Where we died, and how long we have been offered nothing but dangerous ways.
+#[derive(Debug, Default)]
+pub(super) struct Dares {
+    deaths: Vec<(u32, [f32; 3], Instant)>,
+    /// Every long walk was refused since.
+    refused_since: Option<Instant>,
+    /// Going anyway until.
+    dare_until: Option<Instant>,
+    /// The last `move_to` was refused for its danger.
+    pub refused: bool,
+}
+
+impl Dares {
+    pub(super) fn died(&mut self, map: u32, at: Position, now: Instant) {
+        self.deaths.retain(|(_, _, t)| now.duration_since(*t) < DEADLY_FOR + DEADLY_WITHIN);
+        self.deaths.push((map, [at.x, at.y, at.z], now));
+        self.refused_since = None;
+        self.dare_until = None;
+    }
+
+    /// The places on `map` where we died twice.
+    fn places(&self, map: u32, now: Instant) -> Vec<[f32; 3]> {
+        let mut out: Vec<[f32; 3]> = Vec::new();
+        for (i, (m, at, t)) in self.deaths.iter().enumerate().rev() {
+            if *m != map || now.duration_since(*t) >= DEADLY_FOR || out.iter().any(|p| near(p, at)) {
+                continue;
+            }
+            if self.deaths[..i].iter().any(|(m2, p, t2)| m2 == m && near(p, at) && t.duration_since(*t2) < DEADLY_WITHIN) {
+                out.push(*at);
+            }
+        }
+        out
+    }
+
+    /// A long walk was safe enough: we have somewhere to go.
+    fn passed(&mut self) {
+        self.refused_since = None;
+    }
+
+    /// Whether a dangerous way stays refused: not for ever, when there is no other (`well`: fit to
+    /// try it).
+    fn refuse(&mut self, well: bool, now: Instant) -> bool {
+        if self.dare_until.is_some_and(|t| now < t) {
+            return false;
+        }
+        let since = *self.refused_since.get_or_insert(now);
+        if well && now.duration_since(since) >= DARE_AFTER {
+            self.refused_since = None;
+            self.dare_until = Some(now + DARE_FOR);
+            return false;
+        }
+        true
+    }
+}
+
+fn near(a: &[f32; 3], b: &[f32; 3]) -> bool {
+    path_len(*a, &[*b]) <= DEADLY_NEAR
 }
 
 /// The ways a bot looked at: by map and target spot.
@@ -236,6 +424,105 @@ impl Bot<'_> {
         self.errands_near(kind).into_iter().find(|p| p.set_out).map(|p| p.npc)
     }
 
+    /// What makes ways dangerous on this map: its aggressive monsters, and where we keep dying.
+    fn foes_here(&self) -> Option<Arc<Vec<Foe>>> {
+        let map = self.world.world_id;
+        let asmodian = self.race == Race::Asmodian;
+        let data = &self.travel.as_ref()?.data;
+        let known = FOES.lock().unwrap_or_else(|e| e.into_inner()).entry((map, asmodian)).or_insert_with(|| Arc::new(foes(&data.quests, map, if asmodian { QuestRace::Asmodians } else { QuestRace::Elyos }))).clone();
+        let places = self.dares.places(map, Instant::now());
+        if places.is_empty() {
+            return Some(known);
+        }
+        Some(Arc::new(known.iter().copied().chain(places.into_iter().map(Foe::place)).collect()))
+    }
+
+    /// `path` from `from`, led round its dangerous spots where that is possible.
+    fn led_round(&mut self, nav: &NavMap, foes: &[Foe], from: Position, path: Vec<[f32; 3]>) -> Vec<[f32; 3]> {
+        let start = [from.x, from.y, from.z];
+        if path_len(start, &path) < LONG_WALK {
+            return path;
+        }
+        let level = self.world.stats.level.clamp(1, 255) as u8;
+        let limit = LIMIT / frailty(level, self.world.stats.max_hp);
+        let route: Vec<[f32; 3]> = std::iter::once(start).chain(path.iter().copied()).collect();
+        // (a door or a fortress shield is no way round)
+        let new = safer_route(&route, limit, START / 3.0, |r, start| worst_spot(foes, level, start, r), |a, b| nav.find_path(a, b), |p| nav.snap(p))
+            .filter(|r| !self.route_blocked(from, &r[1..]));
+        match new {
+            Some(r) => {
+                debug!(direct_m = path_len(start, &path) as i32, round_m = path_len(start, &r[1..]) as i32, "going round a dangerous spot");
+                r[1..].to_vec()
+            }
+            None => path,
+        }
+    }
+
+    /// The way to take for a walk to `goal` along `path`: round its dangerous spots; `None` when it is
+    /// too dangerous all the same (`Dares::refused` says so). Errands ask before they set out
+    /// (`way_too_dangerous`) and are only led round.
+    pub(super) fn safe_way(&mut self, nav: &NavMap, from: Position, path: Vec<[f32; 3]>, goal: &Goal) -> Option<Vec<[f32; 3]>> {
+        let start = [from.x, from.y, from.z];
+        let long = path_len(start, &path) >= LONG_WALK && goal.on_foot() && !matches!(goal, Goal::Wander | Goal::Leap { .. } | Goal::Siege { .. });
+        // (instances are full of packs, and their quests go through them; a player leads where they like)
+        let instance = self.travel.as_ref().is_some_and(|t| t.data.travel.is_instance(self.world.world_id));
+        if !long || instance || self.player_led() {
+            return Some(path);
+        }
+        let Some(foes) = self.foes_here() else { return Some(path) };
+        let path = self.led_round(nav, &foes, from, path);
+        if !goal.waits_for_safety() {
+            return Some(path);
+        }
+        let level = self.world.stats.level.clamp(1, 255) as u8;
+        let end = path_len(start, &path) - GOAL_CAMP;
+        let route: Vec<[f32; 3]> = std::iter::once(start).chain(path.iter().copied()).collect();
+        let route: Vec<[f32; 3]> = points(&route).into_iter().take_while(|p| p.0 <= end).map(|p| p.1).collect();
+        let companions = self.helpers_near(from);
+        let max_hp = self.world.stats.max_hp;
+        let Some(w) = worst_spot(&foes, level, START, &route).filter(|w| w.weight * frailty(level, max_hp) >= WALK_LIMIT + companions as f32) else {
+            self.dares.passed();
+            return Some(path);
+        };
+        let well = self.world.hp_percent() >= DARE_HP && !self.soul_sick();
+        let refused = self.dares.refuse(well, Instant::now());
+        let monster = self.travel.as_ref().and_then(|t| t.data.quests.npc(w.npc)).map_or("where we keep dying", |t| t.name.as_str());
+        info!(?goal, refused, danger = w.weight, monsters = w.monsters, monster, after_m = w.along as i32, path_m = (end + GOAL_CAMP) as i32, max_hp, companions, "a dangerous way");
+        if refused {
+            self.dares.refused = true;
+            return None;
+        }
+        Some(path)
+    }
+
+    /// How long the walk to `to` is, if there is one safe enough for an errand.
+    pub(super) fn safe_walk_length(&mut self, to: Position) -> Option<f32> {
+        let here = self.world.position;
+        let start = [here.x, here.y, here.z];
+        let nav = self.nav_map()?;
+        let path = nav.find_path(start, [to.x, to.y, to.z]).or_else(|| within_reach(&nav, here, to, NPC_REACH))?;
+        let foes = self.foes_here()?;
+        let route: Vec<[f32; 3]> = std::iter::once(start).chain(self.led_round(&nav, &foes, here, path)).collect();
+        let level = self.world.stats.level.clamp(1, 255) as u8;
+        let safe = worst_spot(&foes, level, START, &route).is_none_or(|w| !too_dangerous(w.weight, level, self.world.stats.max_hp, 0));
+        safe.then(|| path_len(start, &route[1..]))
+    }
+
+    /// Whether a walk to `to` would be refused (a place to meet).
+    pub(super) fn walk_too_dangerous(&mut self, to: Position) -> bool {
+        let here = self.world.position;
+        let (Some(nav), Some(foes)) = (self.nav_map(), self.foes_here()) else { return false };
+        let start = [here.x, here.y, here.z];
+        let Some(path) = nav.find_path(start, [to.x, to.y, to.z]) else { return false };
+        let path = self.led_round(&nav, &foes, here, path);
+        if path_len(start, &path) < LONG_WALK {
+            return false;
+        }
+        let level = self.world.stats.level.clamp(1, 255) as u8;
+        let route: Vec<[f32; 3]> = std::iter::once(start).chain(path).collect();
+        worst_spot(&foes, level, START, &route).is_some_and(|w| w.weight * frailty(level, self.world.stats.max_hp) >= WALK_LIMIT + self.helpers_near(here) as f32)
+    }
+
     /// Whether the walk to `npc` at `to` is too dangerous for us and the members going there too. Not
     /// for one near, nor when there is no path to judge.
     pub(super) fn way_too_dangerous(&mut self, kind: JobKind, npc: u32, to: Position) -> bool {
@@ -254,15 +541,15 @@ impl Bot<'_> {
             return s.worst.is_some_and(|w| too_dangerous(w.weight, level, max_hp, companions));
         }
         let Some(nav) = self.nav_map() else { return false };
-        let Some(travel) = self.travel.as_ref() else { return false };
-        let race = if self.race == Race::Asmodian { QuestRace::Asmodians } else { QuestRace::Elyos };
+        let Some(foes) = self.foes_here() else { return false };
         let start = [here.x, here.y, here.z];
         // (as `move_to_at` walks it)
         let path = nav.find_path(start, [to.x, to.y, to.z]).or_else(|| within_reach(&nav, here, to, NPC_REACH));
+        let path = path.map(|p| self.led_round(&nav, &foes, here, p));
         let length = path.as_ref().map_or(0.0, |p| path_len(start, p));
         let worst = path.and_then(|p| {
             let route: Vec<[f32; 3]> = std::iter::once(start).chain(p).collect();
-            worst_spot(&travel.data.quests, map, race, level, &route)
+            worst_spot(&foes, level, START, &route)
         });
         self.bags.ways.seen.retain(|_, s| now.duration_since(s.at) < STAYS_FOR);
         self.bags.ways.seen.insert(key, Seen { from: here, at: now, worst });
@@ -323,7 +610,7 @@ mod tests {
     }
 
     fn worst(d: &QuestData, level: u8, route: &[[f32; 3]]) -> Option<Worst> {
-        worst_spot(d, 7, QuestRace::Asmodians, level, route)
+        worst_spot(&foes(d, 7, QuestRace::Asmodians), level, START, route)
     }
 
     const EAST: [[f32; 3]; 2] = [[0.0; 3], [1000.0, 0.0, 0.0]];
@@ -340,7 +627,7 @@ mod tests {
         assert_eq!((w.monsters, w.weight, w.npc), (3, 3.0, 1));
         assert!((480.0..=500.0).contains(&w.along), "{w:?}");
         // on another map, or with nothing there
-        assert_eq!(worst_spot(&d, 8, QuestRace::Asmodians, 40, &EAST), None);
+        assert_eq!(worst_spot(&foes(&d, 8, QuestRace::Asmodians), 40, START, &EAST), None);
         assert_eq!(worst(&d, 40, &[]), None);
     }
 
@@ -365,8 +652,8 @@ mod tests {
     /// Level and rank weigh, then our HP and who comes along.
     #[test]
     fn what_is_too_much() {
-        assert!((weight(&monster(36, "NORMAL", ""), 40) - 0.8).abs() < 0.01);
-        assert_eq!(weight(&monster(40, "ELITE", ""), 40), ELITE);
+        assert!((weight(36, false, 40) - 0.8).abs() < 0.01);
+        assert_eq!(weight(40, true, 40), ELITE);
         // three monsters of levels 36 and 37, as killed 549 (level 40) twice on the way to the merchant
         let mine = 0.85 + 0.8 + 0.8;
         assert!(too_dangerous(mine, 40, 2500, 0));
@@ -374,6 +661,78 @@ mod tests {
         assert!(too_dangerous(mine, 40, 0, 0), "HP not known yet");
         assert!(!too_dangerous(mine, 40, 0, 1), "two together");
         assert!(!too_dangerous(1.0, 40, 1000, 0), "one monster is no reason to stay");
+    }
+
+    /// Two deaths near each other make a deadly place for an hour; one, or two far apart, don't.
+    #[test]
+    fn where_we_keep_dying() {
+        let t0 = Instant::now();
+        let at = |m: u64| t0 + Duration::from_secs(m * 60);
+        let p = |x: f32| Position { x, y: 0.0, z: 0.0, heading: 0 };
+        let mut d = Dares::default();
+        d.died(7, p(500.0), at(0));
+        d.died(7, p(900.0), at(1));
+        d.died(8, p(500.0), at(2));
+        assert!(d.places(7, at(3)).is_empty(), "once each");
+        d.died(7, p(540.0), at(29));
+        assert_eq!(d.places(7, at(30)), vec![[540.0, 0.0, 0.0]]);
+        assert!(d.places(8, at(30)).is_empty() && d.places(7, at(89)).is_empty(), "another map, an hour later");
+        let mut d = Dares::default();
+        d.died(7, p(500.0), at(0));
+        d.died(7, p(500.0), at(31));
+        assert!(d.places(7, at(32)).is_empty(), "too long apart");
+        // it weighs on a way past it, with nothing else there
+        let w = worst_spot(&[Foe::place([500.0, 0.0, 0.0])], 40, START, &EAST).unwrap();
+        assert_eq!((w.weight, w.npc), (DEADLY_WEIGHT, 0));
+    }
+
+    /// Nothing but refused ways: after 5 min, once well, we go anyway for a while.
+    #[test]
+    fn never_held_for_good() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut d = Dares::default();
+        assert!(d.refuse(true, at(0)) && d.refuse(true, at(299)));
+        assert!(d.refuse(false, at(301)), "not hurt or sick");
+        assert!(!d.refuse(true, at(302)) && !d.refuse(true, at(400)), "now, and for the whole way");
+        assert!(d.refuse(true, at(483)), "then as before");
+        // somewhere safe to go meanwhile, or a death: the wait starts again
+        d.passed();
+        assert!(d.refuse(true, at(800)) && d.refuse(true, at(1099)) && !d.refuse(true, at(1100)));
+        d.died(7, Position::default(), at(1110));
+        assert!(d.refuse(true, at(1111)));
+    }
+
+    /// Round a pack when there is room, never far, and only when it is better.
+    #[test]
+    fn round_a_pack() {
+        let d = world(monster(40, "NORMAL", "MONSTER"), &[(500.0, 0.0, 0.0), (505.0, 3.0, 0.0), (510.0, -3.0, 0.0)]);
+        let f = foes(&d, 7, QuestRace::Asmodians);
+        let judge = |r: &[[f32; 3]], start: f32| worst_spot(&f, 40, start, r);
+        let straight = |_: [f32; 3], b: [f32; 3]| Some(vec![b]);
+        let r = safer_route(&EAST, LIMIT, START, judge, straight, Some).unwrap();
+        assert!(judge(&r, START).is_none_or(|w| w.weight < LIMIT) && path_len(r[0], &r[1..]) < 1100.0, "{r:?}");
+        assert_eq!((r[0], *r.last().unwrap()), (EAST[0], EAST[1]));
+        assert!(safer_route(&EAST, LIMIT, START, judge, straight, |_| None).is_none(), "a narrow pass");
+        assert!(safer_route(&EAST, 4.0, START, judge, straight, Some).is_none(), "not dangerous enough");
+    }
+
+    /// From the obelisk of Beluslan to the west: 61 deaths of 2026-12-23 in the drakes' camp 155 m on.
+    /// (With the navmesh built, `make nav`.)
+    #[test]
+    fn round_beluslans_drake_camp() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let Ok(file) = aion_nav::NavFile::read(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav/220040000.nav")) else { return };
+        let data = aion_data::GameData::load(std::path::Path::new(&dir)).unwrap();
+        let nav = NavMap::new(file);
+        let f = foes(&data.quests, 220_040_000, QuestRace::Asmodians);
+        let (from, to) = ([1276.8, 838.9, 262.7], [319.0, 334.0, 230.0]);
+        let route: Vec<[f32; 3]> = std::iter::once(from).chain(nav.find_path(from, to).unwrap()).collect();
+        let judge = |r: &[[f32; 3]], start: f32| worst_spot(&f, 40, start, r);
+        assert!(judge(&route, START).unwrap().weight >= LIMIT);
+        let round = safer_route(&route, LIMIT, START, judge, |a, b| nav.find_path(a, b), |p| nav.snap(p)).unwrap();
+        assert!(judge(&round, START).unwrap().weight < LIMIT);
+        assert!(path_len(from, &round[1..]) < path_len(from, &route[1..]) * 1.1 + LONGER);
     }
 
     /// A look holds a minute wherever we are, five from the same place.
@@ -414,7 +773,7 @@ mod tests {
         let t = Instant::now();
         // (a piece of the path, up past the mine 549 died at: 1476, 1036)
         let way = [[1470.0, 1050.0, 218.0], [1491.0, 1032.0, 231.0], [1496.0, 1034.0, 234.0], [1496.0, 1052.0, 237.0], [1494.0, 1067.0, 238.0], [1489.0, 1086.0, 238.0]];
-        let w = worst_spot(&data.quests, 220_040_000, QuestRace::Asmodians, 40, &way);
+        let w = worst_spot(&foes(&data.quests, 220_040_000, QuestRace::Asmodians), 40, START, &way);
         eprintln!("{w:?} in {:?}", t.elapsed());
         assert!(w.is_some_and(|w| too_dangerous(w.weight, 40, 4081, 0)), "{w:?}");
     }

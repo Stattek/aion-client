@@ -1151,3 +1151,21 @@ Bot behaviour still to build, in order.
     a tint behind the ASCII, motion (water, sparks, brawl glow, ring, sweep; no clouds, the user didn't want them), dragging and HJKL,
     an overview when zoomed in. NOT yet seen with real bots.
     Later: a faction war (Elyos against Asmodians on XP, quests, deaths, a winner each hour); a run replayed on the map from its log.
+43. **Run review 2026-12-23 20:10: the death loop at Beluslan's drake camp** (logs/aion-bots-20261223-141002.log, 87 bots, 3 h 10 min).
+    The user saw 45 deaths around one spot: 45 within 100 m of (1250, 750), 61 of Beluslan's 109 with the paths next to it, 29 of
+    them 547's. They revive at the obelisk (1277, 839) and walk into the drakes 155 m on; half were dead again within 2.5 min.
+    47 of the 61 had soul sickness (-30 % HP, -50 % speed), against 1 of the other 48. Only errands looked at the danger.
+    Built (NOT live-tested):
+    1. **Soul sickness** (`soul_heal.rs`): after a revive to a soul healer (DIALOG 35, question 160011) when the price can be spared, the
+       way is safe and it is quicker than waiting; else sitting at the obelisk until it is over, 5 min at most. Not in instances or with
+       a player leading. Beluslan's nearest healer to that obelisk is 700 m off: there they wait.
+    2. **Ways round** (`danger.rs` `safer_route`): every long walk goes round spots above the limit where the navmesh has a way. From that
+       obelisk 7 of 8 routes tried get safer (west: worst spot 2.1 -> 1.2, 81 m longer).
+    3. **Refused walks**: quests (held 5 min, no failure), following and meetings from `WALK_LIMIT` 3.5 on. Measured on 449 quest walks
+       of the run (51 deadly): it would refuse 8 deadly and 27 fine ones, so it is only for the worst.
+    4. **Deadly places**: 2 deaths within 60 m in 30 min weigh 2.5 monsters for that bot for an hour. Nothing but refused ways for 5 min:
+       it goes anyway, once well.
+    Live checks: `scripts/run_report.py`; under 10 deaths within 100 m of (1250, 750), XP and quests no lower (198 M, 364 in 190 min);
+    `soul sick:`, `over the soul sickness`, `healed by the soul healer`; `going round a dangerous spot`; `a dangerous way refused=true`,
+    not all the time.
+    Still open: the mine around (1470, 1050), 21 deaths; 547's gear (2900 HP at level 39).

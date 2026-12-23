@@ -480,6 +480,8 @@ pub mod dialog_action {
     pub const DEPOSIT_CHAR_WAREHOUSE: u16 = 26;
     /// Broker: opens its window; the broker packets need it targeted.
     pub const OPEN_VENDOR: u16 = 33;
+    /// Soul healer: the server asks for the price (question 160011), or heals at once when it is free.
+    pub const RECOVERY: u16 = 35;
     /// Teleporter "flight and teleport": the server answers with SM_TELEPORT_MAP.
     pub const AIRLINE_SERVICE: u16 = 44;
     /// Remote report of a finished `can_report` quest (quest journal, target = self).

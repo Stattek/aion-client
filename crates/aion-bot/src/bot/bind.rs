@@ -74,7 +74,7 @@ fn pick_obelisk(candidates: impl Iterator<Item = Obelisk>, spot: Position, bound
 
 /// Whether binding for `price` leaves enough: `PRICE_FACTOR` × the price on hand and at least
 /// `KINAH_LEFT` afterwards.
-fn can_spare(kinah: u64, price: u32) -> bool {
+pub(super) fn can_spare(kinah: u64, price: u32) -> bool {
     let price = price as u64;
     kinah >= (price * PRICE_FACTOR).max(price + KINAH_LEFT)
 }

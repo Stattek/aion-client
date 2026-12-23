@@ -45,6 +45,7 @@ mod doors;
 mod escape;
 mod gathering;
 mod siege;
+mod soul_heal;
 mod gear;
 mod market;
 mod stigma;
@@ -66,6 +67,8 @@ use crate::{Args, Behavior, ClassChoice, RaceChoice};
 
 /// How often our gear is weighed against the gear quests' rewards.
 const GEAR_SYNC: Duration = Duration::from_secs(15);
+/// A quest whose way is too dangerous is looked at again after this long.
+const WAY_HOLD: Duration = Duration::from_secs(5 * 60);
 const MAP_LOAD: Duration = Duration::from_secs(3);
 const HUNT_RADIUS: f32 = 30.0;
 /// Hunting for experience (`Task::Grind`): this far from the spot's middle we walk back to it.
@@ -555,6 +558,8 @@ enum Goal {
     Rally,
     /// Walk to an obelisk and bind there (`object_id` 0: only its spawn spot is known).
     Bind { object_id: u32 },
+    /// To a soul healer (0: only its spawn spot).
+    SoulHeal { object_id: u32 },
     /// A merchant to sell to (0: only its spawn spot).
     Sell { object_id: u32 },
     /// A broker to visit (0: only its spawn spot).
@@ -589,6 +594,7 @@ impl Goal {
                 | Goal::Flight { .. }
                 | Goal::Buy { .. }
                 | Goal::Bind { .. }
+                | Goal::SoulHeal { .. }
                 | Goal::Sell { .. }
                 | Goal::Broker { .. }
                 | Goal::Warehouse { .. }
@@ -617,6 +623,12 @@ impl Goal {
             Goal::Siege { on_foot: false, .. } => Some(0),
             _ => self.detour_quest(),
         }
+    }
+
+    /// Walks that are given up when the way is too dangerous (`danger`): the quests', to the group.
+    /// Errands ask beforehand.
+    fn waits_for_safety(&self) -> bool {
+        self.detour_quest().is_some() || matches!(self, Goal::Follow | Goal::Rally | Goal::Hop { .. } | Goal::Flight { .. } | Goal::Buy { .. })
     }
 
     /// Goals that take us somewhere else: when none finds a path for long, we are trapped
@@ -690,6 +702,8 @@ enum State {
     Windstream(WindstreamRun),
     /// Talking to an obelisk: answer its bind question, wait for SM_BIND_POINT_INFO.
     Binding { since: Instant },
+    /// At a soul healer (`asked`: for the healing).
+    SoulHealing { object_id: u32, asked: bool, since: Instant },
     /// In the air between pieces of navmesh: jumping, dropping or gliding (see `step_leap`).
     Leaping { leap: Leap, started: Instant, updates: u32 },
     /// CM_EMOTION FLY sent: fly along `corners` once the server confirms (own SM_EMOTION FLY).
@@ -852,6 +866,10 @@ struct Bot<'a> {
     race: Race,
     /// Deaths far from the bind point, and the obelisk to bind at.
     bind: BindPlan,
+    /// Soul sickness after a revive.
+    soul_heal: soul_heal::SoulHealPlan,
+    /// Where we keep dying, and dangerous ways refused.
+    dares: danger::Dares,
     /// Selling loot before the cube fills up.
     bags: BagPlan,
     warehouse: warehouse::WarehousePlan,
@@ -1017,6 +1035,8 @@ async fn play(
         class_id: class_id as u8,
         race,
         bind: BindPlan::new(bind_now),
+        soul_heal: Default::default(),
+        dares: Default::default(),
         bags: BagPlan::new(sell_now),
         warehouse: Default::default(),
         jobs: jobs::JobQueue::default(),
@@ -2066,6 +2086,7 @@ impl Bot<'_> {
     }
 
     fn move_to_at(&mut self, s: &Session, to: Position, stop_short: f32, goal: Goal, speed: f32) -> Result<(), ClientError> {
+        self.dares.refused = false;
         self.stand_up(s)?;
         if let Some(nav) = self.nav_map() {
             self.settle_on_mesh(s, &nav)?;
@@ -2221,7 +2242,7 @@ impl Bot<'_> {
                 // joined to the rest by its lift, which the server doesn't know, and by flights;
                 // 2026-12-22: 186 "no path" lines following between the two)
                 let cut_off = raw.is_none()
-                    && matches!(goal, Goal::Follow | Goal::Sell { .. } | Goal::Broker { .. } | Goal::Warehouse { .. } | Goal::Train { .. } | Goal::Buy { .. } | Goal::Bind { .. });
+                    && matches!(goal, Goal::Follow | Goal::Sell { .. } | Goal::Broker { .. } | Goal::Warehouse { .. } | Goal::Train { .. } | Goal::Buy { .. } | Goal::Bind { .. } | Goal::SoulHeal { .. });
                 // (a follower far behind its group too, where that is quicker: TODO 40)
                 let catching_up = matches!(goal, Goal::Follow | Goal::Rally) && self.far_behind();
                 let detour = goal.detour_quest().or_else(|| (cut_off || catching_up || (matches!(goal, Goal::Follow) && self.player_led())).then_some(0));
@@ -2238,6 +2259,15 @@ impl Bot<'_> {
                 if let Some((route, why)) = stretch {
                     debug!(?goal, ?from, ?to, "{why}");
                     raw = Some(route);
+                }
+                // round the dangerous spots, and not at all where that isn't enough
+                // (not on an escort: slower, and with a follower to keep)
+                if let Some(path) = raw.take() {
+                    raw = if speed == RUN_SPEED { self.safe_way(&nav, from, path, &goal) } else { Some(path) };
+                    if raw.is_none() {
+                        self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
+                        return Ok(());
+                    }
                 }
                 let corners = raw
                     .map(|c| trim_path(from, c.into_iter().map(|[x, y, z]| Position { x, y, z, heading: 0 }).collect(), stop_short))
@@ -2296,7 +2326,7 @@ impl Bot<'_> {
                                 b.npc_useless(&self.world, quest, npc);
                             }
                         }
-                        Goal::Follow | Goal::Bind { .. } | Goal::Rally | Goal::Flee { .. } => {}
+                        Goal::Follow | Goal::Bind { .. } | Goal::SoulHeal { .. } | Goal::Rally | Goal::Flee { .. } => {}
                         Goal::Sell { .. } => self.merchant_failed(),
                         Goal::Broker { .. } => self.broker_failed(),
                         Goal::Warehouse { .. } => self.warehouse_failed(),
@@ -2415,6 +2445,8 @@ impl Bot<'_> {
                 self.died_on_job();
                 self.died_on_sale_trip();
                 self.bind.died(self.world.world_id, self.world.position);
+                self.dares.died(self.world.world_id, self.world.position, Instant::now());
+                self.soul_heal.died();
                 self.state = State::Dead { since: Instant::now(), revive_sent: None, res_taken: None };
                 self.chat_died();
             }
@@ -2525,6 +2557,7 @@ impl Bot<'_> {
                 debug!(yes, sender_id, "teleport question");
                 s.send(cm::question_response(TELEPORT_CONFIRM_QUESTION, yes, sender_id))?;
             }
+            WorldEvent::Question { code: soul_heal::HEAL_QUESTION, sender_id } => self.on_soul_heal_question(s, sender_id)?,
             ev @ (WorldEvent::Question { .. } | WorldEvent::BindPointChanged) => self.on_bind_event(s, &ev)?,
             WorldEvent::TookOff => {
                 // the flying speed without the slows on us now, for planning later flights (only
@@ -2613,6 +2646,7 @@ impl Bot<'_> {
                 }
             }
             WorldEvent::DialogPage(d) if matches!(self.state, State::Selling { .. }) => self.on_merchant_page(s, d.object_id, d.page)?,
+            WorldEvent::DialogPage(d) if matches!(self.state, State::SoulHealing { .. }) => self.on_soul_healer_page(s, d.object_id, d.page)?,
             WorldEvent::DialogPage(d) if matches!(self.state, State::Storing { .. }) => self.on_warehouse_page(s, d.object_id, d.page)?,
             WorldEvent::DialogPage(d) if matches!(self.state, State::Brokering { .. }) => self.on_broker_page(s, d.object_id, d.page)?,
             WorldEvent::DialogPage(d) if matches!(self.state, State::Training { .. }) => self.on_master_page(s, d.object_id)?,
@@ -2944,6 +2978,8 @@ impl Bot<'_> {
     /// Starts on a quest task. Returns false if there was nothing to do for it right now.
     fn do_task(&mut self, s: &Session, brain: &mut Brain, task: Task) -> Result<bool, ClientError> {
         let now = Instant::now();
+        // (only a walk of this task counts)
+        self.dares.refused = false;
         if self.quest_task.as_ref() != Some(&task) {
             info!(quest = task.quest(), name = brain.name(task.quest()), ?task, "quest task");
         }
@@ -2963,6 +2999,9 @@ impl Bot<'_> {
                     Some(loc) => self.go(s, brain, quest, npc, loc, |object_id| (Goal::Talk { object_id, npc, quest }, 1.5))?,
                     None => false,
                 };
+                if !started && self.dares.refused {
+                    return Ok(false);
+                }
                 if !started {
                     // not there and no way there: another spot of the NPC first (move_to_at can't
                     // tell the brain, it is taken out while we are here, TODO 34.13)
@@ -2979,6 +3018,9 @@ impl Bot<'_> {
                     Some(loc) => self.go(s, brain, quest, npc, loc, |_| (Goal::Approach { quest, npc }, 2.0))?,
                     None => false,
                 };
+                if !started && self.dares.refused {
+                    return Ok(false);
+                }
                 if !started {
                     if !at.is_some_and(|at| brain.spot_unreachable(&self.world, npc, at)) {
                         brain.npc_useless(&self.world, quest, npc);
@@ -3140,7 +3182,9 @@ impl Bot<'_> {
                     None => false,
                 };
                 if !started {
-                    brain.npc_useless(&self.world, quest, npc);
+                    if !self.dares.refused {
+                        brain.npc_useless(&self.world, quest, npc);
+                    }
                     return Ok(false);
                 }
             }
@@ -3218,13 +3262,20 @@ impl Bot<'_> {
     /// No target in sight: walk to an unchecked spawn spot here, or travel to a map they spawn on.
     fn go_to_spawns(&mut self, s: &Session, brain: &mut Brain, quest: u32, npcs: &[u32]) -> Result<bool, ClientError> {
         let now = Instant::now();
-        if let Some(spot) = self.unvisited_spot(brain, npcs) {
+        // (a spot with a dangerous way: another one, if they spawn elsewhere too)
+        for _ in 0..3 {
+            let Some(spot) = self.unvisited_spot(brain, npcs) else { break };
             self.move_to(s, spot, 3.0, Goal::Reach { quest, npc: None })?;
-            if !self.on_the_way() {
-                self.visited_spots.push((spot, now)); // unreachable: try another spot next time
+            if self.on_the_way() {
+                return Ok(true);
+            }
+            self.visited_spots.push((spot, now)); // unreachable: try another spot next time
+            if !self.dares.refused {
                 return Ok(false);
             }
-            return Ok(true);
+        }
+        if self.dares.refused {
+            return Ok(false);
         }
         let here = npcs.iter().any(|&n| brain.data().quests.spots(n, self.world.world_id).next().is_some());
         if here {
@@ -3673,6 +3724,7 @@ impl Bot<'_> {
                             State::Idle { until: now }
                         }
                         Goal::Bind { object_id } => self.arrive_at_obelisk(s, object_id)?,
+                        Goal::SoulHeal { object_id } => self.arrive_at_soul_healer(s, object_id)?,
                         Goal::Sell { object_id } => self.arrive_at_merchant(s, object_id)?,
                         Goal::Broker { object_id } => self.arrive_at_broker(s, object_id)?,
                         Goal::Warehouse { object_id } => self.arrive_at_warehouse(s, object_id)?,
@@ -3907,6 +3959,10 @@ impl Bot<'_> {
                 let since = *since;
                 self.binding_tick(since);
             }
+            State::SoulHealing { since, .. } => {
+                let since = *since;
+                self.soul_healing_tick(since);
+            }
             State::Selling { .. } => self.selling_tick(s)?,
             State::Brokering { .. } => self.market_tick(s)?,
             State::Storing { .. } => self.warehouse_tick(s)?,
@@ -4093,6 +4149,10 @@ impl Bot<'_> {
             if self.summon_step(s)? {
                 return Ok(());
             }
+            // soul sick after a revive: a soul healer, or wait it out
+            if self.soul_heal_step(s)? {
+                return Ok(());
+            }
             if self.wants_rest() {
                 tracing::trace!(hp = self.world.stats.hp, max = self.world.stats.max_hp, dead = self.world.dead, "idle: resting");
                 // rest before the next fight, sitting: regeneration is eight times as fast
@@ -4215,6 +4275,8 @@ impl Bot<'_> {
                             started = true;
                             break;
                         }
+                        // (no failure: again later, or when somebody comes along)
+                        Ok(false) if self.dares.refused && quest != 0 => brain.hold(quest, "the way there is too dangerous", WAY_HOLD),
                         Ok(false) => brain.failed(quest, "no target"),
                         Err(e) => {
                             self.brain = Some(brain);
