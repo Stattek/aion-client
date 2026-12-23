@@ -1,14 +1,16 @@
-//! Commands players whisper to a bot (`!leaveparty`), with or without `--chat`.
+//! Commands players whisper to a bot (`!help` lists them), with or without `--chat`. A new one goes
+//! into `Command` and `COMMANDS`.
 //!
 //! `!` isn't a server command prefix (`ChatProcessor` takes `//` and `.`), so the whisper reaches
 //! us like any other (SM_MESSAGE type WHISPER). The packet loop has no session, so a command is
 //! queued there and carried out on the next step. Answers go back by whisper, from level
-//! `WHISPER_LEVEL` on (below it the server refuses our whispers; the command is still carried out).
+//! `WHISPER_LEVEL` on (below it the server refuses our whispers; the command is still carried out,
+//! and the list of commands is said aloud, for a player next to us).
 
 use std::time::{Duration, Instant};
 
 use aion_client::{ClientError, Session};
-use aion_proto::game::cm;
+use aion_proto::game::cm::{self, chat};
 use tracing::{debug, info};
 
 use super::Bot;
@@ -26,23 +28,33 @@ const ANSWER_EVERY: Duration = Duration::from_secs(3);
 pub(super) enum Command {
     /// Leave our group for `INVITE_WINDOW`, keeping out of bots' groups meanwhile.
     LeaveParty,
-    /// Anything else starting with `!`: the list of commands.
+    /// The list of commands.
     Help,
+    /// Any other word after `!`: the list as well, saying so.
+    Unknown,
 }
 
-/// The command a whisper is, if any: `!` and a word, any case.
+/// The commands: what they are, their words (the first is the one we tell), what they do.
+const COMMANDS: &[(Command, &[&str], &str)] = &[
+    (Command::Help, &["help", "commands", "h", "?", ""], "this list"),
+    (Command::LeaveParty, &["leaveparty", "leavegroup", "leave"], "i leave my group so u can inv me"),
+];
+
+/// The command a whisper is, if any: `!` and a word, any case. What follows the word doesn't matter.
 pub(super) fn parse(text: &str) -> Option<Command> {
-    let word = text.trim().strip_prefix('!')?.to_lowercase();
-    Some(match word.as_str() {
-        "leaveparty" | "leavegroup" | "leave" => Command::LeaveParty,
-        _ => Command::Help,
-    })
+    let rest = text.trim().strip_prefix('!')?.to_lowercase();
+    let word = rest.split_whitespace().next().unwrap_or("");
+    Some(COMMANDS.iter().find(|(_, words, _)| words.contains(&word)).map_or(Command::Unknown, |c| c.0))
+}
+
+/// What `!help` answers.
+fn help() -> String {
+    let list: Vec<String> = COMMANDS.iter().map(|(_, words, what)| format!("!{} ({what})", words[0])).collect();
+    format!("commands: {}", list.join(", "))
 }
 
 /// Whispered commands waiting for the next step, at most.
 pub(super) const QUEUE_MAX: usize = 4;
-
-const HELP: &str = "commands: !leaveparty (leaves my group so u can inv me)";
 
 impl Bot<'_> {
     /// Carries out the commands whispered since the last step.
@@ -53,14 +65,15 @@ impl Bot<'_> {
         while let Some((from, command)) = self.commands.pop_front() {
             info!(%from, ?command, "whisper command");
             let answer = match command {
-                Command::Help => HELP.to_string(),
+                Command::Help => help(),
+                Command::Unknown => format!("dont know that one. {}", help()),
                 Command::LeaveParty if left => continue,
                 Command::LeaveParty => {
                     left = true;
                     self.leave_party_for(s, &from)?
                 }
             };
-            self.answer(s, &from, &answer)?;
+            self.answer(s, &from, &answer, matches!(command, Command::Help | Command::Unknown))?;
         }
         Ok(())
     }
@@ -85,16 +98,18 @@ impl Bot<'_> {
         Ok(format!("kk left my group, inv me :) (ill wait {} min)", INVITE_WINDOW.as_secs() / 60))
     }
 
-    /// Whispers `text` to `to` when we may (level, `ANSWER_EVERY`).
-    fn answer(&mut self, s: &Session, to: &str, text: &str) -> Result<(), ClientError> {
+    /// Whispers `text` to `to`, at most once per `ANSWER_EVERY`. Too low to whisper, we say it aloud
+    /// if `aloud`.
+    fn answer(&mut self, s: &Session, to: &str, text: &str, aloud: bool) -> Result<(), ClientError> {
         let now = Instant::now();
-        if self.my_level() < WHISPER_LEVEL || self.command_answered.is_some_and(|t| now.duration_since(t) < ANSWER_EVERY) {
+        let whisper = self.my_level() >= WHISPER_LEVEL;
+        if !(whisper || aloud) || self.command_answered.is_some_and(|t| now.duration_since(t) < ANSWER_EVERY) {
             debug!(%to, text, "not answering the command");
             return Ok(());
         }
         self.command_answered = Some(now);
-        info!(%to, text, "answered command");
-        s.send(cm::chat_whisper(to, text))
+        info!(%to, text, whisper, "answered command");
+        s.send(if whisper { cm::chat_whisper(to, text) } else { cm::chat_public(chat::SAY, text) })
     }
 }
 
@@ -108,10 +123,25 @@ mod tests {
         assert_eq!(parse("  !LeaveParty "), Some(Command::LeaveParty));
         assert_eq!(parse("!leave"), Some(Command::LeaveParty));
         assert_eq!(parse("!leavegroup"), Some(Command::LeaveParty));
-        assert_eq!(parse("!foo"), Some(Command::Help));
+        assert_eq!(parse("!leave pls"), Some(Command::LeaveParty));
+        assert_eq!(parse("!help"), Some(Command::Help));
+        assert_eq!(parse(" !HELP me"), Some(Command::Help));
+        assert_eq!(parse("!foo"), Some(Command::Unknown));
         assert_eq!(parse("!"), Some(Command::Help));
         assert_eq!(parse("leaveparty"), None);
         assert_eq!(parse("hi !leave"), None);
-        assert!(!HELP.starts_with(['/', '.']));
+        assert_eq!(parse("help"), None);
+    }
+
+    /// `!help` names every command, by a word that works, and fits in a chat line.
+    #[test]
+    fn the_list() {
+        let list = help();
+        assert_eq!(list, "commands: !help (this list), !leaveparty (i leave my group so u can inv me)");
+        for (command, words, _) in COMMANDS {
+            assert!(list.contains(&format!("!{} ", words[0])));
+            assert!(words.iter().all(|w| parse(&format!("!{w}")) == Some(*command)), "{command:?}");
+        }
+        assert!(list.len() < 220, "{}", list.len());
     }
 }
