@@ -620,7 +620,7 @@ Bot behaviour still to build, in order.
     `gear_tick`; a failed one is left 1 h. Logs "buying gear with coins" / "bought with coins".
     To check live: that SM_TRADELIST comes at a coin shop and CM_BUY_ITEM 13 buys there, and how many
     coins the GM-leveled bots hold. Still open: other maps' coin shops (only this map's for now),
-    and the campaign-gear half (weighting gear rewards for under-geared bots).
+    and the campaign-gear half (weighting gear rewards for under-geared bots). Both built in 36, not live-tested.
 25. **A healer left its group member to die** (logs/aion-bots-20261127-205750.log, the end: Chanter
     549 Botvd leading Assassin 529 Botuj, 513 away in the arena). 549 pulled 9081 on the way to its
     quest 24051; healing 529 15 times took it from 69 to 45 % (03:12:20-52); then "heals don't raise
@@ -1007,3 +1007,34 @@ Bot behaviour still to build, in order.
     Geodata (2026-12-23): aion-nav reads the server's new format, all navmeshes rebuilt; not live-tested.
     Live checks: no `travelling quest=N` followed by `travelling to the leader's map` within 30 s; no
     "stuck past its last step" for 2501.
+36. **Gear, errands, shelving** (2026-12-23, from the runs of 2026-12-13 and logs/aion-bots-20261222-191049.log,
+    87 bots, 11 min, aa7a6a9). TODO 35 live: ping-pong 2 round trips (156 before).
+    Built (unit/data-tested, quest audit unchanged, NOT live-tested):
+    1. **Gear quests first for under-geared bots** (`Brain::gear_task`, `Bot::under_geared`,
+       `sync_gear_quests` every 15 s). Campaign and dark blue quests (`IMPORTANT`, `SIGNIFICANT`) with gear
+       better than ours, and what must come before them, go ahead of everything but Ascension, however far
+       below our level. Under-geared: from level 20, weapon 10+ levels old or 3 of 7 main slots old or empty.
+       After 2 give-ups a quest loses that priority until the next level. Rewards from class lists are
+       weighed now (1043, 1922, 2947 always gave the first item).
+    2. **Coin shops on other maps**, only for under-geared bots with no gear quest to do; one trip per 30 min.
+    3. **Packs**: an under-geared bot alone leaves targets that bring 3+ monsters at once with nowhere to
+       pull from (`too_many_at`; the 3 is a guess). Quest targets are tried anyway when nothing else is left.
+    4. **Deaths count against the quest worked on**: 3 within 30 min hold it for an hour (`died_on`).
+    5. **Leaving `stay` undid longer shelvings** (400's 14024 back after 23 s): only its own now.
+    6. **Broker**: the nearest one with a path; cut-off ones are remembered 20 min; else, alone and with a lot
+       to list, to another map.
+    7. **Full cube**: common materials go first, then outgrown potions, then the rest; gear, accessories and
+       stigmas are for sale and go last. "Cube full" no longer cancels a sale trip; drops worth less than
+       what we carry stay on the corpse.
+    8. **Stigma bundles**: not a server bug as far as we can tell: openings were canceled (33 of 98), most
+       likely by our own weapon-away emotion in the same step. Weapon away first, only when calm, hold still;
+       a cancel is no try. Other races' stigmas are sold too.
+    Gear is NOT shown to be why level 40+ bots die: 13 of 18 are under-geared, but they averaged 7.0 deaths
+    against 6.2 for the other five (5.8 without 567), and well-geared 530 died 12 times.
+    Still open: Eltnen's town (x 255-388, y 2670-2797, z 260-273; 74 spawns with brokers, merchants, teleporters
+    203919/203920) has no walking path to the rest on our navmesh: a real gap or a mesh fault? Bots leap down
+    there from z 186 to 142 to 0. 511's soul bind of item 52788 refused 10 times (1300489). 566's 4 idle minutes.
+    Future: bots out of cube space store stigmas and unopened bundles in the warehouse; to spot spare copies
+    they must then count the warehouse too, by checking it or remembering its contents.
+    Live checks: `under-geared: a gear quest first` and then `equipping`; 1400453 per `opening a stigma bundle`;
+    one `going to sell` per trip; `keeps killing us`; deaths per hour against 2026-12-13.

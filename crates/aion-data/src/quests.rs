@@ -199,6 +199,13 @@ pub struct QuestScript {
     /// (`InstanceService.getNextAvailableInstance(WorldMapType.X.getId(), player)`: owned by that
     /// player, so the group can't follow): the `WorldMapType` names.
     pub private_instances: Vec<String>,
+    /// Quests that must all be done before the server starts this one by itself
+    /// (`defaultOnLevelChangedEvent(player, 14020)`, `defaultOnQuestCompletedEvent`): most missions
+    /// name theirs here and not in `<start_conditions>` (Java handlers only).
+    pub pre_quests: Vec<u32>,
+    /// The server starts it when the player enters the map of its NPC (`onEnterWorldEvent` with a
+    /// `startQuest`: 24010, 14020, … the missions that open a map's campaign).
+    pub starts_on_enter: bool,
     /// Every other event the handler registers (`OnEnterWindStream`, `OnKillRanked`, `OnQuestTimerEnd`, …).
     pub events: Vec<String>,
 }
@@ -247,6 +254,13 @@ pub struct QuestTemplate {
     /// Selectable reward items per `<rewards>` block (the server picks the block, usually the
     /// first; the reward index is a position in its list).
     pub reward_items: Vec<Vec<u32>>,
+    /// Items every player gets, per `<rewards>` block (`<reward_item>`).
+    pub fixed_rewards: Vec<Vec<u32>>,
+    /// Items to choose from per class group (`<fighter_selectable_reward>`, …).
+    pub class_reward_items: Vec<(String, Vec<u32>)>,
+    /// `use_class_reward="1"`: the choice is from the class group's list, not from the
+    /// `<rewards>` block's (`QuestService.getRewardItems`; 2, for the last repeat only, is left out).
+    pub use_class_reward: bool,
     /// Experience of the first `<rewards>` block, before the server's quest rate.
     pub reward_exp: u64,
     pub script: QuestScript,
@@ -292,6 +306,9 @@ impl QuestTemplate {
             selectable_rewards: 0,
             class_rewards: Vec::new(),
             reward_items: Vec::new(),
+            fixed_rewards: Vec::new(),
+            class_reward_items: Vec::new(),
+            use_class_reward: false,
             reward_exp: 0,
             requires: Vec::new(),
             start_conditions: Vec::new(),
@@ -318,6 +335,14 @@ impl QuestTemplate {
         self.category == "MISSION"
     }
 
+    /// A quest the game marks dark blue: the server's own `//id` command draws that icon for
+    /// `IMPORTANT` and `SIGNIFICANT` (`playercommands/Id.java` `getQuestIcon`), and the client has a
+    /// marker of its own for "Important quest" (`g_hideQuestMarker 2`). The `SIGNIFICANT` ones with
+    /// gear are nearly all craft master quests.
+    pub fn is_dark_blue(&self) -> bool {
+        matches!(self.category.as_str(), "IMPORTANT" | "SIGNIFICANT")
+    }
+
     /// Story and side quests a player normally does while levelling (no events, crafting work
     /// orders, faction dailies, coin or challenge tasks).
     pub fn is_side(&self) -> bool {
@@ -339,6 +364,21 @@ impl QuestTemplate {
     /// tag, e.g. `fighter` for gladiators).
     pub fn reward_choices(&self, class_group: &str) -> u8 {
         self.selectable_rewards + self.class_rewards.iter().find(|(c, _)| c == class_group).map(|(_, n)| *n).unwrap_or(0)
+    }
+
+    /// The items the reward index picks from for a class group: its own list when the quest uses
+    /// class rewards (the weapons of 1043, 1922, 2947), else the first `<rewards>` block with a choice.
+    pub fn reward_list(&self, class_group: &str) -> &[u32] {
+        if self.use_class_reward {
+            return self.class_reward_items.iter().find(|(c, _)| c == class_group).map(|(_, items)| items.as_slice()).unwrap_or_default();
+        }
+        self.reward_items.iter().find(|l| !l.is_empty()).map(|l| l.as_slice()).unwrap_or_default()
+    }
+
+    /// Every item the quest can give a class group: the choice (`reward_list`) and what everybody
+    /// gets (of the first `<rewards>` block: which one it is, the handler decides).
+    pub fn reward_item_ids(&self, class_group: &str) -> impl Iterator<Item = u32> + '_ {
+        self.reward_list(class_group).iter().chain(self.fixed_rewards.first().into_iter().flatten()).copied()
     }
 }
 
@@ -537,6 +577,7 @@ fn load_templates(path: &Path) -> Result<HashMap<u32, QuestTemplate>> {
     let mut cur: Option<QuestTemplate> = None;
     let mut in_class_permitted = false;
     let mut in_start_conditions = false;
+    let mut in_extended = false;
     // `<unfinished>`/`<noacquired>`/`<acquired>`: an id list in the element text
     let mut id_list: Option<u8> = None;
     loop {
@@ -562,6 +603,7 @@ fn load_templates(path: &Path) -> Result<HashMap<u32, QuestTemplate>> {
                 q.cannot_share = attr(&e, b"cannot_share").as_deref() == Some("true");
                 q.cannot_giveup = attr(&e, b"cannot_giveup").as_deref() == Some("true");
                 q.data_driven = attr(&e, b"data_driven").as_deref() == Some("true");
+                q.use_class_reward = attr(&e, b"use_class_reward").as_deref() == Some("1");
                 if let Some(old) = cur.replace(q) {
                     quests.insert(old.id, old);
                 }
@@ -623,6 +665,15 @@ fn load_templates(path: &Path) -> Result<HashMap<u32, QuestTemplate>> {
                             q.reward_exp = attr(&e, b"exp").and_then(|v| v.parse().ok()).unwrap_or(0);
                         }
                         q.reward_items.push(Vec::new());
+                        q.fixed_rewards.push(Vec::new());
+                        in_extended = false;
+                    }
+                    // (its items come with the last repeat only: not kept)
+                    b"extended_rewards" => in_extended = true,
+                    b"reward_item" if !in_extended => {
+                        if let (Some(list), Some(item)) = (q.fixed_rewards.last_mut(), attr(&e, b"item_id").and_then(|v| v.parse().ok())) {
+                            list.push(item);
+                        }
                     }
                     b"selectable_reward_item" => {
                         q.selectable_rewards += 1;
@@ -634,7 +685,13 @@ fn load_templates(path: &Path) -> Result<HashMap<u32, QuestTemplate>> {
                         let group = String::from_utf8_lossy(&t[..t.len() - b"_selectable_reward".len()]).into_owned();
                         match q.class_rewards.iter_mut().find(|(g, _)| *g == group) {
                             Some((_, n)) => *n += 1,
-                            None => q.class_rewards.push((group, 1)),
+                            None => q.class_rewards.push((group.clone(), 1)),
+                        }
+                        if let Some(item) = attr(&e, b"item_id").and_then(|v| v.parse().ok()) {
+                            match q.class_reward_items.iter_mut().find(|(g, _)| *g == group) {
+                                Some((_, items)) => items.push(item),
+                                None => q.class_reward_items.push((group, vec![item])),
+                            }
                         }
                     }
                     _ => {}
@@ -660,6 +717,7 @@ fn load_templates(path: &Path) -> Result<HashMap<u32, QuestTemplate>> {
             Event::End(e) => match e.name().as_ref() {
                 b"class_permitted" => in_class_permitted = false,
                 b"start_conditions" => in_start_conditions = false,
+                b"extended_rewards" => in_extended = false,
                 b"unfinished" | b"noacquired" | b"acquired" | b"required_title" => id_list = None,
                 _ => {}
             },
@@ -1043,6 +1101,13 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
                 }
             }
         }
+        // (both events name the same quests; an array of them is a local of each method)
+        static RE_PRE_QUESTS: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"defaultOn(?:LevelChanged|QuestCompleted)Event\(\s*\w+\s*,\s*([^)]+)\)").unwrap());
+        for c in RE_PRE_QUESTS.captures_iter(&text) {
+            push_unique(&mut s.pre_quests, c[1].split(',').flat_map(|t| resolve(t.trim(), &consts, &arrays, &loops)));
+        }
+        s.starts_on_enter = method_body(&text, "onEnterWorldEvent").is_some_and(|b| b.contains("startQuest(") && b.contains("hasQuest(questId)"));
         static RE_PRIVATE_INSTANCE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"getNextAvailableInstance\(\s*WorldMapType\.(\w+)\.getId\(\),\s*player\s*\)").unwrap());
         for c in RE_PRIVATE_INSTANCE.captures_iter(&text) {
@@ -1476,6 +1541,35 @@ mod tests {
         assert_eq!(dialog_action("SELECT_QUEST_REWARD"), None);
     }
 
+    /// Class rewards replace the block's choice only with `use_class_reward="1"`; what everybody
+    /// gets comes on top, an extended reward doesn't.
+    #[test]
+    fn reward_lists() {
+        let xml = r#"<quests>
+	<quest id="1" use_class_reward="1" category="IMPORTANT">
+		<rewards exp="5"><reward_item item_id="7" count="1"/><selectable_reward_item item_id="8"/></rewards>
+		<fighter_selectable_reward item_id="10"/>
+		<fighter_selectable_reward item_id="11"/>
+		<extended_rewards><reward_item item_id="9"/></extended_rewards>
+	</quest>
+	<quest id="2" category="QUEST">
+		<rewards exp="5"/>
+		<rewards><selectable_reward_item item_id="8"/></rewards>
+		<fighter_selectable_reward item_id="10"/>
+	</quest>
+</quests>"#;
+        let path = std::env::temp_dir().join(format!("aion-data-rewards-{}.xml", std::process::id()));
+        std::fs::write(&path, xml).unwrap();
+        let quests = load_templates(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let (a, b) = (&quests[&1], &quests[&2]);
+        assert_eq!(a.reward_list("fighter"), [10, 11]);
+        assert!(a.reward_list("priest").is_empty());
+        assert_eq!(a.reward_item_ids("fighter").collect::<Vec<_>>(), vec![10, 11, 7]);
+        assert_eq!(b.reward_item_ids("fighter").collect::<Vec<_>>(), vec![8]);
+        assert!(a.is_dark_blue() && !b.is_dark_blue());
+    }
+
     #[test]
     fn max_steps() {
         assert_eq!(max_step("if (var == 5) x; if (var >= 2 && var < 5) qs.setQuestVarById(0, var + 1);"), Some(5));
@@ -1514,6 +1608,18 @@ public class _1002RequestoftheElim extends AbstractQuestHandler {
 			if (var == 1 || var == 2) return true;
 		}
 	}
+	public void onQuestCompletedEvent(QuestEnv env) {
+		int[] quests = { 1100, 1001 };
+		defaultOnQuestCompletedEvent(env, quests);
+	}
+	public void onLevelChangedEvent(Player player) {
+		defaultOnLevelChangedEvent(player, 1001, 1005);
+	}
+	public boolean onEnterWorldEvent(QuestEnv env) {
+		if (!player.getQuestStateList().hasQuest(questId))
+			return QuestService.startQuest(env);
+		return false;
+	}
 }"#;
         let dir = std::env::temp_dir().join(format!("aion-data-handlers-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("poeta")).unwrap();
@@ -1528,5 +1634,7 @@ public class _1002RequestoftheElim extends AbstractQuestHandler {
         assert_eq!(s.use_items, vec![182200003]);
         assert_eq!(s.zones, vec!["QUEST_1002_210010000".to_string()]);
         assert_eq!(s.npc_vars, vec![(203076, vec![0]), (730007, vec![1, 2])]);
+        assert_eq!(s.pre_quests, vec![1100, 1001, 1005]);
+        assert!(s.starts_on_enter);
     }
 }

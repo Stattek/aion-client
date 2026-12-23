@@ -8,7 +8,7 @@
 //! the same number (`DialogService.handleQuestDialogueOrSendNextPage`), a taken one changes the
 //! quest (SM_QUEST_ACTION) or shows another page.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,12 @@ const SHELVE_FOR: Duration = Duration::from_secs(600);
 /// Quests we can't do at all as things stand (stuck past their last step, gathering beyond our
 /// skill) are left alone this long.
 const SHELVE_LONG: Duration = Duration::from_secs(3600);
+/// Deaths on one quest within `DEATH_WINDOW` before it is held back for `SHELVE_LONG` (`died_on`).
+const MAX_DEATHS: usize = 3;
+const DEATH_WINDOW: Duration = Duration::from_secs(30 * 60);
+/// A gear quest given up this often (failures, deaths) no longer goes ahead of everything until our
+/// next level: every shelving ends, and the same quest first in line again would hold us for good.
+const GEAR_GIVE_UPS: u32 = 2;
 /// The Ascension quests (Elyos, Asmodian): the server holds non-Daevas at level 9 with a full
 /// experience bar (`PlayerCommonData.setExp`) until one is done (`updateDaeva`), so from level 9
 /// nothing else gains anything.
@@ -62,7 +68,8 @@ pub fn opens_abyss(quests: &[u32]) -> bool {
     quests.iter().any(|q| ABYSS_ENTRY.contains(q))
 }
 
-/// Quests that go before everything else whenever we have them, however far we have outleveled
+/// Quests that go before everything else (but gear an under-geared bot needs: `Brain::gear_task`,
+/// between the two) whenever we have them, however far we have outleveled
 /// them (bots a GM leveled past 25 had the Abyss entry quests last in line, as outleveled, and
 /// never got to the Abyss): Ascension, then the Abyss entry quests.
 fn comes_first(quest: u32) -> bool {
@@ -459,8 +466,9 @@ pub struct Brain {
     /// On the group leader's map without a way to them: our own quests stay on this map
     /// (`set_stay`; 2026-11-29: 576 teleported off for a quest and back to the leader 109 times).
     stay: Option<u32>,
-    /// Quests set aside while `stay` was on: no longer once it is off.
-    stay_shelved: Vec<u32>,
+    /// Quests set aside only because of `stay`, and until when: back once it is off, unless
+    /// something else shelved them for longer meanwhile.
+    stay_shelved: Vec<(u32, Instant)>,
     /// Quest → (NPC whose talk last advanced it, talks in a row that did). Survives the var
     /// change, unlike `Attempts`.
     talk_streaks: HashMap<u32, (u32, u32)>,
@@ -493,6 +501,24 @@ pub struct Brain {
     bad_grind: Vec<(Position, Instant)>,
     /// The hunting task `fastest_task` last gave out.
     last_grind: Option<Task>,
+    /// Our gear is behind our level (`set_under_geared`): gear quests go first (`gear_task`).
+    under_geared: bool,
+    /// Reward items better than what we wear (`set_gear_upgrades`).
+    gear_upgrades: HashSet<u32>,
+    /// Campaign and dark blue quests of our race that give gear and that the bot can do.
+    gear_quests: Vec<u32>,
+    /// Those and every quest that may have to come before them, as far as the bot can do them.
+    gear_ways: HashSet<u32>,
+    /// `gear_task`'s last answer: whether there was one, the quest, and every quest it could
+    /// have worked on (`quest_to_drop` keeps those).
+    gear_ready: bool,
+    gear_choice: Option<u32>,
+    gear_steps: Vec<u32>,
+    /// Quest → times we gave it up at `gear_level` (`GEAR_GIVE_UPS`).
+    give_ups: HashMap<u32, u32>,
+    gear_level: u8,
+    /// Quest → when we died on it (`died_on`).
+    deaths: HashMap<u32, Vec<Instant>>,
 }
 
 /// A quest the server didn't offer on its map isn't fetched from other maps for this long.
@@ -524,6 +550,7 @@ impl Brain {
         let flights = Arc::new(flights(&data, race));
         let campaign_prereqs = campaign_prereqs(&data, race);
         let pickups = pickups(&data, race);
+        let (gear_quests, gear_ways) = gear_quests(&data, race);
         Self {
             data,
             focus,
@@ -562,7 +589,65 @@ impl Brain {
             grind_spots: None,
             bad_grind: Vec::new(),
             last_grind: None,
+            under_geared: false,
+            gear_upgrades: HashSet::new(),
+            gear_quests,
+            gear_ways,
+            gear_ready: false,
+            gear_choice: None,
+            gear_steps: Vec::new(),
+            give_ups: HashMap::new(),
+            gear_level: 0,
+            deaths: HashMap::new(),
         }
+    }
+
+    /// Whether what we wear is behind our level: while on, campaign and dark blue quests that
+    /// give better gear (`set_gear_upgrades`) and the quests before them go ahead of everything
+    /// but Ascension, however far we outleveled them.
+    pub fn set_under_geared(&mut self, on: bool) {
+        if on != self.under_geared {
+            info!(on, "under-geared: gear quests first");
+            self.under_geared = on;
+            if !on {
+                self.gear_ready = false;
+                self.gear_choice = None;
+                self.gear_steps.clear();
+            }
+        }
+    }
+
+    /// The gear our class could still get from campaign and dark blue quests at our level: what
+    /// the bot weighs against what it wears for `set_gear_upgrades`.
+    pub fn gear_reward_items(&self, world: &World) -> Vec<u32> {
+        let level = world.stats.level.min(255) as u8;
+        let mut items: Vec<u32> = self
+            .gear_quests
+            .iter()
+            .filter_map(|q| self.data.quests.get(*q))
+            .filter(|t| self.wanted(t) && level_ok(t, level) && !world.is_completed(t.id))
+            .flat_map(|t| t.reward_item_ids(self.reward_group))
+            .filter(|i| is_gear(&self.data, *i))
+            .collect();
+        items.sort_unstable();
+        items.dedup();
+        items
+    }
+
+    /// Of `gear_reward_items`, the ones worth wearing over what we have.
+    pub fn set_gear_upgrades(&mut self, items: HashSet<u32>) {
+        self.gear_upgrades = items;
+    }
+
+    /// Whether a gear quest could be worked on at the last `next_task` (always `false` unless
+    /// under-geared): other ways to gear (shops, drops) wait until it can't.
+    pub fn gear_quest_ready(&self) -> bool {
+        self.gear_ready
+    }
+
+    /// The items the quest's reward index picks from for our class.
+    pub fn reward_list(&self, quest: u32) -> &[u32] {
+        self.data.quests.get(quest).map(|t| t.reward_list(self.reward_group)).unwrap_or_default()
     }
 
     /// The bot's measured pace, before `next_task`.
@@ -720,8 +805,10 @@ impl Brain {
             self.stay = map;
             // what had no way only for the stay has one again (TODO 34.18)
             if map.is_none() {
-                for quest in std::mem::take(&mut self.stay_shelved) {
-                    self.shelved.remove(&quest);
+                for (quest, until) in std::mem::take(&mut self.stay_shelved) {
+                    if self.shelved.get(&quest) == Some(&until) {
+                        self.shelved.remove(&quest);
+                    }
                 }
             }
         }
@@ -787,12 +874,13 @@ impl Brain {
         self.stuck_order.take()
     }
 
-    /// A started quest that comes before everything else (`comes_first`) with something to do.
-    fn first_comer_task(&mut self, world: &World) -> Option<Task> {
+    /// A started quest that comes before everything else (`comes_first`), of those `which` picks,
+    /// with something to do.
+    fn first_comer_task(&mut self, world: &World, which: impl Fn(u32) -> bool) -> Option<Task> {
         let mut firsts: Vec<QuestEntry> = world
             .quests
             .values()
-            .filter(|q| comes_first(q.quest_id) && matches!(q.status, quest_status::START | quest_status::REWARD))
+            .filter(|q| comes_first(q.quest_id) && which(q.quest_id) && matches!(q.status, quest_status::START | quest_status::REWARD))
             .filter(|q| !self.shelved(q.quest_id) && !self.held(world, q.quest_id))
             .copied()
             .collect();
@@ -1051,10 +1139,34 @@ impl Brain {
     /// Shelves `quest` for a while without counting a give-up: nothing to do for it from here
     /// right now ("nothing left to try"), no attempt failed.
     fn set_aside(&mut self, quest: u32, why: &str) {
-        if self.stay.is_some() && !self.stay_shelved.contains(&quest) {
-            self.stay_shelved.push(quest);
-        }
+        // (`active_task` may just have shelved it for longer, for reasons that have nothing to do
+        // with the stay: 2026-12-23 bot 400's 14024, stuck for good, was back after 23 s)
+        let for_the_stay = self.stay.is_some() && !self.shelved(quest);
         self.shelve_for(quest, why, SHELVE_FOR, false);
+        if for_the_stay {
+            if let Some(&until) = self.shelved.get(&quest) {
+                self.stay_shelved.retain(|(q, _)| *q != quest);
+                self.stay_shelved.push((quest, until));
+            }
+        }
+    }
+
+    /// We died while working on `quest`: after `MAX_DEATHS` within `DEATH_WINDOW` it is given up
+    /// for `SHELVE_LONG`, held back too so that a kill that counts doesn't bring it back early.
+    /// Not Ascension: without it nothing else gains anything.
+    pub fn died_on(&mut self, quest: u32) {
+        if quest == 0 || ASCENSION.contains(&quest) {
+            return;
+        }
+        let deaths = self.deaths.entry(quest).or_default();
+        deaths.retain(|t| t.elapsed() < DEATH_WINDOW);
+        deaths.push(Instant::now());
+        if deaths.len() >= MAX_DEATHS {
+            self.deaths.remove(&quest);
+            info!(quest, name = self.name(quest), "keeps killing us: leaving the quest alone");
+            self.shelve_for(quest, "keeps killing us", SHELVE_LONG, true);
+            self.holds.insert(quest, Instant::now() + SHELVE_LONG);
+        }
     }
 
     /// Shelves `quest` for `d` (never shortening a longer shelving). `gave_up`: count it in the
@@ -1065,6 +1177,7 @@ impl Brain {
         }
         if gave_up && !self.shelved(quest) {
             self.ledger.lock().unwrap().gave_up(quest);
+            *self.give_ups.entry(quest).or_default() += 1;
         }
         debug!(quest, name = self.name(quest), why, "shelving quest");
         let until = Instant::now() + d;
@@ -1117,8 +1230,8 @@ impl Brain {
 
     /// A quest to give up so that one more can start: only with the log at the limit or one
     /// short (or the server saying so), and only one we can give up that is in progress (a hand-in
-    /// is nearly done). Shelved ones first, then those we outleveled, then the hopeless, then the
-    /// lowest.
+    /// is nearly done), and not one on the way to gear we need (`gear_task`). Shelved ones first,
+    /// then those we outleveled, then the hopeless, then the lowest.
     pub fn quest_to_drop(&self, world: &World) -> Option<u32> {
         let refused = self.log_full_at.is_some_and(|t| t.elapsed() < LOG_FULL_FRESH);
         if !refused && self.quests_in_log(world) + 1 < QUEST_LOG_LIMIT {
@@ -1128,7 +1241,7 @@ impl Brain {
         world
             .quests
             .values()
-            .filter(|q| q.status == quest_status::START && !comes_first(q.quest_id))
+            .filter(|q| q.status == quest_status::START && !comes_first(q.quest_id) && !self.gear_steps.contains(&q.quest_id))
             .filter_map(|q| self.data.quests.get(q.quest_id).filter(|t| t.counts_in_log() && !t.cannot_giveup))
             .min_by_key(|t| (!self.shelved(t.id), self.fits(world, t.id), !ledger.hopeless(t.id), t.min_level, t.id))
             .map(|t| t.id)
@@ -1471,6 +1584,7 @@ impl Brain {
         let now = Instant::now();
         self.shelved.retain(|_, until| *until > now);
         self.holds.retain(|_, until| *until > now);
+        self.gear_ready = false;
         // the way to the player leading us is shut by a quest: that quest, nothing else
         if !self.unlock.is_empty() {
             let opens = self.unlock.clone();
@@ -1478,7 +1592,14 @@ impl Brain {
         }
         // Ascension and the Abyss entry quests before work orders: GM-leveled bots start in the
         // capitals, where their craft's master is, and did orders all run long (2026-11-15)
-        if let Some(task) = self.first_comer_task(world) {
+        if let Some(task) = self.first_comer_task(world, |q| ASCENSION.contains(&q)) {
+            return Some(task);
+        }
+        // under-geared: gear before anything else, whatever the focus (TODO 36)
+        if let Some(task) = self.gear_task(world) {
+            return Some(task);
+        }
+        if let Some(task) = self.first_comer_task(world, |_| true) {
             return Some(task);
         }
         if let Some(task) = self.work_order_task(world) {
@@ -1508,6 +1629,133 @@ impl Brain {
             return pick;
         }
         self.first_active(world, old.iter().map(|(q, _)| *q)).or(pick)
+    }
+
+    /// While under-geared: the next step towards a campaign or dark blue quest that gives gear
+    /// better than ours, or towards one that has to come before it (`steps_to`). In progress first
+    /// (what we are at, hand-ins, the fewest quests to go), then the nearest to pick up, then the
+    /// map whose campaign has to open first. Shelved, held and too often given up ones are out, so
+    /// a quest we can't do doesn't keep us from the rest.
+    fn gear_task(&mut self, world: &World) -> Option<Task> {
+        self.gear_steps.clear();
+        if !self.under_geared || self.gear_upgrades.is_empty() {
+            return None;
+        }
+        let level = world.stats.level.min(255) as u8;
+        if level != self.gear_level {
+            self.gear_level = level;
+            self.give_ups.clear();
+        }
+        // quest to work on → how many are left to the gear (one several others wait for counts for each)
+        let mut steps: HashMap<u32, usize> = HashMap::new();
+        for &id in &self.gear_quests {
+            let Some(t) = self.data.quests.get(id) else { continue };
+            if world.is_completed(id) || !t.reward_item_ids(self.reward_group).any(|i| self.gear_upgrades.contains(&i)) {
+                continue;
+            }
+            let Some(way) = self.steps_to(world, id, &mut Vec::new()) else { continue };
+            for &step in &way.now {
+                let left = steps.entry(step).or_insert(way.quests);
+                *left = (*left).min(way.quests);
+            }
+        }
+        if steps.is_empty() {
+            return None;
+        }
+        let data = self.data.clone();
+        let gap = |id: u32| data.quests.get(id).map_or(0, |t| level.saturating_sub(t.min_level));
+        let mut active: Vec<QuestEntry> = steps.keys().filter_map(|id| world.quest(*id)).filter(|q| in_progress(q)).copied().collect();
+        active.sort_by_key(|q| (self.gear_choice != Some(q.quest_id), q.status != quest_status::REWARD, steps[&q.quest_id], gap(q.quest_id), q.quest_id));
+        let mut open: Vec<u32> = steps.keys().copied().filter(|id| !world.quest(*id).is_some_and(in_progress)).collect();
+        open.sort_unstable();
+        self.gear_steps = steps.keys().copied().collect();
+
+        let mut task = self.first_active(world, active.into_iter());
+        if task.is_none() {
+            // (here before elsewhere, not `pick_up`: that weighs levels, and between two outleveled
+            // quests on two maps it could turn round at each)
+            let allowed = |t: &QuestTemplate| open.contains(&t.id);
+            task = self.offer(world, &|_| false, &allowed).or_else(|| self.world_offer(world, allowed).map(|(t, _, _)| t));
+        }
+        if task.is_none() {
+            task = self.enter_map_task(world, &open);
+        }
+        let quest = task.as_ref()?.quest();
+        if self.gear_choice != Some(quest) {
+            info!(quest, name = self.name(quest), quests_to_go = steps.get(&quest).copied().unwrap_or(1), level_gap = gap(quest), "under-geared: a gear quest first");
+            self.gear_choice = Some(quest);
+        }
+        self.gear_ready = true;
+        task
+    }
+
+    /// What can be worked on now towards `quest`: itself when it is in progress or may start,
+    /// else what is missing before it, from its `<start_conditions>` and from the quests its
+    /// handler waits for (`QuestScript::pre_quests`: most missions). `None` when the way is shut:
+    /// a quest on it is not for us, above our level, shelved, held, or beyond the bot.
+    /// `path`: the quests we came from.
+    fn steps_to(&self, world: &World, quest: u32, path: &mut Vec<u32>) -> Option<GearWay> {
+        if path.contains(&quest) || self.shelved(quest) || self.held(world, quest) || self.give_ups.get(&quest).is_some_and(|n| *n >= GEAR_GIVE_UPS) {
+            return None;
+        }
+        let itself = GearWay { now: vec![quest], quests: 1 };
+        if world.quest(quest).is_some_and(in_progress) {
+            return Some(itself);
+        }
+        let t = self.data.quests.get(quest)?;
+        if !self.gear_ways.contains(&quest) || !self.wanted(t) || !level_ok(t, world.stats.level.min(255) as u8) {
+            return None;
+        }
+        let missing = |quests: &[u32]| -> Vec<u32> { quests.iter().copied().filter(|q| !world.is_completed(*q)).collect() };
+        let mut way = GearWay { now: Vec::new(), quests: 1 };
+        path.push(quest);
+        let mut all_of = |quests: Vec<u32>| -> Option<GearWay> {
+            let mut sum = GearWay { now: Vec::new(), quests: 0 };
+            for q in quests {
+                sum.add(self.steps_to(world, q, path)?);
+            }
+            Some(sum)
+        };
+        let before = all_of(missing(&t.script.pre_quests));
+        // of the blocks with `<finished>` one is enough: the one with the fewest quests to go
+        // (all else a block asks for must hold already)
+        let (either, must): (Vec<_>, Vec<_>) = t.start_conditions.iter().partition(|c| c.is_optional());
+        let conditions = if !must.iter().all(|c| c.check(&|q| progress(world, q))) {
+            None
+        } else if either.is_empty() || either.iter().any(|c| c.check(&|q| progress(world, q))) {
+            Some(GearWay { now: Vec::new(), quests: 0 })
+        } else {
+            either
+                .iter()
+                .filter(|c| c.check(&|q| if c.finished.contains(&q) { QuestProgress::Complete } else { progress(world, q) }))
+                .filter_map(|c| all_of(missing(&c.finished)))
+                .min_by_key(|w| w.quests)
+        };
+        path.pop();
+        way.add(before?);
+        way.add(conditions?);
+        Some(if way.now.is_empty() { itself } else { way })
+    }
+
+    /// The way to the map of one of `quests` that the server starts on entering it
+    /// (`QuestScript::starts_on_enter`). On that map already without it: shelved, or we would leave
+    /// for something else and come back for it over and over.
+    fn enter_map_task(&mut self, world: &World, quests: &[u32]) -> Option<Task> {
+        for &quest in quests {
+            let Some(t) = self.data.quests.get(quest).filter(|t| t.script.starts_on_enter) else { continue };
+            let maps: Vec<u32> = t.script.talk_npcs.iter().filter_map(|n| self.data.quests.spawns.get(n)).flatten().map(|s| s.map_id).collect();
+            if maps.contains(&world.world_id) {
+                // (the list of quests here comes after entering: until then the quest may too)
+                if world.nearby_quests_map == Some(world.world_id) {
+                    self.shelve_for(quest, "entering its map didn't start it", SHELVE_LONG, false);
+                }
+                continue;
+            }
+            if let Some((npc, hop)) = self.route(world, &maps) {
+                return Some(Task::Travel { quest, npc, hop });
+            }
+        }
+        None
     }
 
     /// The first of `quests` (started ones) with something to do; those with nothing are shelved.
@@ -2253,6 +2501,66 @@ fn startable(world: &World, t: &QuestTemplate) -> bool {
     t.start_conditions_met(|q| progress(world, q))
 }
 
+fn in_progress(q: &QuestEntry) -> bool {
+    matches!(q.status, quest_status::START | quest_status::REWARD)
+}
+
+/// The quest's level range takes `level`.
+fn level_ok(t: &QuestTemplate, level: u8) -> bool {
+    t.min_level <= level && (t.max_level == 0 || level <= t.max_level)
+}
+
+fn is_gear(data: &GameData, item: u32) -> bool {
+    data.items.get(item).is_some_and(|i| i.gear().is_some())
+}
+
+/// Towards a gear quest (`Brain::steps_to`).
+#[derive(Debug)]
+struct GearWay {
+    /// The quests that can be worked on now.
+    now: Vec<u32>,
+    /// How many quests are left with the gear quest itself.
+    quests: usize,
+}
+
+impl GearWay {
+    fn add(&mut self, other: GearWay) {
+        self.now.extend(other.now);
+        self.quests += other.quests;
+    }
+}
+
+/// The campaign and dark blue quests of `race` that give anyone gear, and with them every quest
+/// that may have to come before one (`requires`, `QuestScript::pre_quests`), as far as the bot can
+/// do them (`audit::needs`). No crafting quests (`is_side`): the master ones want the craft.
+fn gear_quests(data: &GameData, race: QuestRace) -> (Vec<u32>, HashSet<u32>) {
+    let doable = |t: &QuestTemplate| {
+        (t.race == QuestRace::All || t.race == race)
+            && (t.is_campaign() || t.is_side())
+            && !t.is_repeatable()
+            && crate::audit::needs(data, t, race).iter().all(|n| n.supported())
+    };
+    let gives_gear = |t: &QuestTemplate| {
+        let class_items = t.class_reward_items.iter().filter(|_| t.use_class_reward).flat_map(|(_, items)| items);
+        t.reward_item_ids("").chain(class_items.copied()).any(|i| is_gear(data, i))
+    };
+    let mut quests: Vec<u32> =
+        data.quests.quests.values().filter(|t| (t.is_campaign() || t.is_dark_blue()) && gives_gear(t) && doable(t)).map(|t| t.id).collect();
+    quests.sort_unstable();
+    let mut ways: HashSet<u32> = quests.iter().copied().collect();
+    let mut frontier = quests.clone();
+    while let Some(id) = frontier.pop() {
+        let Some(t) = data.quests.get(id) else { continue };
+        for &before in t.requires.iter().chain(&t.script.pre_quests) {
+            if !ways.contains(&before) && data.quests.get(before).is_some_and(doable) {
+                ways.insert(before);
+                frontier.push(before);
+            }
+        }
+    }
+    (quests, ways)
+}
+
 /// Non-campaign quests that campaign quests of `race` require (and what those require in turn).
 fn campaign_prereqs(data: &GameData, race: QuestRace) -> std::collections::HashSet<u32> {
     let ours = |t: &&QuestTemplate| t.race == QuestRace::All || t.race == race;
@@ -2839,8 +3147,15 @@ mod tests {
         assert_eq!(brain.route_errand(&world, &[3]), Some(teleporter));
         brain.set_aside(77, "nothing left to try");
         assert!(brain.shelved(77));
+        // (stuck past its last step: shelved for longer first, then set aside as well; and the
+        // other way round)
+        brain.shelve_for(78, "stuck past its last step", SHELVE_LONG, true);
+        brain.set_aside(78, "nothing left to try");
+        brain.set_aside(79, "nothing left to try");
+        brain.shelve_for(79, "gathering beyond our skill", SHELVE_LONG, true);
         brain.set_stay(None);
         assert!(!brain.shelved(77));
+        assert!(brain.shelved(78) && brain.shelved(79));
         assert_eq!(brain.route(&world, &[3]), Some(teleporter));
         // the instance itself: a solo one is open to anyone, a group one takes a group
         assert_eq!(brain.route(&world, &[6]), Some((902, Hop::Portal { dialog: Some(10000) })));
@@ -3878,6 +4193,206 @@ mod tests {
         world.stats.level = 10;
         world.nearby_quests = vec![(50, true), (51, true), (60, true)];
         (brain, world)
+    }
+
+    /// `leveling` plus gear quests far below our level 10. Dark blue 80 (level 2, 200 m away) gives
+    /// torso 1 after side quest 81; mission 82 (level 3) gives torso 2 once 83 is done, which the
+    /// server starts on entering map 2 (a free teleport from NPC 900).
+    fn gear_quests_below_us() -> (Brain, World) {
+        use aion_data::{ItemTemplate, Point, Spot, StartCondition, TeleLocation, TeleportKind};
+        let (brain, mut world) = leveling_with(|data| {
+            for id in [1, 2] {
+                let torso = ItemTemplate {
+                    id,
+                    name: format!("torso {id}"),
+                    level: 1,
+                    group: "CH_TORSO".into(),
+                    race: None,
+                    restrict: [1; 17],
+                    restrict_max: None,
+                    weapon: None,
+                    modifiers: vec![("PHYSICAL_DEFENSE".into(), 50.0)],
+                    price: 0,
+                    max_stack: 1,
+                    mask: 0,
+                    quality: "RARE".into(),
+                    cname: String::new(),
+                    use_skill: None,
+                    use_delay_ms: 0,
+                    use_delay_id: 0,
+                    stigma: None,
+                    extra_inventory: None,
+                    coin_price: None,
+                };
+                data.items.items.insert(id, torso);
+            }
+            for (id, category, level, npc, map_id, x) in
+                [(80, "IMPORTANT", 2, 580, 1, 200.0), (81, "QUEST", 1, 581, 1, 250.0), (82, "MISSION", 3, 582, 2, 10.0), (83, "MISSION", 3, 583, 2, 20.0)]
+            {
+                let mut t = QuestTemplate::new(id);
+                t.category = category.into();
+                t.min_level = level;
+                t.script.talk_npcs = vec![npc];
+                if category == "MISSION" {
+                    t.script.kind = "java".into();
+                    t.script.events = vec!["OnLevelChanged".into()];
+                } else {
+                    t.script.kind = "report_to".into();
+                    t.script.start_npcs = vec![npc];
+                }
+                data.quests.quests.insert(id, t);
+                data.quests.spawns.insert(npc, vec![Spot { map_id, x, y: 0.0, z: 0.0 }]);
+            }
+            let quests = &mut data.quests.quests;
+            let blue = quests.get_mut(&80).unwrap();
+            blue.reward_items = vec![vec![1]];
+            blue.requires = vec![81];
+            blue.start_conditions = vec![StartCondition { finished: vec![81], ..Default::default() }];
+            let mission = quests.get_mut(&82).unwrap();
+            mission.fixed_rewards = vec![vec![2]];
+            mission.script.pre_quests = vec![83];
+            quests.get_mut(&83).unwrap().script.starts_on_enter = true;
+            data.quests.spawns.insert(900, vec![Spot { map_id: 1, x: 5.0, y: 0.0, z: 0.0 }]);
+            data.travel.teleporters.insert(900, vec![TeleLocation { loc_id: 1, kind: TeleportKind::Regular, teleport_id: 0, price: 0, required_quest: None }]);
+            data.travel.teleport_locations.insert(1, Point { map_id: 2, x: 0.0, y: 0.0, z: 0.0 });
+        });
+        world.nearby_quests.push((81, true));
+        (brain, world)
+    }
+
+    fn started(quest_id: u32) -> QuestEntry {
+        QuestEntry { quest_id, status: quest_status::START, vars: 0 }
+    }
+
+    /// Under-geared, the quests that lead to better gear go before those that pay more or fit our
+    /// level, in every focus; with the gear got, or none of it better, nothing changes.
+    #[test]
+    fn gear_quests_first_while_under_geared() {
+        let talk = |quest, npc, accept| Some(Task::Talk { quest, npc, accept });
+        for focus in [QuestFocus::Fastest, QuestFocus::CampaignFirst, QuestFocus::All] {
+            let (mut brain, mut world) = gear_quests_below_us();
+            brain.focus = focus;
+            assert_eq!(brain.gear_reward_items(&world), vec![1, 2]);
+            let usual = brain.next_task(&world).map(|t| t.quest());
+            assert!(![Some(80), Some(81)].contains(&usual), "{focus:?}: {usual:?}");
+            // nothing better than what we wear
+            brain.set_under_geared(true);
+            assert_eq!(brain.next_task(&world).map(|t| t.quest()), usual, "{focus:?}");
+            assert!(!brain.gear_quest_ready());
+            // the dark blue one: the side quest before it first, then itself
+            brain.set_gear_upgrades(HashSet::from([1]));
+            assert_eq!(brain.next_task(&world), talk(81, 581, true), "{focus:?}");
+            assert!(brain.gear_quest_ready());
+            world.quests.insert(81, started(81));
+            assert_eq!(brain.next_task(&world), talk(81, 581, false), "{focus:?}");
+            world.quests.remove(&81);
+            world.completed.insert(81, 1);
+            world.nearby_quests.push((80, true));
+            assert_eq!(brain.next_task(&world), talk(80, 580, true), "{focus:?}");
+            // no longer under-geared
+            brain.set_under_geared(false);
+            assert_ne!(brain.next_task(&world).map(|t| t.quest()), Some(80), "{focus:?}");
+            assert!(!brain.gear_quest_ready());
+            // done
+            brain.set_under_geared(true);
+            world.completed.insert(80, 1);
+            assert_eq!(brain.gear_reward_items(&world), vec![2]);
+            assert_ne!(brain.next_task(&world).map(|t| t.quest()), Some(80), "{focus:?}");
+            assert!(!brain.gear_quest_ready());
+        }
+    }
+
+    /// A mission waits for the one before it, which the server starts on the map it opens: there
+    /// first; and not over and over when entering didn't start it.
+    #[test]
+    fn missions_with_gear_start_on_their_map() {
+        let (mut brain, mut world) = gear_quests_below_us();
+        brain.set_under_geared(true);
+        brain.set_gear_upgrades(HashSet::from([2]));
+        let way = brain.steps_to(&world, 82, &mut Vec::new()).unwrap();
+        assert_eq!((way.now, way.quests), (vec![83], 2));
+        assert_eq!(brain.next_task(&world), Some(Task::Travel { quest: 83, npc: 900, hop: Hop::Teleporter { loc_id: 1 } }));
+        // there, the server's quests still to come: no verdict yet
+        world.world_id = 2;
+        world.nearby_quests.clear();
+        world.nearby_quests_map = None;
+        assert_eq!(brain.gear_task(&world), None);
+        assert!(!brain.shelved(83));
+        world.quests.insert(83, started(83));
+        assert!(matches!(brain.next_task(&world), Some(Task::Talk { quest: 83, npc: 583, .. })));
+        world.quests.remove(&83);
+        world.completed.insert(83, 1);
+        world.quests.insert(82, started(82));
+        assert!(matches!(brain.next_task(&world), Some(Task::Talk { quest: 82, npc: 582, .. })));
+        assert!(brain.gear_quest_ready());
+        // entered, and it didn't start
+        world.quests.remove(&82);
+        world.completed.remove(&83);
+        world.nearby_quests_map = Some(2);
+        assert_eq!(brain.gear_task(&world), None);
+        assert!(brain.shelved(83));
+        world.world_id = 1;
+        assert_eq!(brain.gear_task(&world), None);
+    }
+
+    /// A gear quest we keep failing is shelved like any other, and after `GEAR_GIVE_UPS` of those no
+    /// longer goes first until the next level; one that keeps killing us is held back.
+    #[test]
+    fn gear_quests_do_not_trap_us() {
+        let (mut brain, mut world) = gear_quests_below_us();
+        brain.set_under_geared(true);
+        brain.set_gear_upgrades(HashSet::from([1]));
+        world.quests.insert(81, started(81));
+        for _ in 0..GEAR_GIVE_UPS {
+            assert_eq!(brain.next_task(&world).map(|t| t.quest()), Some(81));
+            assert!(brain.gear_quest_ready());
+            for _ in 0..MAX_FAILURES {
+                brain.failed(81, "talks lead nowhere");
+            }
+            assert_ne!(brain.next_task(&world).map(|t| t.quest()), Some(81));
+            assert!(!brain.gear_quest_ready());
+            brain.shelved.clear();
+        }
+        assert_eq!(brain.gear_task(&world), None);
+        world.stats.level = 11;
+        assert_eq!(brain.gear_task(&world).map(|t| t.quest()), Some(81));
+
+        for _ in 1..MAX_DEATHS {
+            brain.died_on(81);
+        }
+        assert!(!brain.shelved(81));
+        brain.died_on(81);
+        // a kill that counts for it doesn't end that
+        brain.progressed(&started(81));
+        assert!(brain.shelved(81));
+        assert_eq!(brain.gear_task(&world), None);
+        // Ascension is never given up for it
+        for _ in 0..MAX_DEATHS {
+            brain.died_on(1006);
+        }
+        assert!(!brain.shelved(1006));
+    }
+
+    /// The server's data: a level-40 Asmodian gladiator who skipped Morheim's campaign starts it
+    /// for the gear of 24024, however far below its level that is.
+    #[test]
+    fn gear_quests_with_server_data() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let mut brain = Brain::new(data.clone(), QuestFocus::Fastest, Race::Asmodian, 1);
+        let mut world = World::new(1, 220020000, Position::default());
+        world.stats.level = 40;
+        let gear: HashSet<u32> = data.quests.get(24024).unwrap().reward_item_ids("fighter").filter(|i| is_gear(&data, *i)).collect();
+        let offered = brain.gear_reward_items(&world);
+        assert!(!gear.is_empty() && gear.iter().all(|i| offered.contains(i)), "{gear:?} {offered:?}");
+        let way = brain.steps_to(&world, 24024, &mut Vec::new()).unwrap();
+        assert_eq!((way.now, way.quests), (vec![24020], 2));
+        brain.set_under_geared(true);
+        brain.set_gear_upgrades(gear);
+        world.completed.insert(24020, 1);
+        world.quests.insert(24024, started(24024));
+        assert_eq!(brain.next_task(&world).map(|t| t.quest()), Some(24024));
+        assert!(brain.gear_quest_ready());
     }
 
     /// A portal only a quest opens (two of them, either one, one by its step, as Verteron's Abyss

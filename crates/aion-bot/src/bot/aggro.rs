@@ -25,6 +25,12 @@ const DEFAULT_REACH: f32 = 10.0;
 pub(super) const TARGETED_FRESH: Duration = Duration::from_secs(20);
 /// Kept clear of a neighbour's aggro range when pulling one out of a pack.
 const CLEAR_OF: f32 = 2.0;
+/// An under-geared bot (`Bot::under_geared`) alone leaves a target be when at least this many
+/// others would come along (three monsters at once with the target). One more is still taken on,
+/// or quests in crowded camps would have no targets left; the choice of target already prefers lone
+/// ones. (2026-12-13:
+/// 567, level 40 in level-25 gear, died to three monsters of levels 31-34.)
+const TOO_MANY_OTHERS: usize = 2;
 
 /// How near `t` (the NPC's template) notices us: its `srange`, 0 when it never aggroes by sight.
 pub(super) fn aggro_reach(t: Option<&NpcTemplate>) -> f32 {
@@ -66,6 +72,19 @@ pub(super) fn would_aggro(npc: &Position, npc_level: u8, reach: f32, angle: f32,
     diff <= angle / 2.0
 }
 
+/// How many of `monsters` (position, level, reach) someone of `level` standing at `at` has in aggro
+/// range, whichever way they face: a fight lasts long enough for them to turn or wander.
+pub(super) fn attackers_at(monsters: &[(Position, u8, f32)], at: &Position, level: u8) -> usize {
+    monsters.iter().filter(|(p, l, reach)| would_aggro(p, *l, *reach, 360.0, at, level)).count()
+}
+
+/// The spot `engage` away from `target` on the straight line from `me` (`me` when nearer already).
+fn approach(target: Position, me: Position, engage: f32) -> Position {
+    let d = target.distance(&me).max(0.1);
+    let k = (engage / d).min(1.0);
+    Position { x: target.x + (me.x - target.x) * k, y: target.y + (me.y - target.y) * k, z: target.z, heading: 0 }
+}
+
 /// Where to stand to fight `target` from `range` away without coming within `CLEAR_OF` of any
 /// `neighbours`' aggro range (position, reach): of 16 directions at `range` and 0.8 × `range`, the
 /// point nearest `from` that the navmesh has (`snap`). `None` if there is none.
@@ -104,38 +123,62 @@ impl Bot<'_> {
         self.travel.as_ref().and_then(|t| t.data.quests.npc(n.info.template_id)).map_or(240.0, |t| t.aggro_angle as f32)
     }
 
+    /// The aggressive monsters around `target` other than `id`, with how near they notice us.
+    fn neighbours_of(&self, id: u32, target: Position) -> Vec<(&Npc, f32)> {
+        self.world
+            .npcs
+            .values()
+            .filter(|n| n.info.object_id != id && n.info.creature_type == 8 && !n.dead && n.hp_percent > 0)
+            .filter(|n| n.position.distance(&target) <= 40.0)
+            .map(|n| (n, self.reach_of(n)))
+            .filter(|(_, reach)| *reach > 0.0)
+            .collect()
+    }
+
+    /// `stand_point` on our navmesh.
+    fn clear_point(&self, target: Position, neighbours: &[(&Npc, f32)], engage: f32) -> Option<Position> {
+        let nav = self.nav_map()?;
+        let ring: Vec<(Position, f32)> = neighbours.iter().map(|(n, reach)| (n.position, *reach)).collect();
+        stand_point(target, &ring, engage, self.world.position, |p| nav.snap(p))
+    }
+
     /// Where to fight `id` from `engage` away so its pack doesn't come along (`stand_point`): only
-    /// when walking straight up to it would put us in a neighbour's aggro range; `None` then means
-    /// "as usual".
+    /// when walking straight up to it would put us in a neighbour's aggro range (for an
+    /// under-geared bot whichever way the neighbour faces, as `too_many_at` counts them); `None`
+    /// then means "as usual".
     pub(super) fn pull_point(&self, id: u32, engage: f32) -> Option<Position> {
         let target = self.world.npcs.get(&id)?;
         if target.info.player {
             return None;
         }
         let level = self.world.stats.level.clamp(1, 255) as u8;
-        let neighbours: Vec<(&Npc, f32)> = self
-            .world
-            .npcs
-            .values()
-            .filter(|n| n.info.object_id != id && n.info.creature_type == 8 && !n.dead && n.hp_percent > 0)
-            .filter(|n| n.position.distance(&target.position) <= 40.0)
-            .map(|n| (n, self.reach_of(n)))
-            .filter(|(_, reach)| *reach > 0.0)
-            .collect();
+        let neighbours = self.neighbours_of(id, target.position);
         if neighbours.is_empty() {
             return None;
         }
-        // the plain approach: up to `engage` from it, on the line from us
-        let me = self.world.position;
-        let d = target.position.distance(&me).max(0.1);
-        let k = (engage / d).min(1.0);
-        let plain = Position { x: target.position.x + (me.x - target.position.x) * k, y: target.position.y + (me.y - target.position.y) * k, z: target.position.z, heading: 0 };
-        if !neighbours.iter().any(|(n, reach)| would_aggro(&n.position, n.info.level, *reach, self.angle_of(n), &plain, level)) {
+        let weak = self.under_geared();
+        let plain = approach(target.position, self.world.position, engage);
+        let angle = |n: &Npc| if weak { 360.0 } else { self.angle_of(n) };
+        if !neighbours.iter().any(|(n, reach)| would_aggro(&n.position, n.info.level, *reach, angle(n), &plain, level)) {
             return None;
         }
-        let nav = self.nav_map()?;
-        let ring: Vec<(Position, f32)> = neighbours.iter().map(|(n, reach)| (n.position, *reach)).collect();
-        stand_point(target.position, &ring, engage, me, |p| nav.snap(p))
+        self.clear_point(target.position, &neighbours, engage)
+    }
+
+    /// Going for `id` would bring several monsters on us at once (`TOO_MANY_OTHERS`), and there is
+    /// nowhere to pull it out of its pack from. Only for an under-geared bot on its own: never for
+    /// a monster already at us, a player, or in a group.
+    pub(super) fn too_many_at(&self, id: u32) -> bool {
+        if self.world.group.is_some() || self.fighting_us(id) || !self.under_geared() {
+            return false;
+        }
+        let Some(target) = self.world.npcs.get(&id).filter(|n| !n.info.player) else { return false };
+        let level = self.world.stats.level.clamp(1, 255) as u8;
+        let engage = self.engage_range_for(id);
+        let neighbours = self.neighbours_of(id, target.position);
+        let monsters: Vec<(Position, u8, f32)> = neighbours.iter().map(|(n, reach)| (n.position, n.info.level, *reach)).collect();
+        let plain = approach(target.position, self.world.position, engage);
+        attackers_at(&monsters, &plain, level) >= TOO_MANY_OTHERS && self.clear_point(target.position, &neighbours, engage).is_none()
     }
 }
 
@@ -164,6 +207,27 @@ mod tests {
         assert!(!would_aggro(&at(0.0, 0.0, 30), 30, 10.0, 140.0, &at(8.0, 0.0, 0), 30));
         // a short range of half the range below 8 m
         assert!(would_aggro(&m, 30, 6.0, 240.0, &at(-2.9, 0.0, 0), 30) && !would_aggro(&m, 30, 6.0, 240.0, &at(-3.1, 0.0, 0), 30));
+    }
+
+    /// Who comes along when we fight at a spot: whichever way they face, not those far below us,
+    /// blind or out of range.
+    #[test]
+    fn attackers_at_a_spot() {
+        let here = at(0.0, 0.0, 0);
+        // (the first one faces away: heading 0 = east, and we are west of it)
+        let pack = [(at(8.0, 0.0, 0), 31, 10.0), (at(0.0, 9.0, 0), 34, 10.0), (at(0.0, -12.0, 0), 34, 10.0), (at(1.0, 0.0, 0), 34, 0.0), (at(2.0, 0.0, 0), 30, 10.0)];
+        assert_eq!(attackers_at(&pack, &here, 40), 2, "out of range, blind and ten levels below don't count");
+        assert_eq!(attackers_at(&pack, &here, 39), 3);
+        assert_eq!(attackers_at(&[], &here, 40), 0);
+    }
+
+    /// Up to the engage range on the line from us; no step back when already nearer.
+    #[test]
+    fn straight_approach() {
+        let p = approach(at(0.0, 0.0, 0), at(-50.0, 0.0, 0), 20.0);
+        assert!((p.x + 20.0).abs() < 0.01 && p.y.abs() < 0.01, "{p:?}");
+        let p = approach(at(0.0, 0.0, 0), at(5.0, 0.0, 0), 20.0);
+        assert!((p.x - 5.0).abs() < 0.01, "{p:?}");
     }
 
     /// A pack member can be pulled from the far side of its neighbours; one in the middle of a

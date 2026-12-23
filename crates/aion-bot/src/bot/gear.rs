@@ -35,6 +35,19 @@ const RETRY_REFUSED_AFTER: Duration = Duration::from_secs(30 * 60);
 /// Only worth swapping for at least this much better (and 3 %).
 const MIN_GAIN: f32 = 1.0;
 
+/// The slots `under_geared` looks at: weapon and armour. (Accessories lag further behind, a
+/// median 4 levels even in the 20s, and the off-hand is empty for many classes.)
+const MAIN_SLOTS: [u64; 7] = [slot::MAIN_HAND, slot::HELMET, slot::TORSO, slot::GLOVES, slot::BOOTS, slot::SHOULDER, slot::PANTS];
+/// An item this many levels below ours is outdated, and so is an empty slot. From what the bots put
+/// on last, by all logs up to 2026-12-22: the 56 bots of level 20-29 have a median gap of 2 levels
+/// and at most 2 such slots; of the 18 bots of level 40+ (raised by a GM, most in the gear of level
+/// 14-26) 11 have such a weapon, 11 three or more such slots, 13 one or the other.
+const OUTDATED: u8 = 10;
+/// Under-geared with an outdated weapon, or with this many outdated slots.
+const OUTDATED_SLOTS: usize = 3;
+/// Below this level the logs show too few bots to go by, and new characters start with empty slots.
+const UNDER_GEARED_FROM: u8 = 20;
+
 /// Identifying takes 5 s of standing still (`ItemActionService.identifyItem`); moving, attacking
 /// or casting cancels it (STR_MSG_ITEM_IDENTIFY_CANCELED).
 const IDENTIFY_WAIT: Duration = Duration::from_millis(6500);
@@ -198,6 +211,13 @@ pub(super) fn worth_it(new: f32, current: Option<f32>) -> bool {
     }
 }
 
+/// Whether someone of `level` wears too old gear: `worn` has the item level in each of
+/// `MAIN_SLOTS` (none: empty), the weapon first (`OUTDATED`, `OUTDATED_SLOTS`).
+fn gear_outdated(level: u8, worn: &[Option<u8>; MAIN_SLOTS.len()]) -> bool {
+    let outdated = |item: &Option<u8>| item.is_none_or(|l| level.saturating_sub(l) >= OUTDATED);
+    level >= UNDER_GEARED_FROM && (outdated(&worn[0]) || worn.iter().filter(|i| outdated(i)).count() >= OUTDATED_SLOTS)
+}
+
 impl GearPlan {
     /// Standing still for an identify or soul bind: the bot does nothing else meanwhile.
     pub(super) fn busy(&self) -> bool {
@@ -322,6 +342,20 @@ impl Bot<'_> {
         self.template(item_id)
     }
 
+    /// We wear much older gear than our level should (`gear_outdated`): gear quests first, and no
+    /// fights with several monsters at once. A look at seven slots: cheap enough for every turn.
+    /// (Templates through `travel`: the brain is taken out during quest tasks, and every slot would
+    /// look empty then. Nothing worn at all: the inventory hasn't come yet.)
+    pub(super) fn under_geared(&self) -> bool {
+        let Some(travel) = self.travel.as_ref().filter(|_| !self.world.equipped.is_empty()) else { return false };
+        let worn = MAIN_SLOTS.map(|bit| {
+            let (obj, _) = self.world.equipped.iter().find(|(_, s)| **s & bit != 0)?;
+            let (item_id, _) = self.world.inventory.get(obj)?;
+            travel.data.items.get(*item_id).map(|t| t.level)
+        });
+        gear_outdated(self.world.stats.level.clamp(1, 255) as u8, &worn)
+    }
+
     /// What `Wearer` needs, from our class, level, race, skills and what we wear, for `f`.
     pub(super) fn with_wearer<R>(&self, f: impl FnOnce(&Wearer) -> R) -> R {
         // the current class (the server's `getRequiredLevel` uses it; `isClassSpecific` falls
@@ -430,12 +464,11 @@ impl Bot<'_> {
         Ok(())
     }
 
-    /// The quest reward (index into the quest's first reward list) that improves our gear most;
+    /// The quest reward (index into the list our class picks from, `Brain::reward_list`) that improves our gear most;
     /// 0 when none of them is wearable gear.
     pub(super) fn best_reward(&self, quest: u32) -> u16 {
         let Some(brain) = self.brain.as_ref() else { return 0 };
-        let Some(q) = brain.data().quests.get(quest) else { return 0 };
-        let Some(list) = q.reward_items.iter().find(|l| !l.is_empty()) else { return 0 };
+        let list = brain.reward_list(quest);
         let mut best = (0u16, 0.0f32);
         for (i, &item) in list.iter().enumerate() {
             let Some(t) = self.template(item) else { continue };
@@ -461,6 +494,30 @@ mod tests {
         assert_eq!(pick_slot(rings, |b| Some(if b == slot::RING_LEFT { 10.0 } else { 4.0 })), (slot::RING_RIGHT, Some(4.0)));
         assert_eq!(pick_slot(slot::TORSO, |_| None), (slot::TORSO, None));
         assert!(worth_it(5.0, None) && worth_it(60.0, Some(50.0)) && !worth_it(50.5, Some(50.0)) && !worth_it(200.0, Some(199.0)));
+    }
+
+    /// Old gear: an outdated weapon alone, or three outdated or empty slots; not one or two old
+    /// pieces, nor below level 20.
+    #[test]
+    fn outdated_gear() {
+        let all = |l: u8| [Some(l); MAIN_SLOTS.len()];
+        assert!(!gear_outdated(40, &all(38)) && !gear_outdated(40, &all(31)) && gear_outdated(40, &all(30)));
+        // the weapon counts alone, an empty hand too
+        let mut worn = all(38);
+        worn[0] = Some(25);
+        assert!(gear_outdated(40, &worn));
+        worn[0] = None;
+        assert!(gear_outdated(40, &worn));
+        // armour: two old pieces are normal, a third (here an empty slot) is not
+        let mut worn = all(38);
+        worn[1] = Some(26);
+        worn[2] = Some(16);
+        assert!(!gear_outdated(40, &worn));
+        worn[6] = None;
+        assert!(gear_outdated(40, &worn));
+        // a new character's empty slots, and an item above our level
+        assert!(!gear_outdated(19, &[None; MAIN_SLOTS.len()]) && gear_outdated(20, &[None; MAIN_SLOTS.len()]));
+        assert!(!gear_outdated(25, &all(30)));
     }
 
     /// A test item: `group` (`EARRING`, `CH_TORSO`, …) wearable from `level` by every class,

@@ -1,8 +1,11 @@
 //! Market: the broker. Bots list loot that is worth more there than at a merchant, relist what
 //! doesn't sell, collect what sold, and buy gear upgrades and buff scrolls other players listed.
 //!
-//! Brokers are used only on maps that have one (none in the starting zones); until then
-//! `bags` holds the broker items back from the merchant. Retail flow: CM_SHOW_DIALOG → the
+//! A visit goes to the nearest broker on the map there is a way to (Eltnen's 798045 and 798046 stand
+//! on ground no path joins to the rest of the map: 17 of 87 bots set out for them in vain,
+//! 2026-12-22); with a lot to list and none here, to a map with one, by teleporter or portal
+//! (`travel_to_broker`; not from a group, which stays together). Until a visit `bags` holds the
+//! broker items back from the merchant, unless no broker can be reached. Retail flow: CM_SHOW_DIALOG → the
 //! broker's page → CM_DIALOG_SELECT OPEN_VENDOR (33) → broker window; every broker packet needs
 //! the broker targeted (`Player.isTargetingNpcWithFunction`). A visit: CM_BROKER_SETTLE_LIST
 //! (sold and expired listings) → CM_BROKER_SETTLE_ACCOUNT → CM_BROKER_REGISTERED (our listings;
@@ -29,7 +32,7 @@ use tracing::{debug, info, warn};
 use super::jobs::{Ask, JobKind};
 use super::bags::{buffs_for, KINAH, LOW_FREE, NEAR_FREE};
 use super::gear::worth_it;
-use super::{Bot, Goal, State};
+use super::{within_reach, Bot, Goal, State, NPC_REACH};
 use crate::quests::Location;
 
 /// Listings at most (the fee doubles past 10; the server allows 15).
@@ -58,6 +61,15 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(6);
 const WINDOW_WAIT: Duration = Duration::from_secs(2);
 const RETRY_BROKER_AFTER: Duration = Duration::from_secs(10 * 60);
 const PLAN_FOR: Duration = Duration::from_secs(10 * 60);
+/// A broker no path leads to isn't looked at again on that map for this long.
+const CUT_OFF_FOR: Duration = Duration::from_secs(20 * 60);
+/// Travelling to a broker on another map: given up after this long, tried again no sooner than
+/// `AWAY_AGAIN` after it failed, and this long after the last visit (teleports cost kinah).
+const AWAY_FOR: Duration = Duration::from_secs(15 * 60);
+const AWAY_AGAIN: Duration = Duration::from_secs(30 * 60);
+const AWAY_EVERY: Duration = Duration::from_secs(60 * 60);
+/// How far a broker on another map counts for the job schedule: never a detour.
+const AWAY_DISTANCE: f32 = 10_000.0;
 /// How often to look whether a visit is due (it scans the map's spawns and the cube).
 const CHECK_EVERY: Duration = Duration::from_secs(30);
 
@@ -119,6 +131,12 @@ struct Visit {
 pub(super) struct MarketPlan {
     pending: Option<(Broker, Instant)>,
     failed: HashMap<u32, Instant>,
+    /// Brokers no path led to: (map, npc) → when we looked.
+    cut_off: HashMap<(u32, u32), Instant>,
+    /// Travelling to a broker on another map, since when.
+    away: Option<Instant>,
+    /// When travelling there last failed (no route, or its teleporter out of reach).
+    away_failed: Option<Instant>,
     last_visit: Option<Instant>,
     next_check: Option<Instant>,
     last_buy_check: Option<Instant>,
@@ -148,7 +166,13 @@ pub(super) struct MarketPlan {
 impl MarketPlan {
     /// A visit is planned (`jobs`).
     pub(super) fn busy(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.away.is_some()
+    }
+
+    /// No broker to be reached, here or on another map, when we last tried: what is held for one
+    /// goes to a merchant (`bags`).
+    pub(super) fn out_of_reach(&self) -> bool {
+        self.away_failed.is_some_and(|t| t.elapsed() < AWAY_AGAIN)
     }
 
     pub(super) fn new(test: bool, price_factor: f32, relist_hours: u32, relist_percent: u32, name: String) -> Self {
@@ -273,12 +297,36 @@ fn broker_wanted(test: bool, stacks: usize, free: usize, distance: f32, worth: b
     test || urgent || settle || (worth && distance <= NEAR_BROKER)
 }
 
+/// The nearest of `brokers` that `reach` finds a way to, and the nearer ones it finds none to. Looks
+/// no further than the first it can reach (a path search each).
+fn nearest_reachable(mut brokers: Vec<Broker>, here: &Position, mut reach: impl FnMut(&Broker) -> bool) -> (Option<Broker>, Vec<u32>) {
+    brokers.sort_by(|a, b| a.spot.distance(here).total_cmp(&b.spot.distance(here)));
+    let mut cut_off: Vec<u32> = Vec::new();
+    for b in brokers {
+        if reach(&b) {
+            // (another spot of a broker we can reach: not cut off)
+            cut_off.retain(|npc| *npc != b.npc);
+            return (Some(b), cut_off);
+        }
+        if !cut_off.contains(&b.npc) {
+            cut_off.push(b.npc);
+        }
+    }
+    (None, cut_off)
+}
+
+/// Whether a trip to a broker on another map is worth its teleports: only a lot to list is (as
+/// `broker_wanted` from anywhere); sales to collect wait until we are near one.
+fn away_wanted(stacks: usize, free: usize, last_visit: Option<Duration>) -> bool {
+    broker_wanted(false, stacks, free, f32::INFINITY, false, false) && last_visit.is_none_or(|t| t >= AWAY_EVERY)
+}
+
 impl Bot<'_> {
     fn kinah_now(&self) -> u64 {
         self.world.item_count(KINAH)
     }
 
-    /// Brokers of our race on this map, not failed lately.
+    /// Brokers of our race on this map, not failed or found cut off lately.
     fn brokers(&mut self) -> Vec<Broker> {
         let Some(brain) = self.brain.as_ref() else { return Vec::new() };
         let data = brain.data();
@@ -286,10 +334,12 @@ impl Bot<'_> {
         let map = self.world.world_id;
         let failed = &mut self.market.failed;
         failed.retain(|_, t| t.elapsed() < RETRY_BROKER_AFTER);
+        let cut_off = &mut self.market.cut_off;
+        cut_off.retain(|_, t| t.elapsed() < CUT_OFF_FOR);
         data.quests
             .spawns
             .iter()
-            .filter(|(npc, _)| !failed.contains_key(npc) && data.quests.npc(**npc).is_some_and(|t| t.brokers() && t.serves(race)))
+            .filter(|(npc, _)| !failed.contains_key(npc) && !cut_off.contains_key(&(map, **npc)) && data.quests.npc(**npc).is_some_and(|t| t.brokers() && t.serves(race)))
             .flat_map(|(&npc, spots)| spots.iter().filter(|s| s.map_id == map).map(move |s| Broker { npc, spot: Position { x: s.x, y: s.y, z: s.z, heading: 0 } }))
             .collect()
     }
@@ -301,36 +351,71 @@ impl Bot<'_> {
         rows
     }
 
+    /// Whether we can walk to a broker, or to a point near enough to talk to it (as `move_to` does).
+    fn broker_path(&mut self, b: &Broker) -> bool {
+        let Some(nav) = self.nav_map() else { return true };
+        let (from, to) = (self.world.position, b.spot);
+        let path = nav.find_path([from.x, from.y, from.z], [to.x, to.y, to.z]).or_else(|| within_reach(&nav, from, to, NPC_REACH));
+        path.is_some_and(|p| !self.route_blocked(from, &p))
+    }
+
+    /// The nearest broker on this map with a way to it; those without one are remembered.
+    fn reachable_broker(&mut self) -> Option<Broker> {
+        let brokers = self.brokers();
+        let here = self.world.position;
+        let map = self.world.world_id;
+        let (found, cut_off) = nearest_reachable(brokers, &here, |b| self.broker_path(b));
+        for npc in cut_off {
+            info!(npc, map, "no path to this broker: looking for another");
+            self.market.cut_off.insert((map, npc), Instant::now());
+        }
+        found
+    }
+
     /// The broker errand: plan a visit when there is something to list, collect, relist or buy,
-    /// and walk to the broker. Returns true when busy with it.
+    /// and walk to the broker, or travel to a map with one. Returns true when busy with it.
     pub(super) fn market_step(&mut self, s: &Session) -> Result<bool, ClientError> {
         if self.market.pending.is_some_and(|(_, since)| since.elapsed() > PLAN_FOR) {
             self.market.pending = None;
         }
         if self.market.pending.is_none() {
+            if let Some(since) = self.market.away {
+                return self.away_step(s, since);
+            }
             let test = self.market.test;
             if !test && (self.market.last_visit.is_some_and(|t| t.elapsed() < VISIT_EVERY) || self.market.next_check.is_some_and(|t| Instant::now() < t)) {
                 return Ok(false);
             }
             self.market.next_check = Some(Instant::now() + CHECK_EVERY);
+            // (on a ledge or the like nothing has a path: that says nothing about the brokers)
+            if self.stuck() {
+                return Ok(false);
+            }
             let here = self.world.position;
-            let Some(b) = self.brokers().into_iter().min_by(|a, b| a.spot.distance(&here).total_cmp(&b.spot.distance(&here))) else {
-                return if test { self.travel_to_broker(s) } else { Ok(false) };
-            };
             let stacks = self.broker_stacks().len();
             let free = self.free_slots();
+            let settle = self.market.settle_waiting;
             let worth = stacks >= LIST_AT
                 || (stacks > 0 && free <= NEAR_FREE)
-                || self.market.settle_waiting
+                || settle
                 || self.market.own.iter().any(|l| self.market.relist_due(l))
                 || (self.market.last_buy_check.is_none_or(|t| t.elapsed() > BUY_EVERY) && self.kinah_now() > KINAH_RESERVE);
-            let distance = b.spot.distance(&here);
             let on_quest = self.on_quest();
-            let wanted = broker_wanted(test, stacks, free, distance, worth, self.market.settle_waiting);
+            // (paths are looked for only when a trip to the nearest one is wanted at all)
+            let nearest = self.brokers().iter().map(|b| b.spot.distance(&here)).min_by(f32::total_cmp);
+            if nearest.is_some_and(|d| !broker_wanted(test, stacks, free, d, worth, settle)) {
+                return Ok(false);
+            }
+            let Some(b) = self.reachable_broker() else {
+                return self.set_out_for_away_broker(s, test, stacks, free, on_quest);
+            };
+            let distance = b.spot.distance(&here);
+            let wanted = broker_wanted(test, stacks, free, distance, worth, settle);
             if !wanted || !self.jobs.ask(JobKind::Broker, Instant::now(), Ask { on_quest, distance, must: test }) {
                 return Ok(false);
             }
             self.market.test = false;
+            self.market.away_failed = None;
             info!(npc = b.npc, stacks, free, kinah = self.kinah_now(), distance = distance as i32, on_quest, test, "going to the broker");
             self.market.pending = Some((b, Instant::now()));
         }
@@ -341,42 +426,99 @@ impl Bot<'_> {
             None => self.move_to(s, b.spot, 3.0, Goal::Broker { object_id: 0 })?,
         }
         if !self.on_the_way() {
+            // (there was a path when we set out: a door or a shield shut it, or we were moved)
             warn!(npc = b.npc, "broker out of reach");
+            self.market.cut_off.insert((self.world.world_id, b.npc), Instant::now());
             self.broker_failed();
             return Ok(false);
         }
         Ok(true)
     }
 
-    /// Testing (`--broker-first`) on a map without a broker: travel towards the nearest map with
-    /// one (teleporters and portals, as quests do). The visit starts once there.
-    fn travel_to_broker(&mut self, s: &Session) -> Result<bool, ClientError> {
-        let Some(brain) = self.brain.take() else { return Ok(false) };
+    /// No broker to be reached on this map: travel to one with a lot to list (`away_wanted`), as the
+    /// same job as a visit here. Not from a group: it would lose us.
+    fn set_out_for_away_broker(&mut self, s: &Session, test: bool, stacks: usize, free: usize, on_quest: bool) -> Result<bool, ClientError> {
+        let last_visit = self.market.last_visit.map(|t| t.elapsed());
+        if !test && (self.market.out_of_reach() || self.world.group.is_some() || !away_wanted(stacks, free, last_visit)) {
+            return Ok(false);
+        }
+        // (no route, or no kinah for it: known before a quest is left for it)
+        if self.away_route().is_none() {
+            self.away_failed(if test { "no route (--broker-first)" } else { "no route" });
+            return Ok(false);
+        }
+        if !self.jobs.ask(JobKind::Broker, Instant::now(), Ask { on_quest, distance: AWAY_DISTANCE, must: test }) {
+            return Ok(false);
+        }
+        info!(map = self.world.world_id, stacks, free, kinah = self.kinah_now(), on_quest, test, "no broker in reach here: travelling to a map with one");
+        self.market.test = false;
+        self.market.away = Some(Instant::now());
+        self.travel_to_broker(s)
+    }
+
+    /// On the way to a broker on another map: go on, or plan the visit once one is in reach.
+    fn away_step(&mut self, s: &Session, since: Instant) -> Result<bool, ClientError> {
+        // (joined a group on the way: it stays together)
+        if self.world.group.is_some() {
+            self.market.away = None;
+            return Ok(false);
+        }
+        if since.elapsed() > AWAY_FOR {
+            self.away_failed("it took too long");
+            return Ok(false);
+        }
+        if let Some(b) = self.reachable_broker() {
+            info!(npc = b.npc, map = self.world.world_id, distance = b.spot.distance(&self.world.position) as i32, "going to the broker");
+            self.market.away = None;
+            self.market.away_failed = None;
+            self.market.pending = Some((b, Instant::now()));
+            // (walked to from the next turn on)
+            self.state = State::Idle { until: Instant::now() };
+            return Ok(true);
+        }
+        self.travel_to_broker(s)
+    }
+
+    fn away_failed(&mut self, why: &str) {
+        info!(map = self.world.world_id, kinah = self.kinah_now(), why, "no broker in reach: the merchants get what was for it");
+        self.market.away = None;
+        self.market.test = false;
+        self.market.away_failed = Some(Instant::now());
+    }
+
+    /// The first hop towards the nearest other map with a broker of our race we know no reason not
+    /// to go to (teleporters and portals, as quests do).
+    fn away_route(&self) -> Option<(u32, crate::quests::Hop)> {
+        let brain = self.brain.as_ref()?;
         let race = if self.race == Race::Asmodian { QuestRace::Asmodians } else { QuestRace::Elyos };
         let quests = &brain.data().quests;
+        let here = self.world.world_id;
+        // (this map's are out of reach; and with this map among them there is no route at all)
         let maps: Vec<u32> = quests
             .spawns
             .iter()
-            .filter(|(npc, _)| quests.npc(**npc).is_some_and(|t| t.brokers() && t.serves(race)))
-            .flat_map(|(_, spots)| spots.iter().map(|s| s.map_id))
+            .filter(|(npc, _)| !self.market.failed.contains_key(npc) && quests.npc(**npc).is_some_and(|t| t.brokers() && t.serves(race)))
+            .flat_map(|(npc, spots)| spots.iter().map(move |s| (s.map_id, *npc)))
+            .filter(|(map, npc)| *map != here && !self.market.cut_off.contains_key(&(*map, *npc)))
+            .map(|(map, _)| map)
             .collect();
-        let r = match brain.route_errand(&self.world, &maps) {
-            Some((npc, hop)) => {
-                info!(?hop, map = self.world.world_id, "no broker here: travelling to a map with one (--broker-first)");
-                let r = self.go(s, &brain, 0, npc, Location::Travel { npc, hop }, |object_id| (Goal::Hop { object_id, hop, quest: 0 }, 1.5));
-                if matches!(r, Ok(false)) {
-                    warn!(npc, "can't get to the teleporter or portal (--broker-first)");
-                    self.market.test = false;
-                }
-                r
-            }
-            None => {
-                warn!(map = self.world.world_id, kinah = self.kinah_now(), "no broker map in reach (--broker-first)");
-                self.market.test = false;
-                Ok(false)
-            }
+        brain.route_errand(&self.world, &maps)
+    }
+
+    /// Towards the nearest map with a broker: to the teleporter or portal of the next hop. The visit
+    /// starts once there (`away_step`).
+    fn travel_to_broker(&mut self, s: &Session) -> Result<bool, ClientError> {
+        let Some((npc, hop)) = self.away_route() else {
+            self.away_failed("no route");
+            return Ok(false);
         };
+        let Some(brain) = self.brain.take() else { return Ok(false) };
+        debug!(npc, ?hop, map = self.world.world_id, "travelling to a broker");
+        let r = self.go(s, &brain, 0, npc, Location::Travel { npc, hop }, |object_id| (Goal::Hop { object_id, hop, quest: 0 }, 1.5));
         self.brain = Some(brain);
+        if matches!(r, Ok(false)) {
+            self.away_failed("can't get to the teleporter or portal");
+        }
         r
     }
 
@@ -795,5 +937,41 @@ mod tests {
         assert_eq!(picks, vec![(3, 1, 100), (1, 1, 1000), (6, 3, 300)]);
         // a small budget buys what fits
         assert_eq!(pick_buys(&listings, &wants, 150, 0, "Me"), vec![(3, 1, 100)]);
+    }
+
+    /// The nearest broker with a way to it; cut-off ones nearer than it are noted, farther ones not
+    /// looked at.
+    #[test]
+    fn a_broker_with_a_path_is_chosen() {
+        let at = |npc: u32, x: f32| Broker { npc, spot: Position { x, ..Position::default() } };
+        let here = Position::default();
+        let brokers = vec![at(3, 300.0), at(1, 100.0), at(2, 200.0), at(1, 150.0)];
+        let mut asked = Vec::new();
+        let (found, cut_off) = nearest_reachable(brokers.clone(), &here, |b| {
+            asked.push(b.spot.x as i32);
+            b.npc == 2
+        });
+        assert_eq!((found.map(|b| b.npc), cut_off), (Some(2), vec![1]));
+        assert_eq!(asked, vec![100, 150, 200], "nearest first, no further than the one it takes");
+        // another spot of the same broker can be reached
+        assert_eq!(nearest_reachable(brokers.clone(), &here, |b| b.spot.x == 150.0), (Some(at(1, 150.0)), vec![]));
+        assert_eq!(nearest_reachable(brokers, &here, |_| false), (None, vec![1, 2, 3]));
+        assert_eq!(nearest_reachable(Vec::new(), &here, |_| true), (None, vec![]));
+    }
+
+    /// Another map's broker only for a lot to list, once an hour at most.
+    #[test]
+    fn trips_to_other_maps_are_rare() {
+        assert!(!away_wanted(2, 4, None) && !away_wanted(3, 10, None));
+        assert!(away_wanted(6, 10, None) && away_wanted(3, 4, None));
+        assert!(!away_wanted(6, 10, Some(Duration::from_secs(30 * 60))));
+        assert!(away_wanted(6, 10, Some(Duration::from_secs(60 * 60))));
+        // held for a broker, unless none could be reached lately
+        let mut m = MarketPlan::new(false, 3.0, 0, 75, String::new());
+        assert!(!m.out_of_reach() && !m.busy());
+        m.away_failed = Some(Instant::now());
+        assert!(m.out_of_reach());
+        m.away = Some(Instant::now());
+        assert!(m.busy());
     }
 }

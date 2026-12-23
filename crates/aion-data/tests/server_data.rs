@@ -179,6 +179,37 @@ fn equipment() {
     let q = aion_data::QuestData::load(&dir).unwrap();
     let rewards = &q.get(1001).unwrap().reward_items;
     assert!(rewards.iter().any(|r| r.contains(&114100806)), "{rewards:?}");
+    // class rewards: the weapons of 1043, picked from the class group's own list
+    let t = q.get(1043).unwrap();
+    assert!(t.use_class_reward && t.reward_list("").is_empty());
+    for group in ["fighter", "knight", "assassin", "ranger", "wizard", "elementalist", "priest", "chanter", "rider", "gunner", "bard"] {
+        assert!(!t.reward_list(group).is_empty(), "{group}");
+    }
+    // plenty of campaign and dark blue quests give gear (TODO 36: what an under-geared bot does first)
+    let gear = |t: &&aion_data::QuestTemplate| t.reward_item_ids("fighter").any(|i| items.get(i).is_some_and(|i| i.gear().is_some()));
+    let count = |f: fn(&aion_data::QuestTemplate) -> bool| q.quests.values().filter(|t| f(t)).filter(gear).count();
+    let (campaign, blue) = (count(|t| t.is_campaign()), count(|t| t.is_dark_blue()));
+    assert!(campaign > 100 && blue > 50, "campaign {campaign}, dark blue {blue}");
+}
+
+/// What the server starts missions by: the quests its handlers wait for, and the maps whose
+/// campaign opens on entering them.
+#[test]
+fn missions_the_server_starts() {
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        eprintln!("AION_STATIC_DATA not set, skipping");
+        return;
+    };
+    let q = aion_data::QuestData::load(&dir).unwrap();
+    let pre = |id: u32| q.get(id).unwrap().script.pre_quests.clone();
+    assert_eq!(pre(14052), vec![14050]);
+    assert_eq!(pre(24014), vec![24010]);
+    assert_eq!(pre(14016), vec![14015, 14014, 14013, 14012, 14011, 14010]);
+    for id in [14010, 24010, 14020, 24020, 14040, 14050, 24050] {
+        let s = &q.get(id).unwrap().script;
+        assert!(s.starts_on_enter && s.start_npcs.is_empty() && !s.talk_npcs.is_empty(), "{id}: {s:?}");
+    }
+    assert!(!q.get(14024).unwrap().script.starts_on_enter);
 }
 
 #[test]

@@ -62,6 +62,8 @@ use crate::stats::Stats;
 use crate::status::STATUS;
 use crate::{Args, Behavior, ClassChoice, RaceChoice};
 
+/// How often our gear is weighed against the gear quests' rewards.
+const GEAR_SYNC: Duration = Duration::from_secs(15);
 const MAP_LOAD: Duration = Duration::from_secs(3);
 const HUNT_RADIUS: f32 = 30.0;
 /// Hunting for experience (`Task::Grind`): this far from the spot's middle we walk back to it.
@@ -801,6 +803,11 @@ struct Bot<'a> {
     /// runs), always here.
     travel: Option<Travel>,
     quest_task: Option<Task>,
+    /// The quest this turn's work is for, 0 outside quest work (`quest_task` stays while a siege, a
+    /// job or the group has us): a death counts against it (`Brain::died_on`).
+    working_on: u32,
+    /// When to weigh our gear against the quests' rewards again (`sync_gear_quests`).
+    next_gear_sync: Instant,
     /// Fight pace, experience per hour, time per quest.
     pace: pace::Pace,
     /// Quest objects used recently.
@@ -967,6 +974,8 @@ async fn play(
         travel: brain.as_ref().map(|b| b.travel()),
         brain,
         quest_task: None,
+        working_on: 0,
+        next_gear_sync: Instant::now(),
         pace: pace::Pace::default(),
         used: HashMap::new(),
         visited_spots: Vec::new(),
@@ -2341,6 +2350,9 @@ impl Bot<'_> {
                 self.died_in_solo_instance();
                 self.group_plan.died();
                 self.siege.died();
+                if let Some(brain) = self.brain.as_mut() {
+                    brain.died_on(self.working_on);
+                }
                 self.bind.died(self.world.world_id, self.world.position);
                 self.state = State::Dead { since: Instant::now(), revive_sent: None, res_taken: None };
                 self.chat_died();
@@ -2389,8 +2401,8 @@ impl Bot<'_> {
                 if let Some((c, items)) = self.world.open_loot.take() {
                     debug!(corpse = c, items = items.len(), "looting");
                     // no room for all of it: our least valuable stacks go for drops worth more
-                    self.room_for_loot(s, &items)?;
-                    for item in items {
+                    let leave = self.room_for_loot(s, &items)?;
+                    for item in items.into_iter().filter(|i| !leave.contains(&i.index)) {
                         s.send(cm::loot_item(c, item.index))?;
                         Stats::inc(&self.stats.loots);
                     }
@@ -2875,6 +2887,7 @@ impl Bot<'_> {
             info!(quest = task.quest(), name = brain.name(task.quest()), ?task, "quest task");
         }
         self.quest_task = Some(task.clone());
+        self.working_on = task.quest();
         match task {
             Task::Report { quest } => {
                 // quest journal "report": no NPC needed
@@ -2925,7 +2938,7 @@ impl Bot<'_> {
                 let target = self
                     .world
                     .best_target(&npcs, radius, &|n| {
-                        n.info.is_attackable() && !n.dead && n.hp_percent > 0 && n.info.level <= max_level && !self.blacklisted(n.info.object_id)
+                        n.info.is_attackable() && !n.dead && n.hp_percent > 0 && n.info.level <= max_level && !self.blacklisted(n.info.object_id) && !self.too_many_at(n.info.object_id)
                     })
                     .map(|n| (n.info.object_id, n.position));
                 if let Some((id, pos)) = target {
@@ -2967,7 +2980,7 @@ impl Bot<'_> {
                 let target = self
                     .world
                     .best_target(&npcs, 60.0, &|n| {
-                        n.info.is_attackable() && !n.dead && n.hp_percent > 0 && n.info.level <= max_level && !self.blacklisted(n.info.object_id)
+                        n.info.is_attackable() && !n.dead && n.hp_percent > 0 && n.info.level <= max_level && !self.blacklisted(n.info.object_id) && !self.too_many_at(n.info.object_id)
                     })
                     .map(|n| (n.info.object_id, n.position));
                 if let Some((id, pos)) = target {
@@ -3316,6 +3329,11 @@ impl Bot<'_> {
         // identifying or soul-binding an item: stand still (moving, attacking or casting cancels it;
         // never while dead: gear_tick, which times it out, doesn't run then - TODO 34.1)
         if self.gear.busy() && !matches!(self.state, State::Dead { .. }) {
+            return Ok(());
+        }
+        // a stigma bundle opening: nothing else until it is done (almost any packet cancels it;
+        // after `gear_tick`, which starts it, or the rest of this step would)
+        if self.bundle_opening() && !matches!(self.state, State::Dead { .. }) {
             return Ok(());
         }
         if matches!(self.state, State::Idle { .. } | State::Moving { .. } | State::Attacking { .. } | State::Looting { .. }) && self.try_heal_group(s)? {
@@ -3939,6 +3957,31 @@ impl Bot<'_> {
         r
     }
 
+    /// Tells the brain whether our gear is behind our level and which quest rewards would be better
+    /// (`Brain::gear_task`). Before the coin errand and the choice of quest, with the brain in place.
+    fn sync_gear_quests(&mut self) {
+        let now = Instant::now();
+        if now < self.next_gear_sync {
+            return;
+        }
+        self.next_gear_sync = now + GEAR_SYNC;
+        let weak = self.under_geared();
+        let Some(brain) = self.brain.as_ref() else { return };
+        let upgrades: HashSet<u32> = if weak {
+            brain
+                .gear_reward_items(&self.world)
+                .into_iter()
+                .filter(|i| self.template(*i).and_then(|t| self.gear_gain(t)).is_some_and(|(_, new, current)| gear::worth_it(new, current)))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        if let Some(brain) = self.brain.as_mut() {
+            brain.set_under_geared(weak);
+            brain.set_gear_upgrades(upgrades);
+        }
+    }
+
     fn choose_turn(&mut self, s: &Session) -> Result<(), ClientError> {
         self.release_jobs();
         let mut rng = rand::thread_rng();
@@ -3994,6 +4037,8 @@ impl Bot<'_> {
             // errands, not while a player leads our party (we stay with them: a siege they go to
             // we follow them into, a full cube only stops looting)
             let errands = !self.player_led();
+            self.working_on = 0;
+            self.sync_gear_quests();
             // a fortress siege to join or go on with (before errands and quests)
             if errands && self.siege_step(s)? {
                 return Ok(());
@@ -4105,6 +4150,7 @@ impl Bot<'_> {
                 if tasks == 0 {
                     self.abroad_step();
                 }
+                self.working_on = 0;
                 if self.quest_task.take().is_some() {
                     info!("no quest to advance here: hunting");
                 }
@@ -4122,7 +4168,7 @@ impl Bot<'_> {
                 }
             }
             let max_level = self.my_level().saturating_add(2);
-            let skip = |id: u32| self.blacklisted(id);
+            let skip = |id: u32| self.blacklisted(id) || self.too_many_at(id);
             let target = self.world.nearest_attackable(HUNT_RADIUS, max_level, &skip).map(|n| (n.info.object_id, n.position));
             if let Some((id, pos)) = target {
                 return self.engage(s, id, pos);

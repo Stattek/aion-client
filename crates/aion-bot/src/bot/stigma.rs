@@ -13,6 +13,17 @@
 //! (no swaps: each costs the fee again), and opens stigma bundles and sacks it gets: random ones
 //! open on use, selectable ones (the quests' Stigma Support Bundle) list their choices in
 //! SM_SHOW_DECOMPOSABLE and we pick the best for us with CM_SELECT_DECOMPOSABLE.
+//!
+//! A random one takes 1 s to open, and almost anything else we send meanwhile cancels it
+//! (`ItemUseObserver`, `PlayerController.cancelUseItem`: moving, sitting, a cast, an equip, a target
+//! hit, and every CM_EMOTION but the target one). So it is opened only with nothing else going on
+//! (`calm`), the weapon put away first, and the bot holds still until it is done (`bundle_opening`).
+//! (2026-12-13: 33 of 98 openings were canceled, most within 3 ms. The code points at our own
+//! CM_EMOTION: a bot that came to a stop put its weapon away in the very step it used the bundle.)
+//!
+//! Stigmas we have no use for (another class's, the other race's, spare copies) are sold: on the
+//! broker where the item is tradeable, else to a merchant (`bags`). The bundles are neither tradeable
+//! nor sellable: they are kept until opened.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -40,17 +51,79 @@ const OPEN_TRIES: u32 = 3;
 /// Waiting for kinah after a refusal for money.
 const MONEY_WAIT: Duration = Duration::from_secs(10 * 60);
 /// Standing still while a bundle opens (its `casting_delay` is 1 s).
-const OPEN_WAIT: Duration = Duration::from_millis(2000);
+const OPEN_WAIT: Duration = Duration::from_millis(2500);
+/// STR_UNCOMPRESS_COMPRESSED_ITEM_CANCELED (`DecomposeAction`): something interrupted the opening.
+const MSG_OPEN_CANCELED: u32 = 1400453;
+/// A cancel this long after a use is still about that use.
+const CANCEL_WITHIN: Duration = Duration::from_secs(5);
+/// Quiet for this long (no hit, nothing after us) before a bundle is opened.
+const CALM_FOR: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Default)]
 pub(super) struct StigmaPlan {
-    /// Bundles used (object id → when).
+    /// Bundles used (object id → not again before).
     opened: HashMap<u32, Instant>,
     /// Uses per bundle (object id → (stack count then, uses)): one whose stack doesn't shrink
     /// after `OPEN_TRIES` is left alone.
     tries: HashMap<u32, (u64, u32)>,
     /// No equips before this (the server wanted more kinah).
     money_wait: Option<Instant>,
+    /// The bundle opening right now: we hold still for it (`bundle_opening`).
+    opening: Option<Opening>,
+    /// The last bundle used and when, for a cancel that comes after we stopped waiting.
+    last_used: Option<(u32, Instant)>,
+    /// Openings canceled in a row per bundle (object id).
+    canceled: HashMap<u32, u32>,
+}
+
+/// A bundle in use.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Opening {
+    object_id: u32,
+    item_id: u32,
+    /// The stack's count when we used it: one less once it opened.
+    count: u64,
+    since: Instant,
+}
+
+impl StigmaPlan {
+    /// Whether the bundle `obj` (a stack of `count`) may be used now: not used just before, and not
+    /// one that opened nothing `OPEN_TRIES` times.
+    fn may_open(&self, obj: u32, count: u64, now: Instant) -> bool {
+        self.opened.get(&obj).is_none_or(|t| now >= *t) && self.tries.get(&obj).is_none_or(|&(at, n)| at != count || n < OPEN_TRIES)
+    }
+
+    /// CM_USE_ITEM went out for a bundle.
+    fn used(&mut self, object_id: u32, item_id: u32, count: u64, now: Instant) {
+        self.opened.insert(object_id, now + REOPEN_AFTER);
+        // (a stack that shrank opened fine: count again)
+        let tries = self.tries.entry(object_id).or_insert((count, 0));
+        if tries.0 != count {
+            *tries = (count, 0);
+            self.canceled.remove(&object_id);
+        }
+        tries.1 += 1;
+        self.opening = Some(Opening { object_id, item_id, count, since: now });
+        self.last_used = Some((object_id, now));
+    }
+
+    /// The server canceled the opening: it says nothing about the bundle, so it is no try. The next
+    /// one waits longer after each cancel in a row (up to 16 times `REOPEN_AFTER`). Returns the
+    /// bundle, `None` when the message isn't about one of ours.
+    fn on_canceled(&mut self, now: Instant) -> Option<u32> {
+        let (obj, at) = self.last_used.take()?;
+        if now.duration_since(at) > CANCEL_WITHIN {
+            return None;
+        }
+        self.opening = None;
+        if let Some((_, n)) = self.tries.get_mut(&obj) {
+            *n = n.saturating_sub(1);
+        }
+        let in_a_row = self.canceled.entry(obj).or_insert(0);
+        *in_a_row += 1;
+        self.opened.insert(obj, now + REOPEN_AFTER * (1 << (*in_a_row - 1).min(4)));
+        Some(obj)
+    }
 }
 
 /// Regular stigma slots open at a level (with the stigma quest done).
@@ -105,6 +178,14 @@ fn generic(t: &ItemTemplate) -> bool {
     t.restrict.iter().all(|&l| l > 0)
 }
 
+/// A stigma this class and race can wear at some level.
+fn stigma_for(t: &ItemTemplate, class: u32, asmodian: bool) -> bool {
+    t.is_stigma()
+        && !generic(t)
+        && t.restrict.get(class as usize).is_some_and(|&l| l > 0)
+        && t.race.as_deref().is_none_or(|r| (r == "ASMODIANS") == asmodian)
+}
+
 /// Opens into stigmas, directly or through another bundle (a Stigma Sack gives Stigma Bundles).
 pub(super) fn gives_stigmas(data: &GameData, item: u32, depth: u8) -> bool {
     let Some(d) = data.decomposables.get(item) else { return false };
@@ -148,7 +229,7 @@ impl Bot<'_> {
 
     /// A stigma for our class at any level (kept until we can wear it).
     pub(super) fn stigma_of_our_class(&self, t: &ItemTemplate) -> bool {
-        t.is_stigma() && !generic(t) && t.restrict.get(self.class_now() as usize).is_some_and(|&l| l > 0)
+        stigma_for(t, self.class_now(), self.race == Race::Asmodian)
     }
 
     /// Skill groups of the stigmas we wear.
@@ -204,38 +285,74 @@ impl Bot<'_> {
         Ok(true)
     }
 
+    /// Nothing going on that would cancel an opening bundle, or that it would keep us from: no fight
+    /// (ours or the group's), no cast, not sitting, flying or on the way anywhere.
+    fn calm(&self) -> bool {
+        matches!(self.state, State::Idle { .. })
+            && !self.on_the_way()
+            && !self.world.flying
+            && !self.world.dead
+            && !self.sitting()
+            && !self.gear.busy()
+            && self.gear.pending.is_none()
+            && self.movie.is_none()
+            && !self.skills.as_ref().is_some_and(|b| b.busy())
+            && self.world.attacked_by.is_none_or(|(_, t)| t.elapsed() >= CALM_FOR)
+            && !self.world.damaged_within(CALM_FOR)
+            && self.world.targeting_me(CALM_FOR).next().is_none()
+            && self.group_enemy().is_none()
+    }
+
     /// Uses a stigma bundle or sack from the cube (for our level).
     fn open_stigma_bundle(&mut self, s: &Session, now: Instant) -> Result<bool, ClientError> {
+        // (one still opening: nothing else until it is done)
+        if self.stigma.opening.is_some() {
+            return Ok(true);
+        }
         let Some(brain) = self.brain.as_ref() else { return Ok(false) };
         let data = brain.data();
         let level = self.world.stats.level.clamp(1, 255) as u8;
-        self.stigma.opened.retain(|_, t| t.elapsed() < REOPEN_AFTER);
         let bundle = self
             .world
             .inventory
             .iter()
-            .filter(|(obj, (_, n))| *n > 0 && !self.stigma.opened.contains_key(obj) && self.stigma.tries.get(obj).is_none_or(|&(at, t)| at != *n || t < OPEN_TRIES))
+            .filter(|(obj, (_, n))| *n > 0 && self.stigma.may_open(**obj, *n, now))
             .find(|(_, (id, _))| data.items.get(*id).is_some_and(|t| t.level <= level) && gives_stigmas(data, *id, 1))
             .map(|(&obj, &(id, n))| (obj, id, n));
         let Some((obj, id, count)) = bundle else { return Ok(false) };
-        if self.free_slots() == 0 {
+        if self.free_slots() == 0 || self.server_full() || !self.calm() {
             return Ok(false);
         }
         info!(item = id, "opening a stigma bundle");
-        self.stop_moving(s)?;
+        // the weapon away first: the emotion cancels an item in use, and `step` would send it right
+        // after (the server handles our packets in order)
+        self.sheathe(s, false)?;
         s.send(cm::use_item(obj))?;
-        self.stigma.opened.insert(obj, now);
-        // (a stack that shrank opened fine: count again)
-        let tries = self.stigma.tries.entry(obj).or_insert((count, 0));
-        if tries.0 != count {
-            *tries = (count, 0);
-        }
-        tries.1 += 1;
-        if tries.1 == OPEN_TRIES {
-            warn!(item = id, "a stigma bundle that doesn't open: leaving it be");
-        }
+        self.stigma.used(obj, id, count, now);
         self.state = State::Idle { until: now + OPEN_WAIT };
         Ok(true)
+    }
+
+    /// A bundle is opening: the bot does nothing else (`step` returns early). Over when the stack
+    /// shrank, the server canceled it, we are hit (that cancels it) or `OPEN_WAIT` passed.
+    pub(super) fn bundle_opening(&mut self) -> bool {
+        let Some(o) = self.stigma.opening else { return false };
+        let left = self.world.inventory.get(&o.object_id).map_or(0, |(_, n)| *n);
+        let hit = self.world.attacked_by.is_some_and(|(_, t)| t > o.since) || self.world.damaged_within(o.since.elapsed());
+        let opened = left < o.count;
+        if !opened && !hit && !self.world.dead && o.since.elapsed() < OPEN_WAIT {
+            return true;
+        }
+        self.stigma.opening = None;
+        if opened {
+            debug!(item = o.item_id, left, "stigma bundle opened");
+        } else if !hit && !self.world.dead && self.stigma.tries.get(&o.object_id).is_some_and(|(_, n)| *n >= OPEN_TRIES) {
+            warn!(item = o.item_id, "a stigma bundle that doesn't open: leaving it be");
+        }
+        if matches!(self.state, State::Idle { .. }) {
+            self.state = State::Idle { until: Instant::now() };
+        }
+        false
     }
 
     /// SM_SHOW_DECOMPOSABLE: pick the row we'd use most (a stigma for us), else the first.
@@ -254,6 +371,11 @@ impl Bot<'_> {
             }
             ServerPacket::SelectDecomposableResult { object_id, granted } => {
                 debug!(bundle = object_id, granted, "bundle pick");
+            }
+            ServerPacket::SystemMessage { msg_id: MSG_OPEN_CANCELED, .. } => {
+                if let Some(bundle) = self.stigma.on_canceled(Instant::now()) {
+                    debug!(bundle, in_a_row = ?self.stigma.canceled.get(&bundle), "opening a stigma bundle was canceled: again later");
+                }
             }
             ServerPacket::SystemMessage { msg_id: MSG_NOT_ENOUGH_MONEY, .. } => {
                 info!(kinah = self.world.item_count(KINAH), "not enough kinah for the stigma");
@@ -288,5 +410,62 @@ mod tests {
         assert!(!affordable(25_000, 25_000));
         assert!(affordable(32_000, 25_000));
         assert!(affordable(1_000_000, 100_000));
+    }
+
+    /// A canceled opening is no try; one that opens nothing is, and `OPEN_TRIES` of them end it.
+    #[test]
+    fn canceled_openings_are_no_tries() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut p = StigmaPlan::default();
+        let mut now = 0;
+        for _ in 0..10 {
+            assert!(p.may_open(1, 2, at(now)));
+            p.used(1, 188053783, 2, at(now));
+            assert!(p.opening.is_some() && !p.may_open(1, 2, at(now + 1)));
+            assert_eq!(p.on_canceled(at(now + 1)), Some(1));
+            assert!(p.opening.is_none());
+            now += 1000;
+        }
+        // the wait grows with the cancels in a row, up to 16 times
+        p.used(1, 188053783, 2, at(now));
+        p.on_canceled(at(now));
+        assert!(!p.may_open(1, 2, at(now + 319)) && p.may_open(1, 2, at(now + 320)));
+        // a second message, or one long after the use, isn't about it
+        assert_eq!(p.on_canceled(at(now + 1)), None);
+        now += 1000;
+        p.used(1, 188053783, 2, at(now));
+        assert_eq!(p.on_canceled(at(now + 60)), None);
+        // (that one counted) two more that open nothing: left alone, until the stack shrinks
+        for _ in 0..2 {
+            now += 1000;
+            assert!(p.may_open(1, 2, at(now)));
+            p.used(1, 188053783, 2, at(now));
+        }
+        assert!(!p.may_open(1, 2, at(now + 1000)));
+        assert!(p.may_open(1, 1, at(now + 1000)));
+    }
+
+    /// Against the server data: the sack and bundles give stigmas and can be neither traded nor sold;
+    /// the stigmas inside can be both; whose they are goes by class and race.
+    #[test]
+    fn bundles_are_kept_and_stigmas_sold() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = GameData::load(std::path::Path::new(&dir)).unwrap();
+        for id in 188053783..=188053786 {
+            let t = data.items.get(id).unwrap();
+            assert!(gives_stigmas(&data, id, 1), "{id}");
+            assert!(!t.tradeable() && !t.sellable(), "{id}");
+        }
+        let cut = data.items.get(140001109).unwrap(); // Crippling Cut, Gladiator (class 1)
+        assert!(cut.tradeable() && cut.sellable());
+        assert!(super::super::market::broker_worthy(cut, &[]));
+        assert!(stigma_for(cut, 1, false) && stigma_for(cut, 1, true) && !stigma_for(cut, 7, false));
+        let mut elyos = cut.clone();
+        elyos.race = Some("ELYOS".into());
+        assert!(stigma_for(&elyos, 1, false) && !stigma_for(&elyos, 1, true));
+        // (Inert) ones can't be traded: the merchant takes them
+        let inert = data.items.get(140001298).unwrap();
+        assert!(!inert.tradeable() && inert.sellable() && !super::super::market::broker_worthy(inert, &[]));
     }
 }

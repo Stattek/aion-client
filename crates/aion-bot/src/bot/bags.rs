@@ -11,6 +11,12 @@
 //! → SM_TRADELIST → CM_BUY_ITEM action 13 with item ids. Discarding: CM_DELETE_ITEM (BREAKABLE
 //! items only).
 //!
+//! What goes first when something has to (`Tier`; the user, 2026-12-23: drop rates are high, so throw
+//! away the least and go on playing): common material drops, then potions too weak for our level,
+//! then the rest by value. Armour, weapons, accessories and spare stigmas are what sells: they go to
+//! a merchant or the broker, and are thrown away only when nothing else is left and no sale is
+//! possible.
+//!
 //! Items for the broker (`market::broker_worthy`) are held back from the merchant, the
 //! `BROKER_HOLD` most valuable ones, until a broker visit lists them.
 
@@ -18,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use aion_client::{ClientError, Session};
-use aion_data::{is_magical_class, Buff, Consumable, QuestRace};
+use aion_data::{is_magical_class, Buff, Consumable, ItemTemplate, QuestRace};
 use aion_proto::game::cm::{self, dialog_action};
 use aion_proto::game::opcodes::sm;
 use aion_proto::game::sm::{quest_status, ServerPacket};
@@ -115,6 +121,33 @@ impl BagPlan {
     }
 }
 
+/// In which order stacks are thrown away when room is short: the first ones first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Tier {
+    /// Common materials and monster junk.
+    Material,
+    /// Potions weaker than those worth carrying at our level.
+    WeakPotion,
+    Other,
+    /// Weapons, armour, accessories and stigmas a merchant or the broker takes: kept to sell.
+    Gear,
+}
+
+/// The tier of an item. `weak_potion`: we carry better ones (`potions_to_keep`).
+fn tier(t: &ItemTemplate, weak_potion: bool) -> Tier {
+    // (by group, and by id where the server's data has none: 100-125 is all worn gear)
+    let worn = t.gear().is_some() || t.is_stigma() || matches!(t.id / 1_000_000, 100..=125);
+    if worn && (t.sellable() || t.tradeable()) {
+        Tier::Gear
+    } else if weak_potion {
+        Tier::WeakPotion
+    } else if t.rarity() <= 1 && matches!(t.id / 1_000_000, 152 | 182) && t.group != "RECIPE" {
+        Tier::Material
+    } else {
+        Tier::Other
+    }
+}
+
 /// One stack in the cube, as the bag rules see it.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Stack {
@@ -133,35 +166,33 @@ pub(super) struct Stack {
     pub(super) value: u64,
     /// Rarer than common (`quality_factor` > 1): never thrown away to make room on the way.
     pub(super) rare: bool,
+    /// When it goes, if something has to.
+    pub(super) tier: Tier,
 }
 
-/// Stacks to throw away so better drops fit (`Bot::room_for_loot`): `drops` are the values of the
-/// drops that need a slot of their own; with `free` slots the best of them fit, each one more takes
-/// the slot of our least valuable stack we may throw away, if that is worth less.
-fn room_for_drops(stacks: &[Stack], free: usize, drops: &[u64]) -> Vec<u32> {
-    let mut drops = drops.to_vec();
-    drops.sort_unstable_by(|a, b| b.cmp(a));
-    let mut ours = to_discard(stacks, stacks.len()).into_iter().filter_map(|id| stacks.iter().find(|s| s.object_id == id)).peekable();
-    let mut out = Vec::new();
-    for (i, value) in drops.into_iter().enumerate() {
-        if i < free {
-            continue;
-        }
-        match ours.peek() {
-            Some(s) if s.value < value => {
-                out.push(s.object_id);
-                ours.next();
-            }
-            _ => break,
+/// Stacks to throw away so better drops fit (`Bot::room_for_loot`), and the drops (by position)
+/// that stay on the corpse: `drops` are the values of the drops that need a slot of their own; with
+/// `free` slots the best of them fit, each one more takes the slot of the first stack in throwing
+/// order (`to_discard`) worth less than it. Gear gives way only when there is nothing else.
+fn room_for_drops(stacks: &[Stack], free: usize, drops: &[u64]) -> (Vec<u32>, Vec<usize>) {
+    let mut order: Vec<usize> = (0..drops.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(drops[i]));
+    let mut ours: Vec<&Stack> = discardable(stacks);
+    let (mut out, mut left) = (Vec::new(), Vec::new());
+    for i in order.into_iter().skip(free) {
+        let only_gear = ours.iter().all(|s| s.tier == Tier::Gear);
+        match ours.iter().position(|s| s.value < drops[i] && (only_gear || s.tier != Tier::Gear)) {
+            Some(at) => out.push(ours.remove(at).object_id),
+            None => left.push(i),
         }
     }
-    out
+    (out, left)
 }
 
-/// Stacks to throw away on the way (`make_room`): common and junk ones only, least valuable first.
+/// Stacks to throw away on the way (`make_room`): common and junk ones only, never gear (it is
+/// for sale), in throwing order.
 fn to_drop_on_the_way(stacks: &[Stack], need: usize) -> Vec<u32> {
-    let common: Vec<Stack> = stacks.iter().filter(|s| !s.rare).cloned().collect();
-    to_discard(&common, need)
+    discardable(stacks).into_iter().filter(|s| !s.rare && s.tier != Tier::Gear).take(need).map(|s| s.object_id).collect()
 }
 
 /// How much rarer is worth more than the merchant price says (`quality`): a rare drop is kept over
@@ -218,7 +249,7 @@ fn potions_to_keep(level: u8, held: impl Iterator<Item = (u32, Consumable, u8)>)
 
 /// A stigma one of whose skill groups we wear already: `spare_stigmas` never puts it on (it was
 /// `all` here, so a two-group stigma half worn was kept for good, TODO 34.33).
-fn worn(t: &aion_data::ItemTemplate, worn_groups: &[String]) -> bool {
+fn worn(t: &ItemTemplate, worn_groups: &[String]) -> bool {
     t.stigma.as_ref().is_some_and(|s| s.groups.iter().any(|g| worn_groups.contains(g)))
 }
 
@@ -238,13 +269,25 @@ fn to_sell(stacks: &[Stack], hold_for_broker: bool) -> Vec<(u32, u64)> {
     rows.into_iter().take(36).map(|s| (s.object_id, s.count)).collect()
 }
 
-/// Stacks to throw away to get `need` slots back: what isn't kept and may be broken, least
-/// valuable first (`Stack::value`: rarity counts), what is held for the broker last.
-fn to_discard(stacks: &[Stack], need: usize) -> Vec<u32> {
+/// What may be thrown away (not kept, breakable), in the order it goes: gear last, before it what
+/// is held for the broker, else by `Tier` and then the least valuable first (`Stack::value`: rarity
+/// counts).
+fn discardable(stacks: &[Stack]) -> Vec<&Stack> {
     let hold = held(stacks);
     let mut rows: Vec<&Stack> = stacks.iter().filter(|s| !s.keep && s.breakable).collect();
-    rows.sort_by_key(|s| (hold.contains(&s.object_id), s.value));
-    rows.into_iter().take(need).map(|s| s.object_id).collect()
+    rows.sort_by_key(|s| (s.tier == Tier::Gear, hold.contains(&s.object_id), s.tier, s.value));
+    rows
+}
+
+/// Stacks to throw away to get up to `need` slots back. With nothing but gear left, the least
+/// valuable piece alone, and only when `gear` says that no sale is possible and the cube is full.
+fn to_discard(stacks: &[Stack], need: usize, gear: bool) -> Vec<u32> {
+    let rows = discardable(stacks);
+    let junk: Vec<u32> = rows.iter().filter(|s| s.tier != Tier::Gear).take(need).map(|s| s.object_id).collect();
+    if junk.is_empty() && gear {
+        return rows.first().filter(|_| need > 0).map(|s| s.object_id).into_iter().collect();
+    }
+    junk
 }
 
 /// Buff scrolls worth keeping (and reading) for a class.
@@ -302,6 +345,12 @@ impl Bot<'_> {
         self.bags.server_full.is_some_and(|t| t.elapsed() < SERVER_FULL_FOR)
     }
 
+    /// Whether the merchant leaves the best broker stacks alone: not with the cube full, nor when no
+    /// broker can be reached from here (spare stigmas and rare gear go to the merchant then).
+    fn hold_for_broker(&self) -> bool {
+        !self.server_full() && !self.market.out_of_reach()
+    }
+
     /// STR_MSG_FULL_INVENTORY: the cube is full whatever we count.
     pub(super) fn on_cube_full(&mut self) {
         let stacks = self.stacks();
@@ -309,10 +358,14 @@ impl Bot<'_> {
         let sellable = stacks.iter().filter(|s| !s.keep && s.sellable).count();
         let breakable = stacks.iter().filter(|s| !s.keep && s.breakable).count();
         let kept: Vec<(u32, &str)> = stacks.iter().filter_map(|s| s.why.map(|w| (s.item_id, w))).collect();
-        warn!(our_free = self.free_slots(), stacks = stacks.len(), keep, sellable, breakable, ?kept, "the server says the cube is full");
+        if self.server_full() {
+            debug!(our_free = self.free_slots(), stacks = stacks.len(), "the server says again that the cube is full");
+        } else {
+            warn!(our_free = self.free_slots(), stacks = stacks.len(), keep, sellable, breakable, ?kept, "the server says the cube is full");
+        }
+        // (a sale trip under way goes on: 548 dropped its plan at every corpse looted on the way and
+        // set out anew from 689, 664, 669 and 571 m, 2026-12-22)
         self.bags.server_full = Some(Instant::now());
-        // a plan made on our count may wait for a merchant that is NEAR only; plan again
-        self.bags.pending = None;
     }
 
     pub(super) fn stacks(&self) -> Vec<Stack> {
@@ -367,6 +420,7 @@ impl Bot<'_> {
                 };
                 let keep = why.is_some();
                 let soul_bound = self.world.item_states.get(&object_id).is_some_and(|st| st.soul_bound);
+                let weak_potion = !keep && t.is_some_and(|t| t.level <= level.max(10) && matches!(t.consumable(), Some(Consumable::Hp | Consumable::Mp | Consumable::HpMp)));
                 let broker = !keep && !soul_bound && !self.market.merchant_only(item_id) && t.is_some_and(|t| broker_worthy(t, buffs));
                 Stack {
                     object_id,
@@ -380,6 +434,7 @@ impl Bot<'_> {
                     broker,
                     value: t.map_or(count, |t| item_value(t.price, count, &t.quality, broker)),
                     rare: t.is_some_and(|t| quality_factor(&t.quality) > 1.0),
+                    tier: t.map_or(Tier::Other, |t| tier(t, weak_potion)),
                 }
             })
             .collect()
@@ -421,7 +476,7 @@ impl Bot<'_> {
             // what the sale would take, not just anything sellable: stacks held for the broker
             // and price-less ones stay (2026-11-29: 141 trips sold nothing, 507 tried 3 merchants
             // in a row)
-            let sell = !to_sell(&stacks, !self.server_full()).is_empty();
+            let sell = !to_sell(&stacks, self.hold_for_broker()).is_empty();
             let stuck = to_drop_on_the_way(&stacks, 1).is_empty();
             if let Some(m) = self.nearest_merchant().filter(|_| sell || test) {
                 let distance = m.spot.distance(&self.world.position);
@@ -445,7 +500,10 @@ impl Bot<'_> {
                 self.bags.pending = None;
             }
             if free <= DISCARD_AT {
-                return self.discard(s, DISCARD_TO - free);
+                // gear only with the cube full and nobody to sell it to (a sale that waits for its
+                // turn is still to come)
+                let no_sale = self.bags.failed_sales >= 2 || self.nearest_merchant().is_none();
+                return self.discard(s, DISCARD_TO - free, free == 0 && no_sale);
             }
             return Ok(false);
         }
@@ -464,10 +522,11 @@ impl Bot<'_> {
     }
 
     /// No merchant here, nothing it would take, or sales that free nothing (the server's daily
-    /// sell limit): throw away the cheapest stacks we don't need.
-    fn discard(&mut self, s: &Session, need: usize) -> Result<bool, ClientError> {
+    /// sell limit): throw away what we need least (`to_discard`; `gear`: a piece of gear too when
+    /// there is nothing else).
+    fn discard(&mut self, s: &Session, need: usize, gear: bool) -> Result<bool, ClientError> {
         let stacks = self.stacks();
-        let rows = to_discard(&stacks, need);
+        let rows = to_discard(&stacks, need, gear);
         if rows.is_empty() {
             return Ok(false);
         }
@@ -482,7 +541,7 @@ impl Bot<'_> {
         Ok(true)
     }
 
-    /// On a quest, out of room: throws away the `need` least valuable stacks it may (`to_discard`).
+    /// On a quest, out of room: throws away the `need` least valuable stacks it may (`to_drop_on_the_way`).
     /// True when something went.
     fn make_room(&mut self, s: &Session, need: usize) -> Result<bool, ClientError> {
         let stacks = self.stacks();
@@ -503,9 +562,11 @@ impl Bot<'_> {
     }
 
     /// Before taking a corpse's items: when they need more slots than are free, throws away our
-    /// least valuable stacks for drops worth more (`room_for_drops`), as a player would.
-    pub(super) fn room_for_loot(&mut self, s: &Session, items: &[aion_proto::game::sm::LootItem]) -> Result<(), ClientError> {
-        let Some(brain) = self.brain.as_ref() else { return Ok(()) };
+    /// least valuable stacks for drops worth more (`room_for_drops`), as a player would. Returns the
+    /// loot indices to leave on the corpse: those worth less than anything we carry (asking for them
+    /// with no slot free only gets us "the cube is full").
+    pub(super) fn room_for_loot(&mut self, s: &Session, items: &[aion_proto::game::sm::LootItem]) -> Result<HashSet<u8>, ClientError> {
+        let Some(brain) = self.brain.as_ref() else { return Ok(HashSet::new()) };
         let data = brain.data();
         let free = if self.server_full() { 0 } else { self.free_slots() };
         // drops that need a slot of their own: not kinah, not for the special cube, not stacking
@@ -513,21 +574,21 @@ impl Bot<'_> {
         let stacks_of: HashMap<u32, u64> = self.cube_stacks().map(|(_, item, n)| (item, n)).collect();
         // (what a quest of ours still wants is worth more than anything: the quest needs it)
         let wanted = self.quest_items();
-        let mut drops: Vec<(u64, String)> = Vec::new();
+        let mut drops: Vec<(u64, String, u8)> = Vec::new();
         for i in items {
             let Some(t) = data.items.get(i.item_id) else { continue };
             if i.item_id == KINAH || t.special_cube() || stacks_of.get(&i.item_id).is_some_and(|&n| n + i.count as u64 <= t.max_stack) {
                 continue;
             }
             let value = if wanted.contains(&i.item_id) { u64::MAX / 2 } else { item_value(t.price, i.count as u64, &t.quality, false) };
-            drops.push((value, t.name.clone()));
+            drops.push((value, t.name.clone(), i.index));
         }
         if drops.len() <= free {
-            return Ok(());
+            return Ok(HashSet::new());
         }
         let stacks = self.stacks();
         let values: Vec<u64> = drops.iter().map(|d| d.0).collect();
-        let rows = room_for_drops(&stacks, free, &values);
+        let (rows, left) = room_for_drops(&stacks, free, &values);
         let best = drops.iter().max_by_key(|d| d.0).map(|d| d.1.clone()).unwrap_or_default();
         for object_id in rows {
             let st = stacks.iter().find(|s| s.object_id == object_id);
@@ -535,7 +596,10 @@ impl Bot<'_> {
             info!(object_id, item = %name, value = st.map(|s| s.value), for_item = %best, free, "cube full: throwing away the least valuable for a better drop");
             s.send(cm::delete_item(object_id))?;
         }
-        Ok(())
+        if !left.is_empty() {
+            debug!(left = left.len(), free, "cube full: leaving drops worth less than what we carry");
+        }
+        Ok(left.into_iter().map(|i| drops[i].2).collect())
     }
 
     /// A quest is in progress, not just handed in (`ERRAND_WINDOW`), or we follow the group's
@@ -583,7 +647,7 @@ impl Bot<'_> {
         let State::Selling { object_id, stage, .. } = self.state else { return Ok(()) };
         match (*index, stage) {
             (sm::SELL_ITEM, SellStage::List) => {
-                let rows = to_sell(&self.stacks(), !self.server_full());
+                let rows = to_sell(&self.stacks(), self.hold_for_broker());
                 info!(stacks = rows.len(), free = self.free_slots(), kinah = self.world.item_count(KINAH), "selling");
                 if !rows.is_empty() {
                     s.send(cm::sell_items(object_id, &rows))?;
@@ -702,7 +766,7 @@ mod tests {
     use super::*;
 
     fn stack(object_id: u32, price: u64, sellable: bool, breakable: bool, keep: bool) -> Stack {
-        Stack { object_id, item_id: object_id, count: 1, price, sellable, breakable, keep, why: keep.then_some("test"), broker: false, value: price, rare: false }
+        Stack { object_id, item_id: object_id, count: 1, price, sellable, breakable, keep, why: keep.then_some("test"), broker: false, value: price, rare: false, tier: Tier::Other }
     }
 
     /// A stack worth `value`, `rare` or not, that may be thrown away.
@@ -719,7 +783,7 @@ mod tests {
         assert!(item_value(0, 1, "COMMON", false) > 0, "no price still counts");
         // the least valuable go first when throwing away
         let stacks = [worth(1, 500, false), worth(2, 50, false), worth(3, 300, true)];
-        assert_eq!(to_discard(&stacks, 2), vec![2, 3]);
+        assert_eq!(to_discard(&stacks, 2, true), vec![2, 3]);
         // on the way only common ones go, rare ones stay
         assert_eq!(to_drop_on_the_way(&stacks, 3), vec![2, 1]);
     }
@@ -740,13 +804,51 @@ mod tests {
     #[test]
     fn better_drops_take_the_place_of_worse_stacks() {
         let stacks = [worth(1, 500, false), worth(2, 50, false), worth(3, 300, true), Stack { keep: true, ..worth(4, 1, false) }];
-        assert_eq!(room_for_drops(&stacks, 0, &[1000]), vec![2]);
-        assert_eq!(room_for_drops(&stacks, 0, &[10]), Vec::<u32>::new(), "worth less than all of ours");
-        assert_eq!(room_for_drops(&stacks, 0, &[1000, 400]), vec![2, 3], "two drops, the two cheapest go");
-        assert_eq!(room_for_drops(&stacks, 1, &[1000, 400]), vec![2], "one fits, the other takes the cheapest's slot");
-        assert_eq!(room_for_drops(&stacks, 2, &[1000, 400]), Vec::<u32>::new());
+        assert_eq!(room_for_drops(&stacks, 0, &[1000]), (vec![2], vec![]));
+        assert_eq!(room_for_drops(&stacks, 0, &[10]), (vec![], vec![0]), "worth less than all of ours: left");
+        assert_eq!(room_for_drops(&stacks, 0, &[1000, 400]), (vec![2, 3], vec![]), "two drops, the two cheapest go");
+        assert_eq!(room_for_drops(&stacks, 1, &[1000, 400]), (vec![2], vec![]), "one fits, the other takes the cheapest's slot");
+        assert_eq!(room_for_drops(&stacks, 2, &[1000, 400]), (vec![], vec![]));
+        assert_eq!(room_for_drops(&stacks, 1, &[10, 1000, 20]), (vec![], vec![2, 0]), "the best takes the free slot, the rest stay");
         // a kept stack (quest, upgrade, …) is never thrown away
-        assert!(!room_for_drops(&stacks, 0, &[u64::MAX / 2; 4]).contains(&4));
+        assert!(!room_for_drops(&stacks, 0, &[u64::MAX / 2; 4]).0.contains(&4));
+    }
+
+    /// Common materials go first, then outgrown potions, then the rest; gear only when there is
+    /// nothing else, no sale is possible, and then one piece at a time.
+    #[test]
+    fn gear_goes_last() {
+        let of = |id: u32, value: u64, tier: Tier| Stack { tier, ..worth(id, value, false) };
+        let stacks = [of(1, 10, Tier::Gear), of(2, 20, Tier::Other), of(3, 900, Tier::Material), of(4, 500, Tier::WeakPotion), of(5, 5, Tier::Gear), of(6, 30, Tier::Material)];
+        assert_eq!(to_discard(&stacks, 10, true), vec![6, 3, 4, 2]);
+        assert_eq!(to_drop_on_the_way(&stacks, 3), vec![6, 3, 4]);
+        let gear = [of(1, 10, Tier::Gear), of(5, 5, Tier::Gear)];
+        assert_eq!(to_discard(&gear, 3, true), vec![5]);
+        assert!(to_discard(&gear, 3, false).is_empty(), "a sale is still possible");
+        assert!(to_drop_on_the_way(&gear, 3).is_empty());
+        // a drop takes junk's place, not cheap gear's, unless gear is all there is
+        assert_eq!(room_for_drops(&stacks, 0, &[25]), (vec![2], vec![]));
+        assert_eq!(room_for_drops(&stacks, 0, &[15]), (vec![], vec![0]));
+        assert_eq!(room_for_drops(&gear, 0, &[7]), (vec![5], vec![]));
+    }
+
+    /// Against the server data: what real items count as.
+    #[test]
+    fn tiers_of_real_items() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = aion_data::GameData::load(std::path::Path::new(&dir)).unwrap();
+        let of = |id: u32, weak: bool| tier(data.items.get(id).unwrap(), weak);
+        assert_eq!(of(152000101, false), Tier::Material); // Silver Ore
+        assert_eq!(of(182004001, false), Tier::Material); // Solid Pecku Claw
+        assert_eq!(of(120000014, false), Tier::Gear); // Cultivator's Earrings
+        assert_eq!(of(121000021, false), Tier::Gear); // Heiron Necklace
+        assert_eq!(of(140001109, false), Tier::Gear); // Crippling Cut, a stigma
+        let ids = |group: &str| data.items.items.values().find(|t| t.group == group && t.sellable()).map(|t| t.id).unwrap();
+        for group in ["RING", "BELT", "SWORD", "PL_TORSO"] {
+            assert_eq!(of(ids(group), false), Tier::Gear, "{group}");
+        }
+        let potion = data.items.items.values().find(|t| t.consumable() == Some(Consumable::Hp)).unwrap().id;
+        assert_eq!((of(potion, true), of(potion, false)), (Tier::WeakPotion, Tier::Other));
     }
 
     /// Per sort the two strongest potions we can drink stay; weaker and too-high ones go.
@@ -770,7 +872,7 @@ mod tests {
         // the server says the cube is full: the merchant gets everything
         assert_eq!(to_sell(&stacks, false).len(), 9);
         // thrown away last
-        assert_eq!(to_discard(&stacks, 4), vec![20, 1, 2, 3]);
+        assert_eq!(to_discard(&stacks, 4, true), vec![20, 1, 2, 3]);
     }
 
     #[test]
@@ -788,8 +890,8 @@ mod tests {
         ];
         assert_eq!(to_sell(&stacks, true), vec![(2, 1), (1, 1)]);
         // throw away the cheapest breakable ones that aren't kept
-        assert_eq!(to_discard(&stacks, 2), vec![5, 4]);
-        assert_eq!(to_discard(&stacks, 10), vec![5, 4, 1, 2]);
+        assert_eq!(to_discard(&stacks, 2, true), vec![5, 4]);
+        assert_eq!(to_discard(&stacks, 10, true), vec![5, 4, 1, 2]);
         let many: Vec<Stack> = (0..50).map(|i| stack(i, 10, true, true, false)).collect();
         assert_eq!(to_sell(&many, true).len(), 36);
     }
