@@ -46,6 +46,8 @@ pub enum Activity {
     Instance,
     Sell,
     Broker,
+    /// Storing or taking out stigmas and bundles.
+    Warehouse,
     CoinShop,
     Train,
     Gather,
@@ -66,13 +68,14 @@ pub enum Activity {
 }
 
 impl Activity {
-    pub const ALL: [Activity; 18] = [
+    pub const ALL: [Activity; 19] = [
         Activity::Quest,
         Activity::Grind,
         Activity::Siege,
         Activity::Instance,
         Activity::Sell,
         Activity::Broker,
+        Activity::Warehouse,
         Activity::CoinShop,
         Activity::Train,
         Activity::Gather,
@@ -95,6 +98,7 @@ impl Activity {
             Activity::Instance => "instance",
             Activity::Sell => "sell",
             Activity::Broker => "broker",
+            Activity::Warehouse => "warehouse",
             Activity::CoinShop => "coin shop",
             Activity::Train => "train",
             Activity::Gather => "gather",

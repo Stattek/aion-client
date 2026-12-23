@@ -57,6 +57,7 @@ mod rest;
 mod rolls;
 mod status_view;
 mod summon;
+mod warehouse;
 use aion_data::FlyPath;
 use crate::stats::Stats;
 use crate::status::STATUS;
@@ -557,6 +558,8 @@ enum Goal {
     Sell { object_id: u32 },
     /// A broker to visit (0: only its spawn spot).
     Broker { object_id: u32 },
+    /// A warehouse keeper (0: only its spawn spot).
+    Warehouse { object_id: u32 },
     /// To or into a fortress under siege (`on_foot`: no flying on the way).
     Siege { loc: u32, on_foot: bool },
     /// Running from a player (`pvp`): to guards, the group, or away.
@@ -587,6 +590,7 @@ impl Goal {
                 | Goal::Bind { .. }
                 | Goal::Sell { .. }
                 | Goal::Broker { .. }
+                | Goal::Warehouse { .. }
         )
     }
 
@@ -618,7 +622,7 @@ impl Goal {
     /// (`escape`). Not wandering, fights or loot: those fail on open maps too (cliffs).
     fn way_out(&self) -> bool {
         self.fly_quest().is_some()
-            || matches!(self, Goal::Follow | Goal::Bind { .. } | Goal::Sell { .. } | Goal::Broker { .. } | Goal::Train { .. } | Goal::Buy { .. } | Goal::Flight { .. } | Goal::Siege { .. })
+            || matches!(self, Goal::Follow | Goal::Bind { .. } | Goal::Sell { .. } | Goal::Broker { .. } | Goal::Warehouse { .. } | Goal::Train { .. } | Goal::Buy { .. } | Goal::Flight { .. } | Goal::Siege { .. })
     }
 
     /// The quest a walk is for, when a flight transport may shorten it.
@@ -695,6 +699,8 @@ enum State {
     Selling { object_id: u32, stage: SellStage, since: Instant, free_before: usize, kinah_before: u64 },
     /// At a broker: settle, relist, list, buy, see `market`.
     Brokering { object_id: u32, stage: MarketStage, since: Instant },
+    /// At a warehouse keeper, see `warehouse`.
+    Storing { object_id: u32, stage: warehouse::StoreStage, since: Instant },
     /// Crafting (CM_CRAFT) until SM_CRAFT_UPDATE says made or failed, see `crafting`.
     Crafting { quest: u32, recipe: u32, since: Instant },
     /// At a master buying the next grade of `skill` (at level `before`), see `gathering`.
@@ -847,6 +853,7 @@ struct Bot<'a> {
     bind: BindPlan,
     /// Selling loot before the cube fills up.
     bags: BagPlan,
+    warehouse: warehouse::WarehousePlan,
     /// The long-running errands, after the quests (`jobs`).
     jobs: jobs::JobQueue,
     /// Gear to buy with coins (`coins`).
@@ -1010,6 +1017,7 @@ async fn play(
         race,
         bind: BindPlan::new(bind_now),
         bags: BagPlan::new(sell_now),
+        warehouse: Default::default(),
         jobs: jobs::JobQueue::default(),
         coins: coins::CoinPlan::new(),
         market: MarketPlan::new(broker_now, args.broker_price_factor, args.broker_relist_hours, args.broker_relist_percent.clamp(1, 100), name.clone()),
@@ -1044,6 +1052,7 @@ async fn play(
                         bot.on_flight(&packet);
                         bot.on_trade_list(s, &packet)?;
                         bot.on_bag_packet(s, &packet)?;
+                        bot.on_warehouse_packet(&packet);
                         bot.on_market_packet(s, &packet)?;
                         bot.on_stigma_packet(s, &packet)?;
                         if let ServerPacket::SystemMessage { msg_id, .. } = &packet {
@@ -1740,7 +1749,7 @@ impl Bot<'_> {
             .world
             .best_target(&npcs, 40.0, &|n| n.info.is_attackable() && !n.dead && n.hp_percent > 0 && n.info.level <= max_level && !self.blacklisted(n.info.object_id))
             .map(|n| (n.info.object_id, n.position))
-            .or_else(|| path_threat(&self.world, &self.blacklist, 0, &[]));
+            .or_else(|| next_threat(&self.world, &self.skills.as_ref().map(|b| b.held()).unwrap_or_default(), &self.blacklist, 0, &[]));
         match target {
             Some((id, pos)) => self.engage(s, id, pos),
             None => {
@@ -2209,12 +2218,12 @@ impl Bot<'_> {
                 // joined to the rest by its lift, which the server doesn't know, and by flights;
                 // 2026-12-22: 186 "no path" lines following between the two)
                 let cut_off = raw.is_none()
-                    && matches!(goal, Goal::Follow | Goal::Sell { .. } | Goal::Broker { .. } | Goal::Train { .. } | Goal::Buy { .. } | Goal::Bind { .. });
+                    && matches!(goal, Goal::Follow | Goal::Sell { .. } | Goal::Broker { .. } | Goal::Warehouse { .. } | Goal::Train { .. } | Goal::Buy { .. } | Goal::Bind { .. });
                 let detour = goal.detour_quest().or_else(|| (cut_off || (matches!(goal, Goal::Follow) && self.player_led())).then_some(0));
                 if let Some(quest) = detour.filter(|_| speed == RUN_SPEED) {
                     let walk = raw.as_ref().map(|c| path_len([from.x, from.y, from.z], c));
                     if walk.is_none_or(|w| w > FLIGHT_MIN_WALK) {
-                        if let Some(flight) = self.flight_detour(&nav, from, to, walk) {
+                        if let Some(flight) = self.flight_detour(&nav, from, to, walk, goal.talks_to_npc()) {
                             info!(quest, npc = flight.npc, loc = flight.loc_id, dialog = ?flight.dialog, ?walk, "taking a flight transport");
                             let at = self.world.nearest_with_template(&[flight.npc], 150.0, &|_| true).map(|n| n.position).unwrap_or(flight.start);
                             return self.move_to_at(s, at, 1.5, Goal::Flight { quest, flight }, speed);
@@ -2285,6 +2294,7 @@ impl Bot<'_> {
                         Goal::Follow | Goal::Bind { .. } | Goal::Rally | Goal::Flee { .. } => {}
                         Goal::Sell { .. } => self.merchant_failed(),
                         Goal::Broker { .. } => self.broker_failed(),
+                        Goal::Warehouse { .. } => self.warehouse_failed(),
                         Goal::Train { .. } => self.train_failed(),
                         Goal::Siege { loc, .. } => self.siege_unreachable(loc),
                         Goal::Leap { quest, .. } => {
@@ -2332,7 +2342,9 @@ impl Bot<'_> {
 
     /// A flight transport on this map that gets from `from` to `to` when walking can't (`walk`
     /// None), or much faster: its NPC reachable on foot from here, `to` reachable from its landing.
-    fn flight_detour(&self, nav: &NavMap, from: Position, to: Position, walk: Option<f32>) -> Option<Flight> {
+    /// `near`: ending in reach of `to` will do (an NPC off the navmesh; 2026-12-22: 204004 of quest
+    /// 1498, out of Eltnen's town).
+    fn flight_detour(&self, nav: &NavMap, from: Position, to: Position, walk: Option<f32>, near: bool) -> Option<Flight> {
         let travel = self.travel.as_ref()?;
         let p = |q: Position| [q.x, q.y, q.z];
         let walk_len = |a: Position, b: Position| nav.find_path(p(a), p(b)).map(|c| path_len(p(a), &c));
@@ -2348,7 +2360,8 @@ impl Bot<'_> {
             if !good(bound) {
                 break;
             }
-            let (Some(a), Some(b)) = (walk_len(from, f.start), walk_len(f.end, to)) else { continue };
+            let end = |f: &Flight| walk_len(f.end, to).or_else(|| near.then(|| within_reach(nav, f.end, to, NPC_REACH)).flatten().map(|c| path_len(p(f.end), &c)));
+            let (Some(a), Some(b)) = (walk_len(from, f.start), end(&f)) else { continue };
             if good(cost(a, &f, b)) {
                 return Some(f);
             }
@@ -2389,6 +2402,7 @@ impl Bot<'_> {
                 if let Some(brain) = self.brain.as_mut() {
                     brain.died_on(self.working_on);
                 }
+                self.died_on_job();
                 self.died_on_sale_trip();
                 self.bind.died(self.world.world_id, self.world.position);
                 self.state = State::Dead { since: Instant::now(), revive_sent: None, res_taken: None };
@@ -2589,6 +2603,7 @@ impl Bot<'_> {
                 }
             }
             WorldEvent::DialogPage(d) if matches!(self.state, State::Selling { .. }) => self.on_merchant_page(s, d.object_id, d.page)?,
+            WorldEvent::DialogPage(d) if matches!(self.state, State::Storing { .. }) => self.on_warehouse_page(s, d.object_id, d.page)?,
             WorldEvent::DialogPage(d) if matches!(self.state, State::Brokering { .. }) => self.on_broker_page(s, d.object_id, d.page)?,
             WorldEvent::DialogPage(d) if matches!(self.state, State::Training { .. }) => self.on_master_page(s, d.object_id)?,
             WorldEvent::DialogPage(d) if matches!(self.state, State::Shopping { stage: ShopStage::Dialog, .. }) => {
@@ -3478,7 +3493,8 @@ impl Bot<'_> {
                     let attacker = self.world.attacked_by.filter(|(_, t)| t.elapsed() < ATTACKED_FRESH).map(|(id, _)| id);
                     let mut avoid = self.blacklist.clone();
                     avoid.extend(self.killers.iter().filter(|(id, t)| t.elapsed() < KILLER_AVOID && Some(**id) != attacker).map(|(id, _)| (*id, now)));
-                    if let Some((id, pos)) = path_threat(&self.world, &avoid, max_level.saturating_add(2), &ahead) {
+                    let held = self.skills.as_ref().map(|b| b.held()).unwrap_or_default();
+                    if let Some((id, pos)) = next_threat(&self.world, &held, &avoid, max_level.saturating_add(2), &ahead) {
                         debug!(target = id, ?goal, "monster on the way: fighting it first");
                         self.world.position = mover.position();
                         self.stop_moving(s)?;
@@ -3611,6 +3627,8 @@ impl Bot<'_> {
                             }
                             None => {
                                 warn!(quest, npc = flight.npc, "flight transport NPC not here");
+                                // (or the same flight is picked again every second)
+                                self.bad_flights.insert((flight.npc, flight.loc_id), now);
                                 if let Some(b) = self.brain.as_mut() {
                                     b.failed(quest, "flight NPC missing");
                                 }
@@ -3647,6 +3665,7 @@ impl Bot<'_> {
                         Goal::Bind { object_id } => self.arrive_at_obelisk(s, object_id)?,
                         Goal::Sell { object_id } => self.arrive_at_merchant(s, object_id)?,
                         Goal::Broker { object_id } => self.arrive_at_broker(s, object_id)?,
+                        Goal::Warehouse { object_id } => self.arrive_at_warehouse(s, object_id)?,
                         Goal::Train { object_id } => self.arrive_at_master(s, object_id)?,
                         Goal::Craft { object_id, quest, recipe } => self.arrive_at_tool(s, object_id, quest, recipe)?,
                         Goal::Siege { .. } => State::Idle { until: now },
@@ -3880,6 +3899,7 @@ impl Bot<'_> {
             }
             State::Selling { .. } => self.selling_tick(s)?,
             State::Brokering { .. } => self.market_tick(s)?,
+            State::Storing { .. } => self.warehouse_tick(s)?,
             State::Training { .. } => self.training_tick(s)?,
             State::Crafting { .. } => self.crafting_tick(),
             State::Shopping { object_id, quest, item, had, stage, since, .. } => {
@@ -4054,7 +4074,8 @@ impl Bot<'_> {
                 return Ok(());
             }
             // something is hitting us: fight it before resting, looting or walking off
-            if let Some((id, pos)) = path_threat(&self.world, &self.blacklist, 0, &[]) {
+            let held = self.skills.as_ref().map(|b| b.held()).unwrap_or_default();
+            if let Some((id, pos)) = next_threat(&self.world, &held, &self.blacklist, 0, &[]) {
                 debug!(target = id, "attacked: fighting back");
                 return self.engage(s, id, pos);
             }
@@ -4105,6 +4126,10 @@ impl Bot<'_> {
             }
             // sell loot before the cube fills up
             if errands && self.bag_step(s)? {
+                return Ok(());
+            }
+            // stigmas and bundles to or from the warehouse (after a sale, with its keeper near)
+            if errands && self.warehouse_step(s)? {
                 return Ok(());
             }
             // gear the coins in the cube buy
@@ -4249,6 +4274,19 @@ fn player_attacker(world: &World, blacklist: &HashMap<u32, Instant>) -> Option<(
     let n = world.npcs.get(&id)?;
     (at.elapsed() < FIGHT_FRESH && n.info.is_enemy_player() && !n.dead && n.hp_percent > 0 && blacklist.get(&id).is_none_or(|t| t.elapsed() >= BLACKLIST_FOR))
         .then_some((id, n.position))
+}
+
+/// `path_threat`, but a monster we hold (`held`: asleep or rooted) only when no other is on us: a
+/// hit would wake it (2026-12-23).
+fn next_threat(world: &World, held: &[u32], blacklist: &HashMap<u32, Instant>, max_level: u8, ahead: &[Position]) -> Option<(u32, Position)> {
+    let first = path_threat(world, blacklist, max_level, ahead)?;
+    if !held.contains(&first.0) {
+        return Some(first);
+    }
+    let now = Instant::now();
+    let mut avoid = blacklist.clone();
+    avoid.extend(held.iter().map(|id| (*id, now)));
+    path_threat(world, &avoid, 0, &[]).or(Some(first))
 }
 
 /// A monster to deal with before walking on: one that hit us in the last seconds, else the
@@ -4809,6 +4847,11 @@ mod tests {
         w.attacked_by = Some((12, Instant::now()));
         assert_eq!(path_threat(&w, &none, 7, &ahead).map(|t| t.0), Some(12));
         assert_eq!(path_threat(&w, &none, 0, &[]).map(|t| t.0), Some(12));
+        // one we hold: only when no other is on us
+        w.targeted_by.insert(10, Instant::now());
+        assert_eq!(next_threat(&w, &[12], &none, 0, &[]).map(|t| t.0), Some(10));
+        w.targeted_by.clear();
+        assert_eq!(next_threat(&w, &[12], &none, 0, &[]).map(|t| t.0), Some(12));
 
         // a player of the other race standing by: left alone, on the path or not
         let mut player = npc(20, p(5.0, 1.0), 0, 0);

@@ -25,6 +25,7 @@ impl JobKind {
             JobKind::Train => Activity::Train,
             JobKind::Gather => Activity::Gather,
             JobKind::WorkOrder => Activity::WorkOrder,
+            JobKind::Warehouse => Activity::Warehouse,
         }
     }
 }
@@ -35,6 +36,7 @@ fn goal_activity(goal: &Goal) -> Option<Activity> {
         Goal::Bind { .. } => Activity::Bind,
         Goal::Sell { .. } => Activity::Sell,
         Goal::Broker { .. } => Activity::Broker,
+        Goal::Warehouse { .. } => Activity::Warehouse,
         Goal::Train { .. } => Activity::Train,
         Goal::Siege { .. } => Activity::Siege,
         Goal::Flee { .. } => Activity::Flee,
@@ -61,6 +63,7 @@ fn motion_of(state: &State, flying: bool) -> Motion {
         | State::Shopping { .. }
         | State::Selling { .. }
         | State::Brokering { .. }
+        | State::Storing { .. }
         | State::Training { .. } => Motion::Npc,
         State::Using { .. } => Motion::Using,
         State::Flying { .. } | State::Windstream(_) | State::Leaping { .. } | State::TakingOff { .. } => Motion::Flying,
@@ -144,6 +147,7 @@ impl Bot<'_> {
             State::Binding { .. } => return Activity::Bind,
             State::Selling { .. } => return Activity::Sell,
             State::Brokering { .. } => return Activity::Broker,
+            State::Storing { .. } => return Activity::Warehouse,
             State::Training { .. } => return Activity::Train,
             State::Shopping { quest: 0, .. } => return Activity::CoinShop,
             State::Gathering { quest: 0, .. } => return Activity::Gather,
@@ -209,6 +213,7 @@ impl Bot<'_> {
             Goal::Rally => "to the party's rally point".into(),
             Goal::Bind { .. } => "to an obelisk to bind".into(),
             Goal::Sell { object_id } => format!("to sell at {}", if *object_id == 0 { "a merchant".into() } else { self.object_label(*object_id) }),
+            Goal::Warehouse { object_id } => format!("to the warehouse{}", if *object_id == 0 { String::new() } else { format!(" {}", self.object_label(*object_id)) }),
             Goal::Broker { object_id } => format!("to the broker{}", if *object_id == 0 { String::new() } else { format!(" {}", self.object_label(*object_id)) }),
             Goal::Siege { loc, .. } => format!("to the siege of fortress {loc}"),
             Goal::Flee { from } => format!("running from {}", self.object_label(*from)),
@@ -258,6 +263,7 @@ impl Bot<'_> {
             State::Shopping { item, count, stage, .. } => (format!("Shopping ({stage:?})"), format!("buying {count}x item {item}")),
             State::Selling { stage, .. } => (format!("Selling ({stage:?})"), "selling".into()),
             State::Brokering { stage, .. } => (format!("Brokering ({stage:?})"), "at the broker".into()),
+            State::Storing { stage, .. } => (format!("Storing ({stage:?})"), "at the warehouse".into()),
             State::Crafting { recipe, .. } => ("Crafting".into(), format!("crafting recipe {recipe}")),
             State::Training { skill, stage, .. } => (format!("Training skill {skill} ({stage:?})"), "at a master".into()),
         }

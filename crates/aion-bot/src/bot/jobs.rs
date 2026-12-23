@@ -2,7 +2,7 @@
 //!
 //! **A job** is anything long-running that can take a bot away from its quest: a walk to a specific
 //! NPC or place, possibly far, and time spent there (`JobKind`: a siege, the merchant, the broker,
-//! a coin shop, a master, skill-up gathering trips, work orders). **Immediate** is anything that
+//! a coin shop, a master, the warehouse, skill-up gathering trips, work orders). **Immediate** is anything that
 //! needs action now and never comes here: fighting what attacks us, healing, resting, escaping,
 //! looting next to us, making room in the cube, the group (assist, follow), binding near where we
 //! keep dying. (2026-11-22 to 27: errands took about a quarter of the bots' time, most of them
@@ -26,6 +26,12 @@
 //! fight. (2026-12-23, deferred in TODO 34: every walk of over 2 min used to send all waiting jobs
 //! back to the end of the queue.)
 //!
+//! A job that keeps killing us on the way is called off (`JobQueue::died`): `TRIP_DEATHS` within
+//! `TRIP_DEATH_WINDOW` and it isn't granted for `NO_TRIPS_FOR`, unless its place is right here.
+//! (2026-12-22: 510, 518, 530 and 404 spent the hour on the way to a broker 1 to 2.6 km off, died
+//! 5 to 11 times each and never got there; 48 of the 92 level 40+ deaths were on that errand.) The
+//! merchant has the same by map in `bags` (`BagPlan::trip_death`).
+//!
 //! Adding a job: a `JobKind` with its row in `JobKind::weights`, `ask` right before the step sets
 //! out, `done` when it ends or fails.
 
@@ -48,6 +54,10 @@ const FORGOTTEN_AFTER: Duration = Duration::from_secs(120);
 const TURN_GAP_COUNTS: Duration = Duration::from_secs(30);
 /// A job overdue this long is starving: it goes before everything, a siege too.
 const STARVING_AFTER: Duration = Duration::from_secs(20 * 60);
+/// This many deaths on a job within the window: no more of it for a while.
+const TRIP_DEATHS: usize = 2;
+const TRIP_DEATH_WINDOW: Duration = Duration::from_secs(30 * 60);
+const NO_TRIPS_FOR: Duration = Duration::from_secs(60 * 60);
 /// A running job not `done` after this long is taken as over (a step that lost track of it).
 const RUNNING_FOR: Duration = Duration::from_secs(30 * 60);
 
@@ -60,14 +70,17 @@ pub(super) enum JobKind {
     Train,
     Gather,
     WorkOrder,
+    /// Stigmas and bundles to and from the warehouse.
+    Warehouse,
 }
 
 impl JobKind {
-    pub(super) const ALL: [JobKind; 7] = [JobKind::Siege, JobKind::Sell, JobKind::Broker, JobKind::CoinShop, JobKind::Train, JobKind::Gather, JobKind::WorkOrder];
+    pub(super) const ALL: [JobKind; 8] =
+        [JobKind::Siege, JobKind::Sell, JobKind::Broker, JobKind::CoinShop, JobKind::Train, JobKind::Gather, JobKind::WorkOrder, JobKind::Warehouse];
 
     /// (base weight, weight gained per minute waited). Past `QUEST_PRIORITY` after: a siege 2 min
     /// (it lasts about an hour, and is the most important job), the merchant 8, a work order ~13, a
-    /// master 17, the broker 18, gathering ~23, a coin shop ~32.
+    /// master 17, the broker 18, gathering ~23, the warehouse ~23, a coin shop ~32.
     fn weights(self) -> (f64, f64) {
         match self {
             JobKind::Siege => (60.0, 20.0),
@@ -76,6 +89,7 @@ impl JobKind {
             JobKind::Train => (15.0, 5.0),
             JobKind::Broker => (10.0, 5.0),
             JobKind::Gather => (10.0, 4.0),
+            JobKind::Warehouse => (8.0, 4.0),
             JobKind::CoinShop => (5.0, 3.0),
         }
     }
@@ -89,6 +103,7 @@ impl JobKind {
             JobKind::Train => "master",
             JobKind::Gather => "gathering",
             JobKind::WorkOrder => "work order",
+            JobKind::Warehouse => "warehouse",
         }
     }
 
@@ -102,6 +117,12 @@ impl JobKind {
     fn overdue_after(self) -> f64 {
         let (base, per_min) = self.weights();
         ((QUEST_PRIORITY - base) / per_min).max(0.0) * 60.0
+    }
+
+    /// Called off after deaths on the way (not the merchant, which counts them itself by map, nor a
+    /// siege, where dying is part of it, nor what is done on the spot).
+    fn off_after_deaths(self) -> bool {
+        matches!(self, JobKind::Broker | JobKind::CoinShop | JobKind::Train | JobKind::Warehouse)
     }
 
     /// Jobs of a higher tier go before all of a lower one: a siege before everything else (the
@@ -159,9 +180,27 @@ pub(super) struct JobQueue {
     /// The last turn (`turn`), and whether the steps could ask in it.
     last_turn: Option<(Instant, bool)>,
     pub(super) stats: HashMap<JobKind, JobStats>,
+    /// Deaths while a job ran, and the jobs called off for them (until).
+    deaths: Vec<(JobKind, Instant)>,
+    off: HashMap<JobKind, Instant>,
 }
 
 impl JobQueue {
+    /// We died. The running job, when that makes `TRIP_DEATHS` on it: it is over and called off.
+    pub(super) fn died(&mut self, now: Instant) -> Option<JobKind> {
+        let kind = self.running().filter(|k| k.off_after_deaths())?;
+        self.deaths.retain(|(_, t)| now.duration_since(*t) < TRIP_DEATH_WINDOW);
+        self.deaths.push((kind, now));
+        if self.deaths.iter().filter(|(k, _)| *k == kind).count() < TRIP_DEATHS {
+            return None;
+        }
+        self.deaths.retain(|(k, _)| *k != kind);
+        self.off.insert(kind, now + NO_TRIPS_FOR);
+        self.done(kind);
+        Some(kind)
+    }
+
+
     /// A turn of the bot begins, in which the steps can ask (`able`; not in the air). The time since
     /// the last one hardly counts as "not asked for" (`TURN_GAP_COUNTS`), and not at all when the
     /// steps couldn't ask then either. How long a job has waited is unchanged: the walk counts.
@@ -185,6 +224,11 @@ impl JobQueue {
 
     /// Whether the step for `kind` may set out now (see the module doc). Queues it if not.
     pub(super) fn ask(&mut self, kind: JobKind, now: Instant, a: Ask) -> bool {
+        // (0: unknown)
+        let near = a.distance > 0.0 && a.distance <= ERRAND_DETOUR;
+        if !a.must && !near && self.off.get(&kind).is_some_and(|until| now < *until) {
+            return false;
+        }
         if let Some((k, since)) = self.running {
             if now.duration_since(since) > RUNNING_FOR {
                 self.running = None;
@@ -280,6 +324,21 @@ impl Bot<'_> {
             JobKind::Siege => self.siege.busy(),
             JobKind::WorkOrder => self.brain.as_ref().is_some_and(|b| b.work_order().is_some()),
             JobKind::Gather => false,
+            // (`warehouse`)
+            JobKind::Warehouse => self.warehouse.busy(),
+        }
+    }
+
+    /// We died on a job's way: after the second time it is called off (`JobQueue::died`) and its plan
+    /// dropped, so quests go on.
+    pub(super) fn died_on_job(&mut self) {
+        let Some(kind) = self.jobs.died(Instant::now()) else { return };
+        info!(job = kind.name(), map = self.world.world_id, "the way there keeps killing us: no such trips for a while");
+        match kind {
+            JobKind::Broker => self.broker_failed(),
+            JobKind::Train => self.train_failed(),
+            // (the other plans end by themselves within minutes, and don't set out again)
+            _ => {}
         }
     }
 
@@ -392,6 +451,31 @@ mod tests {
         assert!(q.ask(JobKind::Sell, mins(t1, 10), QUEST), "nor does flying reset it");
     }
 
+    /// (TODO 39) Two deaths on the way to the broker: no broker for an hour, other jobs go on, and
+    /// one next to us still does.
+    #[test]
+    fn a_deadly_trip_is_called_off() {
+        let t0 = Instant::now();
+        let mut q = JobQueue::default();
+        assert_eq!(q.died(t0), None, "no job");
+        assert!(q.ask(JobKind::Broker, t0, FREE));
+        assert_eq!(q.died(mins(t0, 3)), None, "once can happen");
+        assert_eq!(q.died(mins(t0, 10)), Some(JobKind::Broker));
+        assert_eq!(q.running(), None);
+        assert!(!q.ask(JobKind::Broker, mins(t0, 11), FREE));
+        assert_eq!(q.summary(mins(t0, 11)).1, "", "nor does it hold back the others");
+        assert!(q.ask(JobKind::Broker, mins(t0, 12), Ask { distance: 30.0, ..FREE }), "right here");
+        q.done(JobKind::Broker);
+        assert!(q.ask(JobKind::Sell, mins(t0, 13), FREE));
+        // the merchant counts by map, a siege is a siege
+        assert!((14..18).all(|m| q.died(mins(t0, m)).is_none()));
+        q.done(JobKind::Sell);
+        assert!(!q.ask(JobKind::Broker, mins(t0, 69), FREE));
+        assert!(q.ask(JobKind::Broker, mins(t0, 70), FREE), "an hour later");
+        // two deaths far apart don't count together
+        assert_eq!((q.died(mins(t0, 71)), q.died(mins(t0, 105))), (None, None));
+    }
+
     /// A job that could have been asked for and wasn't is forgotten: after 2 min of turns, or a few
     /// turns between walks. Until then it holds back lighter ones.
     #[test]
@@ -458,7 +542,7 @@ mod tests {
 
     /// The order the bot's steps ask in (`Bot::choose_turn`) and how often each asks while it
     /// waits (the steps' own check intervals).
-    const ASK_ORDER: [(JobKind, u64); 7] = [
+    const ASK_ORDER: [(JobKind, u64); 8] = [
         (JobKind::Siege, 10),
         (JobKind::Sell, 10),
         (JobKind::Broker, 30),
@@ -466,6 +550,7 @@ mod tests {
         (JobKind::Train, 30),
         (JobKind::Gather, 10),
         (JobKind::WorkOrder, 10),
+        (JobKind::Warehouse, 30),
     ];
 
     /// The longest any job may wait: its overdue time, then one turn of every other kind running

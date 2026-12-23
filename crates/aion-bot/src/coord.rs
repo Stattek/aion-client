@@ -9,6 +9,9 @@
 //! soon as it has nothing to do. The next driver is the member whose goal quest the most others
 //! also have (they progress with it), then the nearest goal, then whoever drove least recently.
 //! Players in a bot's group aren't in here; a group led by a player follows that player.
+//! A goal that got nowhere for `STALLED_AFTER` of driving goes behind every other member's for
+//! `STALLED_FOR` (2026-12-22: 13 bots got the wheel back for a quest that hadn't moved, 507 4 times
+//! in 45 min for 24022).
 //! A goal of a solo quest (one that sends the player into an instance of their own) never
 //! drives: that member steps away and plays it alone while the others go on (`away`).
 
@@ -24,6 +27,14 @@ use aion_proto::game::types::Position;
 const TURN: Duration = Duration::from_secs(4 * 60);
 const PROGRESS_GRACE: Duration = Duration::from_secs(2 * 60);
 const MAX_TURN: Duration = Duration::from_secs(10 * 60);
+/// Driven this long in all without the goal quest moving (status, vars, items) or the driver getting
+/// nearer: the quest is stalled, and whoever else has a goal drives …
+const STALLED_AFTER: Duration = Duration::from_secs(10 * 60);
+/// … for this long (then it gets another chance).
+const STALLED_FOR: Duration = Duration::from_secs(30 * 60);
+/// A stalled driver still keeps the wheel this long, so it doesn't change hands with every goal
+/// that comes and goes.
+const LEAST_TURN: Duration = Duration::from_secs(60);
 /// Goals not refreshed for this long are dropped (the bot left, or stopped questing).
 const STALE: Duration = Duration::from_secs(60);
 /// Getting this much closer to its goal counts as the driver moving on.
@@ -35,7 +46,7 @@ pub struct Want {
     pub quest: u32,
     pub map: u32,
     pub at: Position,
-    /// The goal quest's status and vars (a change is progress).
+    /// The goal quest's status, vars and items held (a change is progress).
     pub progress: u64,
     /// Every quest the bot has in progress.
     pub quests: Vec<u32>,
@@ -62,8 +73,14 @@ struct GroupCoord {
     /// The driver's closest approach to its goal (driver, progress key, distance), and when it
     /// last got `CLOSER` than that.
     driver_closest: Option<(u32, u64, f32, Instant)>,
+    /// Goal quests by quest and progress → how long they were driven without moving, and until when
+    /// that was. A quest that moves has another progress, so it starts afresh; members at the same
+    /// point of the same quest are stalled together.
+    idle: HashMap<(u32, u64), (Duration, Instant)>,
     /// Member → its goal (none: nothing to do) and when it was posted.
     wants: HashMap<u32, (Option<Want>, Instant)>,
+    /// The driver whose turn last ended on a stalled goal, and when.
+    gave_up: Option<(u32, Instant)>,
     /// Member → when its last turn ended.
     last_turn: HashMap<u32, Instant>,
     /// The driver waits at an instance's door for the party, as of.
@@ -75,6 +92,13 @@ struct GroupCoord {
     pull: Option<PullCall>,
     /// Tough monsters the party left be (pull key), and when.
     pulls_skipped: HashMap<u32, Instant>,
+}
+
+impl GroupCoord {
+    /// Driven `STALLED_AFTER` without moving (`idle`).
+    fn is_stalled(&self, w: &Want) -> bool {
+        self.idle.get(&(w.quest, w.progress)).is_some_and(|(i, _)| *i >= STALLED_AFTER)
+    }
 }
 
 /// A member's call for a pull: the party gathers by the monster and its puller starts the fight.
@@ -335,9 +359,14 @@ impl Coordinator {
     /// The member who drives now (`members`: the whole group, us included), choosing the next
     /// one when the turn is over. `None` when no bot has anything to do.
     pub fn driver(&self, group: u32, members: &[u32]) -> Option<u32> {
+        self.driver_at(group, members, Instant::now())
+    }
+
+    fn driver_at(&self, group: u32, members: &[u32], now: Instant) -> Option<u32> {
         let mut groups = self.groups.lock().unwrap();
         let g = groups.entry(group).or_default();
-        g.wants.retain(|m, (_, t)| members.contains(m) && t.elapsed() < STALE);
+        g.wants.retain(|m, (_, t)| members.contains(m) && now.saturating_duration_since(*t) < STALE);
+        g.idle.retain(|_, (_, t)| now.saturating_duration_since(*t) < STALLED_FOR);
         if let Some((d, since)) = g.driver {
             // a solo goal ends the turn like having none; so does a goal outside the instance
             // while another member still has one in it
@@ -348,30 +377,54 @@ impl Coordinator {
                 let key = (w.quest as u64) << 40 ^ w.progress;
                 match g.driver_progress {
                     Some((pd, k, _)) if pd == d && k == key => {}
-                    _ => g.driver_progress = Some((d, key, Instant::now())),
+                    _ => g.driver_progress = Some((d, key, now)),
                 }
                 // walking to the goal (not just wandering around it) also counts
                 match g.driver_closest {
                     // (a goal on another map is `f32::MAX` away, and `MAX - CLOSER == MAX`: that
                     // was "closer" on every call, TODO 34.25)
                     Some((pd, k, best, _)) if pd == d && k == key && (w.distance > best - CLOSER || w.distance == f32::MAX) => {}
-                    _ => g.driver_closest = Some((d, key, w.distance, Instant::now())),
+                    _ => g.driver_closest = Some((d, key, w.distance, now)),
                 }
             }
-            let fresh = |t: Instant| t.elapsed() < PROGRESS_GRACE;
+            let fresh = |t: Instant| now.saturating_duration_since(t) < PROGRESS_GRACE;
             let moving = g.driver_progress.is_some_and(|(pd, _, t)| pd == d && fresh(t)) || g.driver_closest.is_some_and(|(pd, _, _, t)| pd == d && fresh(t));
-            let turn_left = since.elapsed() < TURN || (moving && since.elapsed() < MAX_TURN);
-            if goal.is_some() && turn_left {
-                return Some(d);
+            let driven = now.saturating_duration_since(since);
+            let turn_left = driven < TURN || (moving && driven < MAX_TURN);
+            // how long this goal has got nowhere, earlier turns included
+            let mut stalled = false;
+            if let Some(w) = &goal {
+                let progress = g.driver_progress.filter(|(pd, _, _)| *pd == d).map_or(since, |(_, _, t)| t);
+                let closer = g.driver_closest.filter(|(pd, ..)| *pd == d).map_or(since, |(_, _, _, t)| t);
+                let this_turn = now.saturating_duration_since(progress.max(closer));
+                let id = (w.quest, w.progress);
+                let idle = g.idle.get(&id).map_or(Duration::ZERO, |(i, _)| *i) + this_turn;
+                stalled = idle >= STALLED_AFTER;
+                let others = g.wants.iter().any(|(m, (ow, _))| {
+                    *m != d && ow.as_ref().is_some_and(|ow| !ow.solo && !(stay && (ow.leaves || !ow.inside)) && !g.is_stalled(ow))
+                });
+                if turn_left && !(stalled && others && driven >= LEAST_TURN) {
+                    return Some(d);
+                }
+                g.idle.insert(id, (idle, now));
             }
-            g.last_turn.insert(d, Instant::now());
+            if stalled {
+                g.gave_up = Some((d, now));
+            }
+            g.last_turn.insert(d, now);
         }
         let from = g.driver.and_then(|(d, _)| g.wants.get(&d)).and_then(|(w, _)| w.clone());
-        let next = pick_driver(&g.wants, &g.last_turn, g.driver.map(|(d, _)| d), from.as_ref());
-        g.driver = next.map(|d| (d, Instant::now()));
+        let next = pick_driver(&g.wants, &g.last_turn, g.driver.map(|(d, _)| d), from.as_ref(), &|w| g.is_stalled(w));
+        g.driver = next.map(|d| (d, now));
         g.driver_progress = None;
         g.driver_closest = None;
         next
+    }
+
+    /// Whether `member` last lost the wheel because its goal got nowhere (for the log).
+    pub fn gave_up(&self, group: u32, member: u32) -> bool {
+        let groups = self.groups.lock().unwrap();
+        groups.get(&group).and_then(|g| g.gave_up).is_some_and(|(m, t)| m == member && t.elapsed() < STALE)
     }
 
     /// The group's driver waits at an instance's door (refreshed while it does), or stopped.
@@ -468,8 +521,8 @@ impl Coordinator {
     }
 }
 
-/// The next driver: a member with a (group) goal other than `previous` (unless it is the only one); one
-/// whose goal takes the party first (a group quest, an instance: what the party is together
+/// The next driver: a member with a (group) goal other than `previous` (unless it is the only one, or
+/// all others' goals are `stalled` and its own isn't); one whose goal isn't stalled, then one whose goal takes the party first (a group quest, an instance: what the party is together
 /// for), then the one whose goal quest or instance most other members also have, then the nearest to the previous driver's
 /// goal `from` (100 m bands), then the least recent driver.
 /// A member inside a group instance has a goal in there: the party stays (nobody whose goal
@@ -478,13 +531,13 @@ fn stay_inside(wants: &HashMap<u32, (Option<Want>, Instant)>) -> bool {
     wants.values().any(|(w, _)| w.as_ref().is_some_and(|w| !w.solo && w.inside && !w.leaves))
 }
 
-fn pick_driver(wants: &HashMap<u32, (Option<Want>, Instant)>, last_turn: &HashMap<u32, Instant>, previous: Option<u32>, from: Option<&Want>) -> Option<u32> {
+fn pick_driver(wants: &HashMap<u32, (Option<Want>, Instant)>, last_turn: &HashMap<u32, Instant>, previous: Option<u32>, from: Option<&Want>, stalled: &dyn Fn(&Want) -> bool) -> Option<u32> {
     let stay = stay_inside(wants);
     let with_goal: Vec<(u32, Want)> = wants.iter().filter_map(|(m, (w, _))| w.clone().filter(|w| !w.solo && !(stay && (w.leaves || !w.inside))).map(|w| (*m, w))).collect();
     let shares = |ow: &Want, w: &Want| ow.quests.contains(&w.quest) || (w.instance.is_some() && ow.instance == w.instance);
     let sharing = |m: u32, w: &Want| wants.iter().filter(|(o, (ow, _))| **o != m && ow.as_ref().is_some_and(|ow| shares(ow, w))).count();
     let candidates: Vec<&(u32, Want)> = match with_goal.iter().filter(|(m, _)| Some(*m) != previous).collect::<Vec<_>>() {
-        others if !others.is_empty() => others,
+        others if others.iter().any(|(_, w)| !stalled(w)) || (!others.is_empty() && with_goal.iter().all(|(_, w)| stalled(w))) => others,
         _ => with_goal.iter().collect(),
     };
     let distance = |w: &Want| match from {
@@ -496,7 +549,7 @@ fn pick_driver(wants: &HashMap<u32, (Option<Want>, Instant)>, last_turn: &HashMa
         .into_iter()
         .min_by_key(|(m, w)| {
             let waited = last_turn.get(m).map_or(u64::MAX, |t| t.elapsed().as_secs());
-            (!w.party, std::cmp::Reverse(sharing(*m, w)), (distance(w) / 100.0) as u64, std::cmp::Reverse(waited), *m)
+            (stalled(w), !w.party, std::cmp::Reverse(sharing(*m, w)), (distance(w) / 100.0) as u64, std::cmp::Reverse(waited), *m)
         })
         .map(|(m, _)| *m)
 }
@@ -632,6 +685,68 @@ mod tests {
         assert!(!c.is_bot(9, 1));
     }
 
+    /// Runs the wheel for `secs` in 5 s steps, every goal posted again each time; who drove how long.
+    fn drive(c: &Coordinator, t0: Instant, secs: std::ops::Range<u64>, goals: &dyn Fn(u64) -> Vec<(u32, Option<Want>)>) -> Vec<(u32, u64)> {
+        let mut spells: Vec<(u32, u64)> = Vec::new();
+        for s in secs.step_by(5) {
+            let now = t0 + Duration::from_secs(s);
+            let goals = goals(s);
+            let members: Vec<u32> = goals.iter().map(|(m, _)| *m).collect();
+            {
+                let mut groups = c.groups.lock().unwrap();
+                let g = groups.entry(9).or_default();
+                for (m, w) in goals {
+                    g.wants.insert(m, (w, now));
+                }
+            }
+            let d = c.driver_at(9, &members, now).unwrap_or(0);
+            match spells.last_mut() {
+                Some((last, n)) if *last == d => *n += 5,
+                _ => spells.push((d, 5)),
+            }
+        }
+        spells
+    }
+
+    /// (TODO 39) A quest that doesn't move for 10 min of driving goes behind the others' for half an
+    /// hour, even if it is the group quest the most members have; alone it keeps the wheel.
+    #[test]
+    fn a_stalled_goal_makes_way() {
+        let t0 = Instant::now();
+        let group_quest = || want(100, 5, 300.0).map(|w| Want { party: true, ..w });
+        // the only goal: nobody else to drive, no gap
+        let c = Coordinator::default();
+        assert_eq!(drive(&c, t0, 0..1800, &|_| vec![(1, group_quest()), (2, None)]), vec![(1, 1800)]);
+        // someone has a goal now: at once, and for the next half hour (its own moves on)
+        let moving = |s: u64| want(200, 5, 50.0).map(|w| Want { progress: s / 60, ..w });
+        let spells = drive(&c, t0, 1800..3500, &|s| vec![(1, group_quest()), (2, moving(s))]);
+        assert_eq!(spells, vec![(2, 1700)], "no flapping");
+        // the stalled quest moved: its turn again
+        let done = drive(&c, t0, 3500..4200, &|s| vec![(1, group_quest().map(|w| Want { progress: 7, ..w })), (2, moving(s))]);
+        assert!(done.iter().any(|(d, _)| *d == 1), "{done:?}");
+    }
+
+    /// Both stalled: they take turns as before, nobody waits for anybody.
+    #[test]
+    fn all_stalled_still_drive() {
+        let t0 = Instant::now();
+        let c = Coordinator::default();
+        let spells = drive(&c, t0, 0..5400, &|_| vec![(1, want(100, 5, 300.0)), (2, want(200, 5, 300.0))]);
+        assert!(spells.iter().all(|(d, _)| *d != 0), "{spells:?}");
+        // (the last one is cut off by the end)
+        assert!(spells[..spells.len() - 1].iter().all(|(_, n)| *n >= 60), "{spells:?}");
+        assert!(spells.len() >= 4 && spells.len() < 5400 / 60, "{spells:?}");
+    }
+
+    /// Getting nearer isn't standing still: a long walk doesn't lose the wheel for good.
+    #[test]
+    fn a_long_walk_is_not_stalled() {
+        let t0 = Instant::now();
+        let c = Coordinator::default();
+        drive(&c, t0, 0..700, &|s| vec![(1, want(100, 5, 6000.0 - 6.0 * s as f32)), (2, None)]);
+        assert!(!c.groups.lock().unwrap()[&9].is_stalled(&want(100, 5, 0.0).unwrap()));
+    }
+
     #[test]
     fn nearest_goal_next() {
         let mut wants = HashMap::new();
@@ -639,7 +754,7 @@ mod tests {
         wants.insert(3, (want(1, 5, 120.0), Instant::now()));
         wants.insert(4, (want(1, 6, 0.0), Instant::now()));
         let last = HashMap::new();
-        assert_eq!(pick_driver(&wants, &last, Some(1), want(1, 5, 100.0).as_ref()), Some(3));
+        assert_eq!(pick_driver(&wants, &last, Some(1), want(1, 5, 100.0).as_ref(), &|_| false), Some(3));
         // a goal quest two others also have beats a nearer one nobody shares
         let mut wants = HashMap::new();
         wants.insert(2, (want(7, 5, 900.0), Instant::now()));
@@ -650,7 +765,7 @@ mod tests {
         w5.quests.push(7);
         wants.insert(4, (Some(w4), Instant::now()));
         wants.insert(5, (Some(w5), Instant::now()));
-        assert_eq!(pick_driver(&wants, &last, Some(1), want(1, 5, 100.0).as_ref()), Some(2));
+        assert_eq!(pick_driver(&wants, &last, Some(1), want(1, 5, 100.0).as_ref(), &|_| false), Some(2));
     }
 
     #[test]

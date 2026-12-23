@@ -23,9 +23,11 @@
 //!
 //! Stigmas we have no use for (another class's, the other race's, spare copies) are sold: on the
 //! broker where the item is tradeable, else to a merchant (`bags`). The bundles are neither tradeable
-//! nor sellable: they are kept until opened.
+//! nor sellable: they are kept until opened. Stigmas for later and bundles that don't open now go to
+//! the warehouse when the cube is short of room (`warehouse`); what is stored there counts as ours
+//! when looking for spare copies.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use aion_client::combat::SkillUse;
@@ -246,10 +248,13 @@ impl Bot<'_> {
 
     /// Unworn stigmas in the cube that we would wear, best first: (object id, score, fee).
     pub(super) fn spare_stigmas(&self) -> Vec<(u32, f32, u64)> {
+        self.wanted_stigmas(&self.world.inventory)
+    }
+
+    /// The same among any items (object id → (item id, count)): the cube's or the warehouse's.
+    fn wanted_stigmas(&self, items: &HashMap<u32, (u32, u64)>) -> Vec<(u32, f32, u64)> {
         let worn = self.worn_stigma_groups();
-        let mut out: Vec<(u32, f32, u64)> = self
-            .world
-            .inventory
+        let mut out: Vec<(u32, f32, u64)> = items
             .iter()
             .filter(|(obj, _)| !self.world.equipped.contains_key(obj))
             .filter_map(|(&obj, &(id, _))| self.template(id).map(|t| (obj, t)))
@@ -259,6 +264,44 @@ impl Bot<'_> {
             .collect();
         out.sort_by(|a, b| b.1.total_cmp(&a.1));
         out
+    }
+
+    /// Which stigmas would go into the slots open now, the best first and no skill group twice:
+    /// those in the cube, and those in the warehouse for the slots they leave (when we can pay).
+    pub(super) fn stigmas_to_wear(&self) -> (HashSet<u32>, HashSet<u32>) {
+        let mut slots = self.free_stigma_slots().len();
+        if slots == 0 {
+            return Default::default();
+        }
+        let mut groups: Vec<String> = Vec::new();
+        let kinah = self.world.item_count(KINAH);
+        let mut pick = |items: &HashMap<u32, (u32, u64)>, pay: bool| {
+            let mut out = HashSet::new();
+            for (obj, _, fee) in self.wanted_stigmas(items) {
+                let Some(info) = items.get(&obj).and_then(|&(id, _)| self.template(id)).and_then(|t| t.stigma.as_ref()) else { continue };
+                if slots == 0 || self.gear.refused.contains_key(&obj) || (pay && !affordable(kinah, fee)) || info.groups.iter().any(|g| groups.contains(g)) {
+                    continue;
+                }
+                groups.extend(info.groups.iter().cloned());
+                slots -= 1;
+                out.insert(obj);
+            }
+            out
+        };
+        let cube = pick(&self.world.inventory, false);
+        (cube, pick(&self.world.warehouse, true))
+    }
+
+    /// A stigma bundle (or sack) that would open now, given a quiet moment and a free slot: for our
+    /// level, and not one left alone after `OPEN_TRIES`.
+    pub(super) fn bundle_opens(&self, obj: u32, item: u32, count: u64) -> bool {
+        let level = self.world.stats.level.clamp(1, 255) as u8;
+        self.template(item).is_some_and(|t| t.level <= level) && self.stigma.tries.get(&obj).is_none_or(|&(at, n)| at != count || n < OPEN_TRIES)
+    }
+
+    /// We have this item: worn, in the cube or in the warehouse.
+    fn owned(&self, item: u32) -> bool {
+        self.world.inventory.values().chain(self.world.warehouse.values()).any(|(id, _)| *id == item)
     }
 
     /// From `gear_tick`, out of a fight with nothing better to put on: open a stigma bundle, or
@@ -355,7 +398,8 @@ impl Bot<'_> {
         false
     }
 
-    /// SM_SHOW_DECOMPOSABLE: pick the row we'd use most (a stigma for us), else the first.
+    /// SM_SHOW_DECOMPOSABLE: pick the row we'd use most (a stigma for us, one we don't have yet
+    /// first: 2026-12-23, stored ones count), else the first.
     /// SM_SELECT_DECOMPOSABLE_RESULT: logged.
     pub(super) fn on_stigma_packet(&mut self, s: &Session, packet: &ServerPacket) -> Result<(), ClientError> {
         match packet {
@@ -364,7 +408,9 @@ impl Bot<'_> {
                     return Ok(());
                 }
                 let score = |item: u32| self.template(item).map_or(0.0, |t| self.stigma_score(t));
-                let &(index, item, _) = items.iter().max_by(|a, b| score(a.1).total_cmp(&score(b.1)).then(b.0.cmp(&a.0))).unwrap_or(&items[0]);
+                let new = |item: u32| score(item) > 0.0 && !self.owned(item);
+                let &(index, item, _) =
+                    items.iter().max_by(|a, b| new(a.1).cmp(&new(b.1)).then(score(a.1).total_cmp(&score(b.1))).then(b.0.cmp(&a.0))).unwrap_or(&items[0]);
                 let name = self.template(item).map(|t| t.name.clone()).unwrap_or_default();
                 info!(bundle = object_id, index, item, name = %name, score = score(item), choices = items.len(), "picking from a bundle");
                 s.send(cm::select_decomposable(*object_id, index))?;
@@ -456,9 +502,10 @@ mod tests {
             let t = data.items.get(id).unwrap();
             assert!(gives_stigmas(&data, id, 1), "{id}");
             assert!(!t.tradeable() && !t.sellable(), "{id}");
+            assert!(super::super::warehouse::storable(t), "{id}");
         }
         let cut = data.items.get(140001109).unwrap(); // Crippling Cut, Gladiator (class 1)
-        assert!(cut.tradeable() && cut.sellable());
+        assert!(cut.tradeable() && cut.sellable() && super::super::warehouse::storable(cut));
         assert!(super::super::market::broker_worthy(cut, &[]));
         assert!(stigma_for(cut, 1, false) && stigma_for(cut, 1, true) && !stigma_for(cut, 7, false));
         let mut elyos = cut.clone();

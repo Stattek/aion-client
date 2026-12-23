@@ -136,3 +136,46 @@ fn high_ceilings_are_stored() {
     assert_eq!(nav.ceiling([100.0, 20.0, 10.0]), Some(f32::INFINITY));
     assert!(!nav.through_floor([39.3, 20.0, 100.0], [41.0, 20.0, 10.0]), "open ground partly under the floor");
 }
+
+/// Two platforms 10 m square, 1 m apart, the second at height `z`, with nothing else around.
+fn platforms(z: f32) -> NavMap {
+    let mut solid = ModelMesh { vertices: vec![], triangles: vec![], material: 0, intentions: intention::PHYSICAL };
+    quad(&mut solid, [[10.0, 10.0, 10.0], [20.0, 10.0, 10.0], [20.0, 20.0, 10.0], [10.0, 20.0, 10.0]]);
+    quad(&mut solid, [[21.0, 10.0, z], [31.0, 10.0, z], [31.0, 20.0, z], [21.0, 20.0, z]]);
+    let map = GeoMap::from_parts(1, vec![Instance::new(model(solid), IDENTITY, [1.0; 3], [0.0; 3])], None);
+    let params = BuildParams::default();
+    let (grid, tiles) = build::build_map(&map, &params).unwrap();
+    NavMap::new(NavFile::new(1, params, grid, &tiles))
+}
+
+/// Off a ledge onto another that leads nowhere: only downwards, not to and fro on one height.
+#[test]
+fn no_hopping_between_ledges_of_one_height() {
+    let limits = aion_nav::LeapLimits::default();
+    let from = [15.0, 15.0, 10.0];
+    let level = platforms(10.0);
+    assert!(level.confined(from, 100.0));
+    assert!(level.find_path(from, [26.0, 15.0, 10.0]).is_none(), "two pieces");
+    assert!(level.find_way_off(from, &limits).is_none());
+    let (_, leap) = platforms(7.0).find_way_off(from, &limits).expect("down to the lower one");
+    assert!((leap.to[2] - 7.0).abs() < 0.5, "{leap:?}");
+}
+
+/// Props placed far outside the world don't stretch the tile grid (Inggison, 2026-12-23).
+#[test]
+fn far_props_leave_the_grid_alone() {
+    let mut map = world();
+    let mut prop = ModelMesh { vertices: vec![], triangles: vec![], material: 0, intentions: intention::PHYSICAL };
+    quad(&mut prop, [[0.0, 0.0, 10.0], [50.0, 0.0, 10.0], [50.0, 50.0, 10.0], [0.0, 50.0, 10.0]]);
+    let prop = model(prop);
+    for t in [[-21_400.0, 23_700.0, 0.0], [19_400.0, -24_400.0, 0.0]] {
+        map.instances.push(Instance::new(prop.clone(), IDENTITY, [1.0; 3], t));
+    }
+    let map = GeoMap::from_parts(1, map.instances, None);
+    let (grid, tiles) = build::build_map(&map, &BuildParams::default()).unwrap();
+    assert!(grid.tiles_x <= 71 && grid.tiles_y <= 71, "{grid:?}");
+    assert_eq!(tiles.len(), 2, "only the world's own");
+    // nothing but far props: no map
+    let far = GeoMap::from_parts(1, vec![Instance::new(prop, IDENTITY, [1.0; 3], [-21_400.0, 100.0, 0.0])], None);
+    assert!(build::build_map(&far, &BuildParams::default()).is_err());
+}

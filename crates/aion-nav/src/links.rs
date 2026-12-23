@@ -93,6 +93,10 @@ const OPENING_DZ: f32 = 1.0;
 /// [`NavMap::find_way_off`] looks for landings in bands this high (one tall band would only
 /// find the surface nearest its middle).
 const WAY_OFF_BAND: f32 = 8.0;
+/// A landing that leads nowhere either is only taken this much lower down (m): between ledges of
+/// one height the search would hop for ever (2026-12-23: in the Abyss gate's chamber under
+/// Eltnen's town it jumped between the pieces round the gate's frame, 2 m apart).
+const WAY_OFF_LOWER: f32 = 2.0;
 /// Landings [`NavMap::find_way_off`] checks, lowest first, each this far from the others; one
 /// from which ground this far away can be walked to leads somewhere.
 const WAY_OFF_CHECKS: usize = 12;
@@ -331,7 +335,7 @@ impl NavMap {
     /// Off the piece `from` stands on, wherever that leads: a path to one of its open edges and
     /// a jump, drop or glide from there to ground within the limits that doesn't walk back to
     /// `from`: the lowest that isn't [`Self::confined`] itself (ledges next to a ledge lead
-    /// nowhere, the ground below does), else the lowest.
+    /// nowhere, the ground below does), else the lowest, if that is at least `WAY_OFF_LOWER` down.
     /// For someone with nothing to walk to on their piece; [`Self::find_leap`] wants a goal.
     pub fn find_way_off(&self, from: [f32; 3], limits: &LeapLimits) -> Option<(Vec<[f32; 3]>, Leap)> {
         let reach = limits.glide.map_or(limits.gap, |(_, gap)| gap.max(limits.gap));
@@ -382,7 +386,9 @@ impl NavMap {
             if !self.confined(leap.to, WAY_OFF_LEADS) {
                 return Some((path, leap));
             }
-            fallback.get_or_insert((path, leap));
+            if leap.to[2] <= leap.from[2] - WAY_OFF_LOWER {
+                fallback.get_or_insert((path, leap));
+            }
         }
         fallback
     }

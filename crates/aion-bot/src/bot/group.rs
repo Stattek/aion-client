@@ -860,16 +860,28 @@ impl Bot<'_> {
         self.brain = Some(brain);
         let (task, (at, by_hop)) = (task?, at?);
         let quest = task.quest();
+        // (what the quest collects too: it doesn't show in the vars, and a member picking up item
+        // after item isn't stalled, `coord::STALLED_AFTER`)
+        let items: u64 = self
+            .brain
+            .as_ref()
+            .and_then(|b| b.data().quests.get(quest))
+            .map_or(0, |t| t.collect.iter().map(|(item, _)| self.world.item_count(*item)).sum());
         let progress = self
             .world
             .quest(quest)
-            .map_or(0, |q| (q.status as u64) << 32 | q.vars as u64);
+            .map_or(0, |q| (q.status as u64) << 32 | q.vars as u64)
+            ^ items.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         // (rings are flown alone, and on a timer for the Abyss entry quests: 2026-11-29 a member
         // talked the 70 s timer on and went back to following, 166 times)
         let solo = self.brain.as_ref().is_some_and(|b| b.data().solo(quest))
             || self.in_solo_instance(self.world.world_id)
             // (the one following us is ours alone, and lost if we go after the group)
-            || matches!(task, Task::Rings { .. } | Task::Escort { .. });
+            || matches!(task, Task::Rings { .. } | Task::Escort { .. })
+            // (a work order at our master, 2026-12-22: 537 led its group round the crafting hall,
+            // and 538, 572 followed theirs away with the order taken or even crafted, and handed it
+            // in 25 to 46 min later)
+            || (!self.player_led() && self.brain.as_ref().is_some_and(|b| b.work_order() == Some(quest)));
         let need = self.brain.as_ref().and_then(|b| b.data().group_need(quest));
         let distance = at.distance(&self.world.position);
         Some(Want {
@@ -1020,6 +1032,10 @@ impl Bot<'_> {
             return Ok(GroupTurn::Drive);
         }
         if self.guide != driver {
+            if self.guide.is_none() && COORD.gave_up(gid, me) {
+                let name = driver.and_then(|d| self.world.group.as_ref()?.members.get(&d)?.info.name.clone()).unwrap_or_default();
+                info!(quest = want_quest, driver = %BotName(&name), "our quest gets nowhere: another member drives");
+            }
             debug!(driver = ?driver, "following the group's driver");
         }
         self.guide = driver;

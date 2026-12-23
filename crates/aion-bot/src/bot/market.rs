@@ -3,7 +3,8 @@
 //!
 //! A visit goes to the nearest broker on the map there is a way to (Eltnen's 798045 and 798046 stand
 //! on ground no path joins to the rest of the map: 17 of 87 bots set out for them in vain,
-//! 2026-12-22); with a lot to list and none here, to a map with one, by teleporter or portal
+//! 2026-12-22), on foot or by a flight transport or teleporter on the map (`flight_detour`, as
+//! `move_to_at` takes it; the town has them); with a lot to list and none here, to a map with one, by teleporter or portal
 //! (`travel_to_broker`; not from a group, which stays together). Until a visit `bags` holds the
 //! broker items back from the merchant, unless no broker can be reached. Retail flow: CM_SHOW_DIALOG → the
 //! broker's page → CM_DIALOG_SELECT OPEN_VENDOR (33) → broker window; every broker packet needs
@@ -32,7 +33,7 @@ use tracing::{debug, info, warn};
 use super::jobs::{Ask, JobKind};
 use super::bags::{buffs_for, KINAH, LOW_FREE, NEAR_FREE};
 use super::gear::worth_it;
-use super::{within_reach, Bot, Goal, State, NPC_REACH};
+use super::{within_reach, Bot, Goal, State, FLIGHT_OVERHEAD, NPC_REACH, RUN_SPEED};
 use crate::quests::Location;
 
 /// Listings at most (the fee doubles past 10; the server allows 15).
@@ -105,6 +106,13 @@ pub(super) enum MarketStage {
     Buying(u32),
 }
 
+/// About how far a broker is that only a flight gets to, in meters at running speed (as
+/// `flight_detour` counts): to the transport, the flight, and on from its landing. As the crow
+/// flies it can be right overhead (Eltnen's town over the land around it).
+fn flight_way(from: &Position, start: &Position, seconds: f32, end: &Position, to: &Position) -> f32 {
+    from.distance(start) + seconds * RUN_SPEED + FLIGHT_OVERHEAD + end.distance(to)
+}
+
 /// One visit's progress.
 #[derive(Debug, Default)]
 struct Visit {
@@ -130,6 +138,8 @@ struct Visit {
 #[derive(Debug, Default)]
 pub(super) struct MarketPlan {
     pending: Option<(Broker, Instant)>,
+    /// The planned visit takes a flight.
+    by_flight: bool,
     failed: HashMap<u32, Instant>,
     /// Brokers no path led to: (map, npc) → when we looked.
     cut_off: HashMap<(u32, u32), Instant>,
@@ -297,22 +307,34 @@ fn broker_wanted(test: bool, stacks: usize, free: usize, distance: f32, worth: b
     test || urgent || settle || (worth && distance <= NEAR_BROKER)
 }
 
+/// How a broker is reached: `None` on foot, else by a flight, and how far that is (`flight_way`).
+type Way = Option<f32>;
+
 /// The nearest of `brokers` that `reach` finds a way to, and the nearer ones it finds none to. Looks
-/// no further than the first it can reach (a path search each).
-fn nearest_reachable(mut brokers: Vec<Broker>, here: &Position, mut reach: impl FnMut(&Broker) -> bool) -> (Option<Broker>, Vec<u32>) {
+/// no further than the first it can walk to (a path search each); one only a flight gets to is taken
+/// when there is none to walk to.
+fn nearest_reachable(mut brokers: Vec<Broker>, here: &Position, mut reach: impl FnMut(&Broker) -> Option<Way>) -> (Option<(Broker, Way)>, Vec<u32>) {
     brokers.sort_by(|a, b| a.spot.distance(here).total_cmp(&b.spot.distance(here)));
     let mut cut_off: Vec<u32> = Vec::new();
+    let mut found: Option<(Broker, Way)> = None;
     for b in brokers {
-        if reach(&b) {
-            // (another spot of a broker we can reach: not cut off)
-            cut_off.retain(|npc| *npc != b.npc);
-            return (Some(b), cut_off);
-        }
-        if !cut_off.contains(&b.npc) {
-            cut_off.push(b.npc);
+        match reach(&b) {
+            Some(None) => {
+                found = Some((b, None));
+                break;
+            }
+            Some(Some(way)) => {
+                if found.is_none_or(|(_, best)| best.is_some_and(|w| way < w)) {
+                    found = Some((b, Some(way)));
+                }
+            }
+            None if !cut_off.contains(&b.npc) => cut_off.push(b.npc),
+            None => {}
         }
     }
-    (None, cut_off)
+    // (another spot of a broker we can reach: not cut off)
+    cut_off.retain(|npc| found.is_none_or(|(b, _)| *npc != b.npc));
+    (found, cut_off)
 }
 
 /// Whether a trip to a broker on another map is worth its teleports: only a lot to list is (as
@@ -351,16 +373,21 @@ impl Bot<'_> {
         rows
     }
 
-    /// Whether we can walk to a broker, or to a point near enough to talk to it (as `move_to` does).
-    fn broker_path(&mut self, b: &Broker) -> bool {
-        let Some(nav) = self.nav_map() else { return true };
+    /// The way to a broker: on foot, to it or a point near enough to talk to it, else by a flight
+    /// (as `move_to_at` goes about it).
+    fn broker_path(&mut self, b: &Broker) -> Option<Way> {
+        let Some(nav) = self.nav_map() else { return Some(None) };
         let (from, to) = (self.world.position, b.spot);
         let path = nav.find_path([from.x, from.y, from.z], [to.x, to.y, to.z]).or_else(|| within_reach(&nav, from, to, NPC_REACH));
-        path.is_some_and(|p| !self.route_blocked(from, &p))
+        if path.is_some_and(|p| !self.route_blocked(from, &p)) {
+            return Some(None);
+        }
+        self.flight_detour(&nav, from, to, None, true).map(|f| Some(flight_way(&from, &f.start, f.seconds, &f.end, &to)))
     }
 
-    /// The nearest broker on this map with a way to it; those without one are remembered.
-    fn reachable_broker(&mut self) -> Option<Broker> {
+    /// The nearest broker on this map with a way to it (`nearest_reachable`); those without one are
+    /// remembered.
+    fn reachable_broker(&mut self) -> Option<(Broker, Way)> {
         let brokers = self.brokers();
         let here = self.world.position;
         let map = self.world.world_id;
@@ -375,10 +402,19 @@ impl Bot<'_> {
     /// The broker errand: plan a visit when there is something to list, collect, relist or buy,
     /// and walk to the broker, or travel to a map with one. Returns true when busy with it.
     pub(super) fn market_step(&mut self, s: &Session) -> Result<bool, ClientError> {
-        if self.market.pending.is_some_and(|(_, since)| since.elapsed() > PLAN_FOR) {
+        if let Some((b, _)) = self.market.pending.filter(|(_, since)| since.elapsed() > PLAN_FOR) {
             self.market.pending = None;
+            // (one by flight isn't planned again at once: each try costs kinah)
+            if self.market.by_flight {
+                info!(npc = b.npc, "the flight to the broker took too long: leaving it a while");
+                self.market.cut_off.insert((self.world.world_id, b.npc), Instant::now());
+            }
         }
         if self.market.pending.is_none() {
+            // (its fees come out of the kinah we need to get off this map)
+            if self.needs_fare().is_some() {
+                return Ok(false);
+            }
             if let Some(since) = self.market.away {
                 return self.away_step(s, since);
             }
@@ -406,18 +442,19 @@ impl Bot<'_> {
             if nearest.is_some_and(|d| !broker_wanted(test, stacks, free, d, worth, settle)) {
                 return Ok(false);
             }
-            let Some(b) = self.reachable_broker() else {
+            let Some((b, way)) = self.reachable_broker() else {
                 return self.set_out_for_away_broker(s, test, stacks, free, on_quest);
             };
-            let distance = b.spot.distance(&here);
+            let distance = way.unwrap_or_else(|| b.spot.distance(&here));
             let wanted = broker_wanted(test, stacks, free, distance, worth, settle);
             if !wanted || !self.jobs.ask(JobKind::Broker, Instant::now(), Ask { on_quest, distance, must: test }) {
                 return Ok(false);
             }
             self.market.test = false;
             self.market.away_failed = None;
-            info!(npc = b.npc, stacks, free, kinah = self.kinah_now(), distance = distance as i32, on_quest, test, "going to the broker");
+            info!(npc = b.npc, stacks, free, kinah = self.kinah_now(), distance = distance as i32, by_flight = way.is_some(), on_quest, test, "going to the broker");
             self.market.pending = Some((b, Instant::now()));
+            self.market.by_flight = way.is_some();
         }
         let Some((b, _)) = self.market.pending else { return Ok(false) };
         let visible = self.world.nearest_with_template(&[b.npc], 150.0, &|_| true).map(|n| (n.info.object_id, n.position));
@@ -467,11 +504,12 @@ impl Bot<'_> {
             self.away_failed("it took too long");
             return Ok(false);
         }
-        if let Some(b) = self.reachable_broker() {
-            info!(npc = b.npc, map = self.world.world_id, distance = b.spot.distance(&self.world.position) as i32, "going to the broker");
+        if let Some((b, way)) = self.reachable_broker() {
+            info!(npc = b.npc, map = self.world.world_id, distance = way.unwrap_or_else(|| b.spot.distance(&self.world.position)) as i32, by_flight = way.is_some(), "going to the broker");
             self.market.away = None;
             self.market.away_failed = None;
             self.market.pending = Some((b, Instant::now()));
+            self.market.by_flight = way.is_some();
             // (walked to from the next turn on)
             self.state = State::Idle { until: Instant::now() };
             return Ok(true);
@@ -523,6 +561,7 @@ impl Bot<'_> {
     }
 
     pub(super) fn broker_failed(&mut self) {
+        self.market.away = None;
         if let Some((b, _)) = self.market.pending.take() {
             self.market.failed.insert(b.npc, Instant::now());
         }
@@ -949,14 +988,31 @@ mod tests {
         let mut asked = Vec::new();
         let (found, cut_off) = nearest_reachable(brokers.clone(), &here, |b| {
             asked.push(b.spot.x as i32);
-            b.npc == 2
+            (b.npc == 2).then_some(None)
         });
-        assert_eq!((found.map(|b| b.npc), cut_off), (Some(2), vec![1]));
+        assert_eq!((found.map(|(b, _)| b.npc), cut_off), (Some(2), vec![1]));
         assert_eq!(asked, vec![100, 150, 200], "nearest first, no further than the one it takes");
         // another spot of the same broker can be reached
-        assert_eq!(nearest_reachable(brokers.clone(), &here, |b| b.spot.x == 150.0), (Some(at(1, 150.0)), vec![]));
-        assert_eq!(nearest_reachable(brokers, &here, |_| false), (None, vec![1, 2, 3]));
-        assert_eq!(nearest_reachable(Vec::new(), &here, |_| true), (None, vec![]));
+        assert_eq!(nearest_reachable(brokers.clone(), &here, |b| (b.spot.x == 150.0).then_some(None)), (Some((at(1, 150.0), None)), vec![]));
+        assert_eq!(nearest_reachable(brokers.clone(), &here, |_| None), (None, vec![1, 2, 3]));
+        assert_eq!(nearest_reachable(Vec::new(), &here, |_| Some(None)), (None, vec![]));
+        // one only a flight gets to: when there is none to walk to, the shortest way
+        let one_to_walk_to = |b: &Broker| Some((b.npc != 3).then_some(900.0));
+        assert_eq!(nearest_reachable(brokers.clone(), &here, one_to_walk_to).0.map(|(b, way)| (b.npc, way)), Some((3, None)));
+        let flights = |b: &Broker| (b.npc != 1).then_some(Some(if b.npc == 2 { 900.0 } else { 700.0 }));
+        let (found, cut_off) = nearest_reachable(brokers, &here, flights);
+        assert_eq!((found.map(|(b, way)| (b.npc, way)), cut_off), (Some((3, Some(700.0))), vec![1]));
+    }
+
+    /// Eltnen's town, from the land under it: near as the crow flies, a long way by its flight, so
+    /// no trip for a few stacks.
+    #[test]
+    fn a_broker_overhead_is_far_by_flight() {
+        let p = |x: f32, y: f32, z: f32| Position { x, y, z, heading: 0 };
+        let (here, broker) = (p(400.0, 2650.0, 154.0), p(330.0, 2720.0, 264.0));
+        assert!(here.distance(&broker) < NEAR_BROKER);
+        let way = flight_way(&here, &p(1400.0, 2650.0, 300.0), 60.0, &p(344.0, 2726.0, 264.0), &broker);
+        assert!(way > 1000.0 + 60.0 * RUN_SPEED && !broker_wanted(false, 1, 20, way, true, false), "{way}");
     }
 
     /// Another map's broker only for a lot to list, once an hour at most.

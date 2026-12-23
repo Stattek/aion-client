@@ -22,6 +22,9 @@
 //! And going home (`abroad_step`): on the other race's land (where only the [Spy] quests and
 //! rifts take us) with no quest to advance there, Return or Escape is cast at once, as players
 //! do when their spying is done; the way off is for when both are on cooldown.
+//!
+//! The same for a bot alone that can't pay any way off its map (`Brain::fare_short`): Return is
+//! free. Bound on that very map it needs the kinah instead (`needs_fare`).
 
 use std::time::{Duration, Instant};
 
@@ -32,6 +35,7 @@ use aion_proto::game::cm;
 use aion_proto::game::types::Race;
 use tracing::{debug, info};
 
+use super::bags::KINAH;
 use super::{path_threat, Bot, State, BASE_FLY_TIME, FP_MARGIN, GLIDE_LIMITS};
 use crate::stats::Stats;
 
@@ -94,6 +98,13 @@ pub(super) struct Trap {
     no_way_off_at: Option<Instant>,
     /// On the other race's land with no quest to advance there: due at once.
     abroad: bool,
+    /// Nothing to do here, no kinah for a way off, and bound on another map: due at once.
+    broke: bool,
+    /// Nothing to do here, and the kinah the cheapest way off takes (`needs_fare`).
+    fare: Option<u64>,
+    /// On a piece of navmesh with no way off it, flight time full: due after `LANDED_TRAPPED_FOR`
+    /// (2026-12-23: the Abyss gate's chamber under Eltnen's town).
+    dead_end: bool,
     /// Stuck right after arriving (a broken instance exit, say): due after `LANDED_TRAPPED_FOR`.
     landed: bool,
     /// Testing (`--escape-first`): due at once (after `RETRY_AFTER` between tries) until a cast
@@ -128,6 +139,8 @@ impl Trap {
         self.return_failed = false;
         self.logged = false;
         self.abroad = false;
+        self.broke = false;
+        self.dead_end = false;
     }
 
     /// Stuck right after arriving: nothing here was a way anywhere to begin with. Lasts until we
@@ -155,8 +168,8 @@ impl Trap {
         if self.tried_at.is_some_and(|t| now.duration_since(t) < RETRY_AFTER) {
             return false;
         }
-        let wait = if self.landed { LANDED_TRAPPED_FOR } else { TRAPPED_FOR };
-        self.test || self.abroad || self.since.is_some_and(|t| now.duration_since(t) >= wait)
+        let wait = if self.landed || self.dead_end { LANDED_TRAPPED_FOR } else { TRAPPED_FOR };
+        self.test || self.abroad || self.broke || self.since.is_some_and(|t| now.duration_since(t) >= wait)
     }
 
     fn tried(&mut self, now: Instant) {
@@ -190,6 +203,29 @@ impl Bot<'_> {
             info!(map = self.world.world_id, at = ?self.world.position, "no quest to advance on the other race's land: going home");
         }
         self.trap.abroad = abroad;
+        self.broke_step();
+    }
+
+    /// Nothing to do here, alone, and too poor for any way off this map: Return to the bound
+    /// obelisk when that is on another map; bound here, only kinah helps (2026-12-23: 563, with 129
+    /// kinah in Pernon, and 541, with 1154 in Beluslan and bound there, gained nothing in any run
+    /// since 2026-11-29).
+    fn broke_step(&mut self) {
+        let alone = self.world.group.is_none() && !self.player_led();
+        let fare = self.brain.as_ref().filter(|_| alone).and_then(|b| b.fare_short(&self.world));
+        // (never bound: Return leads to the race's first map)
+        let broke = fare.is_some() && self.world.bind_point.is_none_or(|(map, _)| map != self.world.world_id);
+        if fare.is_some() && self.trap.fare.is_none() {
+            info!(map = self.world.world_id, ?fare, bind = ?self.world.bind_point, returning = broke, "nothing to do here and too poor for any way off this map");
+        }
+        self.trap.fare = fare;
+        self.trap.broke = broke;
+    }
+
+    /// The kinah we are short of for a way off a map with nothing to do for us: sell what we have
+    /// at a merchant, and no broker fees.
+    pub(super) fn needs_fare(&self) -> Option<u64> {
+        self.trap.fare.filter(|fare| self.world.item_count(KINAH) < *fare)
     }
 
     /// About to wander because there is nothing else to do: after `ADRIFT_FOR` of that, off the
@@ -228,6 +264,10 @@ impl Bot<'_> {
                 info!(map = self.world.world_id, ?at, fp, why, "on a piece of navmesh that leads nowhere, and no way off it");
             }
             self.trap.no_way_off_at = Some(now);
+            // (with flight time still coming back a longer glide may do)
+            if glide.is_none() || self.world.max_fp == 0 || self.world.fp >= self.world.max_fp {
+                self.trap.dead_end = true;
+            }
             self.trap.blocked(now);
             return Ok(false);
         };
@@ -268,7 +308,11 @@ impl Bot<'_> {
             self.cant_escape(now, "Return and Escape not ready");
             return Ok(false);
         };
-        let why = if self.trap.abroad { "no way out (abroad)" } else { "no way out" };
+        let why = match (self.trap.abroad, self.trap.broke) {
+            (true, _) => "no way out (abroad)",
+            (_, true) => "no kinah for a way out",
+            _ => "no way out",
+        };
         self.cast_way_out(s, skill, why)?;
         self.trap.tried(now);
         Ok(true)
@@ -326,6 +370,7 @@ impl Bot<'_> {
             Stats::inc(&self.stats.escapes);
             self.trap.test = false;
         }
+        self.trap.fare = None;
         self.trap.cleared();
         self.trap.busy();
     }
@@ -423,6 +468,30 @@ mod tests {
         assert!(!trap.due(t0 + Duration::from_secs(1)));
         assert!(trap.due(t0 + RETRY_AFTER));
         // the teleport home
+        trap.cleared();
+        assert!(!trap.due(t0 + RETRY_AFTER));
+    }
+
+    #[test]
+    fn a_dead_end_is_a_trap_sooner() {
+        let t0 = Instant::now();
+        let mut trap = Trap::new(false);
+        trap.blocked(t0);
+        trap.dead_end = true;
+        assert!(!trap.due(t0 + Duration::from_secs(59)) && trap.due(t0 + LANDED_TRAPPED_FOR));
+        trap.cleared();
+        trap.blocked(t0);
+        assert!(!trap.due(t0 + LANDED_TRAPPED_FOR));
+    }
+
+    #[test]
+    fn too_poor_to_leave_is_due_at_once_until_a_way_out() {
+        let t0 = Instant::now();
+        let mut trap = Trap::new(false);
+        trap.broke = true;
+        assert!(trap.due(t0));
+        trap.tried(t0);
+        assert!(!trap.due(t0 + Duration::from_secs(1)));
         trap.cleared();
         assert!(!trap.due(t0 + RETRY_AFTER));
     }

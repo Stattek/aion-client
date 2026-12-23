@@ -40,7 +40,7 @@ const CUBE_SLOTS: usize = 27;
 /// Go and sell with this few slots left, or with `NEAR_FREE` when a merchant is `NEAR` anyway.
 pub(super) const LOW_FREE: usize = 4;
 pub(super) const NEAR_FREE: usize = 12;
-const NEAR: f32 = 40.0;
+pub(super) const NEAR: f32 = 40.0;
 /// No merchant to sell to and this few slots left: throw away junk until `DISCARD_TO` are free.
 const DISCARD_AT: usize = 2;
 const DISCARD_TO: usize = 5;
@@ -143,8 +143,19 @@ impl BagPlan {
         true
     }
 
-    fn trips_off(&self, map: u32, now: Instant) -> bool {
+    pub(super) fn trips_off(&self, map: u32, now: Instant) -> bool {
         self.no_trips.get(&map).is_some_and(|until| now < *until)
+    }
+
+    /// A sale ended within `within`: the warehouse keeper next door is worth a look (`warehouse`).
+    pub(super) fn just_sold(&self, within: Duration) -> bool {
+        self.last_sale.is_some_and(|t| t.elapsed() < within)
+    }
+
+    /// A slot was freed (an item stored): what the server said about a full cube is over.
+    pub(super) fn slot_freed(&mut self) {
+        self.server_full = None;
+        self.failed_sales = 0;
     }
 }
 
@@ -186,7 +197,7 @@ pub(super) struct Stack {
     breakable: bool,
     keep: bool,
     /// Why it is kept.
-    why: Option<&'static str>,
+    pub(super) why: Option<&'static str>,
     /// Worth more on the broker than at the merchant.
     pub(super) broker: bool,
     /// What it is worth to us (`item_value`): what to keep when room is short.
@@ -440,7 +451,8 @@ impl Bot<'_> {
     /// Whether the merchant leaves the best broker stacks alone: not with the cube full, nor when no
     /// broker can be reached from here (spare stigmas and rare gear go to the merchant then).
     fn hold_for_broker(&self) -> bool {
-        !self.server_full() && !self.market.out_of_reach()
+        // (nor when we need the kinah to get off this map at all)
+        !self.server_full() && !self.market.out_of_reach() && self.needs_fare().is_none()
     }
 
     /// STR_MSG_FULL_INVENTORY: the cube is full whatever we count.
@@ -478,6 +490,10 @@ impl Bot<'_> {
         // one of each stigma, and none for skill groups we already wear
         let worn_groups = self.worn_stigma_groups();
         let mut stigmas_seen: HashSet<u32> = HashSet::new();
+        // (2026-12-23, the user: what is in the warehouse counts too; a copy of a stored one goes,
+        // unless it is the one we are about to wear)
+        let stored: HashSet<u32> = self.world.warehouse.values().map(|(id, _)| *id).collect();
+        let (to_wear, _) = if stored.is_empty() { Default::default() } else { self.stigmas_to_wear() };
         let mut stacks: Vec<(u32, u32, u64)> = self.cube_stacks().collect();
         stacks.sort_unstable();
         stacks
@@ -494,7 +510,8 @@ impl Bot<'_> {
                 } else if t.is_some_and(|t| super::stigma::gives_stigmas(brain.data(), t.id, 1)) {
                     Some("stigma")
                 } else if t.is_some_and(|t| self.stigma_of_our_class(t) && !worn(t, &worn_groups)) {
-                    stigmas_seen.insert(item_id).then_some("stigma")
+                    let spare = stored.contains(&item_id) && !to_wear.contains(&object_id);
+                    (!spare && stigmas_seen.insert(item_id)).then_some("stigma")
                 } else if t.is_none() {
                     (!tight).then_some("unknown")
                 } else {
@@ -551,6 +568,7 @@ impl Bot<'_> {
 
     /// Before the death is handled: one on the way to a merchant counts against those trips.
     pub(super) fn died_on_sale_trip(&mut self) {
+        self.died_on_warehouse_trip();
         let map = self.world.world_id;
         let Some((m, _)) = self.bags.pending else { return };
         if self.bags.trip_death(map, Instant::now()) {
@@ -584,7 +602,9 @@ impl Bot<'_> {
         }
         let on_quest = self.on_quest();
         // (sales that free nothing: no new plan until throwing away resets the count, TODO 34.3)
-        if self.bags.pending.is_none() && (test || (free <= NEAR_FREE && self.bags.failed_sales < 2)) {
+        // too poor to get off this map (`needs_fare`): whatever sells, now
+        let fare = self.needs_fare().is_some();
+        if self.bags.pending.is_none() && (test || ((fare || free <= NEAR_FREE) && self.bags.failed_sales < 2)) {
             let stacks = self.stacks();
             // what the sale would take, not just anything sellable: stacks held for the broker
             // and price-less ones stay (2026-11-29: 141 trips sold nothing, 507 tried 3 merchants
@@ -593,10 +613,10 @@ impl Bot<'_> {
             let stuck = to_drop_on_the_way(&stacks, 1).is_empty();
             // (any merchant at hand sets it off, even if the one with the potions is a bit farther)
             let near = |b: &Self, m: &Merchant| m.spot.distance(&b.world.position) <= NEAR && b.bags.last_sale.is_none_or(|t| t.elapsed() > NEAR_AGAIN_AFTER);
-            let wanted = (sell || test) && self.nearest_merchant().is_some_and(|m| sell_wanted(test, free, near(self, &m), stuck));
+            let wanted = (sell || test) && self.nearest_merchant().is_some_and(|m| fare || sell_wanted(test, free, near(self, &m), stuck));
             if let Some(m) = if wanted { self.merchant_for_sale() } else { None } {
                 let distance = m.spot.distance(&self.world.position);
-                let must = test || (free == 0 && stuck);
+                let must = test || fare || (free == 0 && stuck);
                 if self.jobs.ask(JobKind::Sell, Instant::now(), Ask { on_quest, distance, must }) {
                     info!(npc = m.npc, free, distance = distance as i32, on_quest, test, "bags filling up: going to sell");
                     self.bags.pending = Some((m, Instant::now()));

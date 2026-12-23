@@ -255,9 +255,10 @@ fn no_way_through_the_floor_of_eltnens_abyss_gate() {
     let (_, leap) = nav.find_leap([300.0, 2763.0, 185.7], gate, &glide(45.0, 16.0)).expect("into the chamber");
     assert!((leap.to[2] - 142.8).abs() < 1.0, "{leap:?}");
     assert!(nav.through_floor([290.25, 2769.9, 142.8], [291.2649, 2770.0017, 0.2]));
-    if let Some((_, leap)) = nav.find_way_off([290.02, 2769.15, 142.8], &glide(200.0, 60.0)) {
-        assert!(leap.to[2] > 100.0, "through the chamber's floor: {leap:?}");
-    }
+    // (nor a hop to the next piece round the gate's frame: only the gate or Return leads out)
+    let chamber = [290.02, 2769.15, 142.8];
+    assert!(nav.confined(chamber, 100.0));
+    assert_eq!(nav.find_way_off(chamber, &glide(200.0, 60.0)).map(|(_, leap)| leap), None);
     assert!(!nav.through_floor([345.0, 2720.25, 264.8], [352.4373, 2660.713, 169.48]));
     assert!(!nav.through_floor([321.9, 2797.35, 270.6], [336.45428, 2855.558, 157.98]));
 }

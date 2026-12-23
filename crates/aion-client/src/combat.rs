@@ -489,6 +489,12 @@ impl SkillBook {
         self.held.get(&id).is_some_and(|h| now < h.until)
     }
 
+    /// The monsters we hold now (`is_held`): not the next to fight while another is on us.
+    pub fn held(&self) -> Vec<u32> {
+        let now = Instant::now();
+        self.held.iter().filter(|(_, h)| now < h.until).map(|(id, _)| *id).collect()
+    }
+
     /// A hit between two creatures (SM_ATTACK, SM_CASTSPELL_RESULT), either way round: one we held
     /// that hits or is hit isn't held any more (resisted, woken, or it reaches us from its root).
     /// Not before the hold lands: it swings on until then.
@@ -972,9 +978,10 @@ mod tests {
         assert!(!book.ready_to_cast(1417), "waits a while");
         book.disabled_until.clear();
         book.on_sent(&hold);
-        assert!(!book.is_held(77), "not before the cast is out");
+        assert!(!book.is_held(77) && book.held().is_empty(), "not before the cast is out");
         answered(&mut book, 1417);
         assert!(book.is_held(77));
+        assert_eq!(book.held(), vec![77]);
         assert_eq!(pick(&book, &at(3.0, 100)), Some((1515, SkillTarget::Enemy)), "held: finish the first");
         book.on_hit(77, 1);
         assert!(book.is_held(77), "a swing before it landed");
@@ -982,7 +989,7 @@ mod tests {
         book.on_hit(5, 6);
         assert!(book.is_held(77), "others fighting");
         book.on_hit(1, 77);
-        assert!(!book.is_held(77), "hit: awake");
+        assert!(!book.is_held(77) && book.held().is_empty(), "hit: awake");
     }
 
     /// Against the server data (TODO 38): an area skill waits while another monster is held.

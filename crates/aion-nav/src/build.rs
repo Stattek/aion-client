@@ -14,7 +14,7 @@ use rerecast::{
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-use crate::geo::GeoMap;
+use crate::geo::{GeoMap, WORLD_XY};
 use crate::stitch;
 use crate::{NavError, Result, TileMesh, Tiles};
 
@@ -83,9 +83,14 @@ pub struct TileGrid {
 }
 
 impl TileGrid {
+    /// The tiles over everything on the map that lies where players can be (`WORLD_XY`).
     pub fn for_map(map: &GeoMap, params: &BuildParams) -> Option<Self> {
-        let b = map.bounds();
-        if b.is_empty() {
+        let mut b = map.bounds();
+        for i in 0..2 {
+            b.min[i] = b.min[i].max(WORLD_XY.0);
+            b.max[i] = b.max[i].min(WORLD_XY.1);
+        }
+        if b.min[0] > b.max[0] || b.min[1] > b.max[1] {
             return None;
         }
         let ts = params.tile_size();
@@ -222,13 +227,21 @@ pub fn build_tile(map: &GeoMap, params: &BuildParams, grid: &TileGrid, tx: u32, 
         .map_err(|e| err("detail", format!("{e:?}")))?;
     let mut tile = convert(&poly, &detail);
     tile.ceilings = ceilings(&tile, &chf, &high);
-    // catch bad meshes at build time rather than in every bot
-    for _ in 0..16 {
+    make_valid(tile).map_err(|e| err("validate", format!("{e:?}")))
+}
+
+/// Catches bad meshes at build time rather than in every bot: takes out the polygons landmass
+/// refuses until it takes the rest; `None` when nothing is left. Every round takes something out,
+/// so it ends. (Until 2026-12-23 it gave up after 16 rounds without looking at what the last one
+/// left: a tile with 16 bad polygons was lost whole.)
+fn make_valid(mut tile: TileMesh) -> std::result::Result<Option<TileMesh>, landmass::ValidationError> {
+    use landmass::ValidationError::*;
+    while !tile.polygons.is_empty() {
         match tile.to_landmass().validate() {
             Ok(_) => return Ok(Some(tile)),
             // a degenerate polygon: lose just that one
-            Err(landmass::ValidationError::ConcavePolygon(i)) => {
-                debug!(tx, ty, polygon = i, "dropping a concave polygon");
+            Err(e @ (ConcavePolygon(i) | NotEnoughVerticesInPolygon(i) | InvalidVertexIndexInPolygon(i) | DegenerateEdgeInPolygon(i))) => {
+                debug!("dropping a polygon: {e:?}");
                 tile.polygons.remove(i);
                 tile.areas.remove(i);
                 tile.ceilings.remove(i);
@@ -237,16 +250,16 @@ pub fn build_tile(map: &GeoMap, params: &BuildParams, grid: &TileGrid, tx: u32, 
                 }
             }
             // a degenerate detail triangle: fall back to the polygons' own heights
-            Err(e @ landmass::ValidationError::HeightMeshError(_)) if !tile.height_polygons.is_empty() => {
-                debug!(tx, ty, "dropping detail mesh: {e:?}");
+            Err(e @ HeightMeshError(_)) if !tile.height_polygons.is_empty() => {
+                debug!("dropping detail mesh: {e:?}");
                 tile.height_polygons.clear();
                 tile.height_vertices.clear();
                 tile.height_triangles.clear();
             }
-            Err(e) => return Err(err("validate", format!("{e:?}"))),
+            Err(e) => return Err(e),
         }
     }
-    Err(err("validate", "too many bad polygons".into()))
+    Ok(None)
 }
 
 /// rerecast meshes to the stored tile format, in Aion coordinates
@@ -372,6 +385,31 @@ fn ceiling_at(chf: &CompactHeightfield, high: &HighCeilings, p: [f32; 3]) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// However many polygons are bad, the good ones stay, the last one taken out included.
+    #[test]
+    fn bad_polygons_are_taken_out_one_by_one() {
+        let mut tile = TileMesh::default();
+        for i in 0..21u16 {
+            let (x, v) = (i as f32 * 3.0, i * 3);
+            tile.vertices.extend([[x, 0.0, 0.0], [x + 2.0, 0.0, 0.0], [x, 2.0, 0.0]]);
+            // clockwise, one with an edge of no length, and the good one last
+            tile.polygons.push(match i {
+                20 => vec![v, v + 1, v + 2],
+                7 => vec![v, v, v + 1],
+                _ => vec![v, v + 2, v + 1],
+            });
+            tile.areas.push(0);
+            tile.ceilings.push(i as f32);
+        }
+        let mut bad = tile.clone();
+        let fixed = make_valid(tile).unwrap().unwrap();
+        assert_eq!((fixed.polygons, fixed.ceilings, fixed.areas), (vec![vec![60, 61, 62]], vec![20.0], vec![0]));
+        bad.polygons.pop();
+        bad.areas.pop();
+        bad.ceilings.pop();
+        assert_eq!(make_valid(bad).unwrap(), None, "nothing left");
+    }
 
     #[test]
     fn high_ceilings_count_only_when_they_cover_the_whole_polygon() {

@@ -106,7 +106,7 @@ fn gauge(label: &'static str, p: u32, width: usize, color: Color) -> Vec<Span<'s
     ]
 }
 
-/// Each activity's own color (256-color palette: 16 colors aren't enough for 18). Errands to
+/// Each activity's own color (256-color palette: 16 colors aren't enough for 19). Errands to
 /// NPCs are warm, fights red/pink, group work blue/purple, gathering and crafting earthy, and
 /// idle, offline grey.
 pub fn activity_color(a: Activity) -> Color {
@@ -117,6 +117,7 @@ pub fn activity_color(a: Activity) -> Color {
         Activity::Instance => 141,    // purple
         Activity::Sell => 220,        // gold
         Activity::Broker => 214,      // orange
+        Activity::Warehouse => 173,   // copper
         Activity::CoinShop => 229,    // pale yellow
         Activity::Train => 51,        // cyan
         Activity::Gather => 106,      // olive

@@ -195,7 +195,8 @@ pub struct QuestScript {
     /// Flying rings to pass (`registerOnPassFlyingRings`).
     pub rings: Vec<String>,
     /// Quest var 0 steps a ring pass takes us on from (`onPassFlyingRingEvent` →
-    /// `changeQuestStep(env, from, …)`): the steps of a ring run (1044/2042: 2-7, on a timer).
+    /// `changeQuestStep(env, from, …)`): the steps of a ring run (1044/2042: 2-7, 1354: 1-7, on a
+    /// timer).
     pub ring_vars: Vec<u8>,
     /// Windstream ids (path × 1000 + n) whose entry the handler checks (`onEnterWindStreamEvent`).
     pub windstreams: Vec<u32>,
@@ -1133,6 +1134,20 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
                 let Ok(from) = c[1].parse::<u8>() else { continue };
                 if !s.ring_vars.contains(&from) {
                     s.ring_vars.push(from);
+                }
+            }
+            // computed (1354: `rings[questVar - 1].equals(flyingRing)`, one step per ring of the
+            // array, in its order)
+            static RE_RING_INDEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\w+)\[\s*\w+\s*-\s*(\d+)\s*\]\s*\.equals\(").unwrap());
+            static RE_STEP_ON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"changeQuestStep\(env,\s*(\w+),\s*(\w+)\s*\+\s*1\b").unwrap());
+            if RE_STEP_ON.captures_iter(body).any(|c| c[1] == c[2]) {
+                for c in RE_RING_INDEX.captures_iter(body) {
+                    let (Some(rings), Ok(first)) = (str_arrays.get(&c[1]), c[2].parse::<u8>()) else { continue };
+                    for from in (first..).take(rings.len()) {
+                        if !s.ring_vars.contains(&from) {
+                            s.ring_vars.push(from);
+                        }
+                    }
                 }
             }
         }

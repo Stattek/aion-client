@@ -8,12 +8,19 @@
 //! master. A failed craft uses up its materials, so an order can run out of the given ones:
 //! it is given up then (CM_DELETE_QUEST) and taken again later.
 //!
+//! While quests are left to do (`CraftPlan::quests_left`) crafting gets `CRAFT_MOST` an hour, not
+//! counting walks (2026-12-22: 557 and 565 stood at their tools for 17 of 65 min and earned next to
+//! nothing; the user: count the trip separately). Orders follow each other at the master; one isn't
+//! walked to when that takes longer than the crafting it is for. A bot in a group does its order on
+//! its own (`Bot::my_want`), the others go on.
+//!
 //! Crafting (`CraftService`): CM_CRAFT at the craft's tool (a static object, within 5 m) →
 //! SM_CRAFT_UPDATE every step until 5 (made) or 6 (failed); 4 is a refusal or a cancel.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use aion_client::movement::RUN_SPEED;
 use aion_client::{ClientError, Session};
 use aion_data::professions;
 use aion_data::recipes;
@@ -21,7 +28,7 @@ use aion_proto::game::cm;
 use aion_proto::game::sm::quest_status;
 use tracing::{debug, info, warn};
 
-use super::jobs::{Ask, JobKind};
+use super::jobs::{Ask, JobKind, ERRAND_DETOUR};
 use super::{Bot, State};
 use crate::stats::Stats;
 
@@ -32,6 +39,18 @@ const ORDERS_PER_VISIT: u32 = 5;
 const ORDER_KINAH_SHARE: u64 = 4;
 /// An order that got stuck or was refused isn't taken again for this long.
 const ORDER_RETRY: Duration = Duration::from_secs(10 * 60);
+/// With quests to do, at most this much crafting (at the tool) …
+const CRAFT_MOST: Duration = Duration::from_secs(15 * 60);
+/// … within this long.
+const CRAFT_WINDOW: Duration = Duration::from_secs(60 * 60);
+/// About what an order takes at the tool (2026-12-22: 1.7 to 2.5 min).
+const ORDER_TIME: Duration = Duration::from_secs(120);
+/// A walk is about this much longer than the straight line.
+const WALK_FACTOR: f32 = 1.3;
+/// No quest task for this long: nothing left to do but craft.
+const NO_QUEST_AFTER: Duration = Duration::from_secs(60);
+/// An order on the master's map without anything crafted for this long is given back.
+const ORDER_STUCK: Duration = Duration::from_secs(15 * 60);
 /// No SM_CRAFT_UPDATE for this long: the craft isn't running.
 const CRAFT_TIMEOUT: Duration = Duration::from_secs(15);
 /// The crafts by bot index: alchemy twice (it makes most of the craftable quest items).
@@ -61,12 +80,73 @@ pub(super) struct CraftPlan {
     bad_orders: HashMap<u32, Instant>,
     /// Testing (`--craft-first`): go to the master's map for a work order right away.
     test: bool,
+    /// The craft running at the tool, since when; the ones over: when, and how long they took.
+    started: Option<Instant>,
+    spent: Vec<(Instant, Duration)>,
+    /// No quest but work orders to do, since when.
+    no_quest: Option<Instant>,
+    /// The order in progress here, and when it last got on (taken up, an item crafted).
+    order: Option<(u32, Instant)>,
 }
 
 impl CraftPlan {
     pub(super) fn new(test: bool) -> Self {
         Self { test, ..Default::default() }
     }
+
+    /// The craft at the tool is over (made, failed, cancelled).
+    fn craft_over(&mut self, now: Instant) {
+        if let Some(t) = self.started.take() {
+            self.spent.push((now, now.duration_since(t)));
+        }
+        if let Some((_, t)) = self.order.as_mut() {
+            *t = now;
+        }
+    }
+
+    /// Crafting time left in this hour.
+    fn time_left(&mut self, now: Instant) -> Duration {
+        self.spent.retain(|(t, _)| now.duration_since(*t) < CRAFT_WINDOW);
+        CRAFT_MOST.saturating_sub(self.spent.iter().map(|(_, d)| *d).sum())
+    }
+
+    /// What the bot is at: `Some(true)` a quest of its own or the group's, `Some(false)` nothing (it
+    /// hunts), `None` a work order, which tells nothing.
+    fn note_quest(&mut self, on_quest: Option<bool>, now: Instant) {
+        match on_quest {
+            Some(true) => self.no_quest = None,
+            Some(false) => {
+                self.no_quest.get_or_insert(now);
+            }
+            None => {}
+        }
+    }
+
+    /// Whether quests are left to do: assumed until there was none for `NO_QUEST_AFTER`.
+    fn quests_left(&self, now: Instant) -> bool {
+        self.no_quest.is_none_or(|t| now.duration_since(t) < NO_QUEST_AFTER)
+    }
+
+    /// Whether the order `quest` got nowhere for `ORDER_STUCK`.
+    fn order_stuck(&mut self, quest: Option<u32>, now: Instant) -> bool {
+        match (quest, self.order) {
+            (None, _) => {
+                self.order = None;
+                false
+            }
+            (Some(q), Some((o, t))) if o == q => now.duration_since(t) >= ORDER_STUCK,
+            (Some(q), _) => {
+                self.order = Some((q, now));
+                false
+            }
+        }
+    }
+}
+
+/// Whether a walk of `distance` to the master is worth it: no longer than the crafting it is for,
+/// what is `left` of the hour's time and `orders` still to do.
+fn worth_the_walk(distance: f32, left: Duration, orders: u32) -> bool {
+    distance <= ERRAND_DETOUR || distance * WALK_FACTOR / RUN_SPEED <= left.min(ORDER_TIME * orders).as_secs_f32()
 }
 
 /// The work order to take: of those `(quest, skillpoint, cost of the materials to buy)` at or
@@ -115,6 +195,26 @@ impl Bot<'_> {
         self.travel.as_ref().and_then(|t| t.data.quests.get(quest)).is_some_and(|t| t.collect.iter().any(|(item, _)| self.world.item_count(*item) > 0))
     }
 
+    /// We hold everything the order wants: only the hand-in is left.
+    fn order_ready(&self, quest: u32) -> bool {
+        self.world.quest(quest).is_some_and(|q| q.status == quest_status::REWARD)
+            || self.travel.as_ref().and_then(|t| t.data.quests.get(quest)).is_some_and(|t| t.collect.iter().all(|(item, n)| self.world.item_count(*item) >= *n as u64))
+    }
+
+    /// For `CraftPlan::note_quest`: what we did last turn.
+    fn quest_now(&self) -> Option<bool> {
+        // (following the group's driver: the group's quests)
+        if self.guide.is_some() && self.world.group.is_some() {
+            return Some(true);
+        }
+        match self.quest_task.as_ref().map(|t| t.quest()) {
+            Some(q) if self.travel.as_ref().is_some_and(|t| t.data.recipes.work_orders.contains_key(&q)) => None,
+            Some(q) => Some(q != 0),
+            None if self.brain.as_ref().is_some_and(|b| b.work_order().is_some()) => None,
+            None => Some(false),
+        }
+    }
+
     /// A work order of our craft we have started.
     fn active_order(&self, craft: u16) -> Option<u32> {
         let data = &self.travel.as_ref()?.data;
@@ -131,6 +231,9 @@ impl Bot<'_> {
     /// (`--craft-first`: the trip to the master's map).
     pub(super) fn craft_step(&mut self, s: &Session) -> Result<bool, ClientError> {
         let Some(craft) = self.gathering.craft else { return Ok(false) };
+        let now = Instant::now();
+        let at_quest = self.quest_now();
+        self.crafting.note_quest(at_quest, now);
         if !self.crafting.asked_recipes {
             self.crafting.asked_recipes = true;
             s.send(cm::recipe_list())?;
@@ -152,6 +255,7 @@ impl Bot<'_> {
         let here = level > 0 && masters.iter().any(|(_, m, _)| *m == map);
         if !here {
             self.crafting.visit = None;
+            self.crafting.order = None;
             if let Some(b) = self.brain.as_mut() {
                 b.set_work_order(None);
             }
@@ -172,7 +276,9 @@ impl Bot<'_> {
                 0
             }
         };
-        let pick = if done >= ORDERS_PER_VISIT || professions::capped(level) {
+        let quests_left = self.crafting.quests_left(now) && !self.crafting.test;
+        let left = if quests_left { self.crafting.time_left(now) } else { CRAFT_MOST };
+        let pick = if done >= ORDERS_PER_VISIT || professions::capped(level) || left.is_zero() {
             None
         } else {
             pick_order(self.orders_here(craft).into_iter(), level, self.world.item_count(KINAH))
@@ -181,11 +287,24 @@ impl Bot<'_> {
         // one we haven't crafted for yet makes way for a higher one, or for the end of the visit
         let mut active = self.active_order(craft);
         if let Some(quest) = active.filter(|q| Some(*q) != pick && !self.order_begun(*q)) {
-            debug!(quest, ?pick, done, "giving the taken-again work order back");
+            debug!(quest, ?pick, done, craft_left_s = left.as_secs(), "giving the taken-again work order back");
             s.send(cm::delete_quest(quest))?;
             self.crafting.bad_orders.insert(quest, Instant::now());
             active = None;
             if pick.is_none() {
+                if let Some(b) = self.brain.as_mut() {
+                    b.set_work_order(None);
+                }
+                return Ok(false);
+            }
+        }
+        // one that got nowhere (never one that only needs handing in, nor mid-craft: no turns then)
+        if self.crafting.order_stuck(active, now) {
+            if let Some(quest) = active.filter(|q| !self.order_ready(*q)) {
+                warn!(quest, "work order gets nowhere: giving it back");
+                s.send(cm::delete_quest(quest))?;
+                self.crafting.bad_orders.insert(quest, now);
+                self.crafting.order = None;
                 if let Some(b) = self.brain.as_mut() {
                     b.set_work_order(None);
                 }
@@ -198,8 +317,11 @@ impl Bot<'_> {
             (None, Some(quest)) => {
                 let here = self.world.position;
                 let distance = masters.iter().filter(|(_, m, _)| *m == map).map(|(_, _, spot)| spot.distance(&here)).fold(f32::MAX, f32::min);
-                let ask = Ask { on_quest: self.on_quest(), distance, must: self.crafting.test };
-                self.jobs.ask(JobKind::WorkOrder, Instant::now(), ask).then_some(quest)
+                // (the next one of this visit follows at once, with the master at hand: a detour)
+                let on_quest = self.on_quest() || (done > 0 && distance <= ERRAND_DETOUR);
+                let ask = Ask { on_quest, distance, must: self.crafting.test };
+                let worth = !quests_left || worth_the_walk(distance, left, ORDERS_PER_VISIT - done);
+                (worth && self.jobs.ask(JobKind::WorkOrder, now, ask)).then_some(quest)
             }
             (_, pick) => pick,
         };
@@ -247,6 +369,7 @@ impl Bot<'_> {
         self.face(s, &at)?;
         debug!(quest, recipe, product = r.product, tool = template, "crafting");
         s.send(cm::craft(template, recipe, object_id, &materials))?;
+        self.crafting.started = Some(now);
         Ok(State::Crafting { quest, recipe, since: now })
     }
 
@@ -254,6 +377,9 @@ impl Bot<'_> {
     pub(super) fn on_craft(&mut self, action: u8) {
         let State::Crafting { quest, recipe, .. } = self.state else { return };
         let now = Instant::now();
+        if matches!(action, 4..=7) {
+            self.crafting.craft_over(now);
+        }
         match action {
             5 => {
                 debug!(quest, recipe, "crafted");
@@ -285,6 +411,7 @@ impl Bot<'_> {
         let State::Crafting { quest, recipe, since } = self.state else { return };
         if since.elapsed() > CRAFT_TIMEOUT {
             warn!(quest, recipe, "no word from the server about our craft");
+            self.crafting.started = None;
             if let Some(b) = self.brain.as_mut() {
                 b.failed(quest, "craft unanswered");
             }
@@ -316,6 +443,64 @@ pub(super) fn tool_of(data: &aion_data::GameData, recipe: u32) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (TODO 39) 15 min at the tool an hour while quests are left, walks not counted.
+    #[test]
+    fn crafting_time_is_limited() {
+        let t0 = Instant::now();
+        let at = |m: u64| t0 + Duration::from_secs(60 * m);
+        let mut p = CraftPlan::default();
+        assert_eq!(p.time_left(t0), CRAFT_MOST);
+        // six orders of 2 min each, with 5 min of walking between
+        for i in 0..6 {
+            p.started = Some(at(7 * i));
+            p.craft_over(at(7 * i + 2));
+        }
+        assert_eq!(p.time_left(at(40)), Duration::from_secs(3 * 60));
+        p.started = Some(at(40));
+        p.craft_over(at(44));
+        assert_eq!(p.time_left(at(44)), Duration::ZERO, "an order begun may go over a little");
+        // the first ones are an hour old
+        assert_eq!(p.time_left(at(70)), Duration::from_secs(3 * 60));
+        p.craft_over(at(70));
+        assert_eq!(p.spent.len(), 5, "no craft was running");
+    }
+
+    #[test]
+    fn walks_no_longer_than_the_crafting() {
+        assert!(worth_the_walk(900.0, CRAFT_MOST, 5));
+        // 900 m is over 3 min: not for one order, nor for the last minute
+        assert!(!worth_the_walk(900.0, CRAFT_MOST, 1) && !worth_the_walk(900.0, Duration::from_secs(60), 5));
+        assert!(worth_the_walk(80.0, Duration::from_secs(5), 1), "at hand");
+    }
+
+    /// Quests are taken to be left until there was none for a minute; a work order says nothing.
+    #[test]
+    fn quests_left_to_do() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut p = CraftPlan::default();
+        assert!(p.quests_left(t0), "just logged in");
+        p.note_quest(Some(false), t0);
+        assert!(p.quests_left(at(30)) && !p.quests_left(at(60)));
+        p.note_quest(None, at(70));
+        assert!(!p.quests_left(at(300)), "crafting meanwhile");
+        p.note_quest(Some(true), at(301));
+        assert!(p.quests_left(at(9000)));
+    }
+
+    #[test]
+    fn a_stuck_order_is_given_back() {
+        let t0 = Instant::now();
+        let at = |m: u64| t0 + Duration::from_secs(60 * m);
+        let mut p = CraftPlan::default();
+        assert!(!p.order_stuck(Some(5406), t0) && !p.order_stuck(Some(5406), at(14)));
+        // an item crafted: the time starts over
+        p.craft_over(at(14));
+        assert!(!p.order_stuck(Some(5406), at(28)) && p.order_stuck(Some(5406), at(29)));
+        // another order, or none
+        assert!(!p.order_stuck(Some(5407), at(30)) && !p.order_stuck(None, at(60)) && !p.order_stuck(Some(5407), at(61)));
+    }
 
     #[test]
     fn the_highest_order_we_can_do_and_pay() {

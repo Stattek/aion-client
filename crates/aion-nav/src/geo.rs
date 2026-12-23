@@ -317,6 +317,12 @@ impl TriSoup {
 /// Flag on a placement's type byte: its scale is 1 and not stored.
 const UNIT_SCALE: u8 = 0x80;
 
+/// Where players can be, with a margin (m): the server clamps x and y to 0..world size
+/// (`WorldMap2DInstance`), and the largest map is 4096 m. Misplaced props lie far outside
+/// (Inggison, 2026-12-23: from -21420 to 19500), and a tile grid spanning them has 548 000 tiles
+/// for a map of 2 700.
+pub(crate) const WORLD_XY: (f32, f32) = (-60.0, 4096.0 + 60.0);
+
 /// Index cell size for instance lookups.
 const GRID: f32 = 64.0;
 
@@ -425,8 +431,10 @@ impl GeoMap {
             }
             let (x0, y0) = grid_cell(inst.bounds.min[0], inst.bounds.min[1]);
             let (x1, y1) = grid_cell(inst.bounds.max[0], inst.bounds.max[1]);
-            for gx in x0..=x1 {
-                for gy in y0..=y1 {
+            // (one cell more than tiles ask for; a broken placement would fill the memory)
+            let (lo, hi) = (grid_cell(WORLD_XY.0, 0.0).0 - 1, grid_cell(WORLD_XY.1, 0.0).0 + 1);
+            for gx in x0.max(lo)..=x1.min(hi) {
+                for gy in y0.max(lo)..=y1.min(hi) {
                     self.grid.entry((gx, gy)).or_default().push(i as u32);
                 }
             }

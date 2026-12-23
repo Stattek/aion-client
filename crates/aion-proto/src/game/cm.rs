@@ -476,6 +476,8 @@ pub mod dialog_action {
     pub const BUY: u16 = 2;
     /// Merchant "sell": the server answers with SM_SELL_ITEM.
     pub const SELL: u16 = 3;
+    /// Warehouse keeper: opens the character (and account) warehouse, to store and to take out.
+    pub const DEPOSIT_CHAR_WAREHOUSE: u16 = 26;
     /// Broker: opens its window; the broker packets need it targeted.
     pub const OPEN_VENDOR: u16 = 33;
     /// Teleporter "flight and teleport": the server answers with SM_TELEPORT_MAP.
@@ -587,6 +589,16 @@ pub fn buy_broker_item(broker: u32, listing: u32, count: u64) -> Vec<u8> {
 pub fn split_item(source: u32, count: u64, source_storage: u8, destination: u32, destination_storage: u8, slot: u16) -> Vec<u8> {
     let mut w = client_packet(cm::SPLIT_ITEM);
     w.u32(source).u64(count).u8(source_storage).u32(destination).u8(destination_storage).u16(slot);
+    w.into_inner()
+}
+
+/// CM_MOVE_ITEM: u32 item object id, u8 from storage, u8 to storage (0 = cube, 1 = character
+/// warehouse, `sm::CHARACTER_WAREHOUSE`), u16 slot; the whole stack. 0xFFFF: onto stacks of the same
+/// item first, then the first free slot (`ItemMoveService.moveItem`). A warehouse has to be open
+/// (`dialog_action::DEPOSIT_CHAR_WAREHOUSE`), for taking out too.
+pub fn move_item(object_id: u32, from: u8, to: u8, slot: u16) -> Vec<u8> {
+    let mut w = client_packet(cm::MOVE_ITEM);
+    w.u32(object_id).u8(from).u8(to).u16(slot);
     w.into_inner()
 }
 

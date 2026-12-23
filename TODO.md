@@ -1082,3 +1082,27 @@ Bot behaviour still to build, in order.
     the 2026-12-22 run.
     Live checks: `buying potions`; `holding another monster`; casts of Remove Shock followed by a 3 s gap; `waiting for the
     group` never for long; `nearest_m` in `killed by`; `taking a flight transport quest=0` without ping-pong; level 40+ deaths.
+39. **Deadly errands, stranded bots, warehouse** (2026-12-23, still from the run of 2026-12-22, logs/aion-bots-20261222-200650.log).
+    Found: 48 of the 92 level 40+ deaths counted in 38 happened on trips to a broker (510, 518, 530, 404: 1 to 2.6 km, all
+    hour, one visit between them); 38 took them for hunting deaths.
+    Built (unit/data-tested, quest audit identical to 5821de5, NOT live-tested):
+    1. **Deadly errands**: 2 deaths within 30 min on a broker, coin shop, master or warehouse trip call that job off for an
+       hour, unless its place is at hand (`JobQueue::died`). Merchants have it by map since 37.
+    2. **Too poor to leave**: 541 (1154 kinah, Beluslan, 2500 needed) and 563 (129 in Pernon, 500 needed) stood still run
+       after run. Bound elsewhere: Return at once; else sell what we can and pay no broker fees (`Bot::needs_fare`). Alone with
+       nothing to do on a map 5+ levels above us: to the map that suits us best (`Brain::leave_task`).
+    3. **Stalled quests**: "no path" to an NPC holds only near where it was found (1498); a monster with 1-2 spawn spots is
+       waited for up to 6 min (24021); inside an instance its quests go first (1469); 1354's computed ring steps are read.
+    4. **Drivers**: a goal driven 10 min without progress goes behind the other members' for 30 min (`coord::STALLED_AFTER`).
+    5. **Work orders**: 15 min at the tool per hour while quests are left, walks not counted; no walk longer than the crafting
+       it is for; done alone, not left open to follow the group; one stuck for 15 min is given back.
+    6. **Warehouse** (`warehouse.rs`): class stigmas for later and unopened bundles, with the cube nearly full; what is stored
+       counts as a copy. Contents come at login. Only keepers on the map we are on.
+    7. **Leftovers**: a held monster is no target while another is on us (`next_threat`); brokers reached by flight; dead ends on
+       the navmesh are trapped after 60 s; the builder's grid keeps to the map and `make_valid` finishes. No rebuild needed.
+    Skill gathering needed no change: it only takes nodes within 25 m of the way.
+    Closed: 511's soul bind (36); 549 earns XP again (22.7: 132 k in the run).
+    Still open: 508's 41-minute work order; whether 541 has 2500 kinah worth of loot; 1354 needs ~9 m/s in the air; stored
+    stigmas nobody wears fill the 24 slots in time; fighting whole packs alone.
+    Live checks: `keeps killing us: no such trips`; `too poor for any way off this map`, then 541 and 563 with XP; `our quest gets
+    nowhere: another member drives`; work orders per hour; warehouse visits that move something, once per trip.

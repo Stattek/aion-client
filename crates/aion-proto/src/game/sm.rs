@@ -298,6 +298,9 @@ pub mod quest_status {
     pub const LOCKED: u8 = 6;
 }
 
+/// `StorageType.REGULAR_WAREHOUSE`: the character warehouse, in the warehouse packets and CM_MOVE_ITEM.
+pub const CHARACTER_WAREHOUSE: u8 = 1;
+
 /// An inventory entry: object id, item template id and stack size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InventoryItem {
@@ -451,6 +454,15 @@ pub enum ServerPacket {
     /// `equipped`: the slot mask after an equip/unequip (0 = taken off), when the update says.
     InventoryUpdate { object_id: u32, count: Option<u64>, equipped: Option<u64>, state: Option<ItemState> },
     DeleteItem { object_id: u32 },
+    /// The character warehouse: SM_WAREHOUSE_INFO at login and after an expansion (`replace` on the
+    /// first packet of a filled one, `expansions`: 8 slots each on top of 24) and
+    /// SM_WAREHOUSE_ADD_ITEM. Account and legion warehouses, pet bags and house storage use the same
+    /// packets: those come as `Other`.
+    WarehouseItems { replace: bool, expansions: Option<u8>, items: Vec<InventoryItem> },
+    /// Stack size change in the character warehouse (SM_WAREHOUSE_UPDATE_ITEM).
+    WarehouseUpdate { object_id: u32, count: Option<u64> },
+    /// Taken out of the character warehouse (SM_DELETE_WAREHOUSE_ITEM).
+    WarehouseDelete { object_id: u32 },
     /// Use bar of an object (quest objects, chests): `action` 1 = started (runs `time_ms`), 2 = ended or cancelled.
     UseObject { player: u32, target: u32, time_ms: u32, action: u8 },
     /// A player in sight, or ourselves after a move on the same map (revive at a bind point here,
@@ -1026,6 +1038,46 @@ impl ServerPacket {
                 ServerPacket::InventoryUpdate { object_id, count: b.count, equipped: b.equipped, state: b.state }
             }
             sm::DELETE_ITEM => ServerPacket::DeleteItem { object_id: r.u32()? },
+            sm::WAREHOUSE_INFO | sm::WAREHOUSE_ADD_ITEM => {
+                if r.u8()? != CHARACTER_WAREHOUSE {
+                    return Ok(ServerPacket::Other { index });
+                }
+                let (replace, expansions) = if index == sm::WAREHOUSE_INFO {
+                    let first = r.u8()? == 1;
+                    let expansions = r.u8()?;
+                    r.skip(2)?;
+                    (first, Some(expansions))
+                } else {
+                    r.skip(2)?; // `ItemAddType`
+                    (false, None)
+                };
+                let n = r.u16()?;
+                let mut items = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    let object_id = r.u32()?;
+                    let item_id = r.u32()?;
+                    r.skip(1)?;
+                    r.str_z()?;
+                    let b = item_blob(&mut r)?;
+                    r.skip(2)?; // slot
+                    items.push(InventoryItem { object_id, item_id, count: b.count.unwrap_or(1), equipped: 0, state: b.state });
+                }
+                ServerPacket::WarehouseItems { replace, expansions, items }
+            }
+            sm::WAREHOUSE_UPDATE_ITEM => {
+                let object_id = r.u32()?;
+                if r.u8()? != CHARACTER_WAREHOUSE {
+                    return Ok(ServerPacket::Other { index });
+                }
+                r.str_z()?;
+                ServerPacket::WarehouseUpdate { object_id, count: item_blob(&mut r)?.count }
+            }
+            sm::DELETE_WAREHOUSE_ITEM => {
+                if r.u8()? != CHARACTER_WAREHOUSE {
+                    return Ok(ServerPacket::Other { index });
+                }
+                ServerPacket::WarehouseDelete { object_id: r.u32()? }
+            }
             sm::PLAYER_INFO => {
                 let (x, y, z) = (r.f32()?, r.f32()?, r.f32()?);
                 let object_id = r.u32()?;
@@ -1797,6 +1849,50 @@ mod tests {
         assert!(!replace);
         assert_eq!(items[0], InventoryItem { object_id: 10, item_id: 182200001, count: 3, equipped: 0, state: None });
         assert_eq!(items[1].count, 1);
+    }
+
+    /// The bytes of `SM_WAREHOUSE_*.writeImpl` on Beyond Aion.
+    #[test]
+    fn warehouse_packets() {
+        let mut general = Writer::new();
+        general.u8(0).u16(0).u64(3).str_z("").u8(0).u32(0).u32(0).u32(0).u16(0).u32(0).u16(18);
+        let general = general.into_inner();
+        // `writeItemInfo`: D object, D item, C 0, S name, blob, H slot
+        let item = |w: &mut Writer, object: u32, item: u32| {
+            w.u32(object).u32(item).u8(0).str_z("bundle").u16(general.len() as u16).bytes(&general).u16(0xffff);
+        };
+        let entry = |object_id, item_id| InventoryItem { object_id, item_id, count: 3, equipped: 0, state: None };
+        // SM_WAREHOUSE_INFO: C type, C first, C expansions, C 1, C 0 (H 0 when empty), H n, items
+        let mut w = Writer::new();
+        w.u8(1).u8(1).u8(2).u8(1).u8(0).u16(2);
+        item(&mut w, 10, 188053783);
+        item(&mut w, 11, 188053785);
+        let ServerPacket::WarehouseItems { replace, expansions, items } = ServerPacket::decode(sm::WAREHOUSE_INFO, &w.into_inner()).unwrap() else { panic!() };
+        assert_eq!((replace, expansions), (true, Some(2)));
+        assert_eq!(items, vec![entry(10, 188053783), entry(11, 188053785)]);
+        // the closing one (all there is for an empty warehouse)
+        let mut w = Writer::new();
+        w.u8(1).u8(0).u8(0).u16(0).u16(0);
+        let p = ServerPacket::decode(sm::WAREHOUSE_INFO, &w.into_inner()).unwrap();
+        assert!(matches!(&p, ServerPacket::WarehouseItems { replace: false, expansions: Some(0), items } if items.is_empty()), "{p:?}");
+        // the account warehouse isn't ours to use
+        let mut w = Writer::new();
+        w.u8(2).u8(1).u8(0).u16(0).u16(0);
+        assert!(matches!(ServerPacket::decode(sm::WAREHOUSE_INFO, &w.into_inner()).unwrap(), ServerPacket::Other { index: sm::WAREHOUSE_INFO }));
+        // SM_WAREHOUSE_ADD_ITEM: C type, H add type, H 1, item
+        let mut w = Writer::new();
+        w.u8(1).u16(0x13).u16(1);
+        item(&mut w, 12, 188053786);
+        let p = ServerPacket::decode(sm::WAREHOUSE_ADD_ITEM, &w.into_inner()).unwrap();
+        assert!(matches!(&p, ServerPacket::WarehouseItems { replace: false, expansions: None, items } if items[..] == [entry(12, 188053786)]), "{p:?}");
+        // SM_WAREHOUSE_UPDATE_ITEM: D object, C type, S name, blob, H update type
+        let mut w = Writer::new();
+        w.u32(12).u8(1).str_z("bundle").u16(general.len() as u16).bytes(&general).u16(1);
+        assert!(matches!(ServerPacket::decode(sm::WAREHOUSE_UPDATE_ITEM, &w.into_inner()).unwrap(), ServerPacket::WarehouseUpdate { object_id: 12, count: Some(3) }));
+        // SM_DELETE_WAREHOUSE_ITEM: C type, D object, C delete type
+        let mut w = Writer::new();
+        w.u8(1).u32(12).u8(0x14);
+        assert!(matches!(ServerPacket::decode(sm::DELETE_WAREHOUSE_ITEM, &w.into_inner()).unwrap(), ServerPacket::WarehouseDelete { object_id: 12 }));
     }
 
     #[test]

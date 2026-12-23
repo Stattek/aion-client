@@ -132,6 +132,11 @@ pub struct World {
     pub dialog: Option<Dialog>,
     /// Inventory: object id → (item id, count).
     pub inventory: HashMap<u32, (u32, u64)>,
+    /// The character warehouse, as `inventory`: the server sends all of it at login and every
+    /// change after that, so nothing has to be remembered between sessions.
+    pub warehouse: HashMap<u32, (u32, u64)>,
+    /// Its slots (24, and 8 per expansion); 0 until the server says.
+    pub warehouse_slots: usize,
     /// Soul-bound / identified state of equipment in the inventory or worn.
     pub item_states: HashMap<u32, ItemState>,
     /// Gatherables and static objects in sight: object id → (template id, position).
@@ -595,6 +600,23 @@ impl World {
                     }
                     None => {}
                 }
+            }
+            ServerPacket::WarehouseItems { replace, expansions, items } => {
+                if *replace {
+                    self.warehouse.clear();
+                }
+                if let Some(n) = expansions {
+                    self.warehouse_slots = 24 + 8 * *n as usize;
+                }
+                self.warehouse.extend(items.iter().map(|i| (i.object_id, (i.item_id, i.count))));
+            }
+            ServerPacket::WarehouseUpdate { object_id, count } => {
+                if let (Some(entry), Some(count)) = (self.warehouse.get_mut(object_id), count) {
+                    entry.1 = *count;
+                }
+            }
+            ServerPacket::WarehouseDelete { object_id } => {
+                self.warehouse.remove(object_id);
             }
             ServerPacket::DeleteItem { object_id } => {
                 self.inventory.remove(object_id);
@@ -1146,6 +1168,24 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn warehouse_contents() {
+        use aion_proto::game::sm::InventoryItem;
+        let item = |object_id, count| InventoryItem { object_id, item_id: 188_053_783, count, equipped: 0, state: None };
+        let mut w = World::default();
+        // at login a filled one, then the closing packet; an item stored; a stack grown; one taken out
+        w.apply(&ServerPacket::WarehouseItems { replace: true, expansions: Some(1), items: vec![item(1, 2)] });
+        w.apply(&ServerPacket::WarehouseItems { replace: false, expansions: Some(1), items: vec![] });
+        w.apply(&ServerPacket::WarehouseItems { replace: false, expansions: None, items: vec![item(2, 1)] });
+        w.apply(&ServerPacket::WarehouseUpdate { object_id: 1, count: Some(5) });
+        assert_eq!((w.warehouse_slots, w.warehouse[&1].1, w.warehouse.len()), (32, 5, 2));
+        w.apply(&ServerPacket::WarehouseDelete { object_id: 1 });
+        assert!(!w.warehouse.contains_key(&1) && w.inventory.is_empty());
+        // sent anew after an expansion
+        w.apply(&ServerPacket::WarehouseItems { replace: true, expansions: Some(2), items: vec![item(3, 1)] });
+        assert_eq!((w.warehouse_slots, w.warehouse.len()), (40, 1));
+    }
 
     #[test]
     fn legion_invites_are_told_apart_from_other_questions() {
