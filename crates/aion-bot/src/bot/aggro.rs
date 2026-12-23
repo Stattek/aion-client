@@ -25,12 +25,17 @@ const DEFAULT_REACH: f32 = 10.0;
 pub(super) const TARGETED_FRESH: Duration = Duration::from_secs(20);
 /// Kept clear of a neighbour's aggro range when pulling one out of a pack.
 const CLEAR_OF: f32 = 2.0;
-/// An under-geared bot (`Bot::under_geared`) alone leaves a target be when at least this many
-/// others would come along (three monsters at once with the target). One more is still taken on,
-/// or quests in crowded camps would have no targets left; the choice of target already prefers lone
-/// ones. (2026-12-13:
+/// A `wary` bot alone leaves a target be when at least this many others would come along (three
+/// monsters at once with the target), and one more for each group member close enough to help
+/// (`Bot::helpers_near`). One more is still taken on, or quests in crowded camps would have no
+/// targets left; the choice of target already prefers lone ones. (2026-12-13:
 /// 567, level 40 in level-25 gear, died to three monsters of levels 31-34.)
 const TOO_MANY_OTHERS: usize = 2;
+/// From this level on a bot with nobody near is `wary` whatever it wears. (Run of 2026-12-22: 90
+/// of 92 deaths at level 40+ were in a group, but in 75 no member had touched any monster the dead
+/// bot was fighting; two or more monsters had turned on it in 31 of the 53 deaths of under-geared
+/// bots and in 23 of the 39 of the others.)
+const WARY_LEVEL: u32 = 40;
 
 /// How near `t` (the NPC's template) notices us: its `srange`, 0 when it never aggroes by sight.
 pub(super) fn aggro_reach(t: Option<&NpcTemplate>) -> f32 {
@@ -76,6 +81,17 @@ pub(super) fn would_aggro(npc: &Position, npc_level: u8, reach: f32, angle: f32,
 /// range, whichever way they face: a fight lasts long enough for them to turn or wander.
 pub(super) fn attackers_at(monsters: &[(Position, u8, f32)], at: &Position, level: u8) -> usize {
     monsters.iter().filter(|(p, l, reach)| would_aggro(p, *l, *reach, 360.0, at, level)).count()
+}
+
+/// Whether a bot keeps away from packs: under-geared always, from `WARY_LEVEL` on any bot without
+/// a group member near.
+fn wary(under_geared: bool, level: u32, helpers: usize) -> bool {
+    under_geared || (level >= WARY_LEVEL && helpers == 0)
+}
+
+/// Whether `others` coming along with the target are too many for us and `helpers`.
+fn too_many(others: usize, helpers: usize) -> bool {
+    others >= TOO_MANY_OTHERS + helpers
 }
 
 /// The spot `engage` away from `target` on the straight line from `me` (`me` when nearer already).
@@ -144,7 +160,7 @@ impl Bot<'_> {
 
     /// Where to fight `id` from `engage` away so its pack doesn't come along (`stand_point`): only
     /// when walking straight up to it would put us in a neighbour's aggro range (for an
-    /// under-geared bot whichever way the neighbour faces, as `too_many_at` counts them); `None`
+    /// `wary` bot whichever way the neighbour faces, as `too_many_at` counts them); `None`
     /// then means "as usual".
     pub(super) fn pull_point(&self, id: u32, engage: f32) -> Option<Position> {
         let target = self.world.npcs.get(&id)?;
@@ -156,7 +172,7 @@ impl Bot<'_> {
         if neighbours.is_empty() {
             return None;
         }
-        let weak = self.under_geared();
+        let weak = wary(self.under_geared(), self.world.stats.level as u32, self.helpers_near(target.position));
         let plain = approach(target.position, self.world.position, engage);
         let angle = |n: &Npc| if weak { 360.0 } else { self.angle_of(n) };
         if !neighbours.iter().any(|(n, reach)| would_aggro(&n.position, n.info.level, *reach, angle(n), &plain, level)) {
@@ -165,20 +181,25 @@ impl Bot<'_> {
         self.clear_point(target.position, &neighbours, engage)
     }
 
-    /// Going for `id` would bring several monsters on us at once (`TOO_MANY_OTHERS`), and there is
-    /// nowhere to pull it out of its pack from. Only for an under-geared bot on its own: never for
-    /// a monster already at us, a player, or in a group.
+    /// Going for `id` would bring more monsters at once than we and the group members near it can
+    /// take (`too_many`), and there is nowhere to pull it out of its pack from. Only for a `wary`
+    /// bot; never for a monster already at us or in a fight with a member, or a player. (Being in a
+    /// group used to be enough to go ahead: the group was mostly far away, `WARY_LEVEL`.)
     pub(super) fn too_many_at(&self, id: u32) -> bool {
-        if self.world.group.is_some() || self.fighting_us(id) || !self.under_geared() {
+        if self.fighting_us(id) || self.member_fights(id) {
             return false;
         }
         let Some(target) = self.world.npcs.get(&id).filter(|n| !n.info.player) else { return false };
+        let helpers = self.helpers_near(target.position);
+        if !wary(self.under_geared(), self.world.stats.level as u32, helpers) {
+            return false;
+        }
         let level = self.world.stats.level.clamp(1, 255) as u8;
         let engage = self.engage_range_for(id);
         let neighbours = self.neighbours_of(id, target.position);
         let monsters: Vec<(Position, u8, f32)> = neighbours.iter().map(|(n, reach)| (n.position, n.info.level, *reach)).collect();
         let plain = approach(target.position, self.world.position, engage);
-        attackers_at(&monsters, &plain, level) >= TOO_MANY_OTHERS && self.clear_point(target.position, &neighbours, engage).is_none()
+        too_many(attackers_at(&monsters, &plain, level), helpers) && self.clear_point(target.position, &neighbours, engage).is_none()
     }
 }
 
@@ -219,6 +240,15 @@ mod tests {
         assert_eq!(attackers_at(&pack, &here, 40), 2, "out of range, blind and ten levels below don't count");
         assert_eq!(attackers_at(&pack, &here, 39), 3);
         assert_eq!(attackers_at(&[], &here, 40), 0);
+    }
+
+    /// A bot far from its group is on its own; members near make up for one more monster each.
+    #[test]
+    fn packs_and_helpers() {
+        assert!(wary(true, 25, 0) && wary(true, 45, 3), "under-geared: always");
+        assert!(wary(false, 40, 0) && !wary(false, 39, 0) && !wary(false, 45, 1));
+        assert!(!too_many(1, 0) && too_many(2, 0));
+        assert!(!too_many(2, 1) && too_many(3, 1) && !too_many(4, 3));
     }
 
     /// Up to the engage range on the line from us; no step back when already nearer.

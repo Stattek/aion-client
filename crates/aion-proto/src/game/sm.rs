@@ -371,6 +371,9 @@ pub enum ServerPacket {
     /// every shown effect each time, `PlayerEffectController.updatePlayerEffectIcons`).
     /// `abnormals`: the `AbnormalState` bit set (stun, root, sleep, …).
     AbnormalState { abnormals: u64, slots: u8, effects: Vec<AbnormalEffect> },
+    /// SM_ABNORMAL_EFFECT (50): the `AbnormalState` bits of a creature in sight (sent whenever one
+    /// of its effects starts or ends). Its list of effects isn't read.
+    CreatureState { object_id: u32, abnormals: u32 },
     /// SM_SUMMON_PANEL (153, S_ADD_PET): our summon is out (`SM_SUMMON_PANEL.writeImpl`: u32 obj,
     /// u16 level, 2 × u32 0, u32 hp, u32 max hp, …; client handler 0x10377b40).
     SummonPanel { object_id: u32, level: u16, hp: u32, max_hp: u32 },
@@ -662,6 +665,11 @@ impl ServerPacket {
                     effects.push(AbnormalEffect { effector: r.u32()?, skill: r.u16()?, level: r.u8()?, slot: r.u8()?, remaining_ms: r.u32()? });
                 }
                 ServerPacket::AbnormalState { abnormals, slots, effects }
+            }
+            sm::ABNORMAL_EFFECT => {
+                let object_id = r.u32()?;
+                r.skip(1 + 4)?; // 1 = NPC, 2 = player; u32 0
+                ServerPacket::CreatureState { object_id, abnormals: r.u32()? }
             }
             sm::SIEGE_LOCATION_INFO => {
                 let update = r.u8()? == 1;
@@ -1415,6 +1423,16 @@ mod tests {
             AbnormalEffect { effector: 100, skill: 1500, level: 3, slot: effect_slot::BUFF, remaining_ms: 1_800_000 },
             AbnormalEffect { effector: 200, skill: 8100, level: 1, slot: effect_slot::DEBUFF, remaining_ms: 5_000 },
         ]);
+    }
+
+    #[test]
+    fn creature_state() {
+        // SM_ABNORMAL_EFFECT.writeImpl: D object, C type, D 0, D abnormals, D 0, C slots, H n, n × {H skill, C level, C slot, D ms}
+        let mut w = Writer::new();
+        w.u32(77).u8(1).u32(0).u32(0x1000).u32(0).u8(127).u16(1);
+        w.u16(1500).u8(3).u8(1).u32(2_000);
+        let p = ServerPacket::decode(sm::ABNORMAL_EFFECT, &w.into_inner()).unwrap();
+        assert!(matches!(p, ServerPacket::CreatureState { object_id: 77, abnormals: 0x1000 }), "{p:?}");
     }
 
     #[test]

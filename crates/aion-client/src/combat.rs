@@ -125,6 +125,18 @@ pub enum SkillTarget {
     Friend,
     /// Our summon (`first_target="MYPET"`: a spirit's heal or buff).
     Pet,
+    /// Another monster on us (its object id, from `Context::others`): put to sleep or rooted while
+    /// we finish the target. The server casts at the selected target: select it first, and the
+    /// enemy again once the cast is out.
+    Other(u32),
+}
+
+/// A monster on us besides the target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Other {
+    pub id: u32,
+    pub distance: f32,
+    pub hp_percent: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -144,6 +156,19 @@ pub const COUNTER_WINDOW: Duration = Duration::from_millis(4000);
 /// How long a sent Embark waits for SM_RIDE_ROBOT before it may be cast again (a second cast
 /// of the toggle would take us back out).
 pub const MOUNT_WAIT: Duration = Duration::from_secs(5);
+
+/// Another monster is rooted only from this far (m): a rooted one still hits what it reaches, and
+/// it comes a few meters closer before the root lands. Nearer ones are put to sleep.
+pub const ROOT_MIN_DISTANCE: f32 = 8.0;
+/// Another monster with less HP (percent) isn't held: someone is fighting it, and the next hit
+/// would end the hold.
+pub const HOLD_MIN_HP: u32 = 80;
+/// Casts longer than this (ms) wait behind the others while something hits us. 2026-12-22,
+/// level 40+ Sorcerers: 5 % of the 1 s casts were cancelled, 10 % at 1.5 s, 13 % at 2 s.
+pub const SHORT_CAST_MS: u32 = 1000;
+/// In a fight the next buff waits for an attack skill, or this long without one (auto-attacks go
+/// out meanwhile).
+pub const BUFF_PAUSE: Duration = Duration::from_secs(3);
 
 /// Situation the skill choice depends on.
 #[derive(Clone, Copy)]
@@ -168,6 +193,14 @@ pub struct Context<'a> {
     /// How long one of our own effects (by skill id) still runs (`World.effects`; `None`: not on
     /// us, `Duration::MAX`: on with no end shown).
     pub buff_left: &'a dyn Fn(u16) -> Option<Duration>,
+    /// The other monsters on us, besides the target.
+    pub others: &'a [Other],
+    /// Something hit us in the last seconds: long casts are likely to be cancelled.
+    pub hit_lately: bool,
+    /// Our own `AbnormalState` bits (`World.abnormals`): Remove Shock and the like need one set.
+    pub abnormals: u64,
+    /// The target's `AbnormalState` bits: some attacks need it stunned, stumbled or airborne.
+    pub target_abnormals: u64,
 }
 
 /// A long buff is cast again once it has less than this left.
@@ -183,6 +216,15 @@ struct Pending {
     skill_id: u16,
     sent: Instant,
     cast_ms: u32,
+    /// A hold on another monster: its id, when it lands after the cast (ms), how long it lasts (ms).
+    hold: Option<(u32, u32, u32)>,
+}
+
+/// A monster we put to sleep or rooted.
+#[derive(Debug)]
+struct Held {
+    lands: Instant,
+    until: Instant,
 }
 
 #[derive(Debug)]
@@ -210,6 +252,10 @@ pub struct SkillBook {
     /// When we last cast the mech's toggle (Embark): not again until the server answered, or
     /// it would take us back out.
     mount_sent: Option<Instant>,
+    /// When the last buff went out, until an attack skill follows it (`BUFF_PAUSE`).
+    buff_sent: Option<Instant>,
+    /// The monsters we hold, by object id.
+    held: HashMap<u32, Held>,
 }
 
 impl SkillBook {
@@ -232,6 +278,8 @@ impl SkillBook {
             last_counter: HashMap::new(),
             riding: false,
             mount_sent: None,
+            buff_sent: None,
+            held: HashMap::new(),
         }
     }
 
@@ -393,9 +441,10 @@ impl SkillBook {
         self.pending.as_ref().is_some_and(|p| p.sent.elapsed() < Duration::from_millis(p.cast_ms as u64))
     }
 
-    /// Longest range among usable offensive skills, if the class fights at range.
+    /// Longest range among usable offensive skills, if the class fights at range (not the holds,
+    /// which never go at the target: a Gladiator's Ankle Snare reaches 25 m).
     pub fn preferred_range(&self) -> Option<f32> {
-        self.known().filter(|t| t.is_offensive()).filter_map(|t| t.range).filter(|&r| r >= 10.0).reduce(f32::max)
+        self.known().filter(|t| t.is_offensive() && !t.is_hold()).filter_map(|t| t.range).filter(|&r| r >= 10.0).reduce(f32::max)
     }
 
     fn ready(&self, t: &SkillTemplate, now: Instant) -> bool {
@@ -434,6 +483,43 @@ impl SkillBook {
         self.last_counter.insert(counter, Instant::now());
     }
 
+    /// Whether we put this monster to sleep or rooted it, and nothing has ended that yet.
+    pub fn is_held(&self, id: u32) -> bool {
+        let now = Instant::now();
+        self.held.get(&id).is_some_and(|h| now < h.until)
+    }
+
+    /// A hit between two creatures (SM_ATTACK, SM_CASTSPELL_RESULT), either way round: one we held
+    /// that hits or is hit isn't held any more (resisted, woken, or it reaches us from its root).
+    /// Not before the hold lands: it swings on until then.
+    pub fn on_hit(&mut self, attacker: u32, target: u32) {
+        let now = Instant::now();
+        for id in [attacker, target] {
+            if self.held.get(&id).is_some_and(|h| now >= h.lands) {
+                debug!(id, "hold over");
+                self.held.remove(&id);
+            }
+        }
+    }
+
+    /// Another monster on us to hold, and with what: the nearest first, an instant skill before one
+    /// with a cast time, then the longest hold. Area sleeps are left out (they turn whatever else
+    /// stands there on us), and those that follow up a chain on the target.
+    fn hold_choice<'t>(&self, candidates: &[&'t SkillTemplate], ctx: &Context) -> Option<(&'t SkillTemplate, Other)> {
+        let mut others: Vec<Other> = ctx.others.iter().copied().filter(|o| o.hp_percent >= HOLD_MIN_HP && !self.is_held(o.id)).collect();
+        others.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        others.into_iter().find_map(|o| {
+            candidates
+                .iter()
+                .copied()
+                .filter(|t| t.is_hold() && !t.area && t.target_status == 0 && t.chain.as_ref().is_none_or(|c| c.precategory.is_none()))
+                .filter(|t| o.distance <= t.range.unwrap_or(ctx.attack_range) + 1.0)
+                .filter(|t| t.sleep_ms > 0 || o.distance >= ROOT_MIN_DISTANCE)
+                .min_by_key(|t| (t.cast_ms, u32::MAX - t.sleep_ms.max(t.root_ms)))
+                .map(|t| (t, o))
+        })
+    }
+
     /// Picks the next skill, or `None` to keep auto-attacking.
     pub fn choose(&self, ctx: &Context) -> Option<Choice> {
         if self.busy() {
@@ -458,6 +544,12 @@ impl SkillBook {
             }
         };
 
+        // stunned or knocked back: Remove Shock, the only thing that works then. At any other time
+        // the server ignores it, and we waited 3 s for an answer (2026-12-22: 947 casts, 3.5 s to
+        // the next one, most of them at the start of a fight)
+        if let Some(t) = candidates.iter().find(|t| t.is_self_buff() && t.target_status & ctx.abnormals != 0) {
+            return Some(make(t, SkillTarget::Me, 0.0));
+        }
         if ctx.hp_percent < 50 {
             // a heal with a cast time is cancelled by every hit taken: only out of a fight
             let castable = |t: &&&SkillTemplate| t.cast_ms == 0 || ctx.target_distance.is_none();
@@ -465,7 +557,21 @@ impl SkillBook {
                 return Some(make(t, SkillTarget::Me, 0.0));
             }
         }
-        if let Some(t) = candidates.iter().filter(|t| t.is_self_buff()).find(|t| buff_due(t, (ctx.buff_left)(t.id), self.since_buff(t.id, now), ctx.in_fight)) {
+        // a second monster on us: asleep or rooted while we finish the first (2026-12-22: the
+        // level 40+ Sorcerers cast Root and Curse of Roots at the monster they were fighting, and
+        // 35 of 43 were followed by damage on it within 4 s, which ends them)
+        if ctx.target_distance.is_some() {
+            if let Some((t, other)) = self.hold_choice(&candidates, ctx) {
+                return Some(make(t, SkillTarget::Other(other.id), other.distance));
+            }
+        }
+        // in a fight one buff at a time, with an attack in between (2026-12-22: a Ranger with two
+        // monsters on it cast nine in 8 s before its first attack, and died 8 s later); with
+        // several on us those that keep damage off go first
+        let buff_turn = !ctx.in_fight || self.buff_sent.is_none_or(|at| now.duration_since(at) >= BUFF_PAUSE);
+        let several = !ctx.others.is_empty();
+        let due = |t: &&&SkillTemplate| t.target_status == 0 && buff_due(t, (ctx.buff_left)(t.id), self.since_buff(t.id, now), ctx.in_fight);
+        if let Some(t) = candidates.iter().filter(|t| buff_turn && t.is_self_buff()).filter(due).min_by_key(|t| several && !t.defensive) {
             return Some(make(t, SkillTarget::Me, 0.0));
         }
         // the spirit: healed below half, its buffs kept up like ours (no effect list for it: by
@@ -477,7 +583,7 @@ impl SkillBook {
         }
         if ctx.summon_hp.is_some() {
             let since = |t: &SkillTemplate| self.since_buff(t.id, now);
-            if let Some(t) = candidates.iter().filter(|t| t.is_pet_buff()).find(|t| buff_due(t, None, since(t), ctx.in_fight)) {
+            if let Some(t) = candidates.iter().filter(|t| buff_turn && t.is_pet_buff()).find(|t| buff_due(t, None, since(t), ctx.in_fight)) {
                 return Some(make(t, SkillTarget::Pet, 0.0));
             }
         }
@@ -485,10 +591,19 @@ impl SkillBook {
         let in_range = |t: &SkillTemplate| dist <= t.range.unwrap_or(ctx.attack_range) + 1.0;
         // spirit commands only with a spirit out: without one the server casts them to no
         // effect (`PetOrderUseUltraSkillEffect`)
-        let attack = |t: &SkillTemplate| t.is_offensive() || (t.is_spirit_command() && ctx.summon_hp.is_some());
-        // chain follow-ups first (they expire), then the skill with the longest cooldown
-        let offensive = candidates.iter().filter(|t| attack(t) && in_range(t));
-        let best = offensive.max_by_key(|t| (t.chain.as_ref().is_some_and(|c| c.precategory.is_some()), t.cooldown, t.id))?;
+        // no holds at the one we fight (the next hit ends them), no area skills while we hold
+        // another (they would wake it)
+        let holding = self.held.values().any(|h| now < h.until);
+        let attack = |t: &SkillTemplate| (t.is_offensive() && !t.is_hold() && !(t.area && holding)) || (t.is_spirit_command() && ctx.summon_hp.is_some());
+        // chain follow-ups first (they expire), then, while something hits us, short casts before
+        // long ones, then the skill with the longest cooldown
+        // (an attack that needs the target stunned, stumbled, … only then, and at once, it doesn't
+        // last: the server drops it without a word otherwise and we waited 3 s; 2026-12-22: Springing
+        // Slice 324 of 421 times, Crashing Blow 211 of 315)
+        let state_ok = |t: &SkillTemplate| t.target_status == 0 || t.target_status & ctx.target_abnormals != 0;
+        let offensive = candidates.iter().filter(|t| attack(t) && in_range(t) && state_ok(t));
+        let short = |t: &SkillTemplate| !ctx.hit_lately || t.cast_ms <= SHORT_CAST_MS;
+        let best = offensive.max_by_key(|t| (t.target_status != 0 || t.chain.as_ref().is_some_and(|c| c.precategory.is_some()), short(t), t.cooldown, t.id))?;
         Some(make(best, SkillTarget::Enemy, ctx.target_max_distance.unwrap_or(dist).max(dist)))
     }
 
@@ -560,10 +675,18 @@ impl SkillBook {
     /// Call right after sending the CM_CASTSPELL for `choice`.
     pub fn on_sent(&mut self, choice: &Choice) {
         let now = Instant::now();
-        self.pending = Some(Pending { skill_id: choice.skill_id, sent: now, cast_ms: choice.cast_ms });
+        let hold = match choice.target {
+            SkillTarget::Other(id) => self.data.skills.get(choice.skill_id).map(|t| (id, choice.hit_time_ms as u32, t.sleep_ms.max(t.root_ms))),
+            _ => None,
+        };
+        self.pending = Some(Pending { skill_id: choice.skill_id, sent: now, cast_ms: choice.cast_ms, hold });
+        if matches!(choice.target, SkillTarget::Enemy | SkillTarget::Other(_)) {
+            self.buff_sent = None;
+        }
         if let Some(t) = self.data.skills.get(choice.skill_id) {
             if t.is_self_buff() || t.is_pet_buff() {
                 self.last_buff.insert(t.id, now);
+                self.buff_sent = Some(now);
             }
             if t.mounts_robot {
                 self.mount_sent = Some(now);
@@ -574,8 +697,13 @@ impl SkillBook {
     /// Own SM_CASTSPELL_RESULT.
     pub fn on_result(&mut self, skill_id: u16, cooldown_100ms: u32, chain_success: bool) {
         let now = Instant::now();
-        if self.pending.as_ref().is_some_and(|p| p.skill_id == skill_id) {
-            self.pending = None;
+        if let Some(p) = self.pending.take_if(|p| p.skill_id == skill_id) {
+            if let Some((id, hit_ms, lasts_ms)) = p.hold {
+                // (300 ms for the way there and back)
+                let lands = now + Duration::from_millis(hit_ms as u64 + 300);
+                self.held.retain(|_, h| now < h.until);
+                self.held.insert(id, Held { lands, until: now + Duration::from_millis((hit_ms + lasts_ms) as u64) });
+            }
         }
         self.failures.remove(&skill_id);
         let Some(t) = self.data.skills.get(skill_id) else { return };
@@ -590,7 +718,8 @@ impl SkillBook {
     }
 
     /// The server refused the pending cast with a system message. Returns the reason if the
-    /// message is a skill refusal (the caller decides what to do with the target).
+    /// message is a skill refusal (the caller decides what to do with the target; `None` for a
+    /// hold on another monster).
     pub fn on_system_message(&mut self, msg_id: u32) -> Option<Refusal> {
         let reason = Refusal::from_msg_id(msg_id)?;
         let p = self.pending.take()?;
@@ -610,6 +739,14 @@ impl SkillBook {
                 self.disabled_until.insert(p.skill_id, Instant::now() + Duration::from_secs(60));
             }
             _ => {}
+        }
+        // a hold on another monster: says nothing about the target the caller fights, only that
+        // this one can't be held from here now
+        if p.hold.is_some() {
+            let until = Instant::now() + Duration::from_secs(8);
+            let entry = self.disabled_until.entry(p.skill_id).or_insert(until);
+            *entry = until.max(*entry);
+            return None;
         }
         Some(reason)
     }
@@ -637,13 +774,14 @@ impl SkillBook {
     /// Gives up on a cast the server never answered. That usually means the target is out of
     /// sight or range (the caller should drop the target); after three unanswered casts in a row
     /// the skill itself is skipped for two minutes (missing weapon, unmet condition, …).
-    /// Returns the skill id of a cast that was given up.
+    /// Returns the skill id of a cast that was given up (not of a hold on another monster).
     pub fn tick(&mut self) -> Option<u16> {
         let p = self.pending.as_ref()?;
         if p.sent.elapsed() <= Duration::from_millis(p.cast_ms as u64 + 3000) {
             return None;
         }
         let id = p.skill_id;
+        let on_other = p.hold.is_some();
         self.pending = None;
         self.next_skill_at = Instant::now() + Duration::from_millis(300);
         let n = self.failures.entry(id).or_insert(0);
@@ -654,6 +792,10 @@ impl SkillBook {
             self.failures.remove(&id);
         } else {
             debug!(skill = id, "no SM_CASTSPELL_RESULT");
+        }
+        // (a hold on another monster: nothing wrong with the target)
+        if on_other {
+            return None;
         }
         Some(id)
     }
@@ -758,6 +900,10 @@ mod tests {
             in_fight: true,
             summon_hp,
             buff_left: &none,
+            others: &[],
+            hit_lately: false,
+            abnormals: 0,
+            target_abnormals: 0,
         };
         assert!(book.choose(&ctx(None)).is_none_or(|c| c.skill_id != 3643));
         assert_eq!(book.choose(&ctx(Some(100))).map(|c| c.skill_id), Some(3643));
@@ -766,6 +912,201 @@ mod tests {
         assert_eq!(book.spirits(), vec![Spirit::Earth, Spirit::Fire]);
         assert_eq!(book.summon_choice(Spirit::Fire, 10_000).map(|c| c.skill_id), Some(3709));
         assert!(book.summon_choice(Spirit::Water, 10_000).is_none());
+    }
+
+    /// A fight at 10 m from the target, full HP, all the MP and nothing else going on.
+    fn fight<'a>(inventory: &'a HashMap<u32, (u32, u64)>, buff_left: &'a dyn Fn(u16) -> Option<Duration>, others: &'a [Other]) -> Context<'a> {
+        Context {
+            hp_percent: 100,
+            mp: 10_000,
+            dp: 0,
+            target_distance: Some(10.0),
+            target_max_distance: None,
+            attack_range: 2.0,
+            inventory,
+            in_fight: true,
+            summon_hp: None,
+            buff_left,
+            others,
+            hit_lately: false,
+            abnormals: 0,
+            target_abnormals: 0,
+        }
+    }
+
+    /// Lets the next skill go out at once (no animation or answer to wait for).
+    fn answered(book: &mut SkillBook, id: u16) {
+        book.on_result(id, 0, false);
+        book.next_skill_at = Instant::now();
+    }
+
+    /// Against the server data (TODO 38): the second monster is held, not the one we fight: Root
+    /// for one still coming, Curse of Roots (a sleep) for one next to us; no area skills meanwhile;
+    /// the hold is over once it is hit or hits us, but not by a swing before it landed.
+    #[test]
+    fn holds_the_second_monster() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        assert!(data.skills.get(1328).unwrap().is_hold() && data.skills.get(1417).unwrap().is_hold());
+        assert!(!data.skills.get(1179).unwrap().is_hold(), "Freeze does damage");
+        let area = data.skills.iter().find(|t| t.id == 1339).unwrap();
+        assert!(area.area && area.is_hold(), "Sleeping Storm");
+        let mut book = SkillBook::new(data, false, false, 7);
+        // Root, Curse of Roots, Flame Cage
+        book.learn(&[(1328, 1), (1417, 1), (1515, 1)]);
+        let inv = HashMap::new();
+        let none = |_: u16| None;
+        let pick = |book: &SkillBook, others: &[Other]| book.choose(&fight(&inv, &none, others)).map(|c| (c.skill_id, c.target));
+        let at = |distance, hp_percent| [Other { id: 77, distance, hp_percent }];
+        assert_eq!(pick(&book, &[]), Some((1515, SkillTarget::Enemy)), "alone: no hold on the one we fight");
+        assert_eq!(pick(&book, &at(12.0, 100)), Some((1328, SkillTarget::Other(77))));
+        assert_eq!(pick(&book, &at(3.0, 100)), Some((1417, SkillTarget::Other(77))), "rooted it would still hit us");
+        assert_eq!(pick(&book, &at(40.0, 100)), Some((1515, SkillTarget::Enemy)), "out of reach");
+        assert_eq!(pick(&book, &at(3.0, 50)), Some((1515, SkillTarget::Enemy)), "someone is fighting it");
+        let walking = Context { target_distance: None, ..fight(&inv, &none, &[]) };
+        assert!(book.choose(&Context { others: &at(3.0, 100), ..walking }).is_none(), "no target yet");
+
+        let hold = book.choose(&fight(&inv, &none, &at(3.0, 100))).unwrap();
+        book.on_sent(&hold);
+        assert_eq!(book.on_system_message(1300013), None, "not about the target we fight");
+        assert!(!book.ready_to_cast(1417), "waits a while");
+        book.disabled_until.clear();
+        book.on_sent(&hold);
+        assert!(!book.is_held(77), "not before the cast is out");
+        answered(&mut book, 1417);
+        assert!(book.is_held(77));
+        assert_eq!(pick(&book, &at(3.0, 100)), Some((1515, SkillTarget::Enemy)), "held: finish the first");
+        book.on_hit(77, 1);
+        assert!(book.is_held(77), "a swing before it landed");
+        book.held.get_mut(&77).unwrap().lands = Instant::now();
+        book.on_hit(5, 6);
+        assert!(book.is_held(77), "others fighting");
+        book.on_hit(1, 77);
+        assert!(!book.is_held(77), "hit: awake");
+    }
+
+    /// Against the server data (TODO 38): an area skill waits while another monster is held.
+    #[test]
+    fn no_area_skills_on_a_hold() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        // any area attack a book can cast outright
+        let area = data
+            .skills
+            .iter()
+            .filter(|t| t.is_offensive() && t.area && t.sub_type == "ATTACK" && t.activation == Activation::Active)
+            .filter(|t| t.unsupported_condition.is_none() && t.weapons.is_none() && t.chain.is_none() && t.counter.is_none())
+            .filter(|t| t.items.is_empty() && t.dp_cost == 0 && !t.ride_robot && !t.pet_order && !t.unsummons && t.mp_cost < 10_000)
+            .filter(|t| t.range.is_some_and(|r| r >= 10.0))
+            .min_by_key(|t| t.id)
+            .expect("an area attack")
+            .id;
+        let mut book = SkillBook::new(data, false, false, 7);
+        book.learn(&[(area, 1)]);
+        let inv = HashMap::new();
+        let none = |_: u16| None;
+        assert_eq!(book.choose(&fight(&inv, &none, &[])).map(|c| c.skill_id), Some(area));
+        let now = Instant::now();
+        book.held.insert(77, Held { lands: now, until: now + Duration::from_secs(20) });
+        assert!(book.choose(&fight(&inv, &none, &[])).is_none());
+        book.on_hit(1, 77);
+        assert_eq!(book.choose(&fight(&inv, &none, &[])).map(|c| c.skill_id), Some(area));
+    }
+
+    /// Against the server data (TODO 38): while something hits us, Soul Freeze (1 s) before
+    /// Delayed Blast (2 s, the longer cooldown), which still goes out when nothing shorter is ready.
+    #[test]
+    fn short_casts_under_attack() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let (long, short) = (data.skills.get(1425).unwrap(), data.skills.get(1387).unwrap());
+        assert!(long.cast_ms > SHORT_CAST_MS && short.cast_ms <= SHORT_CAST_MS && long.cooldown > short.cooldown);
+        let mut book = SkillBook::new(data, false, false, 7);
+        book.learn(&[(1425, 1), (1387, 1)]);
+        let inv = HashMap::new();
+        let none = |_: u16| None;
+        let calm = fight(&inv, &none, &[]);
+        let hit = Context { hit_lately: true, ..calm };
+        assert_eq!(book.choose(&calm).map(|c| c.skill_id), Some(1425));
+        assert_eq!(book.choose(&hit).map(|c| c.skill_id), Some(1387));
+        answered(&mut book, 1387);
+        assert_eq!(book.choose(&hit).map(|c| c.skill_id), Some(1425));
+    }
+
+    /// Against the server data (TODO 38): an attack that needs its target stunned, stumbled or the
+    /// like goes out only then, and then first.
+    #[test]
+    fn attacks_that_need_a_state() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let t = data
+            .skills
+            .iter()
+            .filter(|t| t.is_offensive() && !t.is_hold() && t.target_status != 0 && t.activation == Activation::Active)
+            .filter(|t| t.unsupported_condition.is_none() && t.weapons.is_none() && t.chain.is_none() && t.counter.is_none())
+            .filter(|t| t.items.is_empty() && t.dp_cost == 0 && !t.ride_robot && !t.pet_order && !t.unsummons && t.mp_cost < 10_000)
+            .min_by_key(|t| t.id)
+            .expect("an attack on a stunned target");
+        let (id, status) = (t.id, t.target_status);
+        let mut book = SkillBook::new(data, false, false, 7);
+        // with Flame Cage
+        book.learn(&[(id, 1), (1515, 1)]);
+        let inv = HashMap::new();
+        let none = |_: u16| None;
+        let ctx = Context { target_distance: Some(1.0), ..fight(&inv, &none, &[]) };
+        assert_eq!(book.choose(&ctx).map(|c| c.skill_id), Some(1515));
+        let lowest = status & status.wrapping_neg();
+        assert_eq!(book.choose(&Context { target_abnormals: lowest, ..ctx }).map(|c| c.skill_id), Some(id));
+    }
+
+    /// Against the server data (TODO 38): in a fight a buff, an attack, the next buff; outside one
+    /// they still follow each other; Remove Shock only while stunned.
+    #[test]
+    fn buffs_between_attacks() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let shock = data.skills.get(283).unwrap();
+        assert_eq!(shock.target_status, 1 << 12 | 1 << 14 | 1 << 15 | 1 << 16 | 1 << 19, "Remove Shock");
+        let mut book = SkillBook::new(data, false, false, 7);
+        // Stone Skin and Robe of Cold (buffs), Flame Cage, Remove Shock
+        book.learn(&[(1155, 1), (1239, 1), (1515, 1), (283, 1)]);
+        let inv = HashMap::new();
+        let none = |_: u16| None;
+        let ctx = fight(&inv, &none, &[]);
+        let first = book.choose(&ctx).unwrap();
+        assert_eq!(first.target, SkillTarget::Me);
+        assert_ne!(first.skill_id, 283, "not stunned");
+        let stunned = Context { abnormals: 1 << 12, ..ctx };
+        assert_eq!(book.choose(&stunned).map(|c| c.skill_id), Some(283));
+        book.on_sent(&first);
+        answered(&mut book, first.skill_id);
+        let attack = book.choose(&ctx).unwrap();
+        assert_eq!(attack.skill_id, 1515, "an attack before the next buff");
+        let calm = Context { in_fight: false, target_distance: None, ..ctx };
+        assert!(data_skill(&book, 1239).is_long_buff() == book.choose(&calm).is_some(), "outside fights the long ones follow at once");
+        book.on_sent(&attack);
+        answered(&mut book, 1515);
+        let second = book.choose(&ctx).unwrap();
+        assert_eq!(second.target, SkillTarget::Me);
+        assert_ne!(second.skill_id, first.skill_id);
+    }
+
+    /// Against the server data (TODO 38): with several monsters on us the buff that keeps damage
+    /// off goes first, whatever order they were learned in.
+    #[test]
+    fn defensive_buffs_first_against_several() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let id = |name: &str| data.skills.iter().filter(|t| t.name == name && t.is_self_buff() && t.activation == Activation::Active && t.chain.is_none()).map(|t| t.id).min().unwrap();
+        let (wisdom, dodge) = (id("Empyrean Wisdom"), id("Illusion"));
+        assert!(!data.skills.get(wisdom).unwrap().defensive && data.skills.get(dodge).unwrap().defensive);
+        let mut book = SkillBook::new(data, false, false, 7);
+        book.learn(&[(wisdom, 1), (dodge, 1)]);
+        let inv = HashMap::new();
+        let none = |_: u16| None;
+        assert_eq!(book.choose(&fight(&inv, &none, &[])).map(|c| c.skill_id), Some(wisdom));
+        let others = [Other { id: 77, distance: 3.0, hp_percent: 100 }];
+        assert_eq!(book.choose(&fight(&inv, &none, &others)).map(|c| c.skill_id), Some(dodge));
     }
 
     fn data_skill(book: &SkillBook, id: u16) -> &SkillTemplate {

@@ -95,3 +95,44 @@ fn file_round_trip() {
     assert_eq!(back.tile((0, 0)).unwrap().unwrap(), tiles.iter().find(|(k, _)| *k == (0, 0)).unwrap().1);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// The world's floor (z 10) with a second one 90 m above it up to `x1`, a post standing on that
+/// at (20, 20).
+fn two_floors(x1: f32) -> aion_nav::Tiles {
+    let mut solid = ModelMesh { vertices: vec![], triangles: vec![], material: 0, intentions: intention::PHYSICAL };
+    quad(&mut solid, [[0.0, 0.0, 10.0], [120.0, 0.0, 10.0], [120.0, 40.0, 10.0], [0.0, 40.0, 10.0]]);
+    quad(&mut solid, [[0.0, 0.0, 100.0], [x1, 0.0, 100.0], [x1, 40.0, 100.0], [0.0, 40.0, 100.0]]);
+    cuboid(&mut solid, [19.5, 19.5, 99.5], [20.5, 20.5, 105.0]);
+    let map = GeoMap::from_parts(1, vec![Instance::new(model(solid), IDENTITY, [1.0; 3], [0.0; 3])], None);
+    build::build_map(&map, &BuildParams::default()).unwrap().1
+}
+
+fn nav_of(tiles: &aion_nav::Tiles) -> NavMap {
+    let grid = aion_nav::TileGrid { origin: [0.0; 2], tile_size: BuildParams::default().tile_size(), tiles_x: 2, tiles_y: 1 };
+    NavMap::new(NavFile::new(1, BuildParams::default(), grid, tiles))
+}
+
+/// The navmesh of the upper floor has a hole round the post; the floor doesn't (the Abyss gate's
+/// chamber under Eltnen's town, 2026-12-23). Off the floor's rim the same fall is fine.
+#[test]
+fn no_deep_fall_through_the_floor_round_a_post() {
+    let mut tiles = two_floors(40.0);
+    // as in files built before high ceilings were stored
+    tiles.iter_mut().for_each(|(_, t)| t.ceilings.iter_mut().for_each(|c| *c = f32::INFINITY));
+    let nav = nav_of(&tiles);
+    assert!(nav.ground_z(20.0, 20.0, 100.0).is_none(), "a hole in the navmesh round the post");
+    assert!(nav.through_floor([18.8, 20.0, 100.0], [20.0, 20.0, 10.0]));
+    assert!(!nav.through_floor([39.3, 20.0, 100.0], [41.0, 20.0, 10.0]), "straight down off the rim");
+    assert!(!nav.through_floor([39.3, 20.0, 100.0], [56.0, 20.0, 10.0]), "a glide off the rim");
+}
+
+/// A ceiling more than 51 m up is stored when it covers a whole polygon, not when only a part.
+#[test]
+fn high_ceilings_are_stored() {
+    let nav = nav_of(&two_floors(120.0));
+    let c = nav.ceiling([20.0, 20.0, 10.0]).unwrap();
+    assert!((99.0..101.0).contains(&c), "{c}");
+    let nav = nav_of(&two_floors(40.0));
+    assert_eq!(nav.ceiling([100.0, 20.0, 10.0]), Some(f32::INFINITY));
+    assert!(!nav.through_floor([39.3, 20.0, 100.0], [41.0, 20.0, 10.0]), "open ground partly under the floor");
+}

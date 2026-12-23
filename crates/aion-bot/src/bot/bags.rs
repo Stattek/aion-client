@@ -253,25 +253,90 @@ pub(super) fn sell_wanted(test: bool, free: usize, near: bool, stuck: bool) -> b
 /// Potion kinds of each sort (`Consumable` HP, MP, HP+MP) worth a slot.
 const POTION_KINDS: usize = 2;
 
-/// Of the potions we hold `(item id, sort, item level)`, the ones to keep: per sort the
-/// `POTION_KINDS` strongest we can drink at `level` (`consumables` drinks the strongest).
-/// The weaker and the ones not drinkable yet go to the merchant.
-fn potions_to_keep(level: u8, held: impl Iterator<Item = (u32, Consumable, u8)>) -> HashSet<u32> {
-    let mut by_sort: HashMap<Consumable, Vec<(u8, u32)>> = HashMap::new();
-    // (as `restock` buys them: no potion is below level 10, and level isn't required to drink one,
-    // TODO 34.4)
-    for (item, sort, item_level) in held {
-        if item_level <= level.max(10) {
-            by_sort.entry(sort).or_default().push((item_level, item));
-        }
+/// The highest level of potions made for `level`: they come every 10 levels, the first at 10
+/// (level isn't required to drink one, TODO 34.4).
+fn potion_tier(level: u8) -> u8 {
+    level.max(10) / 10 * 10
+}
+
+/// Whether a potion suits our level: drinkable, and of our own tier or the one below (at 42: levels
+/// 30 and 40). Older ones hardly heal (2026-12-23: 46 of the 62 potions drunk at level 40+ were
+/// Minor Life Potions, 37 HP every 2 s for a bot with thousands).
+fn potion_suits(item_level: u8, level: u8) -> bool {
+    item_level <= level.max(10) && item_level + 10 >= potion_tier(level)
+}
+
+/// About how much a potion heals in its first 6 s, to rank them: in a losing fight that is what
+/// counts (2026-12-23: most deaths came seconds after the potion). From the skills behind the items:
+/// `potion_*` (serums, panaceas) heal at once, `remedy_*` (potions, elixirs) a tenth of that at
+/// once and again every 2 s for 20 s; the shops' own (`shop_*`) are a fifth weaker, the Abyss ones
+/// (`potion_a_*`) 1.6 times as strong. The numbers are for HP; mana potions rank the same way.
+pub(super) fn potion_strength(cname: &str, level: u8) -> u32 {
+    const SERUM: [u32; 7] = [340, 610, 890, 1160, 1410, 1940, 2270];
+    const REMEDY_TICK: [u32; 7] = [37, 67, 97, 127, 154, 212, 248];
+    let tier = (level as usize / 10).clamp(1, 7) - 1;
+    let c = cname.to_ascii_lowercase();
+    let (c, shop) = match c.strip_prefix("shop_") {
+        Some(rest) => (rest, true),
+        None => (c.as_str(), false),
+    };
+    let heal = if c.starts_with("remedy_") {
+        REMEDY_TICK[tier] * 4
+    } else if c.starts_with("potion_a_") {
+        SERUM[tier] * 8 / 5
+    } else {
+        SERUM[tier]
+    };
+    if shop {
+        heal * 4 / 5
+    } else {
+        heal
+    }
+}
+
+/// A stack of potions, as `potions_to_keep` and `potions_held` weigh it.
+#[derive(Debug, Clone, Copy)]
+struct Potion {
+    item: u32,
+    sort: Consumable,
+    level: u8,
+    strength: u32,
+    count: u64,
+}
+
+impl Potion {
+    /// `None`: not a potion (scrolls neither).
+    fn of(t: &ItemTemplate, count: u64) -> Option<Self> {
+        let sort = t.consumable().filter(|c| !matches!(c, Consumable::Buff(_)))?;
+        Some(Self { item: t.id, sort, level: t.level, strength: potion_strength(&t.cname, t.level), count })
+    }
+}
+
+/// Of the potions we hold, the ones to keep: per sort the `POTION_KINDS` strongest we can drink at
+/// `level` (`consumables` drinks the strongest), but outgrown ones only while there are fewer than
+/// `RESTOCK_BELOW` that suit us (a weak potion is better than none). The rest, and the ones not
+/// drinkable yet, go to the merchant or are thrown away.
+fn potions_to_keep(level: u8, held: impl Iterator<Item = Potion>) -> HashSet<u32> {
+    let mut by_sort: HashMap<Consumable, Vec<Potion>> = HashMap::new();
+    for p in held.filter(|p| p.level <= level.max(10)) {
+        by_sort.entry(p.sort).or_default().push(p);
     }
     let mut keep = HashSet::new();
     for mut rows in by_sort.into_values() {
-        rows.sort_unstable_by(|a, b| b.cmp(a));
-        rows.dedup();
-        keep.extend(rows.into_iter().take(POTION_KINDS).map(|(_, item)| item));
+        let suiting: u64 = rows.iter().filter(|p| potion_suits(p.level, level)).map(|p| p.count).sum();
+        rows.retain(|p| suiting < RESTOCK_BELOW || potion_suits(p.level, level));
+        rows.sort_unstable_by_key(|p| std::cmp::Reverse((p.strength, p.item)));
+        rows.dedup_by_key(|p| p.item);
+        keep.extend(rows.into_iter().take(POTION_KINDS).map(|p| p.item));
     }
     keep
+}
+
+/// How many potions of a sort count as stock when a merchant offers one of `offered` strength: those
+/// that suit our level, and any at least as good as the offer (or a shop with only outgrown ones
+/// would sell us 20 more at every visit).
+fn potions_held(level: u8, sort: Consumable, offered: u32, held: impl Iterator<Item = Potion>) -> u64 {
+    held.filter(|p| p.sort == sort && p.level <= level.max(10) && (potion_suits(p.level, level) || p.strength >= offered)).map(|p| p.count).sum()
 }
 
 /// A stigma one of whose skill groups we wear already: `spare_stigmas` never puts it on (it was
@@ -408,10 +473,7 @@ impl Bot<'_> {
         // 10-15 kinds kept, outgrown ones too, and sale trips sold nothing)
         let potions = potions_to_keep(
             level,
-            self.cube_stacks().filter_map(|(_, item, _)| items.get(item)).filter_map(|t| match t.consumable() {
-                Some(Consumable::Buff(_)) | None => None,
-                Some(kind) => Some((t.id, kind, t.level)),
-            }),
+            self.cube_stacks().filter_map(|(_, item, n)| Potion::of(items.get(item)?, n)),
         );
         // one of each stigma, and none for skill groups we already wear
         let worn_groups = self.worn_stigma_groups();
@@ -501,6 +563,17 @@ impl Bot<'_> {
         self.merchants().into_iter().min_by(|a, b| a.spot.distance(&here).total_cmp(&b.spot.distance(&here)))
     }
 
+    /// Where to sell: the nearest merchant, or one at most `ERRAND_DETOUR` farther that has potions
+    /// we are short of (2026-12-23: most merchants the level 40+ bots sold to have none).
+    fn merchant_for_sale(&mut self) -> Option<Merchant> {
+        let here = self.world.position;
+        let mut near = self.merchants();
+        near.sort_by(|a, b| a.spot.distance(&here).total_cmp(&b.spot.distance(&here)));
+        let first = *near.first()?;
+        let reach = first.spot.distance(&here) + ERRAND_DETOUR;
+        near.into_iter().take_while(|m| m.spot.distance(&here) <= reach).find(|m| !self.restock(m.npc).is_empty()).or(Some(first))
+    }
+
     /// The bag errand: plan a sale when the cube fills, walk to the merchant, or throw junk away
     /// when no merchant helps. Returns true when it is busy with that.
     pub(super) fn bag_step(&mut self, s: &Session) -> Result<bool, ClientError> {
@@ -518,11 +591,13 @@ impl Bot<'_> {
             // in a row)
             let sell = !to_sell(&stacks, self.hold_for_broker()).is_empty();
             let stuck = to_drop_on_the_way(&stacks, 1).is_empty();
-            if let Some(m) = self.nearest_merchant().filter(|_| sell || test) {
+            // (any merchant at hand sets it off, even if the one with the potions is a bit farther)
+            let near = |b: &Self, m: &Merchant| m.spot.distance(&b.world.position) <= NEAR && b.bags.last_sale.is_none_or(|t| t.elapsed() > NEAR_AGAIN_AFTER);
+            let wanted = (sell || test) && self.nearest_merchant().is_some_and(|m| sell_wanted(test, free, near(self, &m), stuck));
+            if let Some(m) = if wanted { self.merchant_for_sale() } else { None } {
                 let distance = m.spot.distance(&self.world.position);
-                let near = distance <= NEAR && self.bags.last_sale.is_none_or(|t| t.elapsed() > NEAR_AGAIN_AFTER);
                 let must = test || (free == 0 && stuck);
-                if sell_wanted(test, free, near, stuck) && self.jobs.ask(JobKind::Sell, Instant::now(), Ask { on_quest, distance, must }) {
+                if self.jobs.ask(JobKind::Sell, Instant::now(), Ask { on_quest, distance, must }) {
                     info!(npc = m.npc, free, distance = distance as i32, on_quest, test, "bags filling up: going to sell");
                     self.bags.pending = Some((m, Instant::now()));
                 }
@@ -715,30 +790,41 @@ impl Bot<'_> {
         }
     }
 
-    /// Potions this merchant sells that we should buy now: (item id, count), the best of each
-    /// kind usable at our level, within what we can spend.
+    /// The potion sorts we restock: HP, and MP for casters.
+    fn potion_sorts(&self) -> Vec<Consumable> {
+        let mut sorts = vec![Consumable::Hp];
+        if is_magical_class(self.class_now()) {
+            sorts.push(Consumable::Mp);
+        }
+        sorts
+    }
+
+    /// Potions this merchant sells that we should buy now: (item id, count), the strongest of each
+    /// sort usable at our level, within what we can spend. Only what suits our level counts as
+    /// stock (`potions_held`): 20 Minor potions are no reason not to buy at level 40.
     fn restock(&self, npc: u32) -> Vec<(u32, u64)> {
         let Some(brain) = self.brain.as_ref() else { return Vec::new() };
         let data = brain.data();
         let level = self.world.stats.level.min(255) as u8;
-        let mut kinds = vec![Consumable::Hp];
-        if is_magical_class(self.class_now()) {
-            kinds.push(Consumable::Mp);
-        }
+        // (merchants take the template's price: `TradeList.calculateBuyListPrice` at the default 100 %)
         let mut spend = self.world.item_count(KINAH).saturating_sub(KINAH_RESERVE) / 2;
         let mut rows = Vec::new();
-        for kind in kinds {
-            let have: u64 = self.cube_stacks().filter(|(_, i, _)| data.items.get(*i).and_then(|t| t.consumable()) == Some(kind)).map(|(_, _, n)| n).sum();
+        for sort in self.potion_sorts() {
             let best = data
                 .quests
                 .sold_by
                 .iter()
-                .filter(|(_, npcs)| npcs.contains(&npc))
+                // (ids of potions start with 162: the cheap check first, `merchant_for_sale` asks for
+                // several merchants a step)
+                .filter(|(item, npcs)| **item / 1_000_000 == 162 && npcs.contains(&npc))
                 .filter_map(|(item, _)| data.items.get(*item))
-                .filter(|t| t.consumable() == Some(kind) && t.level <= level.max(10))
-                .max_by_key(|t| (t.level, std::cmp::Reverse(t.price)));
-            if let Some(t) = best {
-                let n = potions_to_buy(have, t.price, spend);
+                // (the Abyss potions cost abyss points and wait 5 minutes between two)
+                .filter(|t| t.consumable() == Some(sort) && t.level <= level.max(10) && !t.cname.to_ascii_lowercase().starts_with("potion_a_"))
+                .map(|t| (potion_strength(&t.cname, t.level), t))
+                .max_by_key(|(strength, t)| (*strength, std::cmp::Reverse((t.price, t.id))));
+            if let Some((strength, t)) = best {
+                let held = self.cube_stacks().filter_map(|(_, i, n)| Potion::of(data.items.get(i)?, n));
+                let n = potions_to_buy(potions_held(level, sort, strength, held), t.price, spend);
                 if n > 0 {
                     rows.push((t.id, n));
                     spend -= n * t.price;
@@ -891,15 +977,64 @@ mod tests {
         assert_eq!((of(potion, true), of(potion, false)), (Tier::WeakPotion, Tier::Other));
     }
 
+    /// A stack of plain potions (`remedy_*`).
+    fn potion(item: u32, sort: Consumable, level: u8, count: u64) -> Potion {
+        Potion { item, sort, level, strength: potion_strength("remedy_hp_", level), count }
+    }
+
     /// Per sort the two strongest potions we can drink stay; weaker and too-high ones go.
     #[test]
     fn only_the_best_potions_are_kept() {
-        let held = [(1, Consumable::Hp, 10), (2, Consumable::Hp, 20), (3, Consumable::Hp, 30), (4, Consumable::Hp, 45), (5, Consumable::Mp, 10), (2, Consumable::Hp, 20)];
-        let keep = potions_to_keep(32, held.into_iter());
-        assert_eq!(keep, HashSet::from([3, 2, 5]));
+        use Consumable::{Hp, Mp};
+        let held = [potion(1, Hp, 10, 9), potion(2, Hp, 20, 9), potion(3, Hp, 30, 9), potion(4, Hp, 45, 9), potion(5, Mp, 10, 9), potion(2, Hp, 20, 9)];
+        assert_eq!(potions_to_keep(32, held.into_iter()), HashSet::from([3, 2, 5]));
         // below level 10 the level-10 potions `restock` buys are kept (TODO 34.4)
-        let keep = potions_to_keep(5, held.into_iter());
-        assert_eq!(keep, HashSet::from([1, 5]));
+        assert_eq!(potions_to_keep(5, held.into_iter()), HashSet::from([1, 5]));
+    }
+
+    #[test]
+    fn outgrown_potions_go_once_better_ones_are_in_stock() {
+        use Consumable::Hp;
+        let minor = potion(1, Hp, 10, 30);
+        // nothing better, or only a few: still worth a slot
+        assert_eq!(potions_to_keep(42, [minor].into_iter()), HashSet::from([1]));
+        assert_eq!(potions_to_keep(42, [minor, potion(2, Hp, 40, 3)].into_iter()), HashSet::from([1, 2]));
+        assert_eq!(potions_to_keep(42, [minor, potion(2, Hp, 40, 20)].into_iter()), HashSet::from([2]));
+    }
+
+    #[test]
+    fn potions_that_suit_a_level() {
+        let suiting = |level: u8| [10u8, 20, 30, 40, 50, 60].into_iter().filter(|l| potion_suits(*l, level)).collect::<Vec<_>>();
+        assert_eq!(suiting(5), vec![10]);
+        assert_eq!(suiting(19), vec![10]);
+        assert_eq!(suiting(25), vec![10, 20]);
+        assert_eq!(suiting(42), vec![30, 40]);
+        assert_eq!(suiting(50), vec![40, 50]);
+    }
+
+    #[test]
+    fn stock_counts_only_what_suits_us() {
+        use Consumable::{Hp, Mp};
+        let held = [potion(1, Hp, 10, 20), potion(2, Hp, 40, 4), potion(3, Mp, 40, 7), potion(4, Hp, 50, 5)];
+        let strength = |level| potion_strength("shop_remedy_hp_", level);
+        // 20 Minor potions don't count at 42, nor ones we can't drink yet
+        assert_eq!(potions_held(42, Hp, strength(40), held.into_iter()), 4);
+        assert_eq!(potions_held(12, Hp, strength(10), held.into_iter()), 20);
+        // a shop with nothing better than what we hold: no more of them
+        assert_eq!(potions_held(42, Hp, strength(10), held.into_iter()), 24);
+    }
+
+    #[test]
+    fn potion_strengths() {
+        let s = potion_strength;
+        // a serum beats the potion of its level, both beat the shops' own
+        assert!(s("potion_hp_40a", 40) > s("shop_potion_hp_40a", 40));
+        assert!(s("shop_potion_hp_40a", 40) > s("remedy_hp_40a", 40));
+        assert!(s("remedy_hp_40a", 40) > s("shop_remedy_hp_40a", 40));
+        assert!(s("potion_a_hp_02a", 40) > s("potion_hp_40a", 40));
+        // at once beats a little at a time from two tiers up
+        assert!(s("potion_hp_20a", 20) > s("remedy_hp_40a", 40));
+        assert!(s("remedy_hp_40a", 40) > s("remedy_hp_10a", 10));
     }
 
     #[test]

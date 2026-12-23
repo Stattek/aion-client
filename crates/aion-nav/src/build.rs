@@ -4,10 +4,12 @@
 //!
 //! Recast is y-up, Aion z-up: `(x, y, z)` goes in as `(x, z, y)` and comes back swapped.
 
+use std::collections::HashMap;
+
 use glam::{UVec3, Vec3, Vec3A};
 use rayon::prelude::*;
 use rerecast::{
-    AreaType, CompactHeightfield, Config, ConfigBuilder, DetailNavmesh, HeightfieldBuilder, PolygonNavmesh, TriMesh,
+    AreaType, CompactHeightfield, Config, ConfigBuilder, DetailNavmesh, Heightfield, HeightfieldBuilder, PolygonNavmesh, TriMesh,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -203,6 +205,7 @@ pub fn build_tile(map: &GeoMap, params: &BuildParams, grid: &TileGrid, tx: u32, 
     hf.filter_low_hanging_walkable_obstacles(config.walkable_climb);
     hf.filter_ledge_spans(config.walkable_height, config.walkable_climb);
     hf.filter_walkable_low_height_spans(config.walkable_height);
+    let high = high_ceilings(&hf);
     let mut chf = hf.into_compact(config.walkable_height, config.walkable_climb).map_err(|e| err("compact", e.to_string()))?;
     chf.erode_walkable_area(config.walkable_radius);
     chf.build_distance_field();
@@ -218,7 +221,7 @@ pub fn build_tile(map: &GeoMap, params: &BuildParams, grid: &TileGrid, tx: u32, 
     let detail = DetailNavmesh::new(&poly, &chf, config.detail_sample_dist, config.detail_sample_max_error)
         .map_err(|e| err("detail", format!("{e:?}")))?;
     let mut tile = convert(&poly, &detail);
-    tile.ceilings = ceilings(&tile, &chf);
+    tile.ceilings = ceilings(&tile, &chf, &high);
     // catch bad meshes at build time rather than in every bot
     for _ in 0..16 {
         match tile.to_landmass().validate() {
@@ -278,9 +281,35 @@ fn convert(poly: &PolygonNavmesh, detail: &DetailNavmesh) -> TileMesh {
 /// detail mesh's lift).
 const CEILING_SPAN_DZ: f32 = 1.5;
 
-/// Per polygon of `tile`: the lowest ceiling over it, from the compact heightfield's clearance
-/// above the span its centre and its corners (pulled a third of the way in) stand on.
-fn ceilings(tile: &TileMesh, chf: &CompactHeightfield) -> Vec<f32> {
+/// Ceilings the compact heightfield can't tell (it stores the clearance in a byte, 51 m): by
+/// column and floor (cells), the bottom of the next solid span up.
+type HighCeilings = HashMap<(u16, u16, u16), u16>;
+
+fn high_ceilings(hf: &Heightfield) -> HighCeilings {
+    let mut high = HashMap::new();
+    for z in 0..hf.height {
+        for x in 0..hf.width {
+            let mut key = hf.span_key_at(x, z);
+            while let Some(k) = key {
+                let span = hf.span(k);
+                key = span.next;
+                let Some(above) = span.next.map(|n| hf.span(n).min) else { continue };
+                if span.area.is_walkable() && above.saturating_sub(span.max) >= u8::MAX as u16 {
+                    high.insert((x, z, span.max), above);
+                }
+            }
+        }
+    }
+    high
+}
+
+/// Per polygon of `tile`: the lowest ceiling over it, from the clearance above the span its centre
+/// and its corners (pulled a third of the way in) stand on. A ceiling 51 m or more up counts only
+/// when every one of those points has one, and then the highest: a large piece of open ground
+/// reaching under a bridge, a tree or a floating town far above is still ground to glide down to.
+/// (2026-12-23: such ceilings were left out, and bots glided through the floor of the Abyss gate's
+/// chamber under Eltnen's town, z 142.8, to the terrain below it, z 0.2.)
+fn ceilings(tile: &TileMesh, chf: &CompactHeightfield, high: &HighCeilings) -> Vec<f32> {
     tile.polygons
         .iter()
         .map(|p| {
@@ -288,25 +317,69 @@ fn ceilings(tile: &TileMesh, chf: &CompactHeightfield) -> Vec<f32> {
             let n = vs.len() as f32;
             let c = [0, 1, 2].map(|k| vs.iter().map(|v| v[k]).sum::<f32>() / n);
             let inward = vs.iter().map(|v| [0, 1, 2].map(|k| v[k] + (c[k] - v[k]) / 3.0));
-            std::iter::once(c).chain(inward).filter_map(|q| ceiling_at(chf, q)).fold(f32::INFINITY, f32::min)
+            lowest_ceiling(std::iter::once(c).chain(inward).filter_map(|q| ceiling_at(chf, high, q)))
         })
         .collect()
 }
 
+/// What a ceiling over one point is worth for its polygon (see [`ceilings`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Ceiling {
+    Near(f32),
+    /// 51 m or more above the ground.
+    High(f32),
+    Open,
+}
+
+fn lowest_ceiling(points: impl Iterator<Item = Ceiling>) -> f32 {
+    let (mut near, mut high, mut open) = (f32::INFINITY, f32::NEG_INFINITY, false);
+    for c in points {
+        match c {
+            Ceiling::Near(z) => near = near.min(z),
+            Ceiling::High(z) => high = high.max(z),
+            Ceiling::Open => open = true,
+        }
+    }
+    if near.is_finite() || open || !high.is_finite() {
+        near
+    } else {
+        high
+    }
+}
+
 /// The ceiling over the walkable span nearest in height to `p` (Aion coordinates) in `chf`:
-/// the bottom of the next solid span up, `INFINITY` at the clearance's cap (255 cells).
-fn ceiling_at(chf: &CompactHeightfield, p: [f32; 3]) -> Option<f32> {
+/// the bottom of the next solid span up.
+fn ceiling_at(chf: &CompactHeightfield, high: &HighCeilings, p: [f32; 3]) -> Option<Ceiling> {
     // Recast is y-up: Aion (x, y, z) is (x, z, y) there
     let ix = ((p[0] - chf.aabb.min.x) / chf.cell_size).floor();
     let iz = ((p[1] - chf.aabb.min.z) / chf.cell_size).floor();
     if ix < 0.0 || iz < 0.0 || ix >= chf.width as f32 || iz >= chf.height as f32 {
         return None;
     }
+    let height = |cells: u16| chf.aabb.min.y + cells as f32 * chf.cell_height;
     let cell = &chf.cells[ix as usize + iz as usize * chf.width as usize];
     let span = chf.spans[cell.index_range()]
         .iter()
-        .map(|s| (chf.aabb.min.y + s.y as f32 * chf.cell_height, s.height()))
-        .filter(|(floor, _)| (floor - p[2]).abs() <= CEILING_SPAN_DZ)
-        .min_by(|a, b| (a.0 - p[2]).abs().total_cmp(&(b.0 - p[2]).abs()))?;
-    Some(if span.1 == u8::MAX { f32::INFINITY } else { span.0 + span.1 as f32 * chf.cell_height })
+        .filter(|s| (height(s.y) - p[2]).abs() <= CEILING_SPAN_DZ)
+        .min_by(|a, b| (height(a.y) - p[2]).abs().total_cmp(&(height(b.y) - p[2]).abs()))?;
+    Some(if span.height() < u8::MAX {
+        Ceiling::Near(height(span.y + span.height() as u16))
+    } else {
+        high.get(&(ix as u16, iz as u16, span.y)).map_or(Ceiling::Open, |&c| Ceiling::High(height(c)))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_ceilings_count_only_when_they_cover_the_whole_polygon() {
+        use Ceiling::*;
+        let z = |c: &[Ceiling]| lowest_ceiling(c.iter().copied());
+        assert_eq!(z(&[Near(20.0), Open, High(90.0)]), 20.0);
+        assert_eq!(z(&[High(90.0), High(95.0)]), 95.0);
+        assert_eq!(z(&[High(90.0), Open]), f32::INFINITY);
+        assert_eq!(z(&[]), f32::INFINITY);
+    }
 }

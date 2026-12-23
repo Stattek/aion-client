@@ -119,32 +119,44 @@ fn main() -> anyhow::Result<()> {
         while pos < data.len() {
             let len = u16::from_be_bytes(take(2).try_into().unwrap()) as usize;
             let name = String::from_utf8_lossy(take(len)).into_owned();
-            let v: Vec<f32> = (0..15).map(|_| f(take(4))).collect();
-            let kind = take(1)[0];
-            let id = u16::from_be_bytes(take(2).try_into().unwrap());
-            let level = take(1)[0];
-            pos += 2 + len + 60 + 4;
+            // placements are grouped by model (`GeoMap::parse_instances`)
+            let count = u16::from_be_bytes(take(2).try_into().unwrap());
+            pos += 2 + len + 2;
             let model = models.by_name.get(&name);
-            if kind == 0 && model.is_some() {
-                continue;
-            }
-            let Some(model) = model else {
-                if (v[0] - x).abs() < 40.0 && (v[1] - y).abs() < 40.0 {
-                    println!("  no model: {name} at ({:.1} {:.1} {:.1})", v[0], v[1], v[2]);
+            for _ in 0..count {
+                let mut v: Vec<f32> = (0..12).map(|_| f(take(4))).collect();
+                let kind_and_flags = take(1)[0];
+                let kind = kind_and_flags & 0x7f;
+                if kind_and_flags & 0x80 != 0 {
+                    v.extend([1.0; 3]);
+                } else {
+                    v.extend((0..3).map(|_| f(take(4))));
+                    pos += 12;
                 }
-                continue;
-            };
-            let r = [[v[3], v[4], v[5]], [v[6], v[7], v[8]], [v[9], v[10], v[11]]];
-            let inst = Instance::new(model.clone(), r, [v[12], v[13], v[14]], [v[0], v[1], v[2]]);
-            if !inst.bounds.overlaps_xy([x, y], [x, y]) {
-                continue;
-            }
-            for (j, m) in model.meshes.iter().enumerate() {
-                let w: Vec<[f32; 3]> = m.vertices.iter().map(|&v| inst.apply(v)).collect();
-                for t in &m.triangles {
-                    let [a, b, c] = t.map(|i| w[i as usize]);
-                    if let Some((z, nz)) = ray_z(a, b, c, x, y) {
-                        hits.push((z, nz, format!("SKIPPED kind={kind} id={id} town_level={level} {name} mesh {j} intentions={:#010b}", m.intentions)));
+                let id = u16::from_be_bytes(take(2).try_into().unwrap());
+                let level = take(1)[0];
+                pos += 48 + 1 + 3;
+                if kind == 0 && model.is_some() {
+                    continue;
+                }
+                let Some(model) = model else {
+                    if (v[0] - x).abs() < 40.0 && (v[1] - y).abs() < 40.0 {
+                        println!("  no model: {name} at ({:.1} {:.1} {:.1})", v[0], v[1], v[2]);
+                    }
+                    continue;
+                };
+                let r = [[v[3], v[4], v[5]], [v[6], v[7], v[8]], [v[9], v[10], v[11]]];
+                let inst = Instance::new(model.clone(), r, [v[12], v[13], v[14]], [v[0], v[1], v[2]]);
+                if !inst.bounds.overlaps_xy([x, y], [x, y]) {
+                    continue;
+                }
+                for (j, m) in model.meshes.iter().enumerate() {
+                    let w: Vec<[f32; 3]> = m.vertices.iter().map(|&v| inst.apply(v)).collect();
+                    for t in &m.triangles {
+                        let [a, b, c] = t.map(|i| w[i as usize]);
+                        if let Some((z, nz)) = ray_z(a, b, c, x, y) {
+                            hits.push((z, nz, format!("SKIPPED kind={kind} id={id} town_level={level} {name} mesh {j} intentions={:#010b}", m.intentions)));
+                        }
                     }
                 }
             }

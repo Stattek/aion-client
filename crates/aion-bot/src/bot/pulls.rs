@@ -254,13 +254,18 @@ impl Bot<'_> {
 
     /// The fight with it is on already: it is hurt, hits us or a member, or a member is at it.
     fn fight_is_on(&self, id: u32) -> bool {
-        let fresh = |t: &Option<(u32, Instant)>| t.is_some_and(|(n, at)| n == id && at.elapsed() < super::FIGHT_FRESH);
         self.world.npcs.get(&id).is_some_and(|n| n.hp_percent < 100)
-            || fresh(&self.world.attacked_by)
-            || self.world.group.as_ref().is_some_and(|g| g.members.values().any(|m| fresh(&m.attacked_by) || fresh(&m.target)))
+            || self.world.attacked_by.is_some_and(|(n, at)| n == id && at.elapsed() < super::FIGHT_FRESH)
+            || self.member_fights(id)
     }
 
-    fn mp_percent(&self) -> u32 {
+    /// A member of our group is at `id`, or `id` at a member.
+    pub(super) fn member_fights(&self, id: u32) -> bool {
+        let fresh = |t: &Option<(u32, Instant)>| t.is_some_and(|(n, at)| n == id && at.elapsed() < super::FIGHT_FRESH);
+        self.world.group.as_ref().is_some_and(|g| g.members.values().any(|m| fresh(&m.attacked_by) || fresh(&m.target)))
+    }
+
+    pub(super) fn mp_percent(&self) -> u32 {
         if self.world.stats.max_mp == 0 { 100 } else { self.world.stats.mp * 100 / self.world.stats.max_mp }
     }
 
@@ -593,7 +598,7 @@ mod tests {
         let mut add = |id: u32, x: f32, aggressive: bool| {
             let position = Position { x, y: 0.0, z: 0.0, heading: 0 };
             let info = NpcInfo { object_id: id, template_id: 1, creature_type: if aggressive { 8 } else { 2 }, state: 0, position, hp_percent: 100, max_hp: 100, level: 10, player: false, creator: 0, speed: 0.0, attack_speed: 0 };
-            world.npcs.insert(id, aion_client::world::Npc { info, position, destination: None, hp_percent: 100, dead: false, lootable: false, seen: Instant::now() });
+            world.npcs.insert(id, aion_client::world::Npc { info, position, destination: None, hp_percent: 100, dead: false, lootable: false, abnormals: 0, seen: Instant::now() });
         };
         add(1, 0.0, true);
         add(2, 6.0, true);

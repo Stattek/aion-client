@@ -21,7 +21,10 @@
 //! before everything, a siege too, so none starves.
 //!
 //! One job runs at a time, until `done`. A job not asked for in `FORGOTTEN_AFTER` isn't wanted any
-//! more: its wait starts again the next time.
+//! more: its wait starts again the next time. Only time in which its step could have asked counts
+//! (`JobQueue::turn`): the steps ask from `Bot::choose_turn`, which doesn't run during a walk or a
+//! fight. (2026-12-23, deferred in TODO 34: every walk of over 2 min used to send all waiting jobs
+//! back to the end of the queue.)
 //!
 //! Adding a job: a `JobKind` with its row in `JobKind::weights`, `ask` right before the step sets
 //! out, `done` when it ends or fails.
@@ -39,6 +42,10 @@ pub(super) const QUEST_PRIORITY: f64 = 100.0;
 pub(super) const ERRAND_DETOUR: f32 = super::bags::ERRAND_DETOUR;
 /// Not asked for this long: no longer wanted (its wait starts again).
 const FORGOTTEN_AFTER: Duration = Duration::from_secs(120);
+/// Of the time between two turns (a walk, a fight), at most this much counts towards
+/// `FORGOTTEN_AFTER`. Not nothing: a job nobody wants any more holds back the lighter ones until it
+/// is forgotten, and a bot that only walks and fights would never forget it (now: 4 turns).
+const TURN_GAP_COUNTS: Duration = Duration::from_secs(30);
 /// A job overdue this long is starving: it goes before everything, a siege too.
 const STARVING_AFTER: Duration = Duration::from_secs(20 * 60);
 /// A running job not `done` after this long is taken as over (a step that lost track of it).
@@ -149,10 +156,33 @@ pub(super) struct JobQueue {
     /// Wanted jobs: since when, and when last asked for.
     queued: HashMap<JobKind, (Instant, Instant)>,
     running: Option<(JobKind, Instant)>,
+    /// The last turn (`turn`), and whether the steps could ask in it.
+    last_turn: Option<(Instant, bool)>,
     pub(super) stats: HashMap<JobKind, JobStats>,
 }
 
 impl JobQueue {
+    /// A turn of the bot begins, in which the steps can ask (`able`; not in the air). The time since
+    /// the last one hardly counts as "not asked for" (`TURN_GAP_COUNTS`), and not at all when the
+    /// steps couldn't ask then either. How long a job has waited is unchanged: the walk counts.
+    pub(super) fn turn(&mut self, now: Instant, able: bool) {
+        if let Some((last, was_able)) = self.last_turn {
+            let gap = now.duration_since(last);
+            let counts = if was_able { gap.min(TURN_GAP_COUNTS) } else { Duration::ZERO };
+            for (_, asked) in self.queued.values_mut() {
+                *asked = (*asked + (gap - counts)).min(now);
+            }
+        }
+        self.last_turn = Some((now, able));
+    }
+
+    /// Whether a job last asked for at `asked` isn't wanted any more. Between turns (the periodic
+    /// lines are written during walks too) time stands still at the last one.
+    fn forgotten(&self, asked: Instant, now: Instant) -> bool {
+        let now = self.last_turn.map_or(now, |(t, _)| t);
+        now.duration_since(asked) >= FORGOTTEN_AFTER
+    }
+
     /// Whether the step for `kind` may set out now (see the module doc). Queues it if not.
     pub(super) fn ask(&mut self, kind: JobKind, now: Instant, a: Ask) -> bool {
         if let Some((k, since)) = self.running {
@@ -173,7 +203,7 @@ impl JobQueue {
         let heaviest = self
             .queued
             .iter()
-            .filter(|(k, (_, last))| **k != kind && now.duration_since(*last) < FORGOTTEN_AFTER)
+            .filter(|(k, (_, last))| **k != kind && !self.forgotten(*last, now))
             .all(|(k, (s, _))| {
                 let theirs = k.rank(now.duration_since(*s));
                 theirs.partial_cmp(&mine).is_none_or(|o| o != std::cmp::Ordering::Greater)
@@ -206,13 +236,9 @@ impl JobQueue {
 
     /// Records that `kind` is wanted; true when it wasn't (newly queued).
     fn note(&mut self, kind: JobKind, now: Instant) -> bool {
-        let e = self.queued.entry(kind).or_insert((now, now));
-        let fresh = e.0 == now || now.duration_since(e.1) >= FORGOTTEN_AFTER;
-        if now.duration_since(e.1) >= FORGOTTEN_AFTER {
-            e.0 = now;
-        }
-        e.1 = now;
-        fresh
+        let since = self.queued.get(&kind).filter(|(_, last)| !self.forgotten(*last, now)).map(|(since, _)| *since);
+        self.queued.insert(kind, (since.unwrap_or(now), now));
+        since.is_none_or(|s| s == now)
     }
 
     /// The job `kind` is over (done, failed or given up).
@@ -236,7 +262,7 @@ impl JobQueue {
             .join(", ");
         let waiting = JobKind::ALL
             .iter()
-            .filter_map(|k| self.queued.get(k).filter(|(_, last)| now.duration_since(*last) < FORGOTTEN_AFTER).map(|(s, _)| format!("{} {}s", k.name(), now.duration_since(*s).as_secs())))
+            .filter_map(|k| self.queued.get(k).filter(|(_, last)| !self.forgotten(*last, now)).map(|(s, _)| format!("{} {}s", k.name(), now.duration_since(*s).as_secs())))
             .collect::<Vec<_>>()
             .join(", ");
         (ran, waiting)
@@ -259,6 +285,8 @@ impl Bot<'_> {
 
     /// Every turn: the running job is over once its plan is (done, failed, given up).
     pub(super) fn release_jobs(&mut self) {
+        // (in the air `choose_turn` goes to `airborne_step`: no errand asks)
+        self.jobs.turn(Instant::now(), !self.world.flying);
         if let Some(kind) = self.jobs.running() {
             if !self.job_active(kind) {
                 self.jobs.done(kind);
@@ -335,6 +363,63 @@ mod tests {
             assert!(!q.ask(JobKind::Broker, mins(t2, m), QUEST), "minute {m} of the new wait");
         }
         assert!(q.ask(JobKind::Broker, mins(t2, 18), QUEST));
+    }
+
+    /// A walk or a fight of over `FORGOTTEN_AFTER` has no turns, so no step can ask: a waiting job
+    /// keeps its place, and the walk counts as waiting.
+    #[test]
+    fn a_long_walk_keeps_the_place_in_the_queue() {
+        let t0 = Instant::now();
+        let mut q = JobQueue::default();
+        q.turn(t0, true);
+        assert!(!q.ask(JobKind::Sell, t0, QUEST));
+        // 5 min on the way: still waiting (also for the periodic line, written during the walk)
+        assert_eq!(q.summary(mins(t0, 4)).1, "merchant 240s");
+        q.turn(mins(t0, 5), true);
+        assert!(!q.ask(JobKind::Sell, mins(t0, 5), QUEST));
+        // 5 min more: overdue since minute 8
+        q.turn(mins(t0, 10), true);
+        assert!(q.ask(JobKind::Sell, mins(t0, 10), QUEST), "the walks counted as waiting");
+        assert_eq!(q.stats[&JobKind::Sell].waited_max, 600.0);
+        // a long time in the air, in many turns that can't ask
+        q.done(JobKind::Sell);
+        let t1 = mins(t0, 20);
+        q.turn(t1, true);
+        assert!(!q.ask(JobKind::Sell, t1, QUEST));
+        for s in 1..=600 {
+            q.turn(t1 + Duration::from_secs(s), s == 600);
+        }
+        assert!(q.ask(JobKind::Sell, mins(t1, 10), QUEST), "nor does flying reset it");
+    }
+
+    /// A job that could have been asked for and wasn't is forgotten: after 2 min of turns, or a few
+    /// turns between walks. Until then it holds back lighter ones.
+    #[test]
+    fn a_job_no_longer_wanted_is_forgotten() {
+        let t0 = Instant::now();
+        // standing around, a turn every 5 s
+        let mut q = JobQueue::default();
+        q.turn(t0, true);
+        q.ask(JobKind::Sell, t0, QUEST);
+        for i in 1..=24 {
+            q.turn(t0 + Duration::from_secs(5 * i), true);
+        }
+        assert_eq!(q.summary(mins(t0, 2)).1, "");
+        assert!(q.ask(JobKind::CoinShop, mins(t0, 2), FREE));
+        // walk after walk, 3 min each
+        let mut q = JobQueue::default();
+        q.turn(t0, true);
+        q.ask(JobKind::Sell, t0, QUEST);
+        for i in 1..=3 {
+            q.turn(mins(t0, 3 * i), true);
+            assert!(!q.ask(JobKind::CoinShop, mins(t0, 3 * i), FREE), "turn {i}: the merchant still counts");
+        }
+        q.turn(mins(t0, 12), true);
+        assert!(q.ask(JobKind::CoinShop, mins(t0, 12), FREE), "forgotten after 4 turns");
+        q.done(JobKind::CoinShop);
+        // wanted again: a new wait
+        assert!(!q.ask(JobKind::Sell, mins(t0, 12), QUEST));
+        assert_eq!(q.queued[&JobKind::Sell].0, mins(t0, 12));
     }
 
     /// Minutes until `kind` outweighs quest work (its overdue time).

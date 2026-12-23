@@ -101,6 +101,38 @@ pub struct SkillTemplate {
     /// How long the effect lasts, ms: the largest `duration`/`duration2` in `<effects>` (0 = none
     /// given). Buffs of 5 min and more are kept up; shorter ones go out in fights.
     pub buff_ms: u32,
+    /// `target_type="AREA"`: also hits what stands around the target.
+    pub area: bool,
+    /// How long it puts the target to sleep, ms (`<sleep duration2>`; 0 = it doesn't). Any damage
+    /// wakes it (`SleepEffect`: `setCancelOnDmg`).
+    pub sleep_ms: u32,
+    /// How long it roots the target, ms (`<root duration2>`; 0 = it doesn't). It can't walk but
+    /// still hits what it reaches; a hit on it frees it, 9 times in 10 for the Mage's Root
+    /// (`RootEffect`, `resistchance`).
+    pub root_ms: u32,
+    /// Its effects do damage (`<spellatk…>`, `<skillatk…>`).
+    pub damages: bool,
+    /// Its effects keep damage off its target: a shield, dodging, parrying, blocking or resisting,
+    /// more max HP (which of the short buffs goes first when several monsters are on us).
+    pub defensive: bool,
+    /// `target_status`: the `AbnormalState` bits its target must have one of (0 = any state will
+    /// do): Remove Shock wants us stunned, knocked back, … The server drops the cast without a
+    /// word otherwise (`TargetStatusProperty`).
+    pub target_status: u64,
+}
+
+/// The server's `AbnormalState` bits that `target_status` names.
+fn abnormal_bit(name: &str) -> u64 {
+    match name {
+        "FEAR" => 1 << 9,
+        "STUN" => 1 << 12,
+        "STUMBLE" => 1 << 14,
+        "STAGGER" => 1 << 15,
+        "OPENAERIAL" => 1 << 16,
+        "SPIN" => 1 << 19,
+        "BIND" => 1 << 20,
+        _ => 0,
+    }
 }
 
 /// A Spiritmaster's spirit, by its summon skill's `group` (Lava is FIRE and Tempest WATER by
@@ -187,12 +219,24 @@ impl SkillTemplate {
             pet_release: false,
             unsummons: false,
             buff_ms: 0,
+            area: false,
+            sleep_ms: 0,
+            root_ms: 0,
+            damages: false,
+            defensive: false,
+            target_status: 0,
         }
     }
 
     pub fn is_offensive(&self) -> bool {
         // (SUMMONHOMING: Wind/Cyclone Servant, servants the server runs that go for the target)
         self.target_relation == "ENEMY" && self.first_target == "TARGET" && matches!(self.sub_type.as_str(), "ATTACK" | "DEBUFF" | "SUMMONHOMING")
+    }
+
+    /// Only holds an enemy (sleep, root) and does no damage: wasted on the one being fought, since
+    /// the next hit ends it. (Fear isn't one: the monster runs off and may bring others.)
+    pub fn is_hold(&self) -> bool {
+        self.is_offensive() && self.sub_type == "DEBUFF" && (self.sleep_ms > 0 || self.root_ms > 0) && !self.damages
     }
 
     /// A spirit command at an enemy: our spirit casts its skill at the target.
@@ -263,6 +307,8 @@ impl SkillData {
         let mut data = SkillData::default();
         let mut cur: Option<SkillTemplate> = None;
         let mut section: Vec<u8> = Vec::new();
+        // Protective Shell: the server casts it whatever our state (`TargetStatusProperty`)
+        let mut any_status = false;
         loop {
             let ev = reader.read_event().map_err(|e| DataError::Xml { path: path.into(), message: e.to_string() })?;
             let is_start = matches!(ev, Event::Start(_));
@@ -289,6 +335,7 @@ impl SkillData {
                         s.cooldown_id = attr(&e, b"cooldownId").and_then(|v| v.parse().ok());
                         s.cast_ms = attr(&e, b"duration").and_then(|v| v.parse().ok()).unwrap_or(0);
                         s.ammo_speed = attr(&e, b"ammospeed").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                        any_status = attr(&e, b"stack").as_deref() == Some("RI_PROTECTIONCURTAIN");
                         s.counter = attr(&e, b"counter_skill").as_deref().and_then(Counter::parse);
                         if is_start {
                             cur = Some(s);
@@ -306,6 +353,20 @@ impl SkillData {
                                 s.buff_ms = s.buff_ms.max(ms);
                             }
                         }
+                        let lasts = || attr(&e, b"duration2").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+                        match tag.as_slice() {
+                            b"sleep" => s.sleep_ms = s.sleep_ms.max(lasts()),
+                            b"root" => s.root_ms = s.root_ms.max(lasts()),
+                            b"shield" | b"reflector" | b"protect" | b"alwaysblock" | b"alwaysdodge" | b"alwaysparry" | b"alwaysresist" => s.defensive = true,
+                            // (within `<statup>`; a minus is the price of an attack buff)
+                            b"change" => {
+                                let stat = attr(&e, b"stat").unwrap_or_default();
+                                let up = attr(&e, b"value").and_then(|v| v.parse::<i32>().ok()).is_some_and(|v| v > 0);
+                                s.defensive |= up && matches!(stat.as_str(), "PHYSICAL_DEFENSE" | "EVASION" | "PARRY" | "BLOCK" | "MAGICAL_RESIST" | "MAXHP");
+                            }
+                            t if t.starts_with(b"spellatk") || t.starts_with(b"skillatk") => s.damages = true,
+                            _ => {}
+                        }
                     }
                     match tag.as_slice() {
                         b"startconditions" | b"useconditions" | b"endconditions" | b"effects" | b"actions" if is_start => section = tag.clone(),
@@ -313,6 +374,10 @@ impl SkillData {
                             s.first_target = attr(&e, b"first_target").unwrap_or_default();
                             s.target_relation = attr(&e, b"target_relation").unwrap_or_default();
                             s.range = attr(&e, b"first_target_range").and_then(|v| v.parse().ok());
+                            s.area = attr(&e, b"target_type").as_deref() == Some("AREA");
+                            if !any_status {
+                                s.target_status = attr(&e, b"target_status").map_or(0, |v| v.split_whitespace().map(abnormal_bit).fold(0, |a, b| a | b));
+                            }
                         }
                         b"motion" => {
                             s.motion = Some(SkillMotion {

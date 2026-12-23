@@ -91,6 +91,9 @@ impl Consumable {
     /// potions, cures and fly-time potions, and return/form/quest scrolls are not.
     pub fn from_cname(cname: &str) -> Option<Self> {
         let c = cname.to_ascii_lowercase();
+        // the shops' own elixirs and panaceas, `shop_remedy_hp_30a`, `shop_potion_mp_40a` (not
+        // known before 2026-12-23: no bot had ever bought a potion)
+        let c = c.strip_prefix("shop_").filter(|r| r.starts_with("remedy_") || r.starts_with("potion_")).unwrap_or(&c);
         for prefix in ["remedy_", "potion_a_", "potion_"] {
             if let Some(rest) = c.strip_prefix(prefix) {
                 let digit = |r: &str| r.starts_with(|ch: char| ch.is_ascii_digit());
@@ -442,6 +445,8 @@ mod tests {
         assert_eq!(Consumable::from_cname("potion_mp_20a"), Some(Consumable::Mp));
         assert_eq!(Consumable::from_cname("potion_a_hp_30a"), Some(Consumable::Hp));
         assert_eq!(Consumable::from_cname("remedy_hp_mp_10a"), Some(Consumable::HpMp));
+        assert_eq!(Consumable::from_cname("shop_remedy_hp_30a"), Some(Consumable::Hp));
+        assert_eq!(Consumable::from_cname("shop_potion_mp_40a"), Some(Consumable::Mp));
         assert_eq!(Consumable::from_cname("potion_pvp_t_hp_01"), None);
         assert_eq!(Consumable::from_cname("potion_cure_hp_10a"), None);
         assert_eq!(Consumable::from_cname("potion_a_flytime_10a"), None);

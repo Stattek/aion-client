@@ -56,8 +56,9 @@ pub struct TileMesh {
     pub height_vertices: Vec<[f32; 3]>,
     pub height_triangles: Vec<[u8; 3]>,
     /// Per polygon: the height of the lowest solid geometry over it (the geodata's next span up,
-    /// `f32::INFINITY` when that is 51 m or more away). Empty in files of version 1. Leaps that
-    /// would pass through it are refused (`links`).
+    /// `f32::INFINITY` for none; one 51 m or more up only when it covers the whole polygon, and not
+    /// at all in files built before 2026-12-23). Empty in files of version 1. Leaps that would pass
+    /// through it are refused (`links`).
     pub ceilings: Vec<f32>,
 }
 

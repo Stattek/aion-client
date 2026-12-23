@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aion_client::combat::{auto_attack_hit_ms, Context, Refusal, SkillBook, SkillTarget};
+use aion_client::combat::{auto_attack_hit_ms, Context, Other, Refusal, SkillBook, SkillTarget};
 use aion_client::movement::{approach_point, Mover, RUN_SPEED};
 use aion_client::{ClientError, Identity, Session, World, WorldEvent};
 use aion_proto::game::cm;
@@ -236,6 +236,8 @@ const ATTACKED_FRESH: Duration = Duration::from_secs(3);
 /// `KILLER_AVOID`.
 const KILLER_FRESH: Duration = Duration::from_secs(10);
 const KILLER_AVOID: Duration = Duration::from_secs(10 * 60);
+/// Hit this recently: a long cast is likely to be cancelled (`Context::hit_lately`).
+const HIT_LATELY: Duration = Duration::from_secs(3);
 /// A monster that hit us this recently is in a fight with us (an unanswered cast doesn't drop it).
 const FIGHT_FRESH: Duration = Duration::from_secs(10);
 /// Kills for a quest's kill task that change neither the quest nor the inventory before the
@@ -1177,11 +1179,17 @@ impl Bot<'_> {
     fn on_skill_packet(&mut self, packet: &ServerPacket) {
         let me = self.world.me;
         let Some(book) = self.skills.as_mut() else { return };
+        // a hit ends a hold on a monster
+        match packet {
+            ServerPacket::Attack { attacker, target, .. } => book.on_hit(*attacker, *target),
+            ServerPacket::CastSpellResult { effector, target: Some(target), .. } => book.on_hit(*effector, *target),
+            _ => {}
+        }
         match packet {
             ServerPacket::SkillList { skills } => book.learn(skills),
             ServerPacket::CastSpellResult { effector, skill_id, cooldown, chain_success, target, .. } if *effector == me => {
                 if self.retarget.is_some() {
-                    debug!(skill = skill_id, ?target, "heal landed");
+                    debug!(skill = skill_id, ?target, "heal or hold landed");
                 }
                 Stats::inc(&self.stats.skill_hits);
                 book.on_result(*skill_id, *cooldown, *chain_success);
@@ -1249,6 +1257,14 @@ impl Bot<'_> {
             || matches!(self.state, State::Attacking { .. })
             || self.world.attacked_by.is_some_and(|(_, t)| t.elapsed() < FIGHT_FRESH)
             || self.world.targeting_me(Duration::from_secs(10)).next().is_some();
+        // the other monsters on us, to hold (not players, nor what the group is fighting)
+        let others: Vec<Other> = self
+            .world
+            .targeting_me(aggro::TARGETED_FRESH)
+            .filter(|n| !n.dead && !n.info.player && target.is_none_or(|(id, _)| id != n.info.object_id))
+            .filter(|n| !self.blacklisted(n.info.object_id) && !self.member_fights(n.info.object_id))
+            .map(|n| Other { id: n.info.object_id, distance: n.position.distance(&self.world.position), hp_percent: n.hp_percent as u32 })
+            .collect();
         let now = Instant::now();
         let effects = &self.world.effects;
         let buff_left = |skill: u16| effects.iter().find(|e| e.skill == skill && !e.is_debuff()).map(|e| e.left(now).unwrap_or(Duration::MAX));
@@ -1263,6 +1279,10 @@ impl Bot<'_> {
             in_fight,
             summon_hp: self.world.summon.map(|s| s.hp_percent()),
             buff_left: &buff_left,
+            others: &others,
+            hit_lately: self.world.attacked_by.is_some_and(|(_, t)| t.elapsed() < HIT_LATELY),
+            abnormals: self.world.abnormals,
+            target_abnormals: target.and_then(|(id, _)| self.world.npcs.get(&id)).map_or(0, |n| n.abnormals as u64),
         };
         let Some(book) = self.skills.as_mut() else { return Ok(false) };
         let Some(choice) = book.choose(&ctx) else { return Ok(false) };
@@ -1271,15 +1291,23 @@ impl Bot<'_> {
             SkillTarget::Enemy => target.map(|(id, _)| id).unwrap_or(self.world.me),
             SkillTarget::Friend => self.world.me,
             SkillTarget::Pet => self.world.summon.map_or(self.world.me, |s| s.object_id),
+            SkillTarget::Other(id) => id,
         };
         debug!(skill = choice.skill_id, name = choice.name, hit = choice.hit_time_ms, cast = choice.cast_ms, ?choice.target, mp = self.world.stats.mp, dp = self.world.dp, "cast");
         if self.rest.sitting() {
             s.send(cm::emotion(cm::emotion_type::STAND))?;
             self.rest.stood_up();
         }
+        // the server casts at the selected target; `retarget` selects the enemy again afterwards
+        if let SkillTarget::Other(id) = choice.target {
+            debug!(id, skill = choice.name, "holding another monster");
+            s.send(cm::target_select(id, false))?;
+            self.world.target = Some(id);
+            self.retarget = target.map(|(t, _)| t);
+        }
         s.send(cm::cast_spell(choice.skill_id, choice.level, target_id, choice.hit_time_ms))?;
         book.on_sent(&choice);
-        if choice.target == SkillTarget::Enemy {
+        if matches!(choice.target, SkillTarget::Enemy | SkillTarget::Other(_)) {
             self.last_fight = Instant::now();
         }
         Stats::inc(&self.stats.casts);
@@ -2177,7 +2205,12 @@ impl Bot<'_> {
                 }
                 // (following a player too: the transport they took, `leader_flight_end`, or one
                 // that catches up with them)
-                let detour = goal.detour_quest().or_else(|| (matches!(goal, Goal::Follow) && self.player_led()).then_some(0));
+                // (with no path at all also behind a bot and for errands: Eltnen's town is only
+                // joined to the rest by its lift, which the server doesn't know, and by flights;
+                // 2026-12-22: 186 "no path" lines following between the two)
+                let cut_off = raw.is_none()
+                    && matches!(goal, Goal::Follow | Goal::Sell { .. } | Goal::Broker { .. } | Goal::Train { .. } | Goal::Buy { .. } | Goal::Bind { .. });
+                let detour = goal.detour_quest().or_else(|| (cut_off || (matches!(goal, Goal::Follow) && self.player_led())).then_some(0));
                 if let Some(quest) = detour.filter(|_| speed == RUN_SPEED) {
                     let walk = raw.as_ref().map(|c| path_len([from.x, from.y, from.z], c));
                     if walk.is_none_or(|w| w > FLIGHT_MIN_WALK) {
@@ -2344,8 +2377,9 @@ impl Bot<'_> {
                 self.gear.cancel();
                 Stats::inc(&self.stats.deaths);
                 STATUS.note_death(self.index);
-                if let Some((killer, at)) = self.world.attacked_by.filter(|(_, at)| at.elapsed() < KILLER_FRESH) {
-                    debug!(killer, "killed by");
+                let killer = self.world.attacked_by.filter(|(_, at)| at.elapsed() < KILLER_FRESH);
+                self.log_death(killer.map(|(id, _)| id));
+                if let Some((killer, at)) = killer {
                     self.killers.retain(|_, t| t.elapsed() < KILLER_AVOID);
                     self.killers.insert(killer, at);
                 }
@@ -4742,6 +4776,7 @@ mod tests {
             hp_percent: 100,
             dead: false,
             lootable: false,
+            abnormals: 0,
             seen: Instant::now(),
         };
         let mut w = World::new(1, 1, p(0.0, 0.0));

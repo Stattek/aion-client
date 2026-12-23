@@ -236,3 +236,28 @@ fn no_leap_through_the_pandaemonium_arena_floor() {
         assert!(leap.to[2] > 220.0, "a leap under the arena floor: {leap:?}");
     }
 }
+
+/// The Abyss gate's chamber (z 142.8) under Eltnen's town: Daevas glide into it off the bridge
+/// (z 186; no other way in is known), which must go on working. From inside, the search for a way
+/// off found the navmesh's hole round the gate's frame and "glided" through the floor to z 0.2
+/// (bot 400, 2026-12-23). The long glides off the town itself are fine.
+#[test]
+fn no_way_through_the_floor_of_eltnens_abyss_gate() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav/210020000.nav");
+    if !path.exists() {
+        eprintln!("{} not built, skipping", path.display());
+        return;
+    }
+    let nav = NavMap::new(NavFile::read(&path).unwrap());
+    nav.load_all();
+    let gate = [287.86, 2770.78, 143.77];
+    let glide = |drop, gap| LeapLimits { glide: Some((drop, gap)), ..Default::default() };
+    let (_, leap) = nav.find_leap([300.0, 2763.0, 185.7], gate, &glide(45.0, 16.0)).expect("into the chamber");
+    assert!((leap.to[2] - 142.8).abs() < 1.0, "{leap:?}");
+    assert!(nav.through_floor([290.25, 2769.9, 142.8], [291.2649, 2770.0017, 0.2]));
+    if let Some((_, leap)) = nav.find_way_off([290.02, 2769.15, 142.8], &glide(200.0, 60.0)) {
+        assert!(leap.to[2] > 100.0, "through the chamber's floor: {leap:?}");
+    }
+    assert!(!nav.through_floor([345.0, 2720.25, 264.8], [352.4373, 2660.713, 169.48]));
+    assert!(!nav.through_floor([321.9, 2797.35, 270.6], [336.45428, 2855.558, 157.98]));
+}

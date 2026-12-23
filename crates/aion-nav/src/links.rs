@@ -83,6 +83,13 @@ const CLEAR_OVER: f32 = 0.5;
 /// start above the ledge (a body getting up there), against the builder's ceilings.
 const FALL_ROOM: f32 = 0.3;
 const JUMP_ROOM: f32 = 1.0;
+/// Navmesh files built before 2026-12-23 know no ceiling this far or farther above the ground (a
+/// byte of 0.2 m cells), and newer ones leave out those over only a part of a polygon.
+const CEILING_SEEN: f32 = 51.0;
+/// [`NavMap::narrow_opening`]: how far to each side of a fall its upper floor is looked for
+/// (each look reaches 0.5 m around), and how much its height may differ there.
+const OPENING_LOOKS: [f32; 2] = [0.6, 1.2];
+const OPENING_DZ: f32 = 1.0;
 /// [`NavMap::find_way_off`] looks for landings in bands this high (one tall band would only
 /// find the surface nearest its middle).
 const WAY_OFF_BAND: f32 = 8.0;
@@ -208,7 +215,29 @@ impl NavMap {
             return true;
         }
         let (bottom, top) = (lo[2] + CLEAR_ABOVE, hi[2] + CLEAR_OVER);
-        top > bottom && self.sample_between(lo[0], lo[1], bottom, top).is_some()
+        if top > bottom && self.sample_between(lo[0], lo[1], bottom, top).is_some() {
+            return true;
+        }
+        to[2] < from[2] && hi[2] - lo[2] >= CEILING_SEEN && self.narrow_opening(lo, hi[2])
+    }
+
+    /// Whether the navmesh at height `level` lies close by on two opposite sides of `at` (within
+    /// 1.7 m): the hole in it is the floor eroded round an obstacle standing on it, or too narrow to
+    /// fall through. For falls so deep that no ceiling shows the floor. Seen 2026-12-23: bots in the
+    /// Abyss gate's chamber under Eltnen's town (z 142.8) glided through its floor at the foot of the
+    /// gate's frame, a 2 m hole in the navmesh, to the terrain 143 m below, walled in all round.
+    fn narrow_opening(&self, at: [f32; 3], level: f32) -> bool {
+        (0..4).any(|i| {
+            let angle = i as f32 * std::f32::consts::FRAC_PI_4;
+            [1.0, -1.0].iter().all(|side| {
+                let (dx, dy) = (side * angle.cos(), side * angle.sin());
+                OPENING_LOOKS.iter().any(|r| {
+                    self.sample_between(at[0] + dx * r, at[1] + dy * r, level - OPENING_DZ, level + OPENING_DZ)
+                        // (on that side, not beside or behind)
+                        .is_some_and(|p| (p[0] - at[0]) * dx + (p[1] - at[1]) * dy > 0.2)
+                })
+            })
+        })
     }
 
     /// When `from` can't walk to `to`: a path from `from` to the start of a jump, drop or glide

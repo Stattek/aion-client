@@ -82,7 +82,32 @@ const AIR_FOLLOW_STOP: f32 = 4.0;
 const LEADER_FLIGHT_FOR: Duration = Duration::from_secs(120);
 /// The leader waits (at most `WAIT_FOR_GROUP`) for members on its map farther than this.
 const GROUP_SPREAD: f32 = 30.0;
+/// … and it goes on after this long without any of them getting nearer (or healthier).
 const WAIT_FOR_GROUP: Duration = Duration::from_secs(30);
+/// Without a healer in the group it waits this long at most while they do get nearer (one coming
+/// back from the obelisk; with a healer `WAIT_FOR_GROUP` is the most) …
+const WAIT_NO_HEALER: Duration = Duration::from_secs(180);
+/// … and after giving up, only this much later again (or once everyone had caught up).
+const WAIT_AGAIN: Duration = Duration::from_secs(5 * 60);
+/// This much nearer (m, plus HP %) is progress.
+const WAIT_PROGRESS: f32 = 5.0;
+/// Not asked for this long (a fight, an errand): a new wait.
+const WAIT_STALE: Duration = Duration::from_secs(30);
+/// No healer near: rest before the next fight below this (HP; casters MP, %). `wants_rest` waits
+/// for 50 / 30 %, which leaves nothing for a second monster, and nobody heals in the fight (82 of
+/// the 92 level 40+ deaths of 2026-12-22 were without a healer in the group).
+const NO_HEALER_HP: u32 = 70;
+const NO_HEALER_MP: u32 = 50;
+/// A member we wait for is well again from here (`wants_rest` sits until 85 %).
+const MEMBER_WELL_HP: u32 = 85;
+/// Trying to rest for longer than this without getting there: go on.
+const EARLY_REST_MOST: Duration = Duration::from_secs(45);
+/// A member this near a monster (m), with this much HP (%), is there to help with it: below half
+/// it rests first.
+const HELP_RANGE: f32 = 30.0;
+const HELPER_HP: u32 = 50;
+/// The monsters listed in the `killed by` line turned on us within this.
+const DEATH_ATTACKERS: Duration = Duration::from_secs(60);
 /// Members under this HP % get healed; under `HEAL_URGENT` the lowest goes first.
 /// A quest shared before isn't shared again within this, even for a member who joined since.
 const RESHARE_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -254,6 +279,97 @@ pub(super) enum FollowerTurn {
     LeaderOutOfReach,
 }
 
+/// Whether a class heals others: priest, cleric, chanter (`quests::class_name`'s order).
+fn heals(class_id: u32) -> bool {
+    matches!(class_id, 9..=11)
+}
+
+/// A member the driver waits for: its object id, and what is left until it is with us and well
+/// (metres to go plus HP % missing); `None` while it is dead.
+type Behind = (u32, Option<f32>);
+
+/// The driver's wait for its members. Only the driver waits (the others follow it or rest), so
+/// two members never wait for each other; and it always ends: `WAIT_FOR_GROUP` without progress,
+/// or `most` in all.
+#[derive(Debug, Default)]
+struct GroupWait {
+    since: Option<Instant>,
+    /// Someone last got nearer.
+    progress: Option<Instant>,
+    /// The last call.
+    asked: Option<Instant>,
+    /// The least that was left for each member (`Behind`).
+    best: HashMap<u32, Option<f32>>,
+    gave_up: Option<Instant>,
+}
+
+impl GroupWait {
+    /// Not driving now: the wait is off, but one given up stays so for `WAIT_AGAIN`.
+    fn pause(&mut self) {
+        *self = Self { gave_up: self.gave_up, ..Default::default() };
+    }
+
+    /// Whether to wait (on) for `behind`.
+    fn step(&mut self, behind: &[Behind], most: Duration, now: Instant) -> bool {
+        if behind.is_empty() {
+            *self = Self::default();
+            return false;
+        }
+        if let Some(t) = self.gave_up {
+            if now.duration_since(t) < WAIT_AGAIN {
+                return false;
+            }
+            *self = Self::default();
+        }
+        if self.asked.is_some_and(|t| now.duration_since(t) > WAIT_STALE) {
+            self.pause();
+        }
+        self.asked = Some(now);
+        let since = *self.since.get_or_insert(now);
+        for (id, left) in behind {
+            let nearer = match (self.best.get(id).copied(), left) {
+                (None, _) => true,
+                // revived: from wherever that is
+                (Some(None), Some(_)) => true,
+                (Some(Some(best)), Some(left)) => *left <= best - WAIT_PROGRESS,
+                // died while we wait (its clock starts over only once it is up again)
+                (Some(Some(_)), None) => {
+                    self.best.insert(*id, None);
+                    false
+                }
+                (Some(None), None) => false,
+            };
+            if nearer {
+                self.best.insert(*id, *left);
+                self.progress = Some(now);
+            }
+        }
+        let stalled = self.progress.is_some_and(|t| now.duration_since(t) >= WAIT_FOR_GROUP);
+        if stalled || now.duration_since(since) >= most {
+            self.pause();
+            self.gave_up = Some(now);
+            return false;
+        }
+        true
+    }
+}
+
+/// Whether to rest early now (`low`), `since` when we have been trying: until well, or for
+/// `EARLY_REST_MOST` (then not again before we were well once).
+fn early_rest(since: &mut Option<Instant>, low: bool, now: Instant) -> bool {
+    if !low {
+        *since = None;
+        return false;
+    }
+    now.duration_since(*since.get_or_insert(now)) < EARLY_REST_MOST
+}
+
+/// The hits of our last seconds, oldest first: `-820@6.2s` = 820 HP lost 6.2 s before `now`.
+fn hits_text(damage: &[(Instant, u32)], now: Instant) -> String {
+    let hits: Vec<String> = damage.iter().map(|(at, d)| format!("-{d}@{:.1}s", now.duration_since(*at).as_secs_f32())).collect();
+    hits.join(" ")
+}
+
 #[derive(Debug)]
 pub(super) struct GroupPlan {
     /// This turn: our own quests stay on this map (the leader's, out of reach).
@@ -281,8 +397,10 @@ pub(super) struct GroupPlan {
     has_goal: bool,
     /// Keep out of groups until then (left one that wasn't helping).
     no_group_until: Instant,
-    /// The leader has been waiting for its members since.
-    waiting_since: Option<Instant>,
+    /// The driver's wait for its members.
+    wait: GroupWait,
+    /// Trying to rest early, without a healer near, since.
+    resting_since: Option<Instant>,
     /// Our character name (our own entries on the board carry it).
     name: String,
     /// The group we are in (to leave the coordinator when it ends).
@@ -402,7 +520,8 @@ impl GroupPlan {
             progress: (0, now),
             has_goal: false,
             no_group_until: now,
-            waiting_since: None,
+            wait: GroupWait::default(),
+            resting_since: None,
             group_id: None,
             next_touch: now,
             shared: HashMap::new(),
@@ -839,6 +958,9 @@ impl Bot<'_> {
             self.guide = None;
             return Ok(GroupTurn::Free);
         };
+        if self.early_rest_step(s)? {
+            return Ok(GroupTurn::Busy);
+        }
         let me = self.world.me;
         members.push(me);
         let want = if self.behavior == Behavior::Quest {
@@ -865,7 +987,7 @@ impl Bot<'_> {
                 self.group_plan.away_since = Some(Instant::now());
             }
             self.guide = None;
-            self.group_plan.waiting_since = None;
+            self.group_plan.wait.pause();
             return Ok(GroupTurn::Drive);
         }
         if let Some(since) = self.group_plan.away_since.take() {
@@ -886,6 +1008,10 @@ impl Bot<'_> {
             }
             self.guide = None;
             if self.wait_for_group() {
+                // (resting meanwhile, as in a wait for a pull)
+                if self.world.hp_percent() < 98 || self.mp_percent() < 98 {
+                    self.sit_down(s)?;
+                }
                 self.state = State::Idle {
                     until: Instant::now() + Duration::from_secs(1),
                 };
@@ -897,6 +1023,7 @@ impl Bot<'_> {
             debug!(driver = ?driver, "following the group's driver");
         }
         self.guide = driver;
+        self.group_plan.wait.pause();
         let turn = match self.follower_step(s)? {
             FollowerTurn::Busy => GroupTurn::Busy,
             FollowerTurn::WithLeader => {
@@ -1042,6 +1169,7 @@ impl Bot<'_> {
                             // a new group: its time without progress starts now, nothing shared yet
                             p.progress.1 = Instant::now();
                             p.separated_since = None;
+                            p.wait = GroupWait::default();
                             p.shared.clear();
                             p.joined_at = None;
                         }
@@ -1478,34 +1606,153 @@ impl Bot<'_> {
         leave_reason(&st)
     }
 
-    /// The driver waits for members that fell behind on its map (at most `WAIT_FOR_GROUP`).
+    /// The driver waits for members that fell behind on its map; without a healer in the group also
+    /// for those that died, just revived or are resting (`GroupWait`: always for a limited time).
     pub(super) fn wait_for_group(&mut self) -> bool {
         let Some(g) = self.world.group.as_ref().filter(|_| self.guide.is_none()) else {
-            self.group_plan.waiting_since = None;
+            self.group_plan.wait.pause();
             return false;
         };
         let here = self.world.position;
-        let behind = g.members.values().any(|m| {
-            m.online
-                && m.info.hp > 0
-                && m.info.map_id == self.world.world_id
-                && m.info.position.distance(&here) > GROUP_SPREAD
-                && !COORD.away(g.id, m.info.object_id)
-        });
-        let p = &mut self.group_plan;
-        match (behind, p.waiting_since) {
-            (false, _) => {
-                p.waiting_since = None;
-                false
-            }
-            (true, None) => {
-                debug!("waiting for the group");
-                p.waiting_since = Some(Instant::now());
-                true
-            }
-            (true, Some(t)) if t.elapsed() < WAIT_FOR_GROUP => true,
-            // waited long enough: go on (and wait again later only after they caught up)
-            (true, Some(_)) => false,
+        // without a healer also for the dead (they revive and walk back) and for those resting
+        let healer = heals(self.class_now())
+            || g.members.values().any(|m| m.online && m.info.map_id == self.world.world_id && heals(m.info.class_id as u32));
+        let waiting = self.group_plan.wait.since.is_some();
+        let well = if waiting { MEMBER_WELL_HP } else { NO_HEALER_HP };
+        let mut names: Vec<String> = Vec::new();
+        let behind: Vec<Behind> = g
+            .members
+            .values()
+            .filter(|m| {
+                m.online && m.info.map_id == self.world.world_id && !COORD.away(g.id, m.info.object_id)
+            })
+            .filter_map(|m| {
+                let left = if m.info.hp == 0 {
+                    if healer {
+                        return None;
+                    }
+                    None
+                } else {
+                    let d = m.info.position.distance(&here);
+                    let far = d > GROUP_SPREAD;
+                    let hp = m.hp_percent();
+                    if !far && (healer || hp >= well) {
+                        return None;
+                    }
+                    let to_go = if far { d } else { 0.0 };
+                    Some(to_go + 100u32.saturating_sub(hp) as f32)
+                };
+                if !waiting {
+                    names.push(BotName(m.info.name.as_deref().unwrap_or("?")).to_string());
+                }
+                Some((m.info.object_id, left))
+            })
+            .collect();
+        let most = if healer { WAIT_FOR_GROUP } else { WAIT_NO_HEALER };
+        let wait = self.group_plan.wait.step(&behind, most, Instant::now());
+        if wait && !waiting {
+            debug!(behind = ?names, healer, "waiting for the group");
+        } else if waiting && !wait {
+            debug!(caught_up = behind.is_empty(), "no longer waiting for the group");
+        }
+        wait
+    }
+
+    /// Without a healer near, sits down to rest before the next fight already at `NO_HEALER_HP`
+    /// (from there `wants_rest` keeps the seat until rested). Not in a player's party: we stay
+    /// with the player. Returns true when it took the turn.
+    fn early_rest_step(&mut self, s: &Session) -> Result<bool, ClientError> {
+        let caster = self.skills.as_ref().is_some_and(|b| b.preferred_range().is_some());
+        let low = self.world.hp_percent() < NO_HEALER_HP || (caster && self.mp_percent() < NO_HEALER_MP);
+        let rest = low && !self.player_led() && !self.world.flying && !self.healer_near();
+        if !early_rest(&mut self.group_plan.resting_since, rest, Instant::now()) {
+            return Ok(false);
+        }
+        self.stop_moving(s)?;
+        self.sit_down(s)?;
+        self.state = State::Idle {
+            until: Instant::now() + Duration::from_secs(2),
+        };
+        Ok(true)
+    }
+
+    /// Someone who heals (we included) is with us.
+    fn healer_near(&self) -> bool {
+        heals(self.class_now())
+            || self.world.group.as_ref().is_some_and(|g| {
+                g.members.values().any(|m| {
+                    m.online
+                        && m.info.hp > 0
+                        && m.info.map_id == self.world.world_id
+                        && heals(m.info.class_id as u32)
+                        && m.info.position.distance(&self.world.position) <= GROUP_SPREAD
+                })
+            })
+    }
+
+    /// How many group members are close enough to a fight at `at` to help with it: on our map,
+    /// alive and not about to rest, within `HELP_RANGE`, not off on a solo quest.
+    pub(super) fn helpers_near(&self, at: Position) -> usize {
+        self.world.group.as_ref().map_or(0, |g| {
+            g.members
+                .values()
+                .filter(|m| {
+                    m.online
+                        && m.info.hp > 0
+                        && m.hp_percent() >= HELPER_HP
+                        && m.info.map_id == self.world.world_id
+                        && m.info.position.distance(&at) <= HELP_RANGE
+                        && !COORD.away(g.id, m.info.object_id)
+                })
+                .count()
+        })
+    }
+
+    /// The `killed by` line, with what it takes to judge the death afterwards: the hits of our
+    /// last 10 s, what had turned on us, and where the group was. (Of the 92 level 40+ deaths of
+    /// 2026-12-22 the log said how far the leader was for 15.) `killer`: what hit us last, if
+    /// it was lately. Before anything about the fight is cleared.
+    pub(super) fn log_death(&self, killer: Option<u32>) {
+        let now = Instant::now();
+        let here = self.world.position;
+        let mut ids: Vec<u32> = self.world.targeting_me(DEATH_ATTACKERS).map(|n| n.info.object_id).collect();
+        ids.extend(killer.filter(|k| !ids.contains(k)));
+        let attackers: Vec<String> = ids
+            .iter()
+            .filter_map(|id| self.world.npcs.get(id))
+            .map(|n| {
+                let name = self.travel.as_ref().and_then(|t| t.data.quests.npc(n.info.template_id)).map_or("?", |t| t.name.as_str());
+                let kind = if n.info.player { "a player" } else { name };
+                format!("{kind}(id={} template={} level={} hp={}% {:.0}m)", n.info.object_id, n.info.template_id, n.info.level, n.hp_percent, n.position.distance(&here))
+            })
+            .collect();
+        let mut nearest: Option<f32> = None;
+        let mut members: Vec<String> = Vec::new();
+        for m in self.world.group.iter().flat_map(|g| g.members.values()) {
+            let name = BotName(m.info.name.as_deref().unwrap_or("?"));
+            members.push(if !m.online {
+                format!("{name} offline")
+            } else if m.info.map_id != self.world.world_id {
+                format!("{name} on map {}", m.info.map_id)
+            } else {
+                let d = m.info.position.distance(&here);
+                if m.info.hp > 0 {
+                    nearest = Some(nearest.map_or(d, |n| n.min(d)));
+                }
+                format!("{name} {d:.0}m hp={}%", m.hp_percent())
+            });
+        }
+        let hits = hits_text(&self.world.damage, now);
+        let (level, max_hp, mp) = (self.world.stats.level, self.world.stats.max_hp, self.mp_percent());
+        let (map, at) = (self.world.world_id, (here.x as i32, here.y as i32, here.z as i32));
+        let group = self.group_size();
+        let (helpers, healer) = (self.helpers_near(here), self.healer_near());
+        let lost = self.world.recent_damage();
+        // (`killed by killer=<id>`: the run scripts look for it)
+        if let Some(killer) = killer {
+            debug!(killer, level, max_hp, mp, lost_10s = lost, hits, ?attackers, group, nearest_m = ?nearest.map(|d| d as i32), helpers, healer, ?members, map, ?at, "killed by");
+        } else {
+            debug!(level, max_hp, mp, lost_10s = lost, hits, ?attackers, group, nearest_m = ?nearest.map(|d| d as i32), helpers, healer, ?members, map, ?at, "died, nothing hit us lately");
         }
     }
 
@@ -1908,6 +2155,71 @@ mod tests {
         assert!(!member_may_take(&t, 25, Some(&view(&[(29, QuestProgress::Complete), (30, QuestProgress::Active)]))));
         assert!(!member_may_take(&t, 25, Some(&view(&[(29, QuestProgress::Complete), (30, QuestProgress::Complete)]))));
         assert!(member_may_take(&t, 25, None) && !member_may_take(&t, 19, None));
+    }
+
+    /// The driver waits while someone gets nearer, never for long without that, and not again at once.
+    #[test]
+    fn waiting_for_members_ends() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let most = WAIT_NO_HEALER;
+        // nobody behind
+        assert!(!GroupWait::default().step(&[], most, t0));
+        // one that stays where it is: 30 s, then not again for five minutes
+        let mut w = GroupWait::default();
+        assert!((0..30).all(|s| w.step(&[(1, Some(500.0))], most, at(s))));
+        assert!((30..330).all(|s| !w.step(&[(1, Some(500.0))], most, at(s))));
+        assert!(w.step(&[(1, Some(500.0))], most, at(330)));
+        // caught up in between: at once
+        let mut w = GroupWait { gave_up: Some(t0), ..Default::default() };
+        assert!(!w.step(&[(1, Some(50.0))], most, at(1)));
+        assert!(!w.step(&[], most, at(2)) && w.step(&[(1, Some(50.0))], most, at(3)));
+        // one that walks up at 6 m/s from far off: up to the most, with a healer 30 s
+        let walk = |s: u64| [(1, Some(2000.0 - 6.0 * s as f32))];
+        let waited = |most: Duration| {
+            let mut w = GroupWait::default();
+            (0..400).take_while(|&s| w.step(&walk(s), most, at(s))).count()
+        };
+        assert_eq!((waited(WAIT_NO_HEALER), waited(WAIT_FOR_GROUP)), (180, 30));
+    }
+
+    /// A dead member gets the time to revive, then the time to walk back; following for a while
+    /// doesn't bring a wait given up back.
+    #[test]
+    fn waiting_for_the_revived() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut w = GroupWait::default();
+        assert!(w.step(&[(1, Some(40.0))], WAIT_NO_HEALER, at(0)));
+        assert!((1..25).all(|s| w.step(&[(1, None)], WAIT_NO_HEALER, at(s))));
+        // up again at the obelisk, 400 m away: the 30 s start over
+        assert!((25..54).all(|s| w.step(&[(1, Some(400.0))], WAIT_NO_HEALER, at(s))));
+        assert!(!w.step(&[(1, Some(400.0))], WAIT_NO_HEALER, at(55)));
+        w.pause();
+        assert!(!w.step(&[(1, Some(400.0))], WAIT_NO_HEALER, at(60)));
+        // a wait left for an errand starts afresh
+        let mut w = GroupWait::default();
+        assert!(w.step(&[(1, Some(100.0))], WAIT_NO_HEALER, at(0)));
+        assert!(w.step(&[(1, Some(100.0))], WAIT_NO_HEALER, at(200)) && w.since == Some(at(200)));
+    }
+
+    #[test]
+    fn resting_early_ends() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut since = None;
+        assert!(early_rest(&mut since, true, at(0)) && early_rest(&mut since, true, at(44)));
+        assert!(!early_rest(&mut since, true, at(45)) && !early_rest(&mut since, true, at(500)));
+        assert!(!early_rest(&mut since, false, at(501)) && early_rest(&mut since, true, at(502)));
+        assert!(heals(9) && heals(10) && heals(11) && !heals(8) && !heals(12));
+    }
+
+    #[test]
+    fn hits_in_the_death_line() {
+        let t0 = Instant::now();
+        let now = t0 + Duration::from_secs(8);
+        assert_eq!(hits_text(&[(t0, 820), (t0 + Duration::from_millis(6500), 90)], now), "-820@8.0s -90@1.5s");
+        assert_eq!(hits_text(&[], now), "");
     }
 
     /// 2026-11-27: Chanter 549 dropped its Assassin (69 -> 45 % under 9081) as "heals don't raise

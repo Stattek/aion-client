@@ -1054,3 +1054,31 @@ Bot behaviour still to build, in order.
     Still open: the other level 40+ deaths (92 of 136), no proven cause.
     Live checks: `task=Escort` followed by 24053 at var0 4; `the way to the merchant keeps killing us` and then
     quest tasks for 517, 549, 567; level 40+ deaths.
+38. **Level 40+ deaths, Eltnen's town, waiting jobs** (2026-12-23, from the same run as 37: 92 level 40+ deaths without
+    517/549/567). 90 died in a group, but in 75 of the 92 no member's log names a monster the dead bot was fighting.
+    Built (unit/data-tested, quest audit identical to 98f66a8, NOT live-tested):
+    1. **Potions**: no bot had ever bought one: the shops' `shop_remedy_*` / `shop_potion_*` weren't known as potions.
+       Only what suits our level counts as stock (`potion_suits`); the strongest is bought and drunk first, below 40 / 55 /
+       70 % HP with 1 / 2 / 3+ monsters on us (was 35 %; the numbers are a guess). Merchants up to Beluslan and Heiron sell
+       level 30 ones at most, level 40 ones are in Inggison and Gelkmaros.
+    2. **Packs in a group**: `too_many_at` counts members within 30 m with 50 % HP (`helpers_near`); from level 40 every bot
+       without one near keeps away from packs, not only under-geared ones.
+    3. **No healer near**: rest below 70 % HP (casters 50 % MP); the driver waits for dead, revived and resting members,
+       30 s without progress or 180 s at most, then not again for 5 min (`GroupWait`). Player-led groups are unchanged.
+    4. **Skills that need a state** (`target_status`): the server drops them without a word, and we waited 3 s: 1 454 of
+       2 048 casts (Remove Shock 685 of 947, Springing Slice 324 of 421, Crashing Blow 211 of 315). Now only while the
+       state is there: ours, or the target's from SM_ABNORMAL_EFFECT (`ServerPacket::CreatureState`, `Npc.abnormals`).
+    5. **Second monster**: put to sleep or rooted while we finish the first (`SkillTarget::Other`), no area skills
+       meanwhile; casts of up to 1 s first while being hit; in a fight one buff, then an attack.
+    6. **Eltnen's town**: only a lift goes up (an open shaft at x 284-292, y 2770-2776, z 142-263); it isn't in the
+       server's data, so its stops and times are unknown and bots don't ride it. They take the flights of 203920 and
+       205250, now also when following a bot or on an errand with no path (`cut_off` in `move_to_at`).
+    7. **Leap through a floor**: from the Abyss gate's chamber (z 142.8) to z 0.2. Falls of 51 m+ through a narrow hole are
+       refused (`narrow_opening`); works with the present nav files. Files built from now on also store high ceilings.
+    8. **Jobs** keep their place in the queue during walks and flights (`JobQueue::turn`; was deferred in 34).
+    The `killed by` line now has our hits, the attackers and each member's distance.
+    Still open: a bot whose goal changes in the gate's chamber has only the gate or Return; the broker step still drops
+    brokers that only a flight reaches; `path_threat` doesn't know which monsters are held. 511's soul bind (36) worked in
+    the 2026-12-22 run.
+    Live checks: `buying potions`; `holding another monster`; casts of Remove Shock followed by a 3 s gap; `waiting for the
+    group` never for long; `nearest_m` in `killed by`; `taking a flight transport quest=0` without ping-pong; level 40+ deaths.

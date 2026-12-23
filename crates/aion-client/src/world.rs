@@ -76,6 +76,8 @@ pub struct Npc {
     pub dead: bool,
     /// Loot sparkle is on (SM_LOOT_STATUS ENABLE) and nobody looted it yet.
     pub lootable: bool,
+    /// Its `AbnormalState` bits (SM_ABNORMAL_EFFECT): stunned, stumbled, airborne, …
+    pub abnormals: u32,
     pub seen: Instant,
 }
 
@@ -655,7 +657,7 @@ impl World {
                 if d.enemy {
                     let info = NpcInfo { object_id: *object_id, template_id: 0, creature_type: 0, state: d.state, position: *position, hp_percent: d.hp_percent, max_hp: 0, level: d.level, player: true, creator: 0, speed: 0.0, attack_speed: 0 };
                     let dead = d.dead() || d.hp_percent == 0;
-                    self.npcs.insert(*object_id, Npc { info, position: *position, destination: None, hp_percent: d.hp_percent, dead, lootable: false, seen: Instant::now() });
+                    self.npcs.insert(*object_id, Npc { info, position: *position, destination: None, hp_percent: d.hp_percent, dead, lootable: false, abnormals: 0, seen: Instant::now() });
                 } else if self.npcs.get(object_id).is_some_and(|n| n.info.player) {
                     // (no longer an enemy: a duel over, a zone left)
                     self.npcs.remove(object_id);
@@ -676,6 +678,7 @@ impl World {
                         hp_percent: info.hp_percent,
                         dead: info.hp_percent == 0,
                         lootable: false,
+                        abnormals: 0,
                         seen: Instant::now(),
                     },
                 );
@@ -728,6 +731,11 @@ impl World {
             ServerPacket::AbnormalState { abnormals, slots, effects } => {
                 self.abnormals = *abnormals;
                 apply_effects(&mut self.effects, *slots, effects, Instant::now());
+            }
+            ServerPacket::CreatureState { object_id, abnormals } => {
+                if let Some(n) = self.npcs.get_mut(object_id) {
+                    n.abnormals = *abnormals;
+                }
             }
             ServerPacket::SummonPanel { object_id, level, hp, max_hp } => {
                 let npc_id = self.npcs.get(object_id).map_or(0, |n| n.info.template_id);
@@ -1044,7 +1052,7 @@ mod tests {
     fn monsters_turning_on_us() {
         let mut w = World::new(1, 1, Position::default());
         let info = NpcInfo { object_id: 70, template_id: 0, creature_type: 8, state: 0, position: Position::default(), hp_percent: 100, max_hp: 0, level: 20, player: false, creator: 0, speed: 0.0, attack_speed: 0 };
-        w.npcs.insert(70, Npc { info, position: Position::default(), destination: None, hp_percent: 100, dead: false, lootable: false, seen: Instant::now() });
+        w.npcs.insert(70, Npc { info, position: Position::default(), destination: None, hp_percent: 100, dead: false, lootable: false, abnormals: 0, seen: Instant::now() });
         let look = |target| ServerPacket::LookAt { object_id: 70, target, heading: 45 };
         assert!(matches!(w.apply(&look(1)), Some(WorldEvent::TargetedBy(70))));
         assert!(w.apply(&look(1)).is_none(), "once");

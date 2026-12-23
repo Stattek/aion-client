@@ -1,5 +1,6 @@
-//! Potions and buff scrolls in fights: an HP potion when health runs low, an MP potion for
-//! casters short on mana, and the class's buff scrolls when a fight looks hard.
+//! Potions and buff scrolls in fights: an HP potion when health runs low (sooner with several
+//! monsters on us), an MP potion for casters short on mana, and the class's buff scrolls when a
+//! fight looks hard.
 //!
 //! Using one is CM_USE_ITEM (type 0) with the item's object id; the item casts its
 //! `<skilluse>` skill. Items with the same `usedelayid` share a cooldown of `usedelay` ms
@@ -13,12 +14,19 @@ use aion_data::{is_magical_class, Buff, Consumable};
 use aion_proto::game::cm;
 use tracing::debug;
 
-use super::bags::buffs_for;
+use super::aggro::TARGETED_FRESH;
+use super::bags::{buffs_for, potion_strength};
 use super::{Bot, State};
 
-/// Drink below these (percent).
-const HP_BELOW: u32 = 35;
+/// Drink an HP potion below this (percent) with none or one, two, and more monsters on us. It was 35
+/// for all: in the last two runs (to 2026-12-23) level 40+ bots that drank at 30-34 % died within 15 s in 13 of
+/// 45 cases against one monster and in 9 of 16 against several; below 30 % with several, in 19 of 21.
+/// Most potions heal over 20 s, so with several monsters on us they have to start well before that.
+const HP_BELOW: [u32; 3] = [40, 55, 70];
 const MP_BELOW: u32 = 25;
+/// No mana potion with HP less than this above the HP limit: HP and mana potions share a cooldown
+/// (`usedelayid` 11, 30-60 s), and the HP one is about to be needed.
+const HP_FIRST: u32 = 15;
 /// A buff scroll is read again no sooner than this (they last about two minutes).
 const BUFF_EVERY: Duration = Duration::from_secs(120);
 
@@ -30,17 +38,23 @@ pub(super) struct ConsumablePlan {
     buffed: HashMap<Buff, Instant>,
 }
 
-/// What to use now, given our state: the kind wanted first.
-fn wanted(hp: u32, mp: u32, magical: bool, hard_fight: bool) -> Vec<Consumable> {
+/// The HP percentage below which we drink with `attackers` monsters on us.
+fn hp_limit(attackers: usize) -> u32 {
+    HP_BELOW[attackers.clamp(1, HP_BELOW.len()) - 1]
+}
+
+/// What to use now, given our state: the most urgent need first, each with the kinds that serve it.
+fn wanted(hp: u32, mp: u32, magical: bool, hard_fight: bool, attackers: usize) -> Vec<Vec<Consumable>> {
     let mut out = Vec::new();
-    if hp < HP_BELOW {
-        out.extend([Consumable::Hp, Consumable::HpMp]);
+    let limit = hp_limit(attackers);
+    if hp < limit {
+        out.push(vec![Consumable::Hp, Consumable::HpMp]);
     }
-    if magical && mp < MP_BELOW {
-        out.extend([Consumable::Mp, Consumable::HpMp]);
+    if magical && mp < MP_BELOW && hp >= limit + HP_FIRST {
+        out.push(vec![Consumable::Mp, Consumable::HpMp]);
     }
     if hard_fight {
-        out.extend(buffs_for(magical).iter().map(|b| Consumable::Buff(*b)));
+        out.extend(buffs_for(magical).iter().map(|b| vec![Consumable::Buff(*b)]));
     }
     out
 }
@@ -63,24 +77,26 @@ impl Bot<'_> {
         let st = &self.world.stats;
         let mp = if st.max_mp == 0 { 100 } else { st.mp * 100 / st.max_mp };
         let now = Instant::now();
+        let attackers = self.world.targeting_me(TARGETED_FRESH).count();
         let p = &self.consumables;
-        for kind in wanted(self.world.hp_percent(), mp, is_magical_class(self.class_now()), hard_fight) {
-            if let Consumable::Buff(b) = kind {
+        for kinds in wanted(self.world.hp_percent(), mp, is_magical_class(self.class_now()), hard_fight, attackers) {
+            if let [Consumable::Buff(b)] = kinds[..] {
                 if p.buffed.get(&b).is_some_and(|t| t.elapsed() < BUFF_EVERY) {
                     continue;
                 }
             }
-            // the strongest one we have whose cooldown group is ready
+            // the strongest one we have whose cooldown group is ready (scrolls: the highest level)
             let pick = self
                 .world
                 .inventory
                 .iter()
                 .filter(|(obj, _)| !self.world.equipped.contains_key(obj))
                 .filter_map(|(obj, (item, _))| items.get(*item).map(|t| (*obj, t)))
-                .filter(|(_, t)| t.consumable() == Some(kind) && p.ready_at.get(&t.use_delay_id).is_none_or(|r| now >= *r))
-                .max_by_key(|(_, t)| t.level);
-            let Some((object_id, t)) = pick else { continue };
-            debug!(item = t.id, name = %t.name, ?kind, hp = self.world.hp_percent(), mp, "using a consumable");
+                .filter_map(|(obj, t)| t.consumable().filter(|k| kinds.contains(k)).map(|k| (obj, t, k)))
+                .filter(|(_, t, _)| p.ready_at.get(&t.use_delay_id).is_none_or(|r| now >= *r))
+                .max_by_key(|(_, t, k)| if matches!(k, Consumable::Buff(_)) { t.level as u32 } else { potion_strength(&t.cname, t.level) });
+            let Some((object_id, t, kind)) = pick else { continue };
+            debug!(item = t.id, name = %t.name, ?kind, hp = self.world.hp_percent(), mp, attackers, "using a consumable");
             s.send(cm::use_item(object_id))?;
             let (delay_id, delay) = (t.use_delay_id, Duration::from_millis(t.use_delay_ms.max(1000) as u64));
             let p = &mut self.consumables;
@@ -101,12 +117,27 @@ mod tests {
 
     #[test]
     fn what_to_use() {
-        assert!(wanted(80, 80, false, false).is_empty());
-        assert_eq!(wanted(20, 80, false, false), vec![Consumable::Hp, Consumable::HpMp]);
+        let hp = vec![Consumable::Hp, Consumable::HpMp];
+        let mp = vec![Consumable::Mp, Consumable::HpMp];
+        assert!(wanted(80, 80, false, false, 1).is_empty());
+        assert_eq!(wanted(20, 80, false, false, 1), vec![hp.clone()]);
         // melee bots don't drink mana
-        assert!(wanted(80, 10, false, false).is_empty());
-        assert_eq!(wanted(80, 10, true, false), vec![Consumable::Mp, Consumable::HpMp]);
-        assert_eq!(wanted(80, 80, false, true)[0], Consumable::Buff(Buff::AttackSpeed));
-        assert_eq!(wanted(80, 80, true, true)[0], Consumable::Buff(Buff::CastSpeed));
+        assert!(wanted(80, 10, false, false, 1).is_empty());
+        assert_eq!(wanted(80, 10, true, false, 1), vec![mp]);
+        assert_eq!(wanted(80, 80, false, true, 1)[0], vec![Consumable::Buff(Buff::AttackSpeed)]);
+        assert_eq!(wanted(80, 80, true, true, 1)[0], vec![Consumable::Buff(Buff::CastSpeed)]);
+        // the shared cooldown is kept for HP when that is low, or soon will be
+        assert_eq!(wanted(20, 10, true, false, 1), vec![hp]);
+        assert!(wanted(50, 10, true, false, 1).is_empty());
+        assert!(wanted(80, 10, true, false, 3).is_empty());
+    }
+
+    #[test]
+    fn drink_earlier_with_more_attackers() {
+        assert_eq!([0, 1, 2, 3, 6].map(hp_limit), [40, 40, 55, 70, 70]);
+        assert!(wanted(50, 80, false, false, 1).is_empty());
+        assert!(!wanted(50, 80, false, false, 2).is_empty());
+        assert!(wanted(65, 80, false, false, 2).is_empty());
+        assert!(!wanted(65, 80, false, false, 3).is_empty());
     }
 }
