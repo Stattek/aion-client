@@ -118,7 +118,7 @@ On it:
   zoom 2.2 on. A name makes way for a bot's name or an X; `p` hides them all. The card of a bot or X says
   where it is ("Beluslan, Malek Mine"). They come from `map-names.json`: the spelling of the game's maps, the
   outlines of the server's zones.
-- **Motion**: water shimmers, sparks fly around fighting bots (three or more together glow), a ring spreads
+- **Motion**: water shimmers (in Reshanta, aether twinkles), lava smoulders, sparks fly around fighting bots (three or more together glow), a ring spreads
   from the selected bot, and another map sweeps in. `--no-animation` turns it all off.
 - **Zoomed in**, move the map with the mouse, `H` `J` `K` `L` or Shift-arrows. The overview in the corner
   shows which part is in sight, and the bots.

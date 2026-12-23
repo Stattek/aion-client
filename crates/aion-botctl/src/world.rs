@@ -16,7 +16,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::art::{faint, is_water, letter, tint, toned, Art};
+use crate::art::{faint, is_lava, is_water, letter, tint, toned, Art};
 use crate::http::Snapshot;
 use crate::model::{class_label, duration, short};
 use crate::places::{self, Place};
@@ -674,6 +674,8 @@ struct Canvas {
     names: Vec<(Rect, String, Color)>,
     /// Which cells are water, for its shimmer.
     water: Vec<bool>,
+    /// And lava, for its glow.
+    lava: Vec<bool>,
     view: View,
 }
 
@@ -693,7 +695,7 @@ const RING: u8 = 7;
 impl Canvas {
     fn new(area: Rect, view: View) -> Self {
         let n = area.width as usize * area.height as usize;
-        Self { area, cells: vec![(0, 0, Color::Reset); n], ground: vec![None; n], art: vec![None; n], names: Vec::new(), water: vec![false; n], view }
+        Self { area, cells: vec![(0, 0, Color::Reset); n], ground: vec![None; n], art: vec![None; n], names: Vec::new(), water: vec![false; n], lava: vec![false; n], view }
     }
 
     /// The dot (across, down) of a place.
@@ -798,6 +800,7 @@ impl Canvas {
             self.art[i] = Some((letter(light), faint_rgb(faint(light, color))));
             self.ground[i] = tint(light, color);
             self.water[i] = is_water(color);
+            self.lava[i] = is_lava(self.view.map, corner, color);
         }
     }
 
@@ -848,16 +851,37 @@ impl Canvas {
         }
     }
 
-    /// Slow waves of light over the water, `t` seconds in.
+    /// Slow waves of light over the water, `t` seconds in. Reshanta has the same blue all over, but no
+    /// sea: there it is aether, violet and twinkling.
     fn shimmer(&mut self, t: f32) {
+        let (light, crest) = if self.view.map == RESHANTA { ([165, 135, 225], '*') } else { ([120, 170, 200], '~') };
         let w = self.area.width as usize;
         for i in (0..self.water.len()).filter(|i| self.water[*i]) {
             let (x, y) = ((i % w) as f32, (i / w) as f32);
             let wave = (x * 0.45 + y * 0.9 - t * 1.1).sin() + (x * 0.21 - y * 0.7 + t * 0.7).sin();
             if wave > 1.0 {
-                self.ground[i] = self.ground[i].map(|g| mix(g, [120, 170, 200], (wave - 1.0) * 0.16));
+                self.ground[i] = self.ground[i].map(|g| mix(g, light, (wave - 1.0) * 0.16));
                 if wave > 1.55 {
                     if let Some((l, _)) = &mut self.art[i] {
+                        *l = crest;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lava smoulders: patches of it swell and fade, slower than the water's waves.
+    fn smoulder(&mut self, t: f32) {
+        let w = self.area.width as usize;
+        for i in (0..self.lava.len()).filter(|i| self.lava[*i]) {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            let heat = (x * 0.31 + y * 0.5 + t * 0.5).sin() + (x * 0.17 - y * 0.83 - t * 0.37).sin() + (x * 0.53 + y * 0.29 - t * 0.8).sin();
+            let heat = ((heat + 0.6) / 3.0).clamp(0.0, 1.0);
+            self.ground[i] = self.ground[i].map(|g| mix(g, [235, 80, 15], heat * 0.3));
+            if heat > 0.35 {
+                if let Some((l, c)) = &mut self.art[i] {
+                    *c = faint_rgb(mix([120, 50, 20], [215, 110, 35], heat));
+                    if heat > 0.7 {
                         *l = '~';
                     }
                 }
@@ -1203,7 +1227,9 @@ fn draw_map(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
     }
     if app.animate {
         if let Some(t) = app.started {
-            c.shimmer(now.duration_since(t).as_secs_f32());
+            let t = now.duration_since(t).as_secs_f32();
+            c.shimmer(t);
+            c.smoulder(t);
         }
         if let Some(t) = app.world.behind_since.map(|t| now.duration_since(t).as_secs_f32() / SWEEP.as_secs_f32()).filter(|t| *t < 1.0) {
             c.sweep(t);
@@ -2028,6 +2054,46 @@ mod tests {
         let (bots, frame) = corner(&mut a);
         assert_eq!(bots, 2);
         assert!((8..=24).contains(&frame), "{frame}");
+    }
+
+    /// Lava glows where there is some, and only when animated.
+    #[test]
+    fn lava_glows() {
+        let t0 = Instant::now();
+        let snap = Snapshot { bots: vec![bot(1, ELTNEN, 100.0, 100.0)], ..Default::default() };
+        let mut data = b"0 0 31 100 100\n".to_vec();
+        data.extend([120, 200, 80, 20].repeat(10000));
+        let art = Art::read(&data).map(Arc::new);
+        for (map, animate, moves) in [(ELTNEN, true, true), (ELTNEN, false, false), (BELUSLAN, true, false)] {
+            let mut a = App { animate, started: Some(t0), ..app(&snap, t0) };
+            (a.world.map, a.world.hide_places) = (Some(map), true);
+            a.world.art.insert((map, None), art.clone());
+            let mut at = |ms| {
+                let mut term = Terminal::new(TestBackend::new(70, 40)).unwrap();
+                // (no bots: only the land can move)
+                let none = Snapshot::default();
+                term.draw(|f| draw(f, &mut a, &none, &[], f.area(), t0 + Duration::from_millis(ms))).unwrap();
+                term.backend().buffer().clone()
+            };
+            at(0);
+            assert_eq!(at(5000) != at(6000), moves, "{map} {animate}");
+        }
+    }
+
+    /// Blue is water with waves, but in Reshanta aether that twinkles.
+    #[test]
+    fn aether_is_no_water() {
+        let mut data = b"0 0 41 100 100\n".to_vec();
+        data.extend([5, 20, 90, 160].repeat(10000));
+        let art = Art::read(&data).unwrap();
+        for (map, crest, not) in [(ELTNEN, '~', '*'), (RESHANTA, '*', '~')] {
+            let area = Rect::new(0, 0, 70, 40);
+            let mut c = Canvas::new(area, view_of(map, ([0.0; 2], [4100.0; 2]), area, ZOOMS.0, None));
+            c.picture(&art);
+            c.shimmer(5.0);
+            let has = |l| c.art.iter().flatten().any(|a| a.0 == l);
+            assert!(has(crest) && !has(not), "{map}");
+        }
     }
 
     /// Without animation nothing moves; with it the water, the ring and the sparks do, and another

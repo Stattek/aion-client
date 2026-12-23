@@ -119,6 +119,21 @@ pub fn is_water([r, g, b]: [u8; 3]) -> bool {
     b > 45.0 && b > r * 1.5 && b > g * 0.95
 }
 
+/// Where the maps have lava: map, and its smallest and biggest x and y. Its color alone doesn't tell:
+/// Morheim's windmills and Marchutan's carpets are as red.
+const LAVA: [(u32, [f32; 2], [f32; 2]); 4] = [
+    (210020000, [1950.0, 340.0], [2700.0, 1640.0]),  // Eltnen
+    (220020000, [1400.0, 910.0], [2170.0, 2970.0]),  // Morheim
+    (220080000, [2590.0, 0.0], [3072.0, 700.0]),     // Enshar
+    (600090000, [0.0, 0.0], [1536.0, 1536.0]),       // Kaldor
+];
+
+/// Whether a color at a place of a map is lava's.
+pub fn is_lava(map: u32, at: [f32; 2], [r, g, b]: [u8; 3]) -> bool {
+    let (r, g, b) = (r as f32, g as f32, b as f32);
+    r > 60.0 && r > g * 1.3 && r > b * 1.5 && LAVA.iter().any(|(m, low, high)| *m == map && (0..2).all(|i| (low[i]..high[i]).contains(&at[i])))
+}
+
 /// The character for a brightness from 0 to 1.
 pub fn letter(light: f32) -> char {
     RAMP[((light * RAMP.len() as f32) as usize).min(RAMP.len() - 1)] as char
@@ -168,6 +183,15 @@ mod tests {
         assert!(!is_water([90, 140, 70]) && !is_water([200, 210, 230]) && !is_water([10, 12, 30]) && !is_water([150, 120, 80]));
         assert!(tint(0.0, [9, 9, 9]).is_none());
         assert!(luma(tint(1.0, [200, 180, 120]).unwrap().map(|v| v as f32)) < 50.0);
+    }
+
+    #[test]
+    fn lava() {
+        let orange = [200, 80, 20];
+        assert!(is_lava(600090000, [700.0, 100.0], orange) && is_lava(220020000, [1700.0, 1700.0], orange));
+        assert!(!is_lava(600090000, [700.0, 100.0], [120, 110, 100]), "rock");
+        assert!(!is_lava(220020000, [2800.0, 2200.0], orange), "a windmill");
+        assert!(!is_lava(120080000, [700.0, 700.0], orange), "a carpet");
     }
 
     #[test]
