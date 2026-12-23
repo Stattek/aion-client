@@ -48,6 +48,8 @@ pub struct Want {
     pub inside: bool,
     /// … and this goal takes it out of there.
     pub leaves: bool,
+    /// `at` is a teleporter or portal on the way to another map.
+    pub by_hop: bool,
     /// How far the bot is from `at` (`f32::MAX` on another map).
     pub distance: f32,
 }
@@ -529,7 +531,7 @@ mod tests {
     }
 
     fn want(quest: u32, map: u32, x: f32) -> Option<Want> {
-        Some(Want { quest, map, at: Position { x, y: 0.0, z: 0.0, heading: 0 }, progress: 0, quests: vec![quest], solo: false, party: false, instance: None, inside: false, leaves: false, distance: x })
+        Some(Want { quest, map, at: Position { x, y: 0.0, z: 0.0, heading: 0 }, progress: 0, quests: vec![quest], solo: false, party: false, instance: None, inside: false, leaves: false, by_hop: false, distance: x })
     }
 
     fn solo(quest: u32) -> Option<Want> {

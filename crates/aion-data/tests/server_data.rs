@@ -125,6 +125,14 @@ fn poeta_quests() {
     assert!(gelk.data_driven);
     assert_eq!((gelk.kills[0].step, gelk.kills[0].var, gelk.kills[0].count), (8, 1, 10));
     assert!(q.quests.values().flat_map(|t| &t.kills).any(|k| k.count == 500), "count 500 parsed");
+    // 2501's last check is step 2, but its giver 204701 checks none and takes it at 3; Hierni
+    // 204003 would lead 14024 into step 4, where nothing goes on
+    let fragments = &q.get(2501).unwrap().script;
+    assert_eq!(fragments.max_step, Some(2));
+    assert_eq!(fragments.npc_vars, vec![(204713, vec![0]), (204719, vec![1]), (204733, vec![2])]);
+    assert!(fragments.start_npcs.contains(&204701));
+    let krall = &q.get(14024).unwrap().script;
+    assert!(!krall.talk_npcs.contains(&204003) && krall.npc_vars.iter().any(|(n, v)| *n == 204004 && v == &[2]));
     // 1762 hangs on 1761's reward choice (TODO 34.35)
     assert!(q.get(1762).unwrap().reward_dependent() && !q.get(1761).unwrap().reward_dependent());
     let collect = q.get(1103).unwrap();

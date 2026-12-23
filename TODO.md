@@ -984,3 +984,26 @@ Bot behaviour still to build, in order.
     Deferred (design work): escort speed lost on re-plan; job aging resets during long walks
     (`FORGOTTEN_AFTER`); `leg()` cross-map `from`; timed ring quests with computed steps (1354); nav build
     instance box clamp; nav build validation loop's last pass.
+
+35. **Run review 2026-12-14** (logs/aion-bots-20261213-221412.log, 87 bots, 76 min, 250b68f: the first live
+    run with TODO 33 and 34). Confirmed live: 1044 handed in (572, 576); no `selling stacks=0`; no
+    disconnects or relogs. Not seen in this run: 2042's hand-in, the portal 730061.
+    Fixed (unit/data-tested, NOT live-tested):
+    1. **Quests one step past the handler's last check written off as stuck.** `max_step` doesn't see
+       `setQuestVarById(0, var + 1)` at the last check; 2501 at 3 only had to go back to its giver, who
+       checks no step. 41 handlers have that pattern (in some that step also ends the quest). Fixed: at `max_step + 1`, `active_task`
+       tries the NPCs in no `npc_vars` (giver, end, talk) before the warning; `RE_STEP_TOKEN` also reads
+       `getQuestVarById(0) == N` as an NPC's step.
+    2. **14024 led into a dead end** (five bots at step 4). At step 2 both Hierni 204003 and the captured
+       Gardugu 204004 answer; Hierni's buttons go to 3 and 4, where nothing goes on (server handler). Fixed: aion-data
+       `DEAD_ENDS`. Bots already at 3 or 4 need a GM: 402, 508, 520, 550, 564.
+    3. **Teleport ping-pong between the leader and an own quest** (156 round trips, 14 bots; 532 51, 540 30).
+       A teleporter near the leader counted as a goal nearby (`goal_nearby`, `Want.by_hop`); `stay`
+       compared the group leader's map, not that of the driver followed.
+    4. "picking up a quest on another map" (1455 lines) is trace now: followers work their goal out every turn.
+    Still open from the log: deaths (567 21, 541 20); 73 "the server says the cube is full" (9 bots);
+    28 "broker out of reach" (20 bots); a stigma bundle 188053783 that doesn't open; 566 stood by
+    its driver for 4 min.
+    Geodata (2026-12-23): aion-nav reads the server's new format, all navmeshes rebuilt; not live-tested.
+    Live checks: no `travelling quest=N` followed by `travelling to the leader's map` within 30 s; no
+    "stuck past its last step" for 2501.

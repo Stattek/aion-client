@@ -152,7 +152,9 @@ pub struct QuestScript {
     pub npc_actions: Vec<(u32, u16)>,
     /// The highest quest var step the handler compares a var with or sets anywhere in its file
     /// (`var <= n` counts as n + 1); `None` when it compares none or uses whole-var values past 63.
-    /// A started quest past it has nothing left the handler acts on (Java handlers only).
+    /// A started quest further past it than one step has nothing left the handler acts on. One step
+    /// past it (`setQuestVarById(0, var + 1)` at the last check) an NPC in no `npc_vars` may still
+    /// take it: 2501's giver does at 3 (Java handlers only).
     pub max_step: Option<u8>,
     /// Buttons that pick the advanced class (the Ascension quests: `case SETPROn: … setPlayerClass(…,
     /// PlayerClass.X)`): (action, class name as in `PlayerClass`).
@@ -470,6 +472,7 @@ impl QuestData {
         if let Some(handlers) = static_data.parent().map(|p| p.join("handlers/quest")) {
             if handlers.is_dir() {
                 load_handlers(&handlers, &mut quests)?;
+                close_dead_ends(&mut quests);
             }
         }
         // (`Statics`: the capitals' craft tools, which arrive like gatherables)
@@ -794,6 +797,21 @@ static RE_BUTTON_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// NPCs whose buttons lead a quest into a step nothing in its handler acts on, with the last step
+/// it can still be done from. 14024: Hierni 204003 takes step 2 to 3 and 4 and there it ends; the way
+/// on from 2 is the captured Gardugu 204004 (2026-12-14: five bots stuck at 4).
+const DEAD_ENDS: &[(u32, u32, u8)] = &[(14024, 204003, 2)];
+
+/// Leaves the `DEAD_ENDS` NPCs out of their quests.
+fn close_dead_ends(quests: &mut HashMap<u32, QuestTemplate>) {
+    for &(quest, npc, last) in DEAD_ENDS {
+        let Some(q) = quests.get_mut(&quest) else { continue };
+        q.script.talk_npcs.retain(|n| *n != npc);
+        q.script.npc_vars.retain(|(n, _)| *n != npc);
+        q.script.max_step = Some(last);
+    }
+}
+
 /// See `QuestScript::max_step`.
 fn max_step(text: &str) -> Option<u8> {
     // (`qs.getQuestVarById(0) == 4` inline too: 2288's hand-in, TODO 34.7)
@@ -860,7 +878,7 @@ static RE_COUNTER_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:case\s+(\w+)\s*:|(?:targetId|npcId|getNpcId\(\))\s*==\s*(\w+)|get(?:Quest)?VarById\(\s*([1-4])\s*\)\s*==\s*(\d+))").unwrap()
 });
 static RE_STEP_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:case\s+(\w+)\s*:|(?:targetId|npcId|getNpcId\(\))\s*==\s*(\w+)|\bvar\w*\s*(?:==|>=|>)\s*(\d+)|(?:defaultCloseDialog|checkQuestItems|changeQuestStep|checkItemExistence|useQuestObject)\(env,\s*(\d+))").unwrap()
+    Regex::new(r"(?:case\s+(\w+)\s*:|(?:targetId|npcId|getNpcId\(\))\s*==\s*(\w+)|(?:\bvar\w*|getQuestVarById\(\s*0\s*\))\s*(?:==|>=|>)\s*(\d+)|(?:defaultCloseDialog|checkQuestItems|changeQuestStep|checkItemExistence|useQuestObject)\(env,\s*(\d+))").unwrap()
 });
 
 /// Values an identifier or literal stands for in a handler: a number, an `int` constant, an

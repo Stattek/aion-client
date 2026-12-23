@@ -1877,7 +1877,8 @@ impl Brain {
         match (self.world_offer(world, &allowed), here) {
             (Some((far, map, hops)), here) if here.as_ref().is_none_or(|h| gap(&far) < gap(h)) => {
                 if let Task::Talk { quest, npc, .. } = &far {
-                    debug!(quest, name = self.name(*quest), npc, map, hops, level_gap = gap(&far), "picking up a quest on another map");
+                    // (a follower works its goal out anew every turn: 1455 lines in 76 min)
+                    tracing::trace!(quest, name = self.name(*quest), npc, map, hops, level_gap = gap(&far), "picking up a quest on another map");
                 }
                 Some(far)
             }
@@ -1998,6 +1999,15 @@ impl Brain {
             // past every step the handler knows (24014 at 6, after a SETPRO3 at 5): nothing moves
             // it on but a GM
             if let Some(last) = t.script.max_step.filter(|&last| var0 > last) {
+                // one step past: the last check moved it on (`var + 1`), and an NPC whose dialog
+                // checks no step may take it from there, the giver first (2501 at 3, 2026-12-14:
+                // shelved an hour each time with only the hand-in left)
+                if var0 == last + 1 {
+                    let open = |npcs: &[u32]| -> Vec<u32> { npcs.iter().copied().filter(|n| !s.npc_vars.iter().any(|(m, _)| m == n)).collect() };
+                    if let Some(npc) = self.nearest_npc(world, &[&open(&s.start_npcs), &open(&s.end_npcs), &open(&s.talk_npcs)], &tried) {
+                        return Some(Task::Talk { quest, npc, accept: false });
+                    }
+                }
                 tracing::warn!(quest, name = %t.name, var = var0, last, "quest stuck past its last step: needs a GM (//quest <name> <id> set START <step> 0)");
                 self.shelve_for(quest, "stuck past its last step", SHELVE_LONG, true);
                 return None;
@@ -2902,6 +2912,16 @@ mod tests {
         mission.script.max_step = Some(5);
         data.quests.quests.insert(51, mission);
         data.quests.spawns.insert(203668, vec![Spot { map_id: 1, x: 9.0, y: 0.0, z: 0.0 }]);
+        // 52: checks steps up to 2 at 203668; its giver 203669 checks none
+        let mut giver = QuestTemplate::new(52);
+        giver.category = "MISSION".into();
+        giver.script.kind = "java".into();
+        giver.script.start_npcs = vec![203669];
+        giver.script.talk_npcs = vec![203668, 203669];
+        giver.script.npc_vars = vec![(203668, vec![0, 1, 2])];
+        giver.script.max_step = Some(2);
+        data.quests.quests.insert(52, giver);
+        data.quests.spawns.insert(203669, vec![Spot { map_id: 1, x: 12.0, y: 0.0, z: 0.0 }]);
 
         let mut brain = Brain::new(Arc::new(data), QuestFocus::All, Race::Elyos, 0);
         let mut world = World::new(1, 1, Position::default());
@@ -2923,6 +2943,17 @@ mod tests {
         world.quests.insert(51, QuestEntry { quest_id: 51, status: quest_status::START, vars: 6 });
         assert_eq!(brain.next_task(&world), None);
         assert!(brain.shelved.get(&51).is_some_and(|t| *t > Instant::now() + SHELVE_FOR));
+        // one step past it, an NPC that checks no step may still take it (2501); two steps, no one
+        world.quests.remove(&51);
+        world.quests.insert(52, QuestEntry { quest_id: 52, status: quest_status::START, vars: 3 });
+        assert_eq!(brain.next_task(&world), Some(Task::Talk { quest: 52, npc: 203669, accept: false }));
+        brain.npc_useless(&world, 52, 203669);
+        brain.shelved.clear();
+        assert_eq!(brain.next_task(&world), None);
+        assert!(brain.shelved(52));
+        brain.shelved.clear();
+        world.quests.insert(52, QuestEntry { quest_id: 52, status: quest_status::START, vars: 4 });
+        assert_eq!(brain.next_task(&world), None);
     }
 
     #[test]

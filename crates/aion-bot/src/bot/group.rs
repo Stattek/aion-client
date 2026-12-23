@@ -731,6 +731,7 @@ impl Bot<'_> {
                 instance: Some(instance),
                 inside,
                 leaves: false,
+                by_hop: false,
                 distance: 0.0,
             });
         }
@@ -762,6 +763,7 @@ impl Bot<'_> {
             instance: need.and_then(|n| n.instance),
             inside,
             leaves: inside && by_hop,
+            by_hop,
             distance,
         })
     }
@@ -845,10 +847,7 @@ impl Bot<'_> {
         };
         let (want_quest, want_near) = (
             want.as_ref().map(|w| w.quest),
-            want.as_ref().is_some_and(|w| {
-                w.map == self.world.world_id
-                    && w.at.distance(&self.world.position) <= OWN_GOAL_NEARBY
-            }),
+            want.as_ref().is_some_and(|w| goal_nearby(w, self.world.world_id, &self.world.position)),
         );
         // a solo quest (or an instance only we are in, even with nothing left to do here): play
         // on our own while still in the group
@@ -936,7 +935,10 @@ impl Bot<'_> {
             // among bots: our own things meanwhile, here when we are on the leader's map (a quest
             // elsewhere and the way back to the leader make a loop)
             FollowerTurn::LeaderOutOfReach => {
-                let leader_map = self.world.group.as_ref().and_then(|g| g.members.get(&g.leader)).map(|m| m.info.map_id);
+                // (the one we follow, the driver, need not be the group's leader: 532 led its
+                // group, followed 564 and went back and forth 51 times, 2026-12-14)
+                let guide = self.guide_id();
+                let leader_map = self.world.group.as_ref().and_then(|g| g.members.get(&guide?)).map(|m| m.info.map_id);
                 let here = self.world.world_id;
                 self.group_plan.held_since = None;
                 self.set_unlock(Vec::new());
@@ -1851,6 +1853,13 @@ impl Bot<'_> {
     }
 }
 
+/// Whether a follower's own goal is close enough to do it while with its leader. A teleporter off
+/// this map isn't, however near: the way back to the leader follows at once (2026-12-14: 540 took
+/// the one 17 m from its leader 30 times in 10 min).
+fn goal_nearby(want: &Want, map: u32, here: &Position) -> bool {
+    !want.by_hop && want.map == map && want.at.distance(here) <= OWN_GOAL_NEARBY
+}
+
 /// A member of `level` may be offered `t` (its level range: the server's start conditions turn
 /// down others with 1100003 "You failed to share the quest", 1 153 times on 2026-11-27).
 /// Whether the heal guard (`heals_wasted`) may leave a target: a member only while nothing hurts
@@ -1949,6 +1958,17 @@ mod tests {
         assert_eq!(cant_follow_lines(&[1044], false), ABYSS_LOCKED);
         assert_eq!(cant_follow_lines(&[1020, 14016], true), QUEST_UNLOCKING);
         assert_eq!(cant_follow_lines(&[1020, 14016], false), QUEST_LOCKED);
+    }
+
+    #[test]
+    fn teleporters_away_are_no_goal_nearby() {
+        let at = Position { x: 10.0, ..Default::default() };
+        let want = Want { quest: 1465, map: 5, at, progress: 0, quests: vec![], solo: false, party: false, instance: None, inside: false, leaves: false, by_hop: false, distance: 10.0 };
+        let here = Position::default();
+        assert!(goal_nearby(&want, 5, &here));
+        assert!(!goal_nearby(&want, 6, &here));
+        assert!(!goal_nearby(&Want { by_hop: true, ..want.clone() }, 5, &here));
+        assert!(!goal_nearby(&want, 5, &Position { x: 60.0, ..Default::default() }));
     }
 
     #[test]
