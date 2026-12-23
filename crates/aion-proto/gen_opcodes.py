@@ -1,10 +1,13 @@
-import re, sys
+# usage: python3 -I gen_opcodes.py <server>/game-server/src/com/aionemu/gameserver/network/aion > src/game/opcodes.rs
+import os, re, sys
 S = sys.argv[1]
 cm = {}
-for m in re.finditer(r'^\s*packets\[(\d+)\]\s*=\s*new PacketInfo<>\((CM_\w+)\.class', open(S + '/AionClientPacketFactory.java').read(), re.M):
+for m in re.finditer(r'^\s*(?:packets\[|register\()(\d+)(?:\]\s*=\s*new PacketInfo<>\(|,\s*)(CM_\w+)\.class', open(S + '/AionClientPacketFactory.java').read(), re.M):
     cm[int(m.group(1))] = m.group(2)
 sm = {}
-for m in re.finditer(r'^\s*addPacketOpcode\((\d+),\s*(SM_\w+)\.class', open(S + '/ServerPacketsOpcodes.java').read(), re.M):
+# since 2026-11-29 the server registers its packets in AionServerPacket.java, before in ServerPacketsOpcodes.java
+sm_file = next(f for f in ('/ServerPacketsOpcodes.java', '/AionServerPacket.java') if os.path.exists(S + f))
+for m in re.finditer(r'^\s*(?:addPacketOpcode|register)\((\d+),\s*(SM_\w+)\.class', open(S + sm_file).read(), re.M):
     sm[int(m.group(1))] = m.group(2)
 out = ["//! Packet indices generated from the Beyond Aion server (`AionClientPacketFactory.java`,",
        "//! `ServerPacketsOpcodes.java`). Index = decoded opcode; see `crypto::game` for the wire encoding.",

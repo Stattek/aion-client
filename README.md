@@ -19,6 +19,14 @@ Ghidra project `ghidra_project/aion_4_8.rep` (its own git repo, ignored here; sk
 | `aion-botview` | The status API's JSON types (`aion-bot --api`), shared by `aion-bot` and `aion-botctl`. |
 | `aion-botctl` | Live terminal view (ratatui) of a running `aion-bot --api`: every bot's stats, buffs, task and job, filters and sorting, and the time all bots spent per activity. `make watch`; see [its README](crates/aion-botctl/README.md). |
 
+## Server data
+
+The bots read skills, quests, NPCs, items and travel from the server's `game-server/data/static_data` (and the
+quest and instance handlers next to it); navmeshes are built from `game-server/data/geo`. The `aion-server`
+submodule has all of it: `git submodule update --init` after cloning. Only the files are read, the server
+doesn't have to be built. The data should match the server the bots play on, so the Makefile prefers
+`~/aion_servers/game-server/data` when it exists; `make run SERVER_DATA=<dir>` picks another.
+
 ## Building navmeshes
 
 ```sh

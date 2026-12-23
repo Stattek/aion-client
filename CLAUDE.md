@@ -35,3 +35,12 @@
 - Client binaries are in `ghidra_project/aion_4_8.rep/aion_bin64/` (mostly `game.dll`). The skill's scripts and
   objdump read them directly; the Ghidra MCP tools are only there when Ghidra is running and connected.
 - Don't edit Ghidra's own database (`idata/`, `user/`, `versioned/`, `project.prp`, `projectState`) by hand.
+
+## Server reference (aion-server)
+
+- `aion-server/` is a submodule: the Beyond Aion server the bots play on. The bots read
+  `game-server/data/static_data` and `game-server/data/handlers` at run time; navmeshes come from
+  `game-server/data/geo`. Its source is the reference for `readImpl`/`writeImpl` layouts.
+- The live server may run another branch (`my-server` has its own rates and NPC HP): check which one before
+  concluding from the submodule how the live server behaves.
+- Tests skip the server-data checks when `AION_STATIC_DATA` is unset; `make test` sets it.

@@ -2,7 +2,9 @@
 # Override any variable on the command line, e.g. `make run BOTS=400-402 DURATION=600`.
 
 CARGO       ?= $(HOME)/.cargo/bin/cargo
-SERVER_DATA ?= $(HOME)/aion_servers/game-server/data
+# the deployed server's data if it is on this machine (it matches what the bots play on), else the
+# aion-server submodule's
+SERVER_DATA ?= $(firstword $(wildcard $(HOME)/aion_servers/game-server/data) $(CURDIR)/aion-server/game-server/data)
 STATIC_DATA ?= $(SERVER_DATA)/static_data
 LOGIN       ?= 127.0.0.1:2106
 NAV         ?= nav
