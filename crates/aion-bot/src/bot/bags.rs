@@ -66,6 +66,12 @@ const PLAN_FOR: Duration = Duration::from_secs(10 * 60);
 /// After a sale, passing a merchant isn't reason enough to sell again for this long (what is
 /// left either isn't worth a slot or the server's sell limit holds it back).
 const NEAR_AGAIN_AFTER: Duration = Duration::from_secs(10 * 60);
+/// This many deaths on the way to merchants of a map within `TRIP_DEATH_WINDOW`: no more trips there
+/// for `NO_TRIPS_FOR`, room is made by throwing away (567, 517 and 549 died 44 times between them on
+/// one 700-900 m way in Beluslan, sold nothing, and never got to a quest, 2026-12-23).
+const TRIP_DEATHS: usize = 2;
+const TRIP_DEATH_WINDOW: Duration = Duration::from_secs(30 * 60);
+const NO_TRIPS_FOR: Duration = Duration::from_secs(60 * 60);
 /// STR_MSG_FULL_INVENTORY (`TradeService.buyFromShop`: fewer free cube slots than the items need).
 pub(super) const MSG_FULL_INVENTORY: u32 = 1300762;
 /// After the server said the cube is full, it counts as full (and kept items are fewer) until a
@@ -104,6 +110,10 @@ pub(super) struct BagPlan {
     /// What we are buying at the merchant (item id, count).
     buying: Vec<(u32, u64)>,
     last_sale: Option<Instant>,
+    /// Deaths on sale trips: (map, when).
+    trip_deaths: Vec<(u32, Instant)>,
+    /// Maps whose merchants cost too many deaths → until when only one right here will do.
+    no_trips: HashMap<u32, Instant>,
     /// When the server last said the cube is full.
     server_full: Option<Instant>,
     /// When we last handed in a quest (`ERRAND_WINDOW`).
@@ -118,6 +128,23 @@ impl BagPlan {
     /// A sale is planned (`jobs`).
     pub(super) fn busy(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// We died on a sale trip on `map`. True when that ends the trips there for a while.
+    fn trip_death(&mut self, map: u32, now: Instant) -> bool {
+        self.trip_deaths.retain(|(_, t)| now.duration_since(*t) < TRIP_DEATH_WINDOW);
+        self.trip_deaths.push((map, now));
+        if self.trip_deaths.iter().filter(|(m, _)| *m == map).count() < TRIP_DEATHS {
+            return false;
+        }
+        self.trip_deaths.retain(|(m, _)| *m != map);
+        self.no_trips.insert(map, now + NO_TRIPS_FOR);
+        self.pending = None;
+        true
+    }
+
+    fn trips_off(&self, map: u32, now: Instant) -> bool {
+        self.no_trips.get(&map).is_some_and(|until| now < *until)
     }
 }
 
@@ -446,6 +473,8 @@ impl Bot<'_> {
         let data = brain.data();
         let race = if self.race == Race::Asmodian { QuestRace::Asmodians } else { QuestRace::Elyos };
         let map = self.world.world_id;
+        let here = self.world.position;
+        let off = self.bags.trips_off(map, Instant::now());
         let failed = &mut self.bags.failed;
         failed.retain(|_, t| t.elapsed() < RETRY_MERCHANT_AFTER);
         data.quests
@@ -453,7 +482,18 @@ impl Bot<'_> {
             .iter()
             .filter(|(npc, _)| !failed.contains_key(npc) && data.quests.npc(**npc).is_some_and(|t| t.buys() && t.serves(race)))
             .flat_map(|(&npc, spots)| spots.iter().filter(|s| s.map_id == map).map(move |s| Merchant { npc, spot: Position { x: s.x, y: s.y, z: s.z, heading: 0 } }))
+            // (the way there kills us: only one right here)
+            .filter(|m| !off || m.spot.distance(&here) <= NEAR)
             .collect()
+    }
+
+    /// Before the death is handled: one on the way to a merchant counts against those trips.
+    pub(super) fn died_on_sale_trip(&mut self) {
+        let map = self.world.world_id;
+        let Some((m, _)) = self.bags.pending else { return };
+        if self.bags.trip_death(map, Instant::now()) {
+            info!(npc = m.npc, map, free = self.free_slots(), "the way to the merchant keeps killing us: throwing away instead");
+        }
     }
 
     fn nearest_merchant(&mut self) -> Option<Merchant> {
@@ -894,6 +934,20 @@ mod tests {
         assert_eq!(to_discard(&stacks, 10, true), vec![5, 4, 1, 2]);
         let many: Vec<Stack> = (0..50).map(|i| stack(i, 10, true, true, false)).collect();
         assert_eq!(to_sell(&many, true).len(), 36);
+    }
+
+    /// Two deaths on the way within the window end the trips on that map, for a while.
+    #[test]
+    fn deadly_sale_trips_end() {
+        let t0 = Instant::now();
+        let at = |m: u64| t0 + Duration::from_secs(m * 60);
+        let plan = Some((Merchant { npc: 1, spot: Position::default() }, t0));
+        let mut b = BagPlan { pending: plan, ..Default::default() };
+        assert!(!b.trip_death(7, at(0)) && b.busy());
+        assert!(!b.trip_death(8, at(1)), "another map");
+        assert!(!b.trip_death(7, at(31)), "the first is too long ago");
+        assert!(b.trip_death(7, at(35)) && !b.busy());
+        assert!(b.trips_off(7, at(94)) && !b.trips_off(8, at(94)) && !b.trips_off(7, at(95)));
     }
 
     #[test]

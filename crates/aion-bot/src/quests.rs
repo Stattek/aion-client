@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use aion_client::world::Dialog;
 use aion_client::World;
-use aion_data::{GameData, QuestProgress, QuestRace, QuestReq, QuestScript, QuestTemplate};
+use aion_data::{EscortTo, GameData, QuestProgress, QuestRace, QuestReq, QuestScript, QuestTemplate};
 use aion_proto::game::cm::{self, dialog_action as act};
 use aion_proto::game::sm::{at_step, quest_status, QuestEntry};
 use aion_proto::game::types::{Position, Race};
@@ -130,6 +130,8 @@ pub enum Task {
     EquipItem { quest: u32, item: u32 },
     /// Walk into a quest zone.
     Visit { quest: u32, zone: String, at: Position },
+    /// Lead the NPC that follows us there, at its pace.
+    Escort { quest: u32, to: Position },
     /// Fly through flying rings: `(center, plane normal)` each.
     Rings { quest: u32, rings: Vec<([f32; 3], [f32; 3])> },
     /// Ride a windstream (template id = windstream id / 1000).
@@ -159,6 +161,7 @@ impl Task {
             | Task::UseItem { quest, .. }
             | Task::EquipItem { quest, .. }
             | Task::Visit { quest, .. }
+            | Task::Escort { quest, .. }
             | Task::Rings { quest, .. }
             | Task::Windstream { quest, .. }
             | Task::CastSkill { quest, .. }
@@ -417,9 +420,15 @@ struct Attempts {
     rings: bool,
     windstreams: Vec<u32>,
     skills: Vec<u32>,
+    /// Turns waited where the escorted NPC had to go; `ESCORT_WAITS`: this escort is given up.
+    escort_waits: u32,
     /// Quest object instances used at this step: object id → (uses, position).
     objects: HashMap<u32, (u32, Position)>,
 }
+
+/// Turns (2 s each) at an escort's end for the server to notice (it looks every second): after
+/// these nobody is following us, and the step's other ways are tried.
+const ESCORT_WAITS: u32 = 5;
 
 /// Uses of one quest object instance at the same quest step before trying another instance:
 /// the same tombstone/sack used over and over without the quest moving on is probably the
@@ -1079,9 +1088,38 @@ impl Brain {
         self.data.quests.get(quest).map(|t| t.reward_choices(self.reward_group)).unwrap_or(0)
     }
 
-    /// Whether `npc` is an escort target of the quest (walk there at the escorted NPC's pace).
-    pub fn is_escort_target(&self, quest: u32, npc: u32) -> bool {
-        self.data.quests.get(quest).is_some_and(|t| t.script.escort_targets.contains(&npc))
+    /// The escort a started quest is at the step of, unless it was given up.
+    fn escort_task(&mut self, world: &World, q: &QuestEntry) -> Option<Task> {
+        if q.status != quest_status::START || self.attempts(q).escort_waits >= ESCORT_WAITS {
+            return None;
+        }
+        let quests = &self.data.quests;
+        let map = world.world_id;
+        let (_, to) = quests.get(q.quest_id)?.script.escorts.iter().find(|(step, _)| q.at_step(*step))?;
+        let (x, y, z) = match to {
+            // (the server measures to its first spawn)
+            EscortTo::Npc(npc) => quests.spots(*npc, map).next().map(|s| (s.x, s.y, s.z))?,
+            EscortTo::Zone(zone) => quests.zones.get(zone).filter(|z| z.map_id == map).map(|z| (z.x, z.y, z.z))?,
+            EscortTo::At([x, y, z]) => (*x, *y, *z),
+        };
+        Some(Task::Escort { quest: q.quest_id, to: Position { x, y, z, heading: 0 } })
+    }
+
+    fn escort_in_progress(&mut self, world: &World) -> Option<Task> {
+        let mut at_one: Vec<QuestEntry> =
+            world.quests.values().filter(|q| !self.shelved(q.quest_id) && !self.held(world, q.quest_id)).copied().collect();
+        at_one.sort_by_key(|q| q.quest_id);
+        at_one.iter().find_map(|q| self.escort_task(world, q))
+    }
+
+    /// At the end of the escort's way, and the quest hasn't moved on yet.
+    pub fn escort_waited(&mut self, world: &World, quest: u32) {
+        self.attempts_of(world, quest).escort_waits += 1;
+    }
+
+    /// No way to the escort's end: the step's other ways, if any.
+    pub fn escort_given_up(&mut self, world: &World, quest: u32) {
+        self.attempts_of(world, quest).escort_waits = ESCORT_WAITS;
     }
 
     fn wanted(&self, t: &QuestTemplate) -> bool {
@@ -1585,6 +1623,11 @@ impl Brain {
         self.shelved.retain(|_, until| *until > now);
         self.holds.retain(|_, until| *until > now);
         self.gear_ready = false;
+        // somebody is following us: anything else would lose them (2026-12-23: 505 led 24053's
+        // survivor off on a flight transport every 80 s, for 49 min)
+        if let Some(task) = self.escort_in_progress(world) {
+            return Some(task);
+        }
         // the way to the player leading us is shut by a quest: that quest, nothing else
         if !self.unlock.is_empty() {
             let opens = self.unlock.clone();
@@ -2033,7 +2076,7 @@ impl Brain {
                 Task::Kill { npcs, .. } | Task::Use { npcs, .. } | Task::Gather { npcs, .. } | Task::Buy { npcs, .. } => {
                     npcs.first().map_or(xp::STEP_SECS, |n| self.leg(world, pace, &mut from, *n))
                 }
-                Task::Visit { at, .. } => {
+                Task::Visit { at, .. } | Task::Escort { to: at, .. } => {
                     let secs = pace.walk_secs(at.distance(&from));
                     from = *at;
                     secs
@@ -2275,6 +2318,10 @@ impl Brain {
                     return Some(Task::EquipItem { quest, item });
                 }
             }
+        }
+        // (before the talks: the NPC who sent the follower with us has nothing more to say)
+        if let Some(task) = self.escort_task(world, q) {
+            return Some(task);
         }
         // a ring run on the clock (1044/2042: 70 s from the talk): straight into the air, before
         // any talk, the hinted NPC's too (its page only says "hurry") (2026-11-29: bots talked to the other NPCs first, took off 50 s late and timed
@@ -4333,6 +4380,41 @@ mod tests {
         assert!(brain.shelved(83));
         world.world_id = 1;
         assert_eq!(brain.gear_task(&world), None);
+    }
+
+    /// An NPC following us is led to its place before anything else, and only at that step; when
+    /// nothing comes of it, the quest's other ways are tried.
+    #[test]
+    fn escorts_go_first() {
+        let (mut brain, mut world) = leveling_with(|data| {
+            let mut t = QuestTemplate::new(85);
+            t.category = "QUEST".into();
+            t.min_level = 10;
+            t.script.kind = "java".into();
+            t.script.talk_npcs = vec![585];
+            t.script.escorts = vec![(3, EscortTo::At([100.0, 7.0, 0.0]))];
+            data.quests.quests.insert(85, t);
+            data.quests.spawns.insert(585, vec![aion_data::Spot { map_id: 1, x: 900.0, y: 0.0, z: 0.0 }]);
+        });
+        let escort = Some(Task::Escort { quest: 85, to: Position { x: 100.0, y: 7.0, z: 0.0, heading: 0 } });
+        world.quests.insert(85, QuestEntry { vars: 2, ..started(85) });
+        assert_ne!(brain.next_task(&world), escort);
+        world.quests.insert(85, QuestEntry { vars: 3, ..started(85) });
+        assert_eq!(brain.next_task(&world), escort);
+        for _ in 0..ESCORT_WAITS {
+            assert_eq!(brain.next_task(&world), escort);
+            brain.escort_waited(&world, 85);
+        }
+        assert_ne!(brain.next_task(&world), escort);
+        // lost, and fetched again: a new escort
+        world.quests.insert(85, QuestEntry { vars: 2, ..started(85) });
+        assert_ne!(brain.next_task(&world), escort);
+        let q = QuestEntry { vars: 2, ..started(85) };
+        brain.attempts(&q);
+        world.quests.insert(85, QuestEntry { vars: 3, ..started(85) });
+        assert_eq!(brain.next_task(&world), escort);
+        brain.escort_given_up(&world, 85);
+        assert_ne!(brain.next_task(&world), escort);
     }
 
     /// A gear quest we keep failing is shelved like any other, and after `GEAR_GIVE_UPS` of those no

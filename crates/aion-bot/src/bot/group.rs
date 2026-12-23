@@ -749,7 +749,8 @@ impl Bot<'_> {
         // talked the 70 s timer on and went back to following, 166 times)
         let solo = self.brain.as_ref().is_some_and(|b| b.data().solo(quest))
             || self.in_solo_instance(self.world.world_id)
-            || matches!(task, Task::Rings { .. });
+            // (the one following us is ours alone, and lost if we go after the group)
+            || matches!(task, Task::Rings { .. } | Task::Escort { .. });
         let need = self.brain.as_ref().and_then(|b| b.data().group_need(quest));
         let distance = at.distance(&self.world.position);
         Some(Want {
@@ -779,7 +780,7 @@ impl Bot<'_> {
             | Task::Use { npcs, .. }
             | Task::Gather { npcs, .. }
             | Task::Buy { npcs, .. } => npcs.clone(),
-            Task::Visit { at, .. } | Task::Grind { at, .. } => return Some((*at, false)),
+            Task::Visit { at, .. } | Task::Grind { at, .. } | Task::Escort { to: at, .. } => return Some((*at, false)),
             _ => return Some((self.world.position, false)),
         };
         let travels = matches!(task, Task::Travel { .. });

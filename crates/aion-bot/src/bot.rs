@@ -166,6 +166,8 @@ const SHEATHE_AFTER: Duration = Duration::from_secs(10);
 const USE_WAIT: Duration = Duration::from_secs(8);
 /// Walking pace when leading an escorted NPC (it is lost if the player gets too far ahead).
 const ESCORT_SPEED: f32 = 3.5;
+/// This near the escort's destination we are there (the server wants the follower within 20 m).
+const ESCORT_END: f32 = 4.0;
 /// Walks shorter than this never look for a flight transport.
 const FLIGHT_MIN_WALK: f32 = 400.0;
 /// A flight is taken when walk + flight (as meters at running speed) + this is under
@@ -2353,6 +2355,7 @@ impl Bot<'_> {
                 if let Some(brain) = self.brain.as_mut() {
                     brain.died_on(self.working_on);
                 }
+                self.died_on_sale_trip();
                 self.bind.died(self.world.world_id, self.world.position);
                 self.state = State::Dead { since: Instant::now(), revive_sent: None, res_taken: None };
                 self.chat_died();
@@ -2864,8 +2867,7 @@ impl Bot<'_> {
         match loc {
             Location::Visible { object_id, position } => {
                 let (goal, short) = at_object(object_id);
-                let speed = if brain.is_escort_target(quest, npc) { ESCORT_SPEED } else { RUN_SPEED };
-                self.move_to_at(s, position, short, goal, speed)?;
+                self.move_to(s, position, short, goal)?;
             }
             Location::Spot(p) => self.move_to(s, p, 2.0, Goal::Reach { quest, npc: Some(npc) })?,
             Location::Travel { npc: hop_npc, hop } => match brain.locate(&self.world, hop_npc) {
@@ -3102,6 +3104,20 @@ impl Bot<'_> {
                 debug!(quest, skill, target, "quest skill");
                 s.send(cm::cast_spell(skill as u16, 1, target, 0))?;
                 self.state = State::Idle { until: now + Duration::from_secs(3) };
+            }
+            Task::Escort { quest, to } => {
+                if self.world.position.distance_2d(&to) <= ESCORT_END {
+                    // the server looks every second whether the follower is here
+                    brain.escort_waited(&self.world, quest);
+                    self.state = State::Idle { until: now + Duration::from_secs(2) };
+                    return Ok(true);
+                }
+                // (slower than running: no flight transport on the way either, `move_to_at`)
+                self.move_to_at(s, to, 0.0, Goal::Reach { quest, npc: None }, ESCORT_SPEED)?;
+                if !self.on_the_way() {
+                    brain.escort_given_up(&self.world, quest);
+                    return Ok(false);
+                }
             }
             Task::Rings { quest, rings } => {
                 // just landed: wait out the few seconds rather than wander off hunting (a ring

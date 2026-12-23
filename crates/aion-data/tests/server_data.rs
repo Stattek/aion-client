@@ -192,6 +192,36 @@ fn equipment() {
     assert!(campaign > 100 && blue > 50, "campaign {campaign}, dark blue {blue}");
 }
 
+/// Every escort has its step and a destination we can find.
+#[test]
+fn escorts_have_a_destination() {
+    use aion_data::EscortTo;
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        eprintln!("AION_STATIC_DATA not set, skipping");
+        return;
+    };
+    let q = aion_data::QuestData::load(&dir).unwrap();
+    let of = |id: u32| q.get(id).unwrap().script.escorts.clone();
+    assert_eq!(of(24053), vec![(3, EscortTo::Npc(204813))]);
+    assert_eq!(of(2634), vec![(1, EscortTo::Npc(204828))]);
+    assert_eq!(of(1364), vec![(1, EscortTo::Npc(790007))]);
+    assert_eq!(of(1614), vec![(2, EscortTo::At([376.0, 529.0, 133.0]))]);
+    assert_eq!(of(4212), vec![(3, EscortTo::At([505.69427, 437.69382, 885.1844]))]);
+    assert_eq!(of(2394), vec![(1, EscortTo::Zone("HALABANA_HOT_SPRINGS_220020000".into()))]);
+    let all: Vec<_> = q.quests.values().filter(|t| !t.script.escorts.is_empty()).collect();
+    assert_eq!(all.len(), 20, "{:?}", all.iter().map(|t| t.id).collect::<Vec<_>>());
+    for t in all {
+        for (_, to) in &t.script.escorts {
+            let found = match to {
+                EscortTo::Npc(n) => q.spawns.contains_key(n),
+                EscortTo::Zone(z) => q.zones.contains_key(z),
+                EscortTo::At(_) => true,
+            };
+            assert!(found, "{}: {to:?}", t.id);
+        }
+    }
+}
+
 /// What the server starts missions by: the quests its handlers wait for, and the maps whose
 /// campaign opens on entering them.
 #[test]

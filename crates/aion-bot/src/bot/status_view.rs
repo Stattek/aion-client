@@ -276,6 +276,7 @@ impl Bot<'_> {
             Task::UseItem { quest, item } => format!("use item {item} for {}", q(quest)),
             Task::EquipItem { quest, item } => format!("equip item {item} for {}", q(quest)),
             Task::Visit { quest, zone, .. } => format!("visit {zone} for {}", q(quest)),
+            Task::Escort { quest, to } => format!("escort to {} for {}", at(to), q(quest)),
             Task::Rings { quest, rings } => format!("fly through {} rings for {}", rings.len(), q(quest)),
             Task::Windstream { quest, id } => format!("ride windstream {id} for {}", q(quest)),
             Task::CastSkill { quest, skill, .. } => format!("cast skill {skill} for {}", q(quest)),

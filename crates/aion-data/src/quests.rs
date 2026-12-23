@@ -123,7 +123,7 @@ pub enum QuestRace {
 }
 
 /// What the quest logic (XML script or Java handler) registers for a quest.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct QuestScript {
     /// `report_to`, `monster_hunt`, `item_collecting`, … or `java`; empty when no logic was found.
     pub kind: String,
@@ -179,6 +179,10 @@ pub struct QuestScript {
     /// Escort targets (`defaultStartFollowEvent`): an NPC follows the player to one of these and
     /// is lost if the player gets too far ahead.
     pub escort_targets: Vec<u32>,
+    /// `(step, where to)`: at this step an NPC follows the player and has to be led there
+    /// (`defaultStartFollowEvent`, `newFollowingToTargetCheckTask`; the step is the one
+    /// `onNpcReachTargetEvent` moves on). More than 50 m away from the player it is lost.
+    pub escorts: Vec<(u8, EscortTo)>,
     /// Skills with a use event (`registerQuestSkill`).
     pub skills: Vec<u32>,
     /// Items with a get event (`registerOnGetItem`).
@@ -380,6 +384,46 @@ impl QuestTemplate {
     pub fn reward_item_ids(&self, class_group: &str) -> impl Iterator<Item = u32> + '_ {
         self.reward_list(class_group).iter().chain(self.fixed_rewards.first().into_iter().flatten()).copied()
     }
+}
+
+/// Where a quest's follower has to be led (within 20 m of a point, or into a zone).
+#[derive(Debug, Clone, PartialEq)]
+pub enum EscortTo {
+    /// The spawn spot of this NPC.
+    Npc(u32),
+    /// A point on the map the escort is on.
+    At([f32; 3]),
+    Zone(String),
+}
+
+/// The escort destinations a handler names: the arguments after the follower, one NPC id or zone
+/// name, or three coordinates (`defaultStartFollowEvent` has two steps after them).
+fn escort_destinations(text: &str, npc: impl Fn(&str) -> Vec<u32>) -> Vec<EscortTo> {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(defaultStartFollowEvent|newFollowingToTargetCheckTask)\(\s*\w+\s*,\s*(?:\(Npc\)\s*)?[\w.]+(?:\(\))?\s*,\s*([^()]*)\)").unwrap()
+    });
+    let mut out = Vec::new();
+    for c in RE.captures_iter(text) {
+        let mut args: Vec<&str> = c[2].split(',').map(str::trim).collect();
+        if &c[1] == "defaultStartFollowEvent" {
+            args.truncate(args.len().saturating_sub(2));
+        }
+        let to: Vec<EscortTo> = match args[..] {
+            [zone] if zone.starts_with('"') => vec![EscortTo::Zone(zone.trim_matches('"').to_string())],
+            [id] => npc(id).into_iter().map(EscortTo::Npc).collect(),
+            [x, y, z] => {
+                let n = |a: &str| a.trim_end_matches(['f', 'F']).parse::<f32>().ok();
+                n(x).zip(n(y)).zip(n(z)).map(|((x, y), z)| EscortTo::At([x, y, z])).into_iter().collect()
+            }
+            _ => Vec::new(),
+        };
+        for to in to {
+            if !out.contains(&to) {
+                out.push(to);
+            }
+        }
+    }
+    out
 }
 
 /// Where an NPC spawns.
@@ -1121,6 +1165,14 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
         }
         for c in RE_FOLLOW.captures_iter(&text) {
             push_unique(&mut s.escort_targets, resolve(&c[1], &consts, &arrays, &loops));
+        }
+        static RE_ESCORT_STEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:changeQuestStep|defaultFollowEndEvent)\(env,\s*(\d+)").unwrap());
+        // (the first one: 1364 goes 1 → 3 and ends at 3 in the same call)
+        let step = method_body(&text, "onNpcReachTargetEvent").and_then(|b| RE_ESCORT_STEP.captures(b)).and_then(|c| c[1].parse().ok());
+        if let Some(step) = step {
+            s.escorts = escort_destinations(&text, |id| resolve(id, &consts, &arrays, &loops)).into_iter().map(|to| (step, to)).collect();
+            let targets = s.escorts.iter().filter_map(|(_, to)| if let EscortTo::Npc(n) = to { Some(*n) } else { None });
+            push_unique(&mut s.escort_targets, targets.collect::<Vec<_>>());
         }
         for c in RE_ITEM.captures_iter(&text) {
             push_unique(&mut s.use_items, resolve(&c[1], &consts, &arrays, &loops));

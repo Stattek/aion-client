@@ -1038,3 +1038,19 @@ Bot behaviour still to build, in order.
     they must then count the warehouse too, by checking it or remembering its contents.
     Live checks: `under-geared: a gear quest first` and then `equipping`; 1400453 per `opening a stigma bundle`;
     one `going to sell` per trip; `keeps killing us`; deaths per hour against 2026-12-13.
+37. **Run review 2026-12-22** (logs/aion-bots-20261222-200650.log, 87 bots, 65 min, dcc221f: the first live run
+    with TODO 36), against the first 65 min of 2026-12-13. Confirmed live: stigma bundles (1 of 74 openings
+    canceled, 33 of 98 before), cube full (1 warning), brokers (0 out of reach, 348 listed against 115), 14024
+    stays shelved. Not better: deaths 240 (209), level 40+ 136 (109); all 12 under-geared bots still were at the
+    end, though 28600 and 24020 were handed in and gear from them worn (529, 547).
+    Fixed (unit/data-tested, NOT live-tested):
+    1. **Sale trips that kill** (517, 549, 567: 44 deaths on the way to 798094 in Beluslan, no sale, no quest;
+       567 the same on 2026-12-13). After 2 deaths on the way within 30 min no trips to that map's merchants
+       for an hour (`BagPlan::trip_death`): junk is thrown away and quests go on.
+    2. **Escorts** (24053: 505 lost the survivor on a flight transport every 80 s for 49 min). The step and the
+       destination come from the handler for all 20 escort quests (`QuestScript.escorts`: NPC, point or zone);
+       `Task::Escort` goes before everything else, at 3.5 m/s, so without flights, and counts as solo in a group.
+       After 10 s at the end with nothing happening, or with no way there, the step's other ways are tried.
+    Still open: the other level 40+ deaths (92 of 136), no proven cause.
+    Live checks: `task=Escort` followed by 24053 at var0 4; `the way to the merchant keeps killing us` and then
+    quest tasks for 517, 549, 567; level 40+ deaths.
