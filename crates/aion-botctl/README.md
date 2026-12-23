@@ -105,8 +105,13 @@ as that thing, so a long walk to a merchant counts as "sell".
 ### Tab 3: World
 
 A live map of one game map, north up. `b` switches what is behind the bots (the title says which):
-- **map**: the game's own map in faint ASCII. A map without a picture (`no map image`) shows the navmesh.
+- **map**: the game's own map in faint ASCII, in its own colors. A map without a picture (`no map image`) shows the navmesh.
 - **navmesh**: where bots can walk (higher ground is lighter); a map without one gets a plain grid.
+
+Reshanta has three layers above each other, and the map shows one: **Lower**, **Core** (the Eye of Reshanta
+with the Divine Fortress) or **Upper**. By itself it shows the selected bot's layer, else the one with the most
+bots; `z` picks one. Bots on the other layers are small grey dots, and the title counts them. The navmesh view
+shows all layers at once, as it only knows the highest ground.
 
 On it:
 - **Bots** are squares in their side's color that glide along with a fading trail; ◇ is a flying one,
@@ -149,6 +154,7 @@ list, then the trails.
 | `}` / `{` | World | next / previous map with bots on it |
 | `+` / `-`, `0` | World | zoom in (to the selected bot or X) / out, the whole map |
 | `b` | World | what is behind the bots: the game's map or the navmesh |
+| `z` | World | Reshanta's layer: by itself, lower, core, upper |
 | `f` | World | follow the selected bot, to other maps too |
 | `a` | World | tour: goes where bots die or level up, else from map to map |
 | `n` / `N` | World | next / previous X, the latest first |
@@ -160,9 +166,10 @@ wheel moves the selection, scrolls the details or zooms the map. Hold Shift to s
 
 ## Map pictures
 
-`make maps` turns the pictures in `maps/images` into `maps/<map id>.map`, which the World tab reads
-(restart the viewer to see new ones). It crops them to the map and removes icons and printed names.
-`maps/` is not in git, since the art is the game publisher's.
+`make maps` turns the pictures in `maps/images` into `maps/<map id>.map` (`<map id>-<layer>.map` for Reshanta), which the
+World tab reads (restart the viewer to see new ones). It crops them to the map and removes icons and printed names.
+`maps/` is not in git, since the art is the game publisher's. Files made before the maps had color don't
+count (`no map image`): run `make maps` again.
 
 `map-images.json` lists each picture: its file name, where it comes from, and where it lies. In a new
 checkout, save each `source` under its `file` name in `maps/images` first; `make maps` names the missing
@@ -170,6 +177,7 @@ ones. To add a map, put the picture there and add an entry:
 - `crop`: the map in the picture, in pixels (left, top, right, bottom).
 - `north_west` and `size`: the game coordinates (x, y) of the crop's north-west corner, and its meters
   south and east. The game's full zone maps are `[0, 0]` and the map's size.
+- `layer`: `lower`, `core` or `upper`, for Reshanta only.
 - `hide` (icons, like `crop`), `outline` (corners of a map drawn on paper), `turned` (south is up) and
   `blue_sky` (Reshanta) are optional.
 

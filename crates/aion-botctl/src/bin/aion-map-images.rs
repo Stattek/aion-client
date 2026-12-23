@@ -1,5 +1,5 @@
-//! Turns pictures of the game's maps into the brightness grids the World tab draws in ASCII:
-//! `aion-map-images` reads `map-images.json` and writes `maps/<map id>.map`.
+//! Turns pictures of the game's maps into the grids the World tab draws in ASCII: `aion-map-images`
+//! reads `map-images.json` and writes `maps/<map id>.map` (`<map id>-<layer>.map` for Reshanta).
 //!
 //! Only the map itself is kept: the crop leaves out window frames, and icons (`hide`) and printed
 //! names are filled in from what is around them.
@@ -28,21 +28,22 @@ struct Args {
     out: PathBuf,
 }
 
-/// The pictures of one place.
+/// The picture of one place.
 #[derive(Debug, Deserialize)]
 struct Entry {
     /// The maps that look like this.
     maps: Vec<u32>,
     name: String,
-    /// Several lie on top of each other: the brighter one shows.
-    images: Vec<Picture>,
+    /// `lower`, `core` or `upper`, on a map whose layers have pictures of their own.
+    layer: Option<String>,
+    image: Picture,
     /// Game coordinates of the crop's north-west corner (x, y), and its meters south and east.
     north_west: [f32; 2],
     size: [f32; 2],
     /// South is up in the picture.
     #[serde(default)]
     turned: bool,
-    /// Islands in a blue sky: only the red counts, which the sky has next to none of.
+    /// Islands in a blue sky: only the red counts for the brightness, which the sky has next to none of.
     #[serde(default)]
     blue_sky: bool,
 }
@@ -67,14 +68,14 @@ fn main() -> anyhow::Result<()> {
     let list: Vec<Entry> = serde_json::from_str(&list).context("the list of pictures")?;
     let mut missing = 0;
     for e in &list {
-        if let Some(p) = e.images.iter().find(|p| !args.images.join(&p.file).is_file()) {
-            println!("{}: no {} (from {})", e.name, args.images.join(&p.file).display(), p.source);
+        if !args.images.join(&e.image.file).is_file() {
+            println!("{}: no {} (from {})", e.name, args.images.join(&e.image.file).display(), e.image.source);
             missing += 1;
             continue;
         }
         let grid = convert(e, &args.images).with_context(|| e.name.clone())?;
         for map in &e.maps {
-            let to = args.out.join(format!("{map}.map"));
+            let to = args.out.join(format!("{map}{}.map", e.layer.as_ref().map_or(String::new(), |l| format!("-{l}"))));
             std::fs::write(&to, &grid).with_context(|| format!("writing {}", to.display()))?;
         }
         println!("{}: {:?}", e.name, e.maps);
@@ -83,45 +84,63 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A line of text (corner x and y, meters per cell, rows, columns), then a byte of brightness per
-/// cell, row by row.
+/// A line of text (corner x and y, meters per cell, rows, columns), then four bytes per cell, row
+/// by row: the brightness, evened out, and the picture's own red, green and blue.
 fn convert(e: &Entry, images: &Path) -> anyhow::Result<Vec<u8>> {
-    let weights = if e.blue_sky { [1.0, 0.0, 0.0] } else { [0.3, 0.59, 0.11] };
-    let mut grid: Option<(f32, usize, usize, Vec<f32>)> = None;
-    for p in &e.images {
-        let mut img = image::open(images.join(&p.file))?.to_rgb8();
-        let [l, t, r, b] = p.crop;
-        ensure!(l < r && t < b && r <= img.width() && b <= img.height(), "{}: the crop is outside the picture", p.file);
-        clean(&mut img, &p.hide);
-        if !p.outline.is_empty() {
-            for (x, y, c) in img.enumerate_pixels_mut() {
-                if !within(&p.outline, x as f32 + 0.5, y as f32 + 0.5) {
-                    *c = image::Rgb([0; 3]);
-                }
+    let p = &e.image;
+    let mut img = image::open(images.join(&p.file))?.to_rgb8();
+    let [l, t, r, b] = p.crop;
+    ensure!(l < r && t < b && r <= img.width() && b <= img.height(), "{}: the crop is outside the picture", p.file);
+    clean(&mut img, &p.hide);
+    if !p.outline.is_empty() {
+        for (x, y, c) in img.enumerate_pixels_mut() {
+            if !within(&p.outline, x as f32 + 0.5, y as f32 + 0.5) {
+                *c = image::Rgb([0; 3]);
             }
-        }
-        let mut img = image::imageops::crop_imm(&img, l, t, r - l, b - t).to_image();
-        if e.turned {
-            img = image::imageops::rotate180(&img);
-        }
-        let (cell, rows, cols) = match &grid {
-            Some(g) => (g.0, g.1, g.2),
-            None => {
-                let cell = (e.size[1] / img.width() as f32).max(e.size[0].max(e.size[1]) / CELLS);
-                (cell, (e.size[0] / cell).round() as usize, (e.size[1] / cell).round() as usize)
-            }
-        };
-        let small = image::imageops::resize(&img, cols as u32, rows as u32, image::imageops::FilterType::Triangle);
-        let light = even_out(small.pixels().map(|p| weights.iter().zip(p.0).map(|(w, v)| w * v as f32).sum()).collect());
-        match &mut grid {
-            Some(g) => g.3.iter_mut().zip(light).for_each(|(a, b)| *a = a.max(b)),
-            None => grid = Some((cell, rows, cols, light)),
         }
     }
-    let (cell, rows, cols, light) = grid.context("no pictures")?;
+    let mut img = image::imageops::crop_imm(&img, l, t, r - l, b - t).to_image();
+    if e.turned {
+        img = image::imageops::rotate180(&img);
+    }
+    let cell = (e.size[1] / img.width() as f32).max(e.size[0].max(e.size[1]) / CELLS);
+    let (rows, cols) = ((e.size[0] / cell).round() as u32, (e.size[1] / cell).round() as u32);
+    let small = image::imageops::resize(&img, cols, rows, image::imageops::FilterType::Triangle);
+    let weights = if e.blue_sky { [1.0, 0.0, 0.0] } else { [0.3, 0.59, 0.11] };
+    let mut light: Vec<f32> = small.pixels().map(|p| weights.iter().zip(p.0).map(|(w, v)| w * v as f32).sum()).collect();
+    if e.blue_sky {
+        // the sky's glow is smooth and wide: what stands out of it stays
+        let sky = glow(&light, cols as usize, cols as usize / 16);
+        light.iter_mut().zip(sky).for_each(|(l, s)| *l -= s);
+    }
+    let light = even_out(light);
     let mut out = format!("{} {} {cell} {rows} {cols}\n", e.north_west[0], e.north_west[1]).into_bytes();
-    out.extend(light.iter().map(|v| (v * 255.0).round() as u8));
+    for (l, p) in light.iter().zip(small.pixels()) {
+        out.push((l * 255.0).round() as u8);
+        out.extend(p.0);
+    }
     Ok(out)
+}
+
+/// The brightness without anything narrower than `2 * r` cells: the least around each cell, then
+/// the most of those.
+fn glow(light: &[f32], cols: usize, r: usize) -> Vec<f32> {
+    let rows = light.len() / cols;
+    // over a window along the rows, then along the columns
+    let around = |from: &[f32], pick: fn(f32, f32) -> f32| {
+        let mut across = from.to_vec();
+        for (i, v) in across.iter_mut().enumerate() {
+            let (y, x) = (i / cols, i % cols);
+            *v = (x.saturating_sub(r)..=(x + r).min(cols - 1)).map(|x| from[y * cols + x]).reduce(pick).unwrap_or(*v);
+        }
+        let mut all = across.clone();
+        for (i, v) in all.iter_mut().enumerate() {
+            let (y, x) = (i / cols, i % cols);
+            *v = (y.saturating_sub(r)..=(y + r).min(rows - 1)).map(|y| across[y * cols + x]).reduce(pick).unwrap_or(*v);
+        }
+        all
+    };
+    around(&around(light, f32::min), f32::max)
 }
 
 /// Whether the place lies in the polygon.
@@ -138,7 +157,11 @@ fn within(corners: &[[f32; 2]], x: f32, y: f32) -> bool {
 
 /// Brightness from 0 to 1, whatever the picture's own range (a few extremes don't count).
 fn even_out(mut light: Vec<f32>) -> Vec<f32> {
-    let mut sorted = light.clone();
+    // (what was cut away is black, and says nothing about the rest)
+    let mut sorted: Vec<f32> = light.iter().copied().filter(|v| *v > 0.0).collect();
+    if sorted.is_empty() {
+        return light;
+    }
     sorted.sort_by(f32::total_cmp);
     let (low, high) = (sorted[sorted.len() / 50], sorted[sorted.len() - 1 - sorted.len() / 50]);
     for v in &mut light {
@@ -221,6 +244,14 @@ mod tests {
         assert_eq!(img.get_pixel(5, 35).0, [250; 3]);
     }
 
+    /// A glow over half the sky is found whole, the island in it is not part of it.
+    #[test]
+    fn the_glow_of_the_sky() {
+        let sky = |i: usize| if i % 40 < 20 { 10.0 } else { 50.0 };
+        let light: Vec<f32> = (0..1600).map(|i| if (28..32).contains(&(i % 40)) && (18..22).contains(&(i / 40)) { 200.0 } else { sky(i) }).collect();
+        assert_eq!(glow(&light, 40, 4), (0..1600).map(sky).collect::<Vec<_>>());
+    }
+
     #[test]
     fn inside_an_outline() {
         let l = [[0.0, 0.0], [10.0, 0.0], [10.0, 5.0], [5.0, 5.0], [5.0, 10.0], [0.0, 10.0]];
@@ -232,11 +263,11 @@ mod tests {
     #[test]
     fn the_list_is_sound() {
         let list: Vec<Entry> = serde_json::from_str(include_str!("../../map-images.json")).unwrap();
-        let mut maps: Vec<u32> = list.iter().flat_map(|e| e.maps.clone()).collect();
+        let mut maps: Vec<(u32, Option<&str>)> = list.iter().flat_map(|e| e.maps.iter().map(|m| (*m, e.layer.as_deref()))).collect();
         let n = maps.len();
         maps.sort_unstable();
         maps.dedup();
-        assert_eq!((maps.len(), n), (26, 26));
-        assert!(list.iter().all(|e| e.size[0] > 0.0 && e.size[1] > 0.0 && !e.images.is_empty()));
+        assert_eq!((maps.len(), n), (28, 28));
+        assert!(list.iter().all(|e| e.size[0] > 0.0 && e.size[1] > 0.0));
     }
 }

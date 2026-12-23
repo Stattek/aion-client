@@ -16,10 +16,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::art::{letter, Art};
+use crate::art::{faint, letter, Art};
 use crate::http::Snapshot;
 use crate::model::{class_label, duration, short};
-use crate::theme::{bar, mix, panel, pulse, rgb, selected, Side, ACCENT, ASMODIAN, BAD, DIM, ELYOS, GOOD, KEY, KINAH, MEMBER, WARN};
+use crate::theme::{bar, faint_rgb, mix, panel, pulse, rgb, selected, Side, ACCENT, ASMODIAN, BAD, DIM, ELYOS, GOOD, KEY, KINAH, MEMBER, WARN};
 use crate::tracker::{name, What};
 use crate::ui::{class_color, hp_color, map_color};
 use crate::{App, Hit};
@@ -40,6 +40,8 @@ const FOLLOW_ZOOM: f32 = 4.0;
 const NAMES_ZOOM: f32 = 3.0;
 /// The tour stays this long: with something that happened, with a map, and at least.
 const TOUR: (Duration, Duration, Duration) = (Duration::from_secs(8), Duration::from_secs(10), Duration::from_secs(4));
+/// Reshanta changes the layer shown by itself only when the reason has held this long.
+const LAYER_WAIT: Duration = Duration::from_secs(3);
 /// The map list and the leaders have room from these widths on.
 const LIST_FROM: u16 = 76;
 const SIDE_FROM: u16 = 118;
@@ -119,6 +121,64 @@ const MAPS: [(Region, u32, &str, f32); 28] = [
     (Region::Balaurea, 600090000, "Kaldor", 1536.0),
     (Region::Balaurea, 600100000, "Levinshor", 2048.0),
 ];
+
+/// The one map with places above each other.
+const RESHANTA: u32 = 400010000;
+
+/// A layer of Reshanta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Layer {
+    Lower,
+    Core,
+    Upper,
+}
+
+impl Layer {
+    const ALL: [Layer; 3] = [Layer::Lower, Layer::Core, Layer::Upper];
+
+    /// The layer of a place, the nearest one for a flight between two. By the server's spawns the
+    /// lower one ends at 1800 m, the upper one starts at 2500 m (2800 m above the core), and the
+    /// core lies at 2200 to 2550 m, up to 360 m around the middle.
+    fn of(x: f32, y: f32, z: f32) -> Self {
+        if distance([x, y], [2136.0, 1931.0]) < 620.0 {
+            match z {
+                z if z < 1950.0 => Layer::Lower,
+                z if z < 2650.0 => Layer::Core,
+                _ => Layer::Upper,
+            }
+        } else if z < 2150.0 {
+            Layer::Lower
+        } else {
+            Layer::Upper
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Layer::Lower => "Lower",
+            Layer::Core => "Core",
+            Layer::Upper => "Upper",
+        }
+    }
+
+    /// The name of its picture.
+    fn file(self) -> &'static str {
+        match self {
+            Layer::Lower => "400010000-lower",
+            Layer::Core => "400010000-core",
+            Layer::Upper => "400010000-upper",
+        }
+    }
+}
+
+/// Where a bot is, if on a map with layers.
+fn layer_of(b: &BotSummary) -> Option<Layer> {
+    (b.map_id == RESHANTA).then(|| Layer::of(b.x, b.y, b.z))
+}
+
+fn layer_of_death(d: &DeathView) -> Option<Layer> {
+    (d.map_id == RESHANTA).then(|| Layer::of(d.x, d.y, d.z))
+}
 
 /// A map in the list.
 #[derive(Debug, Clone, PartialEq)]
@@ -239,7 +299,16 @@ pub struct World {
     pub navmesh: bool,
     /// Where the pictures of the maps are, and those looked for so far.
     pub art_dir: PathBuf,
-    art: HashMap<u32, Option<Arc<Art>>>,
+    art: HashMap<(u32, Option<Layer>), Option<Arc<Art>>>,
+    /// Reshanta's layer chosen with `z` (`None`: by itself), the one shown, and one it would rather
+    /// show, since when.
+    pinned: Option<Layer>,
+    layer: Option<Layer>,
+    layer_next: Option<(Layer, Instant)>,
+    /// The bot and the X selected when the layer was last chosen.
+    layer_for: (Option<u32>, Option<usize>),
+    /// Where the tour has something to show.
+    tour_layer: Option<Layer>,
     /// The death whose X is selected.
     pub marker: Option<usize>,
     view: Option<View>,
@@ -301,6 +370,11 @@ impl World {
         if to == ZOOMS.0 {
             self.middle = None;
         }
+    }
+
+    /// Whether one layer shows at a time. The navmesh only has the highest ground: there, all do.
+    fn layered(&self) -> bool {
+        self.map == Some(RESHANTA) && !self.navmesh
     }
 
     /// The place on the map under a character cell.
@@ -389,8 +463,18 @@ impl App {
                 (self.world.zoom, self.world.middle) = (ZOOMS.0, None);
             }
             'b' => self.world.navmesh = !self.world.navmesh,
+            'z' if self.world.layered() => {
+                self.world.by_hand();
+                let at = self.world.pinned.map_or(0, |l| l as usize + 1);
+                self.world.pinned = Layer::ALL.get(at).copied();
+                (self.world.zoom, self.world.middle, self.world.layer_next) = (ZOOMS.0, None, None);
+                if self.world.pinned.is_none() {
+                    self.world.layer = None;
+                }
+            }
             'f' => {
                 self.world.tour = false;
+                self.world.pinned = None;
                 self.world.follow = !self.world.follow;
                 self.world.marker = None;
                 if self.world.follow && self.world.zoom < FOLLOW_ZOOM {
@@ -399,6 +483,7 @@ impl App {
             }
             'a' => {
                 self.world.follow = false;
+                self.world.pinned = None;
                 self.world.tour = !self.world.tour;
                 (self.world.tour_since, self.world.tour_until, self.world.tour_event) = (None, None, None);
             }
@@ -411,7 +496,7 @@ impl App {
                 let shown: HashSet<u32> = rows.iter().map(|b| b.index).collect();
                 let all = self.fallen(snap);
                 // (one per X; the latest first)
-                let mut heads: Vec<usize> = clusters(all, self.world.map, &shown, self.world.view.map_or(20.0, |v| v.scale)).iter().filter_map(|c| c.last().copied()).collect();
+                let mut heads: Vec<usize> = clusters(all, self.world.map, &shown, self.world.view.map_or(20.0, |v| v.scale), self.world.layered()).iter().filter_map(|c| c.last().copied()).collect();
                 heads.sort_unstable_by(|a, b| b.cmp(a));
                 if heads.is_empty() {
                     return true;
@@ -435,13 +520,17 @@ impl App {
     /// The tour's next stop: where something just happened, else the next map with bots.
     fn tour_step(&mut self, rows: &[BotSummary], snap: &Snapshot, now: Instant) {
         let waited = self.world.tour_since.is_none_or(|t| now.duration_since(t) >= TOUR.2);
-        let died = self.fallen(snap).iter().rev().take(20).filter(|f| rows.iter().any(|b| b.index == f.d.index)).find_map(|f| Some((f.fresh?, f.d.map_id, [f.d.x, f.d.y])));
-        let rose = self.tracker.events.iter().rev().take(50).filter(|e| matches!(e.what, What::Level(_)) && rows.iter().any(|b| b.index == e.index)).find_map(|e| self.world.spots.get(&e.index).map(|s| (e.at, s.map, s.to)));
+        let died = self.fallen(snap).iter().rev().take(20).filter(|f| rows.iter().any(|b| b.index == f.d.index)).find_map(|f| Some((f.fresh?, f.d.map_id, [f.d.x, f.d.y], layer_of_death(&f.d))));
+        let rose = self.tracker.events.iter().rev().take(50).filter(|e| matches!(e.what, What::Level(_)) && rows.iter().any(|b| b.index == e.index)).find_map(|e| {
+            let s = self.world.spots.get(&e.index)?;
+            Some((e.at, s.map, s.to, rows.iter().find(|b| b.index == e.index).and_then(layer_of)))
+        });
         let latest = [died, rose].into_iter().flatten().max_by_key(|(t, ..)| *t);
         let w = &mut self.world;
-        if let Some((at, map, place)) = latest.filter(|(t, ..)| waited && now.duration_since(*t) < TOUR.2 && w.tour_event.is_none_or(|e| *t > e)) {
+        if let Some((at, map, place, layer)) = latest.filter(|(t, ..)| waited && now.duration_since(*t) < TOUR.2 && w.tour_event.is_none_or(|e| *t > e)) {
             w.go(map);
             (w.zoom, w.middle) = (FOLLOW_ZOOM, Some(place));
+            (w.tour_layer, w.layer, w.pinned) = (layer, layer, None);
             (w.tour_event, w.tour_since, w.tour_until) = (Some(at), Some(now), Some(now + TOUR.0));
         } else if w.tour_until.is_none_or(|t| now >= t) {
             let list: Vec<u32> = map_list(rows, None).into_iter().filter(|m| m.bots > 0).map(|m| m.id).collect();
@@ -449,21 +538,57 @@ impl App {
             if !list.is_empty() {
                 w.go(list[at % list.len()]);
             }
-            (w.zoom, w.middle) = (ZOOMS.0, None);
+            (w.zoom, w.middle, w.tour_layer) = (ZOOMS.0, None, None);
             (w.tour_since, w.tour_until) = (Some(now), Some(now + TOUR.1));
+        }
+    }
+
+    /// Which layer of Reshanta to show: the pinned one, else where the tour, the selected X or the
+    /// selected bot is, else the one with the most bots.
+    fn choose_layer(&mut self, rows: &[BotSummary], snap: &Snapshot, now: Instant) {
+        let marked = self.world.marker.and_then(|m| self.fallen(snap).get(m)).and_then(|f| layer_of_death(&f.d));
+        let bot = self.selected.and_then(|i| rows.iter().find(|b| b.index == i && on_map(b, RESHANTA))).and_then(layer_of);
+        let chosen = marked.or(bot);
+        let mut counts = [0; 3];
+        rows.iter().filter(|b| on_map(b, RESHANTA)).filter_map(layer_of).for_each(|l| counts[l as usize] += 1);
+        let w = &mut self.world;
+        let selection = (self.selected, w.marker);
+        if std::mem::replace(&mut w.layer_for, selection) != selection && chosen.is_some() && !w.tour {
+            // newly selected: there at once
+            (w.pinned, w.layer) = (None, chosen);
+        }
+        if w.pinned.is_some() {
+            (w.layer, w.layer_next) = (w.pinned, None);
+            return;
+        }
+        // (a tie changes nothing)
+        let most = *counts.iter().max().unwrap_or(&0);
+        let busiest = w.layer.filter(|l| counts[*l as usize] == most).or(Layer::ALL.into_iter().find(|l| counts[*l as usize] == most));
+        let Some(to) = w.tour_layer.filter(|_| w.tour).or(chosen).or(busiest) else { return };
+        if w.layer.is_none_or(|l| l == to) {
+            (w.layer, w.layer_next) = (Some(to), None);
+            return;
+        }
+        match w.layer_next {
+            Some((l, since)) if l == to => {
+                if now.duration_since(since) >= LAYER_WAIT {
+                    (w.layer, w.layer_next) = (Some(to), None);
+                }
+            }
+            _ => w.layer_next = Some((to, now)),
         }
     }
 }
 
 /// The deaths on `map` of the bots `shown`, put together where their X would touch at `scale`
-/// meters per dot. Each in the order they happened; the first one places the X.
-fn clusters(all: &[Fallen], map: Option<u32>, shown: &HashSet<u32>, scale: f32) -> Vec<Vec<usize>> {
+/// meters per dot (those of one layer only, if `layered`). Each in the order they happened; the first one places the X.
+fn clusters(all: &[Fallen], map: Option<u32>, shown: &HashSet<u32>, scale: f32, layered: bool) -> Vec<Vec<usize>> {
     let mut found: Vec<Vec<usize>> = Vec::new();
     for (i, f) in all.iter().enumerate().filter(|(_, f)| Some(f.d.map_id) == map && shown.contains(&f.d.index)) {
         let near = found.iter_mut().find(|c| {
             let first = &all[c[0]].d;
             // (three cells across, one down)
-            (first.y - f.d.y).abs() < 6.0 * scale && (first.x - f.d.x).abs() < 5.0 * scale
+            (first.y - f.d.y).abs() < 6.0 * scale && (first.x - f.d.x).abs() < 5.0 * scale && (!layered || layer_of_death(first) == layer_of_death(&f.d))
         });
         match near {
             Some(c) => c.push(i),
@@ -484,14 +609,13 @@ struct Canvas {
     view: View,
 }
 
-/// The game's map is this faint, from its darkest to its brightest.
-const ART: ([u8; 3], [u8; 3]) = ([38, 43, 55], [98, 106, 126]);
-
 const LAND: u8 = 1;
-const PATH: u8 = 2;
-const LINK: u8 = 3;
-const BOT: u8 = 4;
-const RING: u8 = 5;
+/// Bots on other layers.
+const FAR: u8 = 2;
+const PATH: u8 = 3;
+const LINK: u8 = 4;
+const BOT: u8 = 5;
+const RING: u8 = 6;
 
 impl Canvas {
     fn new(area: Rect, view: View) -> Self {
@@ -583,14 +707,14 @@ impl Canvas {
         }
     }
 
-    /// The game's map in faint characters.
+    /// The game's map in faint characters of its own colors.
     fn picture(&mut self, a: &Art) {
         let (w, h) = (self.area.width as usize, self.area.height as usize);
         let s = self.view.scale;
         let (left, top) = (self.view.middle[1] - w as f32 * s, self.view.middle[0] - h as f32 * 2.0 * s);
         for (i, cell) in self.art.iter_mut().enumerate() {
             let corner = [top + (i / w) as f32 * 4.0 * s, left + (i % w) as f32 * 2.0 * s];
-            *cell = a.light(corner, [4.0 * s, 2.0 * s]).map(|l| (letter(l), rgb(mix(ART.0, ART.1, l))));
+            *cell = a.at(corner, [4.0 * s, 2.0 * s]).map(|(l, color)| (letter(l), faint_rgb(faint(l, color))));
         }
     }
 
@@ -682,6 +806,9 @@ pub fn draw(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
     }
     if app.world.marker.is_some_and(|m| m >= app.fallen(snap).len()) {
         app.world.marker = None;
+    }
+    if app.world.layered() {
+        app.choose_layer(rows, snap, now);
     }
     let wide = |from: u16, w: u16| if area.width >= from { w } else { 0 };
     let [left, map, right] = Layout::horizontal([Constraint::Length(wide(LIST_FROM, 27)), Constraint::Fill(1), Constraint::Length(wide(SIDE_FROM, 36))]).areas(area);
@@ -793,9 +920,14 @@ fn draw_map(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
     };
     let shown: HashSet<u32> = rows.iter().map(|b| b.index).collect();
     let row = list.iter().find(|m| m.id == map);
-    let here: Vec<&BotSummary> = rows.iter().filter(|b| on_map(b, map)).collect();
-    let dead_here = app.fallen(snap).iter().filter(|d| d.d.map_id == map && shown.contains(&d.d.index)).count();
-    let mut title = vec![Span::styled(format!(" {} ", row.map_or("", |m| &m.name)), Style::new().fg(row.map_or(ACCENT, |m| m.region.color())).bold())];
+    let layered = app.world.layered();
+    let layer = app.world.layer.filter(|_| layered);
+    let (here, elsewhere): (Vec<&BotSummary>, Vec<&BotSummary>) = rows.iter().filter(|b| on_map(b, map)).partition(|b| layer.is_none() || layer_of(b) == layer);
+    let died_here = |d: &Fallen| d.d.map_id == map && shown.contains(&d.d.index) && (layer.is_none() || layer_of_death(&d.d) == layer);
+    let dead_here = app.fallen(snap).iter().filter(|d| died_here(d)).count();
+    let name_of = row.map_or("", |m| &m.name);
+    let title = layer.map_or(name_of.to_string(), |l| format!("{name_of} · {}", l.title()));
+    let mut title = vec![Span::styled(format!(" {title} "), Style::new().fg(row.map_or(ACCENT, |m| m.region.color())).bold())];
     for side in [Side::Elyos, Side::Asmodian] {
         let n = here.iter().filter(|b| b.race == side.name()).count();
         if n > 0 {
@@ -805,9 +937,16 @@ fn draw_map(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
     if dead_here > 0 {
         title.push(Span::styled(format!("X {dead_here} "), Style::new().fg(BAD).bold()));
     }
+    if !elsewhere.is_empty() {
+        title.push(Span::styled(format!("+{} on other layers ", elsewhere.len()), DIM));
+    }
     let w = &mut app.world;
-    let art = w.art.entry(map).or_insert_with(|| Art::load(&w.art_dir, map).map(Arc::new)).clone();
-    let mut state = vec![Span::styled(if w.navmesh { " navmesh " } else if art.is_some() { " map " } else { " no map image " }, DIM)];
+    let art = w.art.entry((map, layer)).or_insert_with(|| Art::load(&w.art_dir, &layer.map_or(map.to_string(), |l| l.file().into())).map(Arc::new)).clone();
+    let mut state = Vec::new();
+    if layered {
+        state.push(Span::styled(if w.pinned.is_some() { " z layer " } else { " z layer: auto " }, DIM));
+    }
+    state.extend([Span::styled(if w.navmesh { " navmesh " } else if art.is_some() { " map " } else { " no map image " }, DIM)]);
     let art = art.filter(|_| !w.navmesh);
     if app.world.tour {
         state.push(Span::styled(" tour ", KEY));
@@ -831,7 +970,7 @@ fn draw_map(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
         ),
         _ => block,
     };
-    let latest = app.fallen(snap).iter().rev().take(50).filter(|d| d.d.map_id == map && shown.contains(&d.d.index)).find_map(|d| d.flash(now));
+    let latest = app.fallen(snap).iter().rev().take(50).filter(|d| died_here(d)).find_map(|d| d.flash(now));
     if let Some(t) = latest.filter(|t| app.animate && *t < 1.5) {
         block = block.border_style(Style::new().fg(rgb(mix([255, 64, 64], [78, 90, 120], t / 1.5))));
     }
@@ -872,6 +1011,11 @@ fn draw_map(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
         (None, _) => c.grid(size),
     }
     let place = |b: &BotSummary| app.world.spots.get(&b.index).filter(|s| s.map == map).map_or([b.x, b.y], |s| if app.animate { s.shown(now) } else { s.to });
+    for b in &elsewhere {
+        let (x, y) = c.dot(place(b));
+        c.set(x, y, FAR, rgb([128, 134, 148]));
+        c.set(x + 1.0, y, FAR, rgb([128, 134, 148]));
+    }
     let base = [40, 46, 60];
     if inner.width >= TRAILS_FROM {
         for b in &here {
@@ -922,7 +1066,7 @@ fn draw_map(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
         }
     }
     let fallen = app.fallen(snap);
-    let fresh: Vec<(&Fallen, f32)> = fallen.iter().rev().take(50).filter(|d| d.d.map_id == map && shown.contains(&d.d.index)).filter_map(|d| Some((d, d.flash(now)?))).collect();
+    let fresh: Vec<(&Fallen, f32)> = fallen.iter().rev().take(50).filter(|d| died_here(d)).filter_map(|d| Some((d, d.flash(now)?))).collect();
     let mut rose: Vec<(&BotSummary, u16, f32)> = Vec::new();
     for e in app.tracker.events.iter().rev().take_while(|e| now.duration_since(e.at) < BURST) {
         if let (What::Level(l), Some(b)) = (&e.what, here.iter().find(|b| b.index == e.index)) {
@@ -962,7 +1106,7 @@ fn draw_map(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
 
     // what can be clicked: the bots, then on top of them the Xs
     let mut hits = Vec::new();
-    for b in &here {
+    for b in elsewhere.iter().chain(&here) {
         if let Some((x, y)) = c.cell(place(b)) {
             hits.push((Rect::new(x.saturating_sub(1), y, 3, 1).intersection(inner), Hit::Spot(b.index)));
         }
@@ -970,8 +1114,11 @@ fn draw_map(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
     let mut labels = Labels { area: inner, taken: Vec::new() };
     let mut marks = Vec::new();
     if !app.world.hide_deaths {
-        for group in clusters(fallen, Some(map), &shown, view.scale) {
+        for group in clusters(fallen, Some(map), &shown, view.scale, layered) {
             let first = &fallen[group[0]].d;
+            if layer.is_some() && layer_of_death(first) != layer {
+                continue;
+            }
             let Some((x, y)) = c.cell([first.x, first.y]) else { continue };
             let text = if group.len() > 1 { format!("X{}", group.len()) } else { "X".to_string() };
             let at = Rect::new(x, y, text.len() as u16, 1).intersection(inner);
@@ -1109,7 +1256,7 @@ fn draw_card(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary],
     let fallen = app.fallen(snap);
     if let Some(m) = app.world.marker {
         let shown: HashSet<u32> = rows.iter().map(|b| b.index).collect();
-        let all = clusters(fallen, app.world.map, &shown, app.world.view.map_or(20.0, |v| v.scale));
+        let all = clusters(fallen, app.world.map, &shown, app.world.view.map_or(20.0, |v| v.scale), app.world.layered());
         let here = all.into_iter().find(|c| c.contains(&m)).unwrap_or_else(|| vec![m]);
         let title = if here.len() == 1 { " X died here ".to_string() } else { format!(" X {} deaths here ", here.len()) };
         let block = panel("").title(Span::styled(title, Style::new().fg(BAD).bold()));
@@ -1359,7 +1506,7 @@ mod tests {
         let bots = vec![BotSummary { dead: true, ..bot(1, ELTNEN, 1000.0, 1000.0) }, bot(2, ELTNEN, 1500.0, 1500.0), bot(3, ELTNEN, 2000.0, 2000.0)];
         let snap = Snapshot { bots, terrain: HashMap::from([(ELTNEN, land)]), deaths: Some(vec![death(2, ELTNEN, 700.0, 700.0, 100.0, now)]), ..Default::default() };
         let mut data = b"0 0 31 100 100\n".to_vec();
-        data.extend([255; 10000]);
+        data.extend([255, 60, 120, 40].repeat(10000));
         let art = Art::read(&data).map(Arc::new);
         let cells = |a: &mut App| {
             let mut term = Terminal::new(TestBackend::new(160, 60)).unwrap();
@@ -1373,14 +1520,14 @@ mod tests {
             a.world.hide_deaths = true;
             a.world.zoom = 4.0;
             a.world.middle = Some([1500.0, 1500.0]);
-            a.world.art.insert(ELTNEN, art.clone());
+            a.world.art.insert((ELTNEN, None), art.clone());
             a
         };
         let (mut with, mut without) = (new(&art), new(&None));
         let (map, plain) = (cells(&mut with), cells(&mut without));
         let ground = rgb(mix([24, 28, 38], [78, 84, 100], 0.9));
         assert!(plain.iter().any(|c| c.bg == ground) && !map.iter().any(|c| c.bg == ground), "no navmesh on the map");
-        let faint = rgb(ART.1);
+        let faint = faint_rgb(faint(1.0, [60, 120, 40]));
         assert!(map.iter().filter(|c| c.symbol() == "@" && c.fg == faint).count() > 1000);
         assert!(screen(&mut with, &snap, 160, 60, now)[0].contains(" map "));
         assert!(screen(&mut without, &snap, 160, 60, now)[0].contains(" no map image "));
@@ -1403,10 +1550,101 @@ mod tests {
     /// A picture of part of a map still shows the bots beside it.
     #[test]
     fn bots_beside_the_picture() {
-        let art = Art::read(b"1000 1000 100 10 10\n@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@").unwrap();
+        let art = Art::read(&[&b"1000 1000 100 10 10\n"[..], &[b'@'; 400]].concat()).unwrap();
         let (inside, north, lost) = (bot(1, ELTNEN, 1500.0, 1500.0), bot(2, ELTNEN, 700.0, 1500.0), bot(3, ELTNEN, 1500.0, 99999.0));
         assert_eq!(framed(Some(&art), 3072.0, &[&inside, &lost]), ([1000.0; 2], [1000.0; 2]));
         assert_eq!(framed(Some(&art), 3072.0, &[&inside, &north]), ([640.0, 1000.0], [1360.0, 1000.0]));
+    }
+
+    /// Spawns of the server, and flights in between.
+    #[test]
+    fn layers_by_height() {
+        for (x, y, z, layer) in [
+            (869.0, 2743.0, 1550.0, Layer::Lower), // Primum Landing
+            (2130.0, 1940.0, 1600.0, Layer::Lower), // under the core
+            (2136.0, 1931.0, 2323.0, Layer::Core), // Divine Fortress
+            (1873.0, 1833.0, 2268.0, Layer::Core),
+            (2498.0, 2116.0, 2850.0, Layer::Upper), // Kysis Fortress, beside the core
+            (2145.0, 1947.0, 2900.0, Layer::Upper),
+            (710.0, 2964.0, 2560.0, Layer::Upper), // Asteria Fortress
+            (710.0, 2964.0, 2000.0, Layer::Lower),
+            (2136.0, 1931.0, 2000.0, Layer::Core),
+        ] {
+            assert_eq!(Layer::of(x, y, z), layer, "{x} {y} {z}");
+        }
+    }
+
+    /// Reshanta shows a layer at a time: by itself the selected bot's or the busiest, or `z`.
+    #[test]
+    fn a_layer_at_a_time() {
+        let t0 = Instant::now();
+        let at = |s: f32| t0 + Duration::from_secs_f32(s);
+        let there = |i, x, y, z| BotSummary { z, map_type: "ABYSS".into(), ..bot(i, RESHANTA, x, y) };
+        let (low, high) = (|i: u32| there(i, 900.0 + i as f32 * 90.0, 2700.0, 1550.0), |i: u32| there(i, 700.0 + i as f32 * 90.0, 2900.0, 2900.0));
+        let died = |i, z| Fallen::new(DeathView { index: i, map_id: RESHANTA, x: 2136.0, y: 1931.0, z, ..Default::default() }, 100.0, t0);
+        let mut snap = Snapshot { bots: vec![low(1), low(2), high(3), there(4, 2136.0, 1931.0, 2323.0)], deaths: Some(vec![died(1, 1550.0), died(2, 2300.0)]), ..Default::default() };
+        let mut a = App { animate: false, ..app(&snap, t0) };
+        a.world.map = Some(RESHANTA);
+        let title = |a: &mut App, snap: &Snapshot, t: f32| screen(a, snap, 200, 50, at(t))[0].clone();
+        let first = title(&mut a, &snap, 0.0);
+        assert!(first.contains(" Reshanta · Lower ■ 2 X 1 +2 on other layers ") && first.contains(" z layer: auto "), "{first}");
+
+        // most of them fly up: it waits, and a moment there doesn't count
+        let before = snap.bots.clone();
+        snap.bots[1] = high(2);
+        assert!(title(&mut a, &snap, 1.0).contains("Lower"));
+        snap.bots = before;
+        assert!(title(&mut a, &snap, 2.0).contains("Lower"));
+        snap.bots[1] = high(2);
+        assert!(title(&mut a, &snap, 5.0).contains("Lower"));
+        assert!(title(&mut a, &snap, 7.9).contains("Lower"));
+        assert!(title(&mut a, &snap, 8.1).contains(" Upper ■ 2 +2 on other layers "));
+
+        // z: each layer, however many are there, then by itself again
+        for expected in ["Lower", "Core", "Upper"] {
+            press(&mut a, &snap, KeyCode::Char('z'));
+            for t in [9.0, 20.0] {
+                assert!(title(&mut a, &snap, t).contains(&format!("Reshanta · {expected} ")));
+            }
+        }
+        press(&mut a, &snap, KeyCode::Char('z'));
+        assert!(title(&mut a, &snap, 21.0).contains(" z layer: auto "));
+
+        // selecting goes there at once, pinned or not
+        press(&mut a, &snap, KeyCode::Char('z'));
+        title(&mut a, &snap, 22.0);
+        a.selected = Some(4);
+        let all = screen(&mut a, &snap, 200, 50, at(22.1));
+        assert!(all[0].contains("Reshanta · Core ■ 1 X 1 +3"), "{}", all[0]);
+        a.world.zoom = 4.0;
+        let all = screen(&mut a, &snap, 200, 50, at(22.2))[1..].iter().map(|l| l.chars().skip(27).take(135).collect::<String>()).collect::<String>();
+        assert!(all.contains("Bot4") && !all.contains("Bot3") && !all.contains("Bot1"), "names of this layer only");
+        a.world.marker = Some(0);
+        assert!(title(&mut a, &snap, 22.3).contains("Lower"), "a death's layer");
+        press(&mut a, &snap, KeyCode::Char('n'));
+        assert!(title(&mut a, &snap, 22.4).contains("Core"), "the Xs of two layers are never one");
+
+        // the navmesh has no layers, and other maps don't either
+        press(&mut a, &snap, KeyCode::Char('b'));
+        assert!(title(&mut a, &snap, 23.0).contains(" Reshanta ■ 4 X 2 "));
+        let was = a.world.pinned;
+        press(&mut a, &snap, KeyCode::Char('z'));
+        assert_eq!(a.world.pinned, was);
+    }
+
+    /// Bots on other layers are small dots of no side.
+    #[test]
+    fn dots_of_other_layers() {
+        let now = Instant::now();
+        let there = |i, x, z| BotSummary { z, ..bot(i, RESHANTA, x, 1000.0) };
+        let snap = Snapshot { bots: vec![there(1, 1000.0, 1500.0), there(2, 1000.0, 1500.0), there(3, 3000.0, 2900.0)], ..Default::default() };
+        let mut a = App { animate: false, ..app(&snap, now) };
+        a.world.map = Some(RESHANTA);
+        let mut term = Terminal::new(TestBackend::new(200, 60)).unwrap();
+        term.draw(|f| draw(f, &mut a, &snap, &snap.bots, f.area(), now)).unwrap();
+        let count = |c: Color| term.backend().buffer().content().iter().filter(|x| x.fg == c && ('\u{2801}'..='\u{28ff}').contains(&x.symbol().chars().next().unwrap())).count();
+        assert!((1..=2).contains(&count(rgb([128, 134, 148]))));
+        assert!((1..=4).contains(&count(rgb(side_rgb(&snap.bots[0])))));
     }
 
     /// Every size, with and without land, moving or not, in the middle of a flash.
@@ -1425,7 +1663,7 @@ mod tests {
                     let mut a = App { animate, started: Some(now), ..app(&snap, now) };
                     a.selected = Some(2);
                     a.tracker.update(&snap, now);
-                    a.world.art.insert(ELTNEN, Art::read(b"500 0 900 2 2\n az@").filter(|_| w % 4 != 0).map(Arc::new));
+                    a.world.art.insert((ELTNEN, None), Art::read(b"500 0 900 2 2\n azbycxdwevf@@@@").filter(|_| w % 4 != 0).map(Arc::new));
                     for ms in [0, 200, 700, 2000] {
                         a.world.zoom = 1.0 + ms as f32 / 150.0;
                         screen(&mut a, &snap, w, h, now + Duration::from_millis(ms));

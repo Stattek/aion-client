@@ -257,6 +257,7 @@ fn footer(app: &App, max: u16) -> Line<'static> {
         (Some(Overlay::Attention), _) => &[("Enter", "go to it"), ("j k", "select"), ("Esc", "close")],
         (None, Tab::Bots) => &[("?", "help"), ("!", "needs a look"), ("/", "filter"), ("s", "sort"), ("v", "detail view"), ("j k", "select"), ("Tab", "next tab"), ("q", "quit")],
         (None, Tab::Time) => &[("?", "help"), ("b", "group by"), ("f", "use bot filter"), ("j k", "group"), ("Tab", "next tab"), ("q", "quit")],
+        (None, Tab::World) if app.world.map == Some(400010000) && !app.world.navmesh => &[("?", "help"), ("[ ]", "map"), ("z", "layer"), ("+ -", "zoom"), ("b", "map/navmesh"), ("f", "follow"), ("a", "tour"), ("n", "next X"), ("x", "hide X"), ("j k", "bot"), ("Enter", "details"), ("q", "quit")],
         (None, Tab::World) => &[("?", "help"), ("[ ]", "map"), ("+ -", "zoom"), ("b", "map/navmesh"), ("f", "follow"), ("a", "tour"), ("n", "next X"), ("x", "hide X"), ("j k", "bot"), ("Enter", "details"), ("q", "quit")],
     };
     let mut spans = Vec::new();
@@ -924,6 +925,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("{ }", "previous / next map with bots"),
             ("+ -  0", "zoom in / out, the whole map"),
             ("b", "background: the game's map / the navmesh"),
+            ("z", "Reshanta: by itself / lower / core / upper"),
             ("f", "follow the selected bot"),
             ("a", "tour of where things happen"),
             ("n N", "next / previous X"),
@@ -1310,7 +1312,8 @@ mod tests {
                 ..Default::default()
             }
         }));
-        crate::theme::init(Some("truecolor"));
+        // (`SHOW_COLORS=256` for a terminal without 24-bit color)
+        crate::theme::init(Some(&std::env::var("SHOW_COLORS").unwrap_or("truecolor".into())));
         let mut app = App::new("127.0.0.1:7878".into());
         for i in 0..60u64 {
             let mut s = Snapshot { bots: snap.bots.clone(), ..Default::default() };
@@ -1365,6 +1368,12 @@ mod tests {
             let (id, map, kind, x, y) = places[k * k % 7 % 3];
             (b.map_id, b.map_name, b.map_type) = (id, map.into(), kind.into());
             (b.x, b.y) = (x + (k * 397 % 1700) as f32 - 500.0, y + (k * 811 % 1900) as f32 - 700.0);
+            if id == 400010000 {
+                b.z = [1550.0, 2900.0, 1600.0][k % 3];
+                if k % 4 == 0 {
+                    (b.x, b.y, b.z) = (2000.0 + k as f32 * 9.0, 1800.0 + k as f32 * 11.0, 2300.0);
+                }
+            }
             b.motion = if k % 4 == 0 { Motion::Fighting } else { Motion::Walking };
             b.group = Some(k as u32 / 4);
         }
@@ -1389,12 +1398,17 @@ mod tests {
         app.world.navmesh = true;
         show("world-navmesh", 200, 56, &mut app, &snap);
         app.world.navmesh = false;
-        for (id, what) in [(220040000, "beluslan"), (110010000, "sanctum"), (210010000, "poeta"), (120010000, "pandaemonium"), (600090000, "kaldor"), (110020000, "cloister")] {
+        for (id, what) in [(220040000, "beluslan"), (110010000, "sanctum"), (210010000, "poeta"), (120010000, "pandaemonium"), (600090000, "kaldor"), (110020000, "cloister"), (220020000, "morheim"), (210030000, "verteron")] {
             app.world.map = Some(id);
             show(&format!("world-{what}"), 200, 56, &mut app, &snap);
         }
         app.world.map = Some(400010000);
-        show("world-abyss", 200, 56, &mut app, &snap);
+        app.animate = false; // (no gliding from one to the next)
+        for layer in ["auto", "lower", "core", "upper"] {
+            show(&format!("world-abyss-{layer}"), 200, 56, &mut app, &snap);
+            app.world_key('z', &snap.bots.clone(), &snap);
+        }
+        app.animate = true;
         (app.world.map, app.world.follow, app.world.zoom) = (Some(210020000), true, 5.0);
         show("world-zoom", 160, 48, &mut app, &snap);
     }

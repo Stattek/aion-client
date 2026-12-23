@@ -69,6 +69,32 @@ fn nearest(c: [u8; 3]) -> u8 {
     cube.min(grey).1 as u8
 }
 
+/// `rgb` for a background's faint colors. The 256 have few dark ones, and the nearest is mostly a
+/// grey: here the hue counts more than the brightness.
+pub fn faint_rgb(c: [u8; 3]) -> Color {
+    if FULL_COLOR.load(Relaxed) {
+        Color::Rgb(c[0], c[1], c[2])
+    } else {
+        Color::Indexed(nearest_faint(c))
+    }
+}
+
+fn nearest_faint(c: [u8; 3]) -> u8 {
+    // brightness, then how far each channel is from it
+    let parts = |c: [i32; 3]| {
+        let l = (30 * c[0] + 59 * c[1] + 11 * c[2]) / 100;
+        (l, c.map(|v| v - l))
+    };
+    let (light, tint) = parts(c.map(i32::from));
+    let off = |a: [i32; 3]| -> i32 {
+        let (l, t) = parts(a);
+        (l - light).pow(2) + 3 * t.iter().zip(tint).map(|(x, y)| (x - y * 3 / 2).pow(2)).sum::<i32>()
+    };
+    let cube = (0..27).map(|i: i32| ([i / 9, i / 3 % 3, i % 3], 16 + 36 * (i / 9) + 6 * (i / 3 % 3) + i % 3)).map(|(i, n)| (off(i.map(|i| [0, 95, 135][i as usize])), n));
+    let grey = (2..11).map(|g| (off([8 + 10 * g; 3]), 232 + g));
+    cube.chain(grey).min().map_or(238, |(_, n)| n as u8)
+}
+
 /// From `a` to `b`, `t` of the way (0 to 1).
 pub fn mix(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     let t = t.clamp(0.0, 1.0);
@@ -141,6 +167,19 @@ mod tests {
         assert_eq!(nearest([255, 255, 255]), 231);
         assert_eq!(nearest([255, 0, 0]), 196);
         assert_eq!(nearest([48, 48, 48]), 236, "a grey");
+    }
+
+    /// Hues that `nearest` would turn grey.
+    #[test]
+    fn faint_of_256() {
+        assert!((232..=255).contains(&nearest([68, 92, 62])));
+        assert_eq!(nearest_faint([80, 80, 80]), 239, "a grey stays one");
+        for (c, tinted) in [([68, 92, 62], 1), ([72, 82, 128], 2), ([128, 84, 74], 0)] {
+            let n = nearest_faint(c) as usize;
+            assert!((16..232).contains(&n), "{c:?}: {n}");
+            let cube = [(n - 16) / 36, (n - 16) / 6 % 6, (n - 16) % 6];
+            assert!((0..3).all(|i| i == tinted || cube[i] <= cube[tinted]) && cube.iter().all(|v| *v < 3), "{c:?}: {cube:?}");
+        }
     }
 
     #[test]
