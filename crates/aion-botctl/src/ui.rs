@@ -257,8 +257,8 @@ fn footer(app: &App, max: u16) -> Line<'static> {
         (Some(Overlay::Attention), _) => &[("Enter", "go to it"), ("j k", "select"), ("Esc", "close")],
         (None, Tab::Bots) => &[("?", "help"), ("!", "needs a look"), ("/", "filter"), ("s", "sort"), ("v", "detail view"), ("j k", "select"), ("Tab", "next tab"), ("q", "quit")],
         (None, Tab::Time) => &[("?", "help"), ("b", "group by"), ("f", "use bot filter"), ("j k", "group"), ("Tab", "next tab"), ("q", "quit")],
-        (None, Tab::World) if app.world.map == Some(400010000) && !app.world.navmesh => &[("?", "help"), ("[ ]", "map"), ("z", "layer"), ("+ -", "zoom"), ("b", "map/navmesh"), ("f", "follow"), ("a", "tour"), ("n", "next X"), ("x", "hide X"), ("j k", "bot"), ("Enter", "details"), ("q", "quit")],
-        (None, Tab::World) => &[("?", "help"), ("[ ]", "map"), ("+ -", "zoom"), ("b", "map/navmesh"), ("f", "follow"), ("a", "tour"), ("n", "next X"), ("x", "hide X"), ("j k", "bot"), ("Enter", "details"), ("q", "quit")],
+        (None, Tab::World) if app.world.map == Some(400010000) && !app.world.navmesh => &[("?", "help"), ("[ ]", "map"), ("z", "layer"), ("+ -", "zoom"), ("HJKL", "move"), ("b", "map/navmesh"), ("p", "names"), ("f", "follow"), ("a", "tour"), ("n", "next X"), ("x", "hide X"), ("j k", "bot"), ("Enter", "details"), ("q", "quit")],
+        (None, Tab::World) => &[("?", "help"), ("[ ]", "map"), ("+ -", "zoom"), ("HJKL", "move"), ("b", "map/navmesh"), ("p", "names"), ("f", "follow"), ("a", "tour"), ("n", "next X"), ("x", "hide X"), ("j k", "bot"), ("Enter", "details"), ("q", "quit")],
     };
     let mut spans = Vec::new();
     for (k, what) in keys {
@@ -924,8 +924,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("[ ]", "previous / next map"),
             ("{ }", "previous / next map with bots"),
             ("+ -  0", "zoom in / out, the whole map"),
+            ("H J K L", "move the zoomed map, also Shift-arrows or the mouse"),
             ("b", "background: the game's map / the navmesh"),
             ("z", "Reshanta: by itself / lower / core / upper"),
+            ("p", "hide or show the names of places"),
             ("f", "follow the selected bot"),
             ("a", "tour of where things happen"),
             ("n N", "next / previous X"),
@@ -1397,6 +1399,8 @@ mod tests {
         show("world-30", 30, 12, &mut app, &snap);
         app.world.navmesh = true;
         show("world-navmesh", 200, 56, &mut app, &snap);
+        std::thread::sleep(std::time::Duration::from_millis(550)); // (it sweeps in)
+        show("world-navmesh", 200, 56, &mut app, &snap);
         app.world.navmesh = false;
         for (id, what) in [(220040000, "beluslan"), (110010000, "sanctum"), (210010000, "poeta"), (120010000, "pandaemonium"), (600090000, "kaldor"), (110020000, "cloister"), (220020000, "morheim"), (210030000, "verteron")] {
             app.world.map = Some(id);
@@ -1409,7 +1413,24 @@ mod tests {
             app.world_key('z', &snap.bots.clone(), &snap);
         }
         app.animate = true;
+        app.world.map = Some(220040000);
+        show("world-fights", 200, 56, &mut app, &snap);
+        std::thread::sleep(std::time::Duration::from_millis(550));
+        show("world-fights", 200, 56, &mut app, &snap);
+        app.world.map = Some(210070000);
+        show("world-cygnea", 200, 56, &mut app, &snap);
+        std::thread::sleep(std::time::Duration::from_millis(230));
+        show("world-sweep", 200, 56, &mut app, &snap);
+        let mut term = Terminal::new(TestBackend::new(250, 70)).unwrap();
+        let t = Instant::now();
+        for _ in 0..100 {
+            let rows = app.visible(&snap.bots);
+            term.draw(|f| draw(f, &mut app, &snap, &rows, Instant::now())).unwrap();
+        }
+        println!("{:.2} ms a frame at 250x70", t.elapsed().as_secs_f32() * 10.0);
         (app.world.map, app.world.follow, app.world.zoom) = (Some(210020000), true, 5.0);
+        show("world-zoom", 160, 48, &mut app, &snap);
+        std::thread::sleep(std::time::Duration::from_millis(550));
         show("world-zoom", 160, 48, &mut app, &snap);
     }
 }

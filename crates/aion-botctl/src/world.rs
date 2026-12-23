@@ -13,12 +13,13 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::{Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::art::{faint, letter, Art};
+use crate::art::{faint, is_water, letter, tint, toned, Art};
 use crate::http::Snapshot;
 use crate::model::{class_label, duration, short};
+use crate::places::{self, Place};
 use crate::theme::{bar, faint_rgb, mix, panel, pulse, rgb, selected, Side, ACCENT, ASMODIAN, BAD, DIM, ELYOS, GOOD, KEY, KINAH, MEMBER, WARN};
 use crate::tracker::{name, What};
 use crate::ui::{class_color, hp_color, map_color};
@@ -27,6 +28,10 @@ use crate::{App, Hit};
 /// How long the ring, the blinking X and the burst last.
 const FLASH: Duration = Duration::from_secs(3);
 const BURST: Duration = Duration::from_millis(1500);
+/// How long another map takes to appear.
+const SWEEP: Duration = Duration::from_millis(500);
+/// Fighting bots this near each other share a glow, from this many on.
+const BRAWL: (f32, usize) = (60.0, 3);
 /// A trail goes back this far, with a point per `TRAIL_STEP` meters.
 const TRAIL: Duration = Duration::from_secs(25);
 const TRAIL_STEP: f32 = 3.0;
@@ -38,6 +43,8 @@ const ZOOMS: (f32, f32) = (1.0, 16.0);
 const FOLLOW_ZOOM: f32 = 4.0;
 /// Names stand beside the bots from this zoom on.
 const NAMES_ZOOM: f32 = 3.0;
+/// Places without a name on the game's own map get theirs from this zoom on.
+const SMALL_PLACES_ZOOM: f32 = 2.2;
 /// The tour stays this long: with something that happened, with a map, and at least.
 const TOUR: (Duration, Duration, Duration) = (Duration::from_secs(8), Duration::from_secs(10), Duration::from_secs(4));
 /// Reshanta changes the layer shown by itself only when the reason has held this long.
@@ -46,6 +53,8 @@ const LAYER_WAIT: Duration = Duration::from_secs(3);
 const LIST_FROM: u16 = 76;
 const SIDE_FROM: u16 = 118;
 const TRAILS_FROM: u16 = 40;
+/// The overview shows from this zoom on, on maps at least this wide and high.
+const OVERVIEW: (f32, u16, u16) = (1.2, 60, 20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Region {
@@ -158,6 +167,15 @@ impl Layer {
             Layer::Lower => "Lower",
             Layer::Core => "Core",
             Layer::Upper => "Upper",
+        }
+    }
+
+    /// As `map-names.json` has it.
+    fn key(self) -> &'static str {
+        match self {
+            Layer::Lower => "lower",
+            Layer::Core => "core",
+            Layer::Upper => "upper",
         }
     }
 
@@ -295,6 +313,14 @@ pub struct World {
     tour_until: Option<Instant>,
     tour_event: Option<Instant>,
     pub hide_deaths: bool,
+    pub hide_places: bool,
+    /// Where the view is going.
+    target: Option<[f32; 2]>,
+    /// The mouse holds the map: where, and what was in the middle then.
+    held: Option<(u16, u16, [f32; 2])>,
+    /// What is behind the bots, and since when if it just changed.
+    behind: Option<(u32, Option<Layer>, bool)>,
+    behind_since: Option<Instant>,
     /// The navmesh behind the bots instead of the game's map.
     pub navmesh: bool,
     /// Where the pictures of the maps are, and those looked for so far.
@@ -369,6 +395,30 @@ impl World {
         self.zoom = to;
         if to == ZOOMS.0 {
             self.middle = None;
+        }
+    }
+
+    /// Moves a zoomed map: to `middle`, by hand.
+    fn move_to(&mut self, middle: [f32; 2]) {
+        if self.zoom > ZOOMS.0 {
+            self.by_hand();
+            self.middle = Some(middle);
+        }
+    }
+
+    /// The left button went down on the map.
+    pub fn hold(&mut self, column: u16, row: u16) {
+        self.held = self.target.map(|m| (column, row, m));
+    }
+
+    pub fn let_go(&mut self) {
+        self.held = None;
+    }
+
+    /// The mouse moved with the button down: the map comes along.
+    pub fn drag(&mut self, column: u16, row: u16) {
+        if let (Some((c, r, from)), Some(v)) = (self.held, self.view) {
+            self.move_to([from[0] - (row as f32 - r as f32) * 4.0 * v.scale, from[1] - (column as f32 - c as f32) * 2.0 * v.scale]);
         }
     }
 
@@ -463,6 +513,20 @@ impl App {
                 (self.world.zoom, self.world.middle) = (ZOOMS.0, None);
             }
             'b' => self.world.navmesh = !self.world.navmesh,
+            'H' | 'J' | 'K' | 'L' => {
+                let w = &mut self.world;
+                if let (Some([x, y]), Some(v)) = (w.target, w.view) {
+                    // (a quarter of what is in sight)
+                    let (down, across) = (w.area.height as f32 * v.scale, w.area.width as f32 * v.scale / 2.0);
+                    w.move_to(match key {
+                        'H' => [x, y - across],
+                        'L' => [x, y + across],
+                        'K' => [x - down, y],
+                        _ => [x + down, y],
+                    });
+                }
+            }
+            'p' => self.world.hide_places = !self.world.hide_places,
             'z' if self.world.layered() => {
                 self.world.by_hand();
                 let at = self.world.pinned.map_or(0, |l| l as usize + 1);
@@ -606,21 +670,30 @@ struct Canvas {
     ground: Vec<Option<[u8; 3]>>,
     /// The game's map, where there are no dots.
     art: Vec<Option<(char, Color)>>,
+    /// The names of places: over the lines and trails, under the bots.
+    names: Vec<(Rect, String, Color)>,
+    /// Which cells are water, for its shimmer.
+    water: Vec<bool>,
     view: View,
 }
+
+/// The game's map fades out over this part of its size.
+const EDGE: f32 = 0.035;
 
 const LAND: u8 = 1;
 /// Bots on other layers.
 const FAR: u8 = 2;
 const PATH: u8 = 3;
 const LINK: u8 = 4;
-const BOT: u8 = 5;
-const RING: u8 = 6;
+/// Around the bots: sparks, and the selected one's ring.
+const SPARK: u8 = 5;
+const BOT: u8 = 6;
+const RING: u8 = 7;
 
 impl Canvas {
     fn new(area: Rect, view: View) -> Self {
         let n = area.width as usize * area.height as usize;
-        Self { area, cells: vec![(0, 0, Color::Reset); n], ground: vec![None; n], art: vec![None; n], view }
+        Self { area, cells: vec![(0, 0, Color::Reset); n], ground: vec![None; n], art: vec![None; n], names: Vec::new(), water: vec![false; n], view }
     }
 
     /// The dot (across, down) of a place.
@@ -707,14 +780,119 @@ impl Canvas {
         }
     }
 
-    /// The game's map in faint characters of its own colors.
+    /// The game's map in faint characters of its own colors, darker still behind them. It fades out
+    /// towards its edges.
     fn picture(&mut self, a: &Art) {
         let (w, h) = (self.area.width as usize, self.area.height as usize);
         let s = self.view.scale;
         let (left, top) = (self.view.middle[1] - w as f32 * s, self.view.middle[0] - h as f32 * 2.0 * s);
-        for (i, cell) in self.art.iter_mut().enumerate() {
+        let size = a.size();
+        for i in 0..w * h {
             let corner = [top + (i / w) as f32 * 4.0 * s, left + (i % w) as f32 * 2.0 * s];
-            *cell = a.at(corner, [4.0 * s, 2.0 * s]).map(|(l, color)| (letter(l), faint_rgb(faint(l, color))));
+            let Some((light, color)) = a.at(corner, [4.0 * s, 2.0 * s]) else { continue };
+            let edge = [0, 1].map(|k| {
+                let at = (corner[k] + [2.0, 1.0][k] * s - a.origin[k]) / size[k];
+                (at.min(1.0 - at) / EDGE).clamp(0.0, 1.0)
+            });
+            let light = light * edge[0].min(edge[1]);
+            self.art[i] = Some((letter(light), faint_rgb(faint(light, color))));
+            self.ground[i] = tint(light, color);
+            self.water[i] = is_water(color);
+        }
+    }
+
+    /// The names of places, the biggest first; each only where it stays clear of the others. `a`:
+    /// the picture they take their color from.
+    fn places(&mut self, places: &[Place], layer: Option<Layer>, small: bool, a: Option<&Art>) {
+        let (w, h) = (self.area.width as i32, self.area.height as i32);
+        // (whether two collide must not depend on what is in sight, or names come and go on the way)
+        let mut taken: Vec<(i32, i32, i32)> = Vec::new();
+        for rank in 1..=if small { 2 } else { 1 } {
+            for p in places.iter().filter(|p| p.rank == rank && p.layer.as_deref() == layer.map(Layer::key).or(p.layer.as_deref())) {
+                let (x, y) = self.dot(p.at);
+                let wide = p.name.chars().count() as i32;
+                let (col, row) = ((x / 2.0).floor() as i32 - wide / 2, (y / 4.0).floor() as i32);
+                let free = |r: i32| !taken.iter().any(|(c, t, n)| (t - r).abs() < 2 && col < c + n + 3 && *c < col + wide + 3);
+                let Some(row) = [row, row + 1, row - 1].into_iter().find(|r| free(*r)) else { continue };
+                taken.push((col, row, wide));
+                if row < 0 || row >= h || col + wide / 2 < 0 || col + wide / 2 >= w || wide > w {
+                    continue;
+                }
+                let col = col.clamp(0, w - wide);
+                let at = Rect::new(self.area.x + col as u16, self.area.y + row as u16, wide as u16, 1);
+                if self.names.iter().any(|(r, ..)| r.intersects(at)) {
+                    continue; // (pushed in from the side)
+                }
+                let around = a.and_then(|a| a.at([p.at[0] - 40.0, p.at[1] - 80.0], [80.0, 160.0])).map_or([150, 156, 172], |(_, c)| c);
+                self.names.push((at, p.name.clone(), rgb(toned(if rank == 1 { 158.0 } else { 134.0 }, around))));
+            }
+        }
+    }
+
+    /// Writes the names that stay clear of `taken`. The bots on them stay in sight.
+    fn write_names(&self, buf: &mut Buffer, taken: &[Rect]) {
+        for (at, name, ink) in &self.names {
+            // (with a space on both sides, so that it doesn't run into the map's characters)
+            let around = Rect { x: at.x.saturating_sub(1), width: at.width + 2, ..*at }.intersection(self.area);
+            if taken.iter().any(|t| t.intersects(around)) {
+                continue;
+            }
+            let from = at.x as i32 - around.x as i32;
+            for (i, x) in (around.x..around.right()).enumerate() {
+                let cell = (at.y - self.area.y) as usize * self.area.width as usize + (x - self.area.x) as usize;
+                if self.cells[cell].0 < BOT {
+                    let l = usize::try_from(i as i32 - from).ok().and_then(|i| name.chars().nth(i)).unwrap_or(' ');
+                    buf[(x, at.y)].set_char(l).set_fg(*ink);
+                }
+            }
+        }
+    }
+
+    /// Slow waves of light over the water, `t` seconds in.
+    fn shimmer(&mut self, t: f32) {
+        let w = self.area.width as usize;
+        for i in (0..self.water.len()).filter(|i| self.water[*i]) {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            let wave = (x * 0.45 + y * 0.9 - t * 1.1).sin() + (x * 0.21 - y * 0.7 + t * 0.7).sin();
+            if wave > 1.0 {
+                self.ground[i] = self.ground[i].map(|g| mix(g, [120, 170, 200], (wave - 1.0) * 0.16));
+                if wave > 1.55 {
+                    if let Some((l, _)) = &mut self.art[i] {
+                        *l = '~';
+                    }
+                }
+            }
+        }
+    }
+
+    /// Uncovers the land from its north-west corner, `t` (0 to 1) of the way, behind a bright rim.
+    fn sweep(&mut self, t: f32) {
+        let (w, h) = (self.area.width as usize, self.area.height as usize);
+        let ahead = |x: usize, y: usize| (x as f32 / w as f32 + y as f32 / h as f32) / 2.0 - t * 1.1;
+        let area = self.area;
+        self.names.retain(|(r, ..)| ahead((r.right() - area.x) as usize, (r.y - area.y) as usize) <= 0.0);
+        for i in 0..w * h {
+            let ahead = ahead(i % w, i / w);
+            if ahead > 0.0 {
+                (self.art[i], self.ground[i]) = (None, None);
+                if self.cells[i].0 == LAND {
+                    self.cells[i].1 = 0;
+                }
+            } else if ahead > -0.06 {
+                self.ground[i] = self.ground[i].map(|g| mix(g, [130, 190, 230], (0.06 + ahead) * 6.0));
+            }
+        }
+    }
+
+    /// Sparks around a fight, others every moment.
+    fn sparks(&mut self, at: [f32; 2], seed: u64) {
+        let (x, y) = self.dot(at);
+        for k in 0..3u64 {
+            // (any mixing will do)
+            let n = (seed.wrapping_mul(6364136223846793005) ^ (k + 1).wrapping_mul(0x9e3779b97f4a7c15)).wrapping_mul(0xbf58476d1ce4e5b9) >> 40;
+            let (s, c) = ((n % 64) as f32 / 64.0 * std::f32::consts::TAU).sin_cos();
+            let r = 2.5 + (n / 64 % 4) as f32;
+            self.set(x + r * c, y + r * s, SPARK, rgb([[255, 214, 110], [255, 150, 60]][(n / 256 % 2) as usize]));
         }
     }
 
@@ -997,8 +1175,18 @@ fn draw_map(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
     }
     let to = view_of(map, land, inner, w.zoom, w.middle);
     let dt = w.drawn.map_or(0.0, |t| now.duration_since(t).as_secs_f32());
+    let behind = Some((map, layer, w.navmesh));
+    if w.behind != behind {
+        w.behind_since = w.behind.map(|_| now);
+        // (another layer is another place: no gliding there)
+        if w.behind.is_some_and(|b| b.1 != layer) {
+            w.view = None;
+        }
+        w.behind = behind;
+    }
+    w.target = Some(to.middle);
     let view = match w.view {
-        Some(v) if app.animate && v.map == map && w.area == inner => ease(v, to, dt),
+        Some(v) if app.animate && v.map == map && w.area == inner && w.held.is_none() => ease(v, to, dt),
         _ => to,
     };
     (w.view, w.drawn, w.area) = (Some(view), Some(now), inner);
@@ -1009,6 +1197,17 @@ fn draw_map(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
         (Some(a), _) => c.picture(a),
         (None, Some(Some(t))) => c.land(t),
         (None, _) => c.grid(size),
+    }
+    if !app.world.hide_places {
+        c.places(places::on(map), layer, app.world.zoom >= SMALL_PLACES_ZOOM, art.as_deref());
+    }
+    if app.animate {
+        if let Some(t) = app.started {
+            c.shimmer(now.duration_since(t).as_secs_f32());
+        }
+        if let Some(t) = app.world.behind_since.map(|t| now.duration_since(t).as_secs_f32() / SWEEP.as_secs_f32()).filter(|t| *t < 1.0) {
+            c.sweep(t);
+        }
     }
     let place = |b: &BotSummary| app.world.spots.get(&b.index).filter(|s| s.map == map).map_or([b.x, b.y], |s| if app.animate { s.shown(now) } else { s.to });
     for b in &elsewhere {
@@ -1062,6 +1261,29 @@ fn draw_map(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
         } else {
             for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
                 c.set(x + dx - 0.5, y + dy - 0.5, BOT, rgb(color));
+            }
+        }
+    }
+    if app.animate {
+        let fighting: Vec<&BotSummary> = here.iter().copied().filter(|b| !b.dead && b.motion == Motion::Fighting).collect();
+        let mut brawls: Vec<Vec<[f32; 2]>> = Vec::new();
+        for b in &fighting {
+            let at = place(b);
+            c.sparks(at, ms / 140 * 1009 + b.index as u64);
+            match brawls.iter_mut().find(|g| distance(g[0], at) < BRAWL.0) {
+                Some(g) => g.push(at),
+                None => brawls.push(vec![at]),
+            }
+        }
+        for g in brawls.iter().filter(|g| g.len() >= BRAWL.1) {
+            let n = g.len() as f32;
+            let middle = g.iter().fold([0.0; 2], |m, p| [m[0] + p[0] / n, m[1] + p[1] / n]);
+            c.glow(middle, 4.0 + n.min(8.0) * 0.4, [255, 120, 40], 0.32 + 0.08 * (ms as f32 / 400.0).sin());
+        }
+        if let Some(b) = app.selected.filter(|_| app.world.marker.is_none()).and_then(|i| here.iter().find(|b| b.index == i)) {
+            let t = (ms % 2400) as f32 / 1600.0;
+            if t < 1.0 {
+                c.ring(place(b), 3.0 + t * 9.0, SPARK, rgb(mix(side_rgb(b), [36, 42, 56], 0.25 + t * 0.75)));
             }
         }
     }
@@ -1138,7 +1360,7 @@ fn draw_map(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
     let chosen = app.selected.filter(|_| app.world.marker.is_none()).and_then(|i| here.iter().find(|b| b.index == i));
     if let Some((b, at)) = chosen.and_then(|b| Some((b, c.cell(place(b))?))) {
         buf[at].set_bg(rgb([235, 240, 255]));
-        if b.dead && art.is_some() && buf[at].symbol().is_ascii() {
+        if b.dead && buf[at].symbol().is_ascii() {
             buf[at].set_symbol(" ");
         }
         if !b.dead {
@@ -1163,15 +1385,49 @@ fn draw_map(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
             }
         }
     }
+    if let Some((_, at)) = chosen.and_then(|b| Some((b, c.cell(place(b))?))) {
+        labels.taken.push(Rect::new(at.0, at.1, 1, 1));
+    }
+    c.write_names(buf, &labels.taken);
     for (at, text, style) in marks {
         buf.set_stringn(at.x, at.y, text, at.width as usize, style);
     }
     app.hits.extend(hits);
+    if app.world.zoom > OVERVIEW.0 && inner.width >= OVERVIEW.1 && inner.height >= OVERVIEW.2 {
+        // in the corner: the whole land, the bots, and what part of it is in sight
+        let rows = (inner.height / 4).min(10);
+        let cols = ((rows as f32 * 2.0 * land.1[1] / land.1[0]).round() as u16).clamp(6, inner.width / 4);
+        let frame = Rect::new(inner.right() - cols - 2, inner.bottom() - rows - 2, cols + 2, rows + 2);
+        f.render_widget(Clear, frame);
+        f.render_widget(panel(""), frame);
+        let small = Rect::new(frame.x + 1, frame.y + 1, cols, rows);
+        let mut o = Canvas::new(small, view_of(map, land, small, ZOOMS.0, None));
+        match (&art, picture) {
+            (Some(a), _) => o.picture(a),
+            (None, Some(Some(t))) => o.land(t),
+            _ => {}
+        }
+        o.art.fill(None);
+        o.ground.iter_mut().flatten().for_each(|g| *g = mix(*g, [150, 156, 170], 0.18));
+        for b in here.iter().filter(|b| !b.dead) {
+            let (x, y) = o.dot(place(b));
+            o.set(x, y, BOT, rgb(side_rgb(b)));
+        }
+        let half = [inner.height as f32 * 2.0 * view.scale, inner.width as f32 * view.scale];
+        let side = |i: usize, s: f32| (view.middle[i] + s * half[i]).clamp(land.0[i], land.0[i] + land.1[i] - o.view.scale);
+        let (n, s, w, e) = (side(0, -1.0), side(0, 1.0), side(1, -1.0), side(1, 1.0));
+        for (a, b) in [([n, w], [n, e]), ([s, w], [s, e]), ([n, w], [s, w]), ([n, e], [s, e])] {
+            o.line(a, b, 1.0, RING, rgb([230, 234, 245]));
+        }
+        o.paint(f.buffer_mut());
+        app.hits.push((frame, Hit::Window));
+    }
 }
 
 fn death_text(d: &Fallen, now: Instant) -> String {
     let by = if d.d.killer.is_empty() { String::new() } else { format!(" to {}", d.d.killer) };
-    format!("{} (level {}){by}, {} ago", d.d.name, d.d.level, duration(now.duration_since(d.at).as_secs_f64()))
+    let at = places::around(d.d.map_id, [d.d.x, d.d.y, d.d.z]).map_or(String::new(), |p| format!(" at {p}"));
+    format!("{} (level {}){by}{at}, {} ago", d.d.name, d.d.level, duration(now.duration_since(d.at).as_secs_f64()))
 }
 
 const BOARDS: [&str; 3] = ["XP per hour", "longest alive", "most deaths"];
@@ -1262,6 +1518,9 @@ fn draw_card(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary],
         let block = panel("").title(Span::styled(title, Style::new().fg(BAD).bold()));
         let wide = area.width.saturating_sub(2) as usize;
         let mut lines = Vec::new();
+        if let Some(p) = fallen.get(m).and_then(|d| places::around(d.d.map_id, [d.d.x, d.d.y, d.d.z])) {
+            lines.push(Line::styled(p, Style::new().fg(ACCENT)));
+        }
         for d in here.iter().rev().filter_map(|i| fallen.get(*i)) {
             lines.push(Line::from(vec![Span::raw(d.d.name.clone()).bold(), Span::styled(format!(" level {}  {} ago", d.d.level, duration(now.duration_since(d.at).as_secs_f64())), DIM)]));
             let by: String = format!("  to {}", if d.d.killer.is_empty() { "something unknown" } else { &d.d.killer }).chars().take(wide).collect();
@@ -1280,7 +1539,7 @@ fn draw_card(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary],
     let mut lines = vec![
         Line::from(vec![Span::styled(class_label(&b.class), class), Span::raw(format!("  level {}", b.level)), Span::styled(if b.flying { "  flying" } else { "" }, Style::new().fg(ACCENT))]),
         Line::from(hp),
-        Line::from(vec![Span::styled(b.map_name.clone(), Style::new().fg(map_color(&b.map_type).unwrap_or(Color::Reset))), Span::styled(format!("  {:.0}, {:.0}", b.x, b.y), DIM)]),
+        Line::from(vec![Span::styled(b.map_name.clone(), Style::new().fg(map_color(&b.map_type).unwrap_or(Color::Reset))), Span::raw(places::around(b.map_id, [b.x, b.y, b.z]).map_or(String::new(), |p| format!(", {p}"))), Span::styled(format!("  {:.0}, {:.0}", b.x, b.y), DIM)]),
     ];
     if b.dead {
         lines.push(Line::styled("dead", Style::new().fg(BAD).bold()));
@@ -1645,6 +1904,160 @@ mod tests {
         let count = |c: Color| term.backend().buffer().content().iter().filter(|x| x.fg == c && ('\u{2801}'..='\u{28ff}').contains(&x.symbol().chars().next().unwrap())).count();
         assert!((1..=2).contains(&count(rgb([128, 134, 148]))));
         assert!((1..=4).contains(&count(rgb(side_rgb(&snap.bots[0])))));
+    }
+
+    /// Names of places: `p` hides them, none runs into another, and bots, Xs and their names come first.
+    #[test]
+    fn names_of_places() {
+        let now = Instant::now();
+        // (Beluslan's Malek Mine, where the bot, the X and the names compete)
+        let mine = places::on(BELUSLAN).iter().find(|p| p.name == "Malek Mine").unwrap().at;
+        let snap = |bots: Vec<BotSummary>, deaths| Snapshot { bots, deaths: Some(deaths), ..Default::default() };
+        let empty = snap(vec![bot(1, BELUSLAN, 100.0, 100.0)], vec![]);
+        let new = |s: &Snapshot| {
+            let mut a = App { animate: false, ..app(s, now) };
+            a.world.map = Some(BELUSLAN);
+            a
+        };
+        for (w, h) in [(200, 56), (120, 40), (80, 24)] {
+            let all = screen(&mut new(&empty), &empty, w, h, now).join("\n");
+            let there = places::on(BELUSLAN).iter().filter(|p| p.rank == 1 && all.contains(&format!(" {} ", p.name))).count();
+            assert!(there >= if w > 150 { 20 } else { 8 }, "{there} at {w}x{h}: {all}");
+        }
+        let mut a = new(&empty);
+        assert!(screen(&mut a, &empty, 200, 56, now).join("\n").contains(" Malek Mine "));
+        press(&mut a, &empty, KeyCode::Char('p'));
+        assert!(!screen(&mut a, &empty, 200, 56, now).join("\n").contains("Malek"));
+        // small ones only when zoomed in, away from the big ones
+        press(&mut a, &empty, KeyCode::Char('p'));
+        assert!(!screen(&mut a, &empty, 200, 56, now).join("\n").contains("Malek Mine Workshop"));
+        (a.world.zoom, a.world.middle) = (8.0, Some(places::on(BELUSLAN).iter().find(|p| p.name == "Malek Mine Workshop").unwrap().at));
+        assert!(screen(&mut a, &empty, 200, 56, now).join("\n").contains(" Malek Mine Workshop "));
+
+        // a bot on the name shows through it, the selected one's name and an X replace it
+        let on_it = snap(vec![bot(1, BELUSLAN, mine[0], mine[1])], vec![]);
+        let mut a = new(&on_it);
+        let all = screen(&mut a, &on_it, 200, 56, now).join("\n");
+        assert!(!all.contains(" Malek Mine ") && all.contains("Malek"), "{all}");
+        a.selected = Some(1);
+        let all = screen(&mut a, &on_it, 200, 56, now)[1..].iter().map(|l| l.chars().skip(27).take(135).collect::<String>()).collect::<String>();
+        assert!(all.contains(" Bot1 ") && !all.contains("Malek Min"), "no half names: {all}");
+        let dead = snap(vec![bot(1, BELUSLAN, 100.0, 100.0)], vec![death(1, BELUSLAN, mine[0], mine[1], 100.0, now)]);
+        let all = screen(&mut new(&dead), &dead, 200, 56, now).join("\n");
+        assert!(all.contains('X') && !all.contains("Malek Min"), "{all}");
+    }
+
+    /// The card of a bot and the text of an X say where.
+    #[test]
+    fn where_it_is() {
+        let now = Instant::now();
+        let there = |i| BotSummary { z: 2323.0, map_name: "Reshanta".into(), ..bot(i, RESHANTA, 2136.0, 1931.0) };
+        let mut d = death(1, RESHANTA, 2136.0, 1931.0, 100.0, now);
+        d.d.z = 2323.0;
+        let snap = Snapshot { bots: vec![there(1)], deaths: Some(vec![d]), ..Default::default() };
+        let mut a = App { animate: false, selected: Some(1), ..app(&snap, now) };
+        a.world.map = Some(RESHANTA);
+        assert!(screen(&mut a, &snap, 200, 56, now).join("\n").contains("Reshanta, Divine Fortress"));
+        a.world.marker = Some(0);
+        assert!(screen(&mut a, &snap, 100, 40, now).join("\n").contains("Bot1 (level 30) to Mosbear at Divine Fortress, "));
+        let wide = screen(&mut a, &snap, 200, 56, now);
+        assert!(wide.iter().any(|l| l.chars().skip(164).collect::<String>().contains("Divine Fortress")));
+    }
+
+    /// Dragging and H J K L move a zoomed map, and end following; the place under the mouse stays there.
+    #[test]
+    fn moving_the_map() {
+        let now = Instant::now();
+        let snap = Snapshot { bots: vec![bot(1, ELTNEN, 1500.0, 1500.0)], ..Default::default() };
+        let mut a = App { animate: false, ..app(&snap, now) };
+        a.world.map = Some(ELTNEN);
+        let go = |a: &mut App| {
+            screen(a, &snap, 160, 50, now);
+            a.world.view.unwrap()
+        };
+        let whole = go(&mut a);
+        press(&mut a, &snap, KeyCode::Char('L'));
+        assert_eq!(go(&mut a), whole, "all of it is in sight");
+        (a.world.zoom, a.world.middle, a.world.follow) = (4.0, Some([1500.0, 1500.0]), false);
+        let v = go(&mut a);
+        for (key, i, sign) in [('H', 1, -1.0), ('L', 1, 1.0), ('K', 0, -1.0), ('J', 0, 1.0)] {
+            let before = go(&mut a);
+            press(&mut a, &snap, KeyCode::Char(key));
+            let after = go(&mut a);
+            assert!((after.middle[i] - before.middle[i]) * sign > 50.0 && after.middle[1 - i] == before.middle[1 - i], "{key}");
+        }
+        assert!(distance(go(&mut a).middle, v.middle) < 0.1, "there and back");
+        a.key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT), &snap);
+        assert!(go(&mut a).middle[1] > v.middle[1] && a.tab == Tab::World);
+        a.world.follow = true;
+        go(&mut a);
+        let grabbed = a.world.place(80, 25).unwrap();
+        a.world.hold(80, 25);
+        a.world.drag(70, 20);
+        go(&mut a);
+        assert!(distance(a.world.place(70, 20).unwrap(), grabbed) < 0.1 && !a.world.follow);
+        a.world.let_go();
+        a.world.drag(10, 10);
+        assert!(distance(a.world.place(70, 20).unwrap(), grabbed) < 0.1);
+        for _ in 0..50 {
+            press(&mut a, &snap, KeyCode::Char('H'));
+            go(&mut a);
+        }
+        let edge = go(&mut a);
+        press(&mut a, &snap, KeyCode::Char('L'));
+        assert!(go(&mut a).middle[1] > edge.middle[1], "it doesn't run on beyond the edge");
+    }
+
+    /// The overview, zoomed in only: every bot at its place, and a frame around what is in sight.
+    #[test]
+    fn overview() {
+        let now = Instant::now();
+        let snap = Snapshot { bots: vec![bot(1, ELTNEN, 100.0, 100.0), bot(2, ELTNEN, 2900.0, 2900.0)], ..Default::default() };
+        let mut a = App { animate: false, ..app(&snap, now) };
+        (a.world.map, a.world.hide_places) = (Some(ELTNEN), true);
+        let corner = |a: &mut App| {
+            let mut term = Terminal::new(TestBackend::new(100, 60)).unwrap();
+            term.draw(|f| draw(f, a, &snap, &snap.bots, f.area(), now)).unwrap();
+            let buf = term.backend().buffer().clone();
+            let count = |c: Color, x: std::ops::Range<u16>, y: std::ops::Range<u16>| y.flat_map(|y| x.clone().map(move |x| (x, y))).filter(|p| buf[*p].fg == c).count();
+            // (10 rows and 20 columns inside its frame, at the bottom right)
+            (count(rgb(side_rgb(&snap.bots[0])), 78..98, 48..58), count(rgb([230, 234, 245]), 78..98, 48..58))
+        };
+        assert_eq!(corner(&mut a).1, 0);
+        (a.world.zoom, a.world.middle) = (4.0, Some([1500.0, 1500.0]));
+        let (bots, frame) = corner(&mut a);
+        assert_eq!(bots, 2);
+        assert!((8..=24).contains(&frame), "{frame}");
+    }
+
+    /// Without animation nothing moves; with it the water, the ring and the sparks do, and another
+    /// map sweeps in.
+    #[test]
+    fn motion() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let snap = Snapshot { bots: (1..5).map(|i| BotSummary { motion: Motion::Fighting, ..bot(i, ELTNEN, 1500.0 + i as f32, 1500.0) }).collect(), ..Default::default() };
+        let mut data = b"0 0 31 100 100\n".to_vec();
+        data.extend([200, 20, 90, 160].repeat(10000));
+        let art = Art::read(&data).map(Arc::new);
+        for animate in [false, true] {
+            let mut a = App { animate, started: Some(t0), selected: Some(1), ..app(&snap, t0) };
+            (a.world.map, a.world.hide_places) = (Some(ELTNEN), true);
+            a.world.art.insert((ELTNEN, None), art.clone());
+            a.world.art.insert((BELUSLAN, None), art.clone());
+            let cells = |a: &mut App, ms| {
+                let mut term = Terminal::new(TestBackend::new(70, 40)).unwrap();
+                term.draw(|f| draw(f, a, &snap, &snap.bots, f.area(), at(ms))).unwrap();
+                term.backend().buffer().clone()
+            };
+            cells(&mut a, 0);
+            let (one, two) = (cells(&mut a, 5000), cells(&mut a, 6000));
+            assert_eq!(one != two, animate);
+            let tinted = |b: &Buffer| b.content().iter().filter(|c| c.bg != Color::Reset).count();
+            a.world.map = Some(BELUSLAN);
+            let (start, end) = (tinted(&cells(&mut a, 7000)), tinted(&cells(&mut a, 7600)));
+            assert_eq!(start < end / 4, animate, "{start} of {end}");
+        }
     }
 
     /// Every size, with and without land, moving or not, in the middle of a flash.

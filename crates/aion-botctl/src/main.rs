@@ -8,6 +8,7 @@ mod art;
 mod http;
 mod logo;
 mod model;
+mod places;
 mod theme;
 mod tracker;
 mod ui;
@@ -249,6 +250,11 @@ impl App {
 
     /// Handles a click or the wheel.
     fn mouse(&mut self, m: MouseEvent, snap: &Snapshot) {
+        match m.kind {
+            MouseEventKind::Drag(MouseButton::Left) => return self.world.drag(m.column, m.row),
+            MouseEventKind::Up(_) => return self.world.let_go(),
+            _ => {}
+        }
         let at = Position::new(m.column, m.row);
         let hit = self.hits.iter().rev().find(|(r, _)| r.contains(at)).copied();
         let wheel: isize = match m.kind {
@@ -269,6 +275,9 @@ impl App {
                 }
             }
             return;
+        }
+        if let Some((_, Hit::World | Hit::Spot(_) | Hit::Marker(_))) = hit {
+            self.world.hold(m.column, m.row);
         }
         let row = |r: Rect, first: usize| first + (m.row - r.y) as usize;
         match hit {
@@ -340,6 +349,20 @@ impl App {
             return true;
         }
         let rows = self.visible(&snap.bots);
+        if self.tab == Tab::World {
+            // (before the arrows without Shift move the selection)
+            let pan = match k.code {
+                KeyCode::Left => 'H',
+                KeyCode::Down => 'J',
+                KeyCode::Up => 'K',
+                KeyCode::Right => 'L',
+                _ => ' ',
+            };
+            if pan != ' ' && k.modifiers.contains(KeyModifiers::SHIFT) {
+                self.world_key(pan, &rows, snap);
+                return true;
+            }
+        }
         let groups = if self.tab == Tab::Time { ui::time_groups(self, snap).len() } else { 0 };
         if let Some(by) = self.motion(k) {
             match self.tab {

@@ -8,6 +8,8 @@ const RAMP: &[u8] = b" .,:;-=+*#%@";
 /// How bright the darkest and the brightest places are drawn (0 to 255), how much stronger than the
 /// picture's the colors are, and how far a channel may be from grey (1: twice as bright).
 const FAINT: (f32, f32) = (46.0, 118.0);
+/// Likewise behind the characters.
+const BEHIND: (f32, f32) = (10.0, 48.0);
 const TINT: f32 = 2.4;
 const TINT_MOST: f32 = 0.75;
 
@@ -92,14 +94,29 @@ fn luma(c: [f32; 3]) -> f32 {
 
 /// The picture's color as a background: its hue, as faint as every map at this brightness.
 pub fn faint(light: f32, color: [u8; 3]) -> [u8; 3] {
+    toned(FAINT.0 + (FAINT.1 - FAINT.0) * light, color)
+}
+
+/// The same behind the characters: very dark. `None` where the picture is black.
+pub fn tint(light: f32, color: [u8; 3]) -> Option<[u8; 3]> {
+    (light > 0.02).then(|| toned(BEHIND.0 + (BEHIND.1 - BEHIND.0) * light, color))
+}
+
+/// A color's hue at brightness `to`.
+pub fn toned(to: f32, color: [u8; 3]) -> [u8; 3] {
     let c = color.map(|v| v as f32);
     let own = luma(c);
-    let to = FAINT.0 + (FAINT.1 - FAINT.0) * light;
     // the differences between the channels, kept within what is still muted
     let tint = c.map(|v| if own > 1.0 { (v / own - 1.0) * TINT } else { 0.0 });
     let most = tint.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     let less = (TINT_MOST / most.max(0.01)).min(1.0);
     tint.map(|v| (to * (1.0 + v * less)).round().clamp(0.0, 255.0) as u8)
+}
+
+/// Whether a color is water's (or ice's).
+pub fn is_water([r, g, b]: [u8; 3]) -> bool {
+    let (r, g, b) = (r as f32, g as f32, b as f32);
+    b > 45.0 && b > r * 1.5 && b > g * 0.95
 }
 
 /// The character for a brightness from 0 to 1.
@@ -143,6 +160,14 @@ mod tests {
         let [r, g, b] = faint(0.7, [40, 90, 30]);
         assert!(g > r && r > b, "a wood stays green");
         assert_eq!(faint(1.0, [99, 99, 99]), [118; 3]);
+    }
+
+    #[test]
+    fn water() {
+        assert!(is_water([74, 188, 210]) && is_water([30, 70, 120]));
+        assert!(!is_water([90, 140, 70]) && !is_water([200, 210, 230]) && !is_water([10, 12, 30]) && !is_water([150, 120, 80]));
+        assert!(tint(0.0, [9, 9, 9]).is_none());
+        assert!(luma(tint(1.0, [200, 180, 120]).unwrap().map(|v| v as f32)) < 50.0);
     }
 
     #[test]

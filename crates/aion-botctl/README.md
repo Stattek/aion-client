@@ -105,7 +105,7 @@ as that thing, so a long walk to a merchant counts as "sell".
 ### Tab 3: World
 
 A live map of one game map, north up. `b` switches what is behind the bots (the title says which):
-- **map**: the game's own map in faint ASCII, in its own colors. A map without a picture (`no map image`) shows the navmesh.
+- **map**: the game's own map in faint ASCII, in its own colors, over a dark tint of them. A map without a picture (`no map image`) shows the navmesh.
 - **navmesh**: where bots can walk (higher ground is lighter); a map without one gets a plain grid.
 
 Reshanta has three layers above each other, and the map shows one: **Lower**, **Core** (the Eye of Reshanta
@@ -114,6 +114,14 @@ bots; `z` picks one. Bots on the other layers are small grey dots, and the title
 shows all layers at once, as it only knows the highest ground.
 
 On it:
+- **Places** have their names as on the game's own maps, quietly in the land's color. Smaller ones show from
+  zoom 2.2 on. A name makes way for a bot's name or an X; `p` hides them all. The card of a bot or X says
+  where it is ("Beluslan, Malek Mine"). They come from `map-names.json`: the spelling of the game's maps, the
+  outlines of the server's zones.
+- **Motion**: water shimmers, sparks fly around fighting bots (three or more together glow), a ring spreads
+  from the selected bot, and another map sweeps in. `--no-animation` turns it all off.
+- **Zoomed in**, move the map with the mouse, `H` `J` `K` `L` or Shift-arrows. The overview in the corner
+  shows which part is in sight, and the bots.
 - **Bots** are squares in their side's color that glide along with a fading trail; ◇ is a flying one,
   and one that flickers orange is fighting. Lines join a group's members within 100 m of its leader;
   farther ones hang on loose yellow dots. From zoom 3 on every bot has its name.
@@ -153,6 +161,8 @@ list, then the trails.
 | `]` / `[` | World | next / previous map in the list |
 | `}` / `{` | World | next / previous map with bots on it |
 | `+` / `-`, `0` | World | zoom in (to the selected bot or X) / out, the whole map |
+| `H` `J` `K` `L`, Shift-arrows | World | move the zoomed map left, down, up, right (or drag it) |
+| `p` | World | hide or show the names of places |
 | `b` | World | what is behind the bots: the game's map or the navmesh |
 | `z` | World | Reshanta's layer: by itself, lower, core, upper |
 | `f` | World | follow the selected bot, to other maps too |

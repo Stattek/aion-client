@@ -1147,4 +1147,7 @@ Bot behaviour still to build, in order.
     Then (the user, 2026-12-23): the maps in their own colors, and Reshanta a layer at a time (lower, core, upper; `z`, `Layer::of` in
     `world.rs` by height, checked against the server's spawns). The core's picture is a drawn one of 2010: later ones only show its ice.
     `make maps` has to run again after this: the viewer ignores the older grids without color.
+    Then (the user, 2026-12-23): names of places (`places.rs`, `map-names.json` from the pictures' spelling and the server's zones; `p`),
+    a tint behind the ASCII, motion (water, sparks, brawl glow, ring, sweep; no clouds, the user didn't want them), dragging and HJKL,
+    an overview when zoomed in. NOT yet seen with real bots.
     Later: a faction war (Elyos against Asmodians on XP, quests, deaths, a winner each hour); a run replayed on the map from its log.
