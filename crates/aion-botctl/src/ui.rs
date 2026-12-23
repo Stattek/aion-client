@@ -1,4 +1,4 @@
-//! Drawing: the header, the two tabs, and the windows and opening screen over them.
+//! Drawing: the header, the tabs (the World tab is in `world`), and the windows and opening screen over them.
 
 use std::collections::HashSet;
 use std::time::Instant;
@@ -15,7 +15,7 @@ use crate::logo::{ASMODIAN_LARGE, ASMODIAN_MEDIUM, ASMODIAN_MINI, ELYOS_LARGE, E
 use crate::model::{archetype, class_label, duration, group_times, short, GroupBy, SortKey, TimeGroup};
 use crate::theme::{bar, panel, pulse, rgb, selected, spark, Side, ACCENT, ASMODIAN, BAD, DIM, ELYOS, GOOD, KEY, KINAH, LEADER, MANA, MEMBER, WARN};
 use crate::tracker::{conn_text, name, Event, Trouble, What, METRICS};
-use crate::{App, DetailTab, Hit, Overlay, Tab};
+use crate::{world, App, DetailTab, Hit, Overlay, Tab};
 
 const SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
 /// The logos stand in the header, and the events get a panel, from this size on.
@@ -44,6 +44,7 @@ pub fn draw(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
     match app.tab {
         Tab::Bots => draw_bots(f, app, snap, rows, body, now),
         Tab::Time => draw_time(f, app, snap, body),
+        Tab::World => world::draw(f, app, snap, rows, body, now),
     }
     draw_events(f, app, feed, now);
     f.render_widget(Paragraph::new(footer(app, foot.width)), foot);
@@ -217,7 +218,13 @@ fn draw_tabs(f: &mut Frame, app: &mut App, snap: &Snapshot, status: bool, area: 
     };
     let mut spans = Vec::new();
     let mut x = area.x;
-    for (text, style, hit) in [(" 1 Bots ".to_string(), tab(Tab::Bots), Hit::Tab(Tab::Bots)), (" 2 Time spent ".into(), tab(Tab::Time), Hit::Tab(Tab::Time)), (look, need, Hit::Open(Overlay::Attention))] {
+    let parts = [
+        (" 1 Bots ".to_string(), tab(Tab::Bots), Hit::Tab(Tab::Bots)),
+        (" 2 Time spent ".into(), tab(Tab::Time), Hit::Tab(Tab::Time)),
+        (" 3 World ".into(), tab(Tab::World), Hit::Tab(Tab::World)),
+        (look, need, Hit::Open(Overlay::Attention)),
+    ];
+    for (text, style, hit) in parts {
         let w = text.len() as u16;
         app.hits.push((Rect::new(x, area.y, w, 1).intersection(area), hit));
         x += w + 1;
@@ -248,8 +255,9 @@ fn footer(app: &App, max: u16) -> Line<'static> {
     let keys: &[(&str, &str)] = match (app.overlay, app.tab) {
         (Some(Overlay::Help), _) => &[("Esc", "close"), ("j k", "scroll")],
         (Some(Overlay::Attention), _) => &[("Enter", "go to it"), ("j k", "select"), ("Esc", "close")],
-        (None, Tab::Bots) => &[("?", "help"), ("!", "needs a look"), ("/", "filter"), ("s", "sort"), ("v", "detail view"), ("j k", "select"), ("Tab", "time"), ("q", "quit")],
-        (None, Tab::Time) => &[("?", "help"), ("b", "group by"), ("f", "use bot filter"), ("j k", "group"), ("Tab", "bots"), ("q", "quit")],
+        (None, Tab::Bots) => &[("?", "help"), ("!", "needs a look"), ("/", "filter"), ("s", "sort"), ("v", "detail view"), ("j k", "select"), ("Tab", "next tab"), ("q", "quit")],
+        (None, Tab::Time) => &[("?", "help"), ("b", "group by"), ("f", "use bot filter"), ("j k", "group"), ("Tab", "next tab"), ("q", "quit")],
+        (None, Tab::World) => &[("?", "help"), ("[ ]", "map"), ("+ -", "zoom"), ("f", "follow"), ("a", "tour"), ("n", "next X"), ("x", "hide X"), ("j k", "bot"), ("Enter", "details"), ("q", "quit")],
     };
     let mut spans = Vec::new();
     for (k, what) in keys {
@@ -398,7 +406,7 @@ fn class_span(class: &str, width: usize) -> Span<'static> {
     }
 }
 
-fn hp_color(p: u32) -> Color {
+pub fn hp_color(p: u32) -> Color {
     match p {
         0..=29 => BAD,
         30..=59 => WARN,
@@ -906,12 +914,25 @@ fn draw_attention(f: &mut Frame, app: &mut App, snap: &Snapshot, now: Instant) {
 }
 
 const HELP: &[(&str, &[(&str, &str)])] = &[
-    ("Everywhere", &[("?", "this help"), ("!", "bots that need a look; Enter goes there"), ("Tab, 1 2, h l", "switch tabs"), ("/", "filter line: Enter keeps, Esc undoes"), ("r  c", "next race / class"), ("Esc", "clear all filters"), ("q, Ctrl-c", "quit")]),
+    ("Everywhere", &[("?", "this help"), ("!", "bots that need a look; Enter goes there"), ("Tab, 1 2 3, h l", "switch tabs"), ("/", "filter line: Enter keeps, Esc undoes"), ("r  c", "next race / class"), ("Esc", "clear all filters"), ("q, Ctrl-c", "quit")]),
     ("Move", &[("j k, ↓ ↑", "next / previous"), ("g G", "top / bottom"), ("Ctrl-d Ctrl-u", "half a page"), ("Ctrl-f Ctrl-b", "a page")]),
     ("Bots", &[("s  S", "sort by the next column / turn round"), ("v  V", "next / previous detail view"), ("J K, ] [", "scroll the details by 3"), ("Ctrl-e Ctrl-y", "scroll the details by 1"), ("d", "hide or show the details")]),
+    (
+        "World",
+        &[
+            ("[ ]", "previous / next map"),
+            ("{ }", "previous / next map with bots"),
+            ("+ -  0", "zoom in / out, the whole map"),
+            ("f", "follow the selected bot"),
+            ("a", "tour of where things happen"),
+            ("n N", "next / previous X"),
+            ("x", "hide or show where bots died"),
+            ("Enter", "the bot's details"),
+        ],
+    ),
     ("Time spent", &[("b", "group by race, class, level"), ("f", "only the bots the filters show")]),
     ("Filter line", &[("class:cleric", "also race: map: act: conn:"), ("lvl:20-30", "or 25, <30, >=40"), ("hp:<50", "percent, also mp:"), ("any word", "name, account, number, doing")]),
-    ("Mouse", &[("click", "bot, tab, column title, event"), ("wheel", "move, or scroll the details"), ("Shift + drag", "select text (most terminals)")]),
+    ("Mouse", &[("click", "bot, tab, column title, event"), ("wheel", "move, scroll the details, zoom the map"), ("Shift + drag", "select text (most terminals)")]),
 ];
 
 fn draw_help(f: &mut Frame, app: &mut App) {
@@ -1101,7 +1122,7 @@ mod tests {
                 })
                 .collect(),
         };
-        Snapshot { bots, process: Some(ProcessView { bots: 3, ..Default::default() }), time: Some(time), detail: Some(detail), error: None, fetched_at: Some(Instant::now()) }
+        Snapshot { bots, process: Some(ProcessView { bots: 3, ..Default::default() }), time: Some(time), detail: Some(detail), fetched_at: Some(Instant::now()), ..Default::default() }
     }
 
     #[test]
@@ -1197,7 +1218,7 @@ mod tests {
             let mut app = App::new("127.0.0.1:7878".into());
             app.selected = Some(400);
             app.tracker.update(&snap, Instant::now());
-            for tab in [Tab::Bots, Tab::Time] {
+            for tab in Tab::ALL {
                 app.tab = tab;
                 for overlay in [None, Some(Overlay::Help), Some(Overlay::Attention)] {
                     app.overlay = overlay;
@@ -1328,5 +1349,43 @@ mod tests {
         show("help", 120, 40, &mut app, &snap);
         (app.overlay, app.tab, app.group_by) = (None, Tab::Time, GroupBy::Race);
         show("time", 120, 40, &mut app, &snap);
+        // the World tab, on the land of `SHOW_TERRAIN/<map id>.json` (what `/api/terrain` sends)
+        let now = Instant::now();
+        app.tab = Tab::World;
+        (app.animate, app.started) = (true, Some(t0));
+        let places = [(210020000, "Eltnen", "ELYSEA", 1300.0, 1500.0), (220040000, "Beluslan", "ASMODAE", 700.0, 800.0), (400010000, "Reshanta", "ABYSS", 1000.0, 2800.0)];
+        for (id, ..) in places {
+            let land = std::env::var("SHOW_TERRAIN").ok().and_then(|d| std::fs::read(format!("{d}/{id}.json")).ok()).and_then(|j| serde_json::from_slice(&j).ok()).and_then(world::Terrain::new);
+            snap.terrain.insert(id, land);
+        }
+        for (k, b) in snap.bots.iter_mut().enumerate().filter(|(_, b)| b.conn == Conn::InWorld) {
+            let (id, map, kind, x, y) = places[k * k % 7 % 3];
+            (b.map_id, b.map_name, b.map_type) = (id, map.into(), kind.into());
+            (b.x, b.y) = (x + (k * 397 % 1700) as f32 - 500.0, y + (k * 811 % 1900) as f32 - 700.0);
+            b.motion = if k % 4 == 0 { Motion::Fighting } else { Motion::Walking };
+            b.group = Some(k as u32 / 4);
+        }
+        let died = |i: u32, x: f32, y: f32, ago: f64| world::Fallen::new(aion_botview::DeathView { index: 400 + i, name: format!("Bot{}", 400 + i), level: 28, map_id: 210020000, x, y, killer: "Mosbear".into(), ..Default::default() }, ago, now);
+        let mut deaths: Vec<_> = (0..7).map(|i| died(i + 3, 1900.0 + i as f32 * 9.0, 900.0, 4000.0 - i as f64 * 400.0)).collect();
+        deaths.extend([died(5, 600.0, 2300.0, 900.0), died(6, 1500.0, 2100.0, 700.0), died(9, 1530.0, 2100.0, 600.0), died(12, 2300.0, 1900.0, 0.0)]);
+        snap.deaths = Some(deaths);
+        for back in (0..6u64).rev() {
+            let mut bots = snap.bots.clone();
+            for b in &mut bots {
+                (b.x, b.y) = (b.x - back as f32 * 14.0, b.y + back as f32 * (b.index % 5) as f32 * 9.0);
+            }
+            app.world.see(&bots, ago(back * 4));
+        }
+        app.world.map = Some(210020000);
+        app.selected = snap.bots.iter().find(|b| b.map_id == 210020000).map(|b| b.index);
+        std::thread::sleep(std::time::Duration::from_millis(650));
+        show("world", 200, 56, &mut app, &snap);
+        show("world-120", 120, 40, &mut app, &snap);
+        show("world-80", 80, 24, &mut app, &snap);
+        show("world-30", 30, 12, &mut app, &snap);
+        app.world.map = Some(400010000);
+        show("world-abyss", 200, 56, &mut app, &snap);
+        (app.world.map, app.world.follow, app.world.zoom) = (Some(210020000), true, 5.0);
+        show("world-zoom", 160, 48, &mut app, &snap);
     }
 }

@@ -1,7 +1,8 @@
 //! Live terminal view of the bots of a running `aion-bot --api 127.0.0.1:7878`.
 //!
 //! Tab 1 lists every bot (filter with `/`, sort with `s`, race/class quick filters `r`/`c`) with
-//! the selected bot's details beside it; tab 2 adds up the time the bots spent per activity.
+//! the selected bot's details beside it; tab 2 adds up the time the bots spent per activity; tab 3
+//! is a live map.
 
 mod http;
 mod logo;
@@ -9,6 +10,7 @@ mod model;
 mod theme;
 mod tracker;
 mod ui;
+mod world;
 
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
@@ -24,6 +26,7 @@ use ratatui::widgets::TableState;
 use crate::http::{Snapshot, Wants};
 use crate::model::{cycle, distinct, Filter, GroupBy, Quick, SortKey};
 use crate::tracker::Tracker;
+use crate::world::World;
 
 /// The opening screen stays this long, however fast the bots answer.
 const INTRO: Duration = Duration::from_millis(1800);
@@ -52,6 +55,18 @@ pub enum Tab {
     #[default]
     Bots,
     Time,
+    World,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 3] = [Tab::Bots, Tab::Time, Tab::World];
+
+    /// `by` tabs on, from the last to the first again if `round`.
+    fn step(self, by: isize, round: bool) -> Self {
+        let n = Self::ALL.len() as isize;
+        let to = Self::ALL.iter().position(|t| *t == self).unwrap_or(0) as isize + by;
+        Self::ALL[if round { to.rem_euclid(n) } else { to.clamp(0, n - 1) } as usize]
+    }
 }
 
 /// What the detail panel shows.
@@ -94,6 +109,11 @@ pub enum Hit {
     /// To this bot.
     Bot(u32),
     Open(Overlay),
+    /// The World tab: its map (for the wheel), a map in the list, a bot, an X by its death.
+    World,
+    Map(u32),
+    Spot(u32),
+    Marker(usize),
     /// An open window (for the wheel).
     Window,
 }
@@ -134,6 +154,7 @@ pub struct App {
     /// The "no bots" screen was put away (until they answer again).
     pub dismissed: bool,
     pub started: Option<Instant>,
+    pub world: World,
 }
 
 impl App {
@@ -238,6 +259,7 @@ impl App {
             } else {
                 match hit {
                     Some((_, Hit::Panel | Hit::Detail(_))) => self.detail_scroll = self.detail_scroll.saturating_add_signed(wheel as i16),
+                    Some((_, Hit::World | Hit::Spot(_) | Hit::Marker(_))) if self.tab == Tab::World => self.zoom_at(wheel, m.column, m.row),
                     Some((_, Hit::Rows(_) | Hit::Sort(_))) => self.move_selection(&self.visible(&snap.bots), wheel),
                     _ => {}
                 }
@@ -262,9 +284,15 @@ impl App {
             Some((r, Hit::Groups(first))) => self.group_sel = row(r, first),
             Some((_, Hit::Bot(index))) => self.go_to(index, snap),
             Some((_, Hit::Open(o))) => self.open(o),
+            Some((_, Hit::Map(map))) => self.show_map(map),
+            Some((_, Hit::Spot(index))) => {
+                self.world.tour = false;
+                self.show_on_map(index, snap);
+            }
+            Some((_, Hit::Marker(death))) => self.select_marker(death),
             // a click beside an open window closes it
             None if self.overlay.is_some() => self.overlay = None,
-            Some((_, Hit::Panel | Hit::Window)) | None => {}
+            Some((_, Hit::Panel | Hit::Window | Hit::World)) | None => {}
         }
     }
 
@@ -310,14 +338,28 @@ impl App {
         let rows = self.visible(&snap.bots);
         let groups = if self.tab == Tab::Time { ui::time_groups(self, snap).len() } else { 0 };
         if let Some(by) = self.motion(k) {
-            if self.tab == Tab::Bots {
-                self.move_selection(&rows, by);
-            } else if groups > 0 {
-                self.group_sel = (self.group_sel as isize).saturating_add(by).clamp(0, groups as isize - 1) as usize;
+            match self.tab {
+                Tab::Bots => self.move_selection(&rows, by),
+                Tab::World => self.move_on_map(&rows, by),
+                Tab::Time if groups > 0 => self.group_sel = (self.group_sel as isize).saturating_add(by).clamp(0, groups as isize - 1) as usize,
+                Tab::Time => {}
             }
             return true;
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if self.tab == Tab::World && !ctrl {
+            match k.code {
+                KeyCode::Char(c) if self.world_key(c, &rows, snap) => return true,
+                KeyCode::Enter => {
+                    let died = self.world.marker.and_then(|m| self.fallen(snap).get(m)).map(|f| f.d.index);
+                    if let Some(index) = died.or(self.selected) {
+                        self.go_to(index, snap);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match k.code {
             KeyCode::Char('q') => return false,
             KeyCode::Char('c') if ctrl => return false,
@@ -327,11 +369,13 @@ impl App {
             KeyCode::Char('J') | KeyCode::Char(']') => self.detail_scroll = self.detail_scroll.saturating_add(3),
             KeyCode::Char('K') | KeyCode::Char('[') => self.detail_scroll = self.detail_scroll.saturating_sub(3),
             _ if ctrl => {}
-            KeyCode::Tab | KeyCode::BackTab => self.tab = if self.tab == Tab::Bots { Tab::Time } else { Tab::Bots },
-            KeyCode::Char('h') | KeyCode::Left => self.tab = Tab::Bots,
-            KeyCode::Char('l') | KeyCode::Right => self.tab = Tab::Time,
+            KeyCode::Tab => self.tab = self.tab.step(1, true),
+            KeyCode::BackTab => self.tab = self.tab.step(-1, true),
+            KeyCode::Char('h') | KeyCode::Left => self.tab = self.tab.step(-1, false),
+            KeyCode::Char('l') | KeyCode::Right => self.tab = self.tab.step(1, false),
             KeyCode::Char('1') => self.tab = Tab::Bots,
             KeyCode::Char('2') => self.tab = Tab::Time,
+            KeyCode::Char('3') => self.tab = Tab::World,
             KeyCode::Char('/') => self.editing = Some(self.filter_line.clone()),
             KeyCode::Char('r') => self.quick.race = cycle(&self.quick.race, &distinct(&snap.bots, |b| &b.race)),
             KeyCode::Char('c') => self.quick.class = cycle(&self.quick.class, &distinct(&snap.bots, |b| &b.class)),
@@ -417,6 +461,7 @@ fn main() -> anyhow::Result<()> {
                 if s.fetched_at != taken {
                     taken = s.fetched_at;
                     app.tracker.update(&s, now);
+                    app.world.see(&s.bots, now);
                 }
                 if s.error.is_none() && s.fetched_at.is_some() {
                     app.dismissed = false;
@@ -428,10 +473,11 @@ fn main() -> anyhow::Result<()> {
             };
             let selected = if app.show_detail && app.tab == Tab::Bots { app.selected.unwrap_or(u32::MAX) } else { u32::MAX };
             let time = app.tab == Tab::Time;
-            if wants.selected.swap(selected, Relaxed) != selected || wants.time.swap(time, Relaxed) != time {
+            let map = app.world.map.filter(|_| app.tab == Tab::World).unwrap_or(0);
+            if (wants.selected.swap(selected, Relaxed) != selected) | (wants.time.swap(time, Relaxed) != time) | (wants.map.swap(map, Relaxed) != map) {
                 let _ = wake.send(());
             }
-            let moving = app.animate && (splash || app.tracker.pulsing(now));
+            let moving = app.animate && (splash || app.tracker.pulsing(now) || app.tab == Tab::World);
             if !event::poll(Duration::from_millis(if moving { 60 } else { 200 }))? {
                 continue;
             }

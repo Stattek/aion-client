@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use aion_botview::{pct, Activity, BotDetail, BotSummary, Conn, EffectView, GroupRole, GroupView, MemberView, Motion, TargetView};
+use aion_botview::{pct, Activity, BotDetail, BotSummary, Conn, DeathView, EffectView, GroupRole, GroupView, MemberView, Motion, TargetView};
 use aion_data::GameData;
 use aion_proto::game::types::Position;
 
@@ -399,6 +399,7 @@ impl Bot<'_> {
             // (filled in by the board)
             deaths: None,
             xp_gained: None,
+            group: w.group.as_ref().map(|g| g.id),
         };
         BotDetail {
             summary,
@@ -430,6 +431,19 @@ impl Bot<'_> {
             activity_s: Default::default(),
             motion_s: Default::default(),
         }
+    }
+
+    /// Puts our death here on the board; `killer` as `on_event` found it.
+    pub(super) fn publish_death(&self, killer: Option<u32>) {
+        let w = &self.world;
+        let killer = match killer.and_then(|k| w.npcs.get(&k)) {
+            Some(n) if n.info.player => "a player".to_string(),
+            Some(n) => self.template_label(n.info.template_id),
+            None => String::new(),
+        };
+        let p = w.position;
+        let name = self.name.clone();
+        STATUS.note_death(DeathView { at_s: 0.0, index: self.index, name, level: w.stats.level as u16, map_id: w.world_id, x: p.x, y: p.y, z: p.z, killer });
     }
 
     /// Puts our status on the board (`STATUS_EVERY`).

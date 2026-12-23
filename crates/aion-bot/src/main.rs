@@ -321,9 +321,9 @@ async fn main() -> anyhow::Result<()> {
     spawn_memory_watchdog(args.max_rss_mb);
     let api = match &args.api {
         Some(addr) => {
-            let (addr, stats) = (addr.clone(), stats.clone());
+            let (addr, stats, nav) = (addr.clone(), stats.clone(), nav.clone());
             Some(tokio::spawn(async move {
-                if let Err(e) = api::serve(&addr, &status::STATUS, stats).await {
+                if let Err(e) = api::serve(&addr, &status::STATUS, stats, nav).await {
                     tracing::error!("status API stopped: {e}");
                 }
             }))

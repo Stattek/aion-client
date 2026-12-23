@@ -2,7 +2,9 @@
 //! - `GET /api/bots` → `Vec<BotSummary>`, one row per bot,
 //! - `GET /api/bots/{index}` → `BotDetail`,
 //! - `GET /api/process` → `ProcessView`,
-//! - `GET /api/time` → `TimeView`: time spent per activity, per bot.
+//! - `GET /api/time` → `TimeView`: time spent per activity, per bot,
+//! - `GET /api/deaths/{from}` → `DeathsView`: this run's deaths but the first `from`,
+//! - `GET /api/terrain/{map}` → `TerrainView`, 404 for a map without a navmesh.
 //!
 //! Shared by the bot process and `aion-botctl`, so both read and write the same types.
 
@@ -231,6 +233,10 @@ pub struct BotSummary {
     pub deaths: Option<u64>,
     #[serde(default)]
     pub xp_gained: Option<u64>,
+    /// The group's id, the same for all its members (`None`: solo, or an aion-bot older than
+    /// 2026-12-23).
+    #[serde(default)]
+    pub group: Option<u32>,
 }
 
 impl BotSummary {
@@ -387,6 +393,49 @@ pub struct BotTime {
 pub struct TimeView {
     pub uptime_s: u64,
     pub bots: Vec<BotTime>,
+}
+
+/// One death of a bot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct DeathView {
+    /// Seconds into the run (`DeathsView::uptime_s`).
+    pub at_s: f64,
+    pub index: u32,
+    pub name: String,
+    pub level: u16,
+    pub map_id: u32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    /// What killed it ("a player" for one), empty when unknown.
+    pub killer: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct DeathsView {
+    pub uptime_s: f64,
+    /// In the order they happened.
+    pub deaths: Vec<DeathView>,
+}
+
+/// A map's walkable ground from above, over the box that has any. Rows go along x (south on the
+/// game's map), columns along y (east).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct TerrainView {
+    pub map_id: u32,
+    /// The first cell's corner: its smallest x and y.
+    pub origin: [f32; 2],
+    /// Meters per cell.
+    pub cell: f32,
+    pub rows: u32,
+    pub cols: u32,
+    /// The highest ground in each cell, row by row: a space for none, else a letter from `a`
+    /// (lowest) to `TerrainView::TOP`.
+    pub heights: String,
+}
+
+impl TerrainView {
+    pub const TOP: u8 = b't';
 }
 
 #[cfg(test)]

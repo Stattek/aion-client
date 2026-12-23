@@ -1136,3 +1136,9 @@ Bot behaviour still to build, in order.
     on aion.fandom.com), rates and graphs, what needs a look (`!`), events (`tracker.rs`), detail views (`v`), help (`?`), mouse,
     columns that make room for "doing". `BotSummary` has `deaths` and `xp_gained`; without them (an older aion-bot) the two columns
     are left out. In the game's own logos the Elyos are blue and the Asmodians orange; the viewer keeps green and blue (`theme.rs`).
+42. **World tab** (the user, 2026-12-23: another tab, fun, useful and flashy). `aion-botctl/src/world.rs`: a live map with land, trails,
+    groups, a red X per death for the whole run, maps by region, leaders, follow and tour. New in the API: `/api/deaths/{from}`,
+    `/api/terrain/{map}` (`aion-nav/src/raster.rs`, 0.3 s at most, once per map, off the bots' threads) and `BotSummary::group`; an older
+    aion-bot gives a grid and the deaths seen since the viewer started. On the game's maps x grows SOUTH and y EAST (checked with the
+    server's north/south and east/west zone names). Tested with made-up bots and a fake API, NOT yet with real ones.
+    Later: a faction war (Elyos against Asmodians on XP, quests, deaths, a winner each hour); a run replayed on the map from its log.

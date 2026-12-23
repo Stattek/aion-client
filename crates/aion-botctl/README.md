@@ -101,21 +101,39 @@ Activities: quest, grind, siege, instance, sell, broker, coin shop, train, gathe
 bind, escape, rest, follow group, flee, dead, idle, offline. Walking or flying to something counts
 as that thing, so a long walk to a merchant counts as "sell".
 
+### Tab 3: World
+
+A live map of one game map, north up. The land comes from the bots' navmeshes (higher ground is
+lighter); a map without one gets a plain grid.
+- **Bots** are squares in their side's color that glide along with a fading trail; ◇ is a flying one,
+  and one that flickers orange is fighting. Lines join a group's members within 100 m of its leader;
+  farther ones hang on loose yellow dots. From zoom 3 on every bot has its name.
+- **Deaths** stay for the whole run as a red `X`, or `X5` for five near each other. A fresh one flashes
+  white and red with rings, and its X blinks for 3 seconds. Select one (click, `n`) to see who died
+  there, when and to what. A level-up is a gold burst.
+- **Maps** on the left are by region and name, with the bots on each: the busiest gold, empty ones dim.
+  Instances and Panesterra show under their region or "Other" while a bot is there.
+- **Leaders** on the right: experience per hour (last 10 minutes), longest alive, most deaths. A row
+  lights up when a bot gains a place. Below is the selected bot or X.
+
+The filters of the Bots tab apply here too. Narrow terminals lose the leaders first, then the map
+list, then the trails.
+
 ## Keys
 
 | Key | Where | What it does |
 |---|---|---|
-| `q`, `Ctrl-C` | both | quit |
-| `Tab`, `1` `2`, `h` `l` (`←` `→`) | both | switch tabs (`h` Bots, `l` Time) |
-| `j` `k` (`↓` `↑`), `Ctrl-n` `Ctrl-p` | both | next / previous bot (tab 1) or group (tab 2) |
-| `g` / `G` (`Home` / `End`) | both | top / bottom of the list |
-| `Ctrl-d` / `Ctrl-u` | both | half a page down / up |
-| `Ctrl-f` / `Ctrl-b` (`PgDn` / `PgUp`) | both | a page down / up |
-| `/` | both | edit the filter line (`Enter` keeps it, `Esc` undoes the edit) |
-| `r` / `c` | both | cycle the race / class quick filter (all → each value → all) |
-| `?` | both | all keys |
-| `!` | both | the bots that need a look; `Enter` goes to one, `Esc` closes |
-| `Esc` | both | clear all filters (closes an open window first) |
+| `q`, `Ctrl-C` | all | quit |
+| `Tab`, `1` `2` `3`, `h` `l` (`←` `→`) | all | switch tabs (`h` the one before, `l` the next) |
+| `j` `k` (`↓` `↑`), `Ctrl-n` `Ctrl-p` | all | next / previous bot (tabs 1 and 3) or group (tab 2) |
+| `g` / `G` (`Home` / `End`) | all | top / bottom of the list |
+| `Ctrl-d` / `Ctrl-u` | all | half a page down / up |
+| `Ctrl-f` / `Ctrl-b` (`PgDn` / `PgUp`) | all | a page down / up |
+| `/` | all | edit the filter line (`Enter` keeps it, `Esc` undoes the edit) |
+| `r` / `c` | all | cycle the race / class quick filter (all → each value → all) |
+| `?` | all | all keys |
+| `!` | all | the bots that need a look; `Enter` goes to one, `Esc` closes |
+| `Esc` | all | clear all filters (closes an open window first) |
 | `s` / `S` | Bots | next sort column (index, name, race, class, level, hp, map, activity, deaths, xp) / reverse |
 | `v` / `V` | Bots | next / previous view of the detail panel |
 | `d` | Bots | show or hide the detail panel |
@@ -123,9 +141,17 @@ as that thing, so a long walk to a merchant counts as "sell".
 | `Ctrl-e` / `Ctrl-y` | Bots | scroll the detail panel 1 line down / up |
 | `b` | Time | group by all bots / race / class / level band (1-9, 10-19, …) |
 | `f` | Time | apply the Bots tab's filters to the time totals |
+| `]` / `[` | World | next / previous map in the list |
+| `}` / `{` | World | next / previous map with bots on it |
+| `+` / `-`, `0` | World | zoom in (to the selected bot or X) / out, the whole map |
+| `f` | World | follow the selected bot, to other maps too |
+| `a` | World | tour: goes where bots die or level up, else from map to map |
+| `n` / `N` | World | next / previous X, the latest first |
+| `x` | World | hide or show the Xs |
+| `Enter` | World | the selected bot (or who died there) in the Bots tab |
 
 The mouse works too: click a bot, tab, column title (again to reverse), detail view or event; the
-wheel moves the selection or scrolls the details. Hold Shift to select text, or use `--no-mouse`.
+wheel moves the selection, scrolls the details or zooms the map. Hold Shift to select text, or use `--no-mouse`.
 
 ## Filter line
 
@@ -157,6 +183,8 @@ clerics of 20 to 30 spend their time on.
 | `GET /api/bots/{index}` | `BotDetail` of one bot (404 if there is no such bot) |
 | `GET /api/process` | `ProcessView`: uptime, memory, every run counter |
 | `GET /api/time` | `TimeView`: seconds per activity and per motion, for each bot |
+| `GET /api/deaths/{from}` | `DeathsView`: this run's deaths but the first `from`, with place and killer |
+| `GET /api/terrain/{map}` | `TerrainView`: a map's walkable ground from above (404 without a navmesh) |
 
 ```sh
 curl -s 127.0.0.1:7878/api/bots/400 | jq '.summary.doing, .effects'

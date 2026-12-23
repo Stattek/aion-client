@@ -2399,8 +2399,8 @@ impl Bot<'_> {
                 // an identify or soul bind dies with us
                 self.gear.cancel();
                 Stats::inc(&self.stats.deaths);
-                STATUS.note_death(self.index);
                 let killer = self.world.attacked_by.filter(|(_, at)| at.elapsed() < KILLER_FRESH);
+                self.publish_death(killer.map(|(id, _)| id));
                 self.log_death(killer.map(|(id, _)| id));
                 if let Some((killer, at)) = killer {
                     self.killers.retain(|_, t| t.elapsed() < KILLER_AVOID);

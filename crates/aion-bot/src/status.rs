@@ -6,10 +6,10 @@
 //! the last one under what the bot was doing then. Reads add the piece still open.
 
 use std::collections::BTreeMap;
-use std::sync::{LazyLock, RwLock};
+use std::sync::{LazyLock, Mutex, RwLock};
 use std::time::Instant;
 
-use aion_botview::{Activity, BotDetail, BotSummary, BotTime, Conn, Motion, TimeView};
+use aion_botview::{Activity, BotDetail, BotSummary, BotTime, Conn, DeathView, DeathsView, Motion, TimeView};
 
 pub static STATUS: LazyLock<StatusBoard> = LazyLock::new(StatusBoard::default);
 
@@ -17,11 +17,13 @@ pub static STATUS: LazyLock<StatusBoard> = LazyLock::new(StatusBoard::default);
 pub struct StatusBoard {
     pub started: Instant,
     bots: RwLock<BTreeMap<u32, Entry>>,
+    /// Every death of the run, for the viewer's map.
+    deaths: Mutex<Vec<DeathView>>,
 }
 
 impl Default for StatusBoard {
     fn default() -> Self {
-        Self { started: Instant::now(), bots: RwLock::new(BTreeMap::new()) }
+        Self { started: Instant::now(), bots: RwLock::new(BTreeMap::new()), deaths: Mutex::default() }
     }
 }
 
@@ -124,8 +126,17 @@ impl StatusBoard {
         self.with(index, |e| e.detail.kills += 1);
     }
 
-    pub fn note_death(&self, index: u32) {
-        self.with(index, |e| e.detail.deaths += 1);
+    /// The bot died there (`at_s` is filled in here).
+    pub fn note_death(&self, death: DeathView) {
+        self.with(death.index, |e| e.detail.deaths += 1);
+        let mut deaths = self.deaths.lock().unwrap_or_else(|e| e.into_inner());
+        deaths.push(DeathView { at_s: self.started.elapsed().as_secs_f64(), ..death });
+    }
+
+    /// The run's deaths but the first `from`.
+    pub fn deaths(&self, from: usize) -> DeathsView {
+        let deaths = self.deaths.lock().unwrap_or_else(|e| e.into_inner());
+        DeathsView { uptime_s: self.started.elapsed().as_secs_f64(), deaths: deaths.get(from..).unwrap_or_default().to_vec() }
     }
 
     pub fn summaries(&self) -> Vec<BotSummary> {
@@ -219,7 +230,7 @@ mod tests {
         board.note_kill(400);
         board.note_kill(400);
         board.publish(400, detail(Activity::Grind, Motion::Fighting));
-        board.note_death(400);
+        board.note_death(DeathView { index: 400, map_id: 210020000, x: 5.0, killer: "Mosbear".into(), ..Default::default() });
         let d = board.detail(400).unwrap();
         assert_eq!((d.kills, d.deaths, d.summary.account.as_str(), d.summary.index), (2, 1, "bot0400", 400));
         assert!(d.activity_s.contains_key(&Activity::Offline) && d.activity_s.contains_key(&Activity::Grind));
@@ -230,6 +241,10 @@ mod tests {
         assert!(matches!(&s.conn, Conn::Reconnecting { in_s: 60, .. }));
         assert_eq!(board.detail(400).unwrap().kills, 2, "kept across sessions");
         assert!(board.detail(401).is_none());
+        let deaths = board.deaths(0);
+        assert_eq!((deaths.deaths.len(), deaths.deaths[0].killer.as_str()), (1, "Mosbear"));
+        assert!(deaths.uptime_s >= deaths.deaths[0].at_s);
+        assert!(board.deaths(1).deaths.is_empty() && board.deaths(7).deaths.is_empty());
         assert_eq!(board.times().bots.len(), 1);
     }
 }

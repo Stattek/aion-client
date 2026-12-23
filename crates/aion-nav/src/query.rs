@@ -300,6 +300,17 @@ impl NavRegistry {
         .clone()
     }
 
+    /// The map's ground from above (`raster`), at most `size` cells wide. A map no bot has loaded is
+    /// read for this only and dropped again. Slow (a second or so for the biggest maps).
+    pub fn terrain(&self, map_id: u32, size: u32) -> Option<crate::Terrain> {
+        let cell = self.maps.lock().unwrap_or_else(|e| e.into_inner()).get(&map_id).cloned();
+        match cell.as_ref().and_then(|c| c.get()) {
+            Some(Some(map)) => crate::raster::terrain(&map.file, size),
+            Some(None) => None,
+            None => crate::raster::terrain(&NavFile::read(&NavFile::path(&self.dir, map_id)).ok()?, size),
+        }
+    }
+
     fn load(&self, map_id: u32) -> Result<NavMap> {
         let started = std::time::Instant::now();
         let file = NavFile::read(&NavFile::path(&self.dir, map_id))?;

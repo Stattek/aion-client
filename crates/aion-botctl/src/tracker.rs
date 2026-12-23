@@ -4,16 +4,18 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use aion_botview::{Activity, BotSummary, Conn};
+use aion_botview::{Activity, BotSummary, Conn, DeathView};
 
 use crate::http::Snapshot;
 use crate::model::duration;
+use crate::world::Fallen;
 
 /// The rates and graphs cover this long, one point per `POINT`.
 const WINDOW: Duration = Duration::from_secs(600);
 const POINT: Duration = Duration::from_secs(10);
 /// A shorter window than this says little: the run's average is shown instead.
 const ENOUGH: Duration = Duration::from_secs(60);
+const XP_POINT: Duration = Duration::from_secs(30);
 const EVENTS: usize = 500;
 /// This many deaths within `WINDOW` need a look.
 const DEATHS: usize = 3;
@@ -83,6 +85,11 @@ struct Seen {
     was_in_world: bool,
     idle_since: Option<Instant>,
     died: VecDeque<Instant>,
+    /// Where it last was alive: map and position.
+    at: (u32, [f32; 3]),
+    /// Experience gained, one sample per `XP_POINT` and the latest.
+    xp: VecDeque<(Instant, u64)>,
+    xp_now: Option<(Instant, u64)>,
 }
 
 #[derive(Debug, Default)]
@@ -94,6 +101,8 @@ pub struct Tracker {
     bots: HashMap<u32, Seen>,
     /// The latest last.
     pub events: VecDeque<Event>,
+    /// The deaths seen, for when aion-bot doesn't tell them (`Snapshot::deaths`).
+    pub fallen: Vec<Fallen>,
 }
 
 impl Tracker {
@@ -135,6 +144,9 @@ impl Tracker {
             };
             if died > 0 {
                 news.push(What::Died);
+                let (map_id, [x, y, z]) = s.at;
+                let d = DeathView { index: b.index, name: name(b).to_string(), level: b.level, map_id, x, y, z, ..Default::default() };
+                self.fallen.push(Fallen::new(d, 0.0, now));
                 s.died.extend((0..died.min(50)).map(|_| now));
             }
             if in_world && s.level > 0 && b.level > s.level {
@@ -152,6 +164,22 @@ impl Tracker {
         }
         if b.level > 0 {
             s.level = b.level;
+        }
+        if in_world && !b.dead {
+            s.at = (b.map_id, [b.x, b.y, b.z]);
+        }
+        if let Some(xp) = b.xp_gained.filter(|_| in_world) {
+            // (each session counts from 0)
+            if s.xp_now.is_some_and(|(_, before)| xp < before) {
+                s.xp.clear();
+            }
+            s.xp_now = Some((now, xp));
+            if s.xp.back().is_none_or(|(t, _)| now.duration_since(*t) >= XP_POINT) {
+                s.xp.push_back((now, xp));
+            }
+            while s.xp.front().is_some_and(|(t, _)| now.duration_since(*t) > WINDOW + XP_POINT) {
+                s.xp.pop_front();
+            }
         }
         s.deaths = b.deaths;
         s.dead = b.dead;
@@ -172,6 +200,14 @@ impl Tracker {
             _ => 0.0,
         };
         (per_hour, last[i], points.collect())
+    }
+
+    /// The bot's experience per hour over the window, once there is `ENOUGH` of it.
+    pub fn xp_per_hour(&self, index: u32, now: Instant) -> Option<f64> {
+        let s = self.bots.get(&index)?;
+        let ((t0, first), (t1, last)) = (s.xp.front()?, s.xp_now?);
+        let secs = t1.duration_since(*t0);
+        (secs >= ENOUGH && now.duration_since(t1) < ENOUGH).then(|| (last - first) as f64 * 3600.0 / secs.as_secs_f64())
     }
 
     /// The last death or level-up of `index`, if it is so fresh that the row still shows it, and how

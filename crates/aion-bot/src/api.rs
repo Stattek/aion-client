@@ -1,11 +1,15 @@
 //! The status API (`--api 127.0.0.1:7878`): read-only JSON for `aion-botctl` (types in
 //! `aion-botview`). Plain HTTP, meant for this machine; handlers only copy from the board.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
-use aion_botview::{BotDetail, BotSummary, ProcessView, TimeView};
+use aion_botview::{BotDetail, BotSummary, DeathsView, ProcessView, TerrainView, TimeView};
+use aion_nav::NavRegistry;
+use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
+use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 
@@ -16,15 +20,23 @@ use crate::status::StatusBoard;
 struct Api {
     board: &'static StatusBoard,
     stats: Arc<Stats>,
+    nav: Option<Arc<NavRegistry>>,
+    /// The maps drawn so far, as JSON (`None`: no navmesh). Held while one is drawn: one at a time.
+    terrain: Arc<Mutex<HashMap<u32, Option<Bytes>>>>,
 }
 
-fn router(board: &'static StatusBoard, stats: Arc<Stats>) -> Router {
+/// The most cells a terrain picture has either way: 6 m each on most maps.
+const TERRAIN_CELLS: u32 = 512;
+
+fn router(board: &'static StatusBoard, stats: Arc<Stats>, nav: Option<Arc<NavRegistry>>) -> Router {
     Router::new()
         .route("/api/bots", get(bots))
         .route("/api/bots/{index}", get(bot))
         .route("/api/process", get(process))
         .route("/api/time", get(time))
-        .with_state(Api { board, stats })
+        .route("/api/deaths/{from}", get(deaths))
+        .route("/api/terrain/{map}", get(terrain))
+        .with_state(Api { board, stats, nav, terrain: Arc::default() })
 }
 
 async fn bots(State(api): State<Api>) -> Json<Vec<BotSummary>> {
@@ -49,11 +61,31 @@ async fn time(State(api): State<Api>) -> Json<TimeView> {
     Json(api.board.times())
 }
 
+async fn deaths(State(api): State<Api>, Path(from): Path<usize>) -> Json<DeathsView> {
+    Json(api.board.deaths(from))
+}
+
+/// Drawn on first use, away from the bots' threads, and kept.
+async fn terrain(State(api): State<Api>, Path(map): Path<u32>) -> Result<impl IntoResponse, StatusCode> {
+    let drawn = tokio::task::spawn_blocking(move || {
+        let mut known = api.terrain.lock().unwrap_or_else(|e| e.into_inner());
+        let draw = || serde_json::to_vec(&terrain_view(map, &api.nav.as_ref()?.terrain(map, TERRAIN_CELLS)?)).ok().map(Bytes::from);
+        known.entry(map).or_insert_with(draw).clone()
+    });
+    let body = drawn.await.ok().flatten().ok_or(StatusCode::NOT_FOUND)?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], body))
+}
+
+fn terrain_view(map_id: u32, t: &aion_nav::Terrain) -> TerrainView {
+    let heights = t.heights.iter().map(|h| if *h == 0 { ' ' } else { (b'a' + h - 1).min(TerrainView::TOP) as char }).collect();
+    TerrainView { map_id, origin: t.origin, cell: t.cell, rows: t.rows, cols: t.cols, heights }
+}
+
 /// Binds `addr` and serves until the task is aborted.
-pub async fn serve(addr: &str, board: &'static StatusBoard, stats: Arc<Stats>) -> anyhow::Result<()> {
+pub async fn serve(addr: &str, board: &'static StatusBoard, stats: Arc<Stats>, nav: Option<Arc<NavRegistry>>) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| anyhow::anyhow!("--api {addr}: {e}"))?;
     tracing::info!(addr = %listener.local_addr()?, "status API listening");
-    axum::serve(listener, router(board, stats)).await?;
+    axum::serve(listener, router(board, stats, nav)).await?;
     Ok(())
 }
 
@@ -84,7 +116,7 @@ mod tests {
         board.publish(400, d);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, router(board, Arc::new(Stats::default()))).await });
+        tokio::spawn(async move { axum::serve(listener, router(board, Arc::new(Stats::default()), None)).await });
 
         let (status, body) = get(addr, "/api/bots").await;
         assert_eq!(status, 200);
@@ -102,5 +134,39 @@ mod tests {
         let (_, body) = get(addr, "/api/time").await;
         let t: TimeView = serde_json::from_str(&body).unwrap();
         assert_eq!(t.bots[0].index, 400);
+        board.note_death(aion_botview::DeathView { index: 400, ..Default::default() });
+        let (_, body) = get(addr, "/api/deaths/0").await;
+        let d: DeathsView = serde_json::from_str(&body).unwrap();
+        assert_eq!(d.deaths.len(), 1);
+        assert_eq!(get(addr, "/api/terrain/210020000").await.0, 404, "no navmeshes here");
+    }
+
+    /// A map with a navmesh, though no bot has been there; asked twice.
+    #[tokio::test]
+    async fn serves_the_land() {
+        use aion_nav::{BuildParams, NavFile, TileGrid, TileMesh};
+        let dir = std::env::temp_dir().join(format!("aion-bot-api-{}", std::process::id()));
+        let tile = TileMesh { vertices: vec![[0.0, 0.0, 5.0], [10.0, 0.0, 5.0], [10.0, 10.0, 5.0]], polygons: vec![vec![0, 1, 2]], ..Default::default() };
+        let grid = TileGrid { origin: [0.0, 0.0], tile_size: 10.0, tiles_x: 1, tiles_y: 1 };
+        NavFile::new(7, BuildParams::default(), grid, &[((0, 0), tile)]).write(&dir).unwrap();
+        let board: &'static StatusBoard = Box::leak(Box::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let nav = Some(Arc::new(NavRegistry::new(dir.clone())));
+        tokio::spawn(async move { axum::serve(listener, router(board, Arc::new(Stats::default()), nav)).await });
+        for _ in 0..2 {
+            let (status, body) = get(addr, "/api/terrain/7").await;
+            let t: TerrainView = serde_json::from_str(&body).unwrap();
+            assert_eq!((status, t.rows, t.cols, t.heights.len()), (200, 10, 10, 100));
+            assert!(t.heights.contains('a') && t.heights.contains(' '), "half of it: {}", t.heights);
+        }
+        assert_eq!(get(addr, "/api/terrain/8").await.0, 404);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn heights_as_letters() {
+        let t = aion_nav::Terrain { origin: [1.0, 2.0], cell: 6.0, rows: 1, cols: 3, heights: vec![0, 1, aion_nav::raster::LEVELS] };
+        assert_eq!(terrain_view(7, &t).heights, " at");
     }
 }
