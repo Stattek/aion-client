@@ -4,6 +4,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -98,35 +99,60 @@ pub struct Wants {
     pub time: AtomicBool,
 }
 
-/// Polls every `every` on its own thread until the process ends.
-pub fn spawn_poller(addr: String, every: Duration, wants: Arc<Wants>, snap: Arc<Mutex<Snapshot>>) {
-    std::thread::spawn(move || loop {
-        let started = Instant::now();
-        // each part kept as it comes: one endpoint failing doesn't freeze the bot list (TODO 34.36)
-        let result = (|| -> Result<()> {
-            let bots: Vec<BotSummary> = get_json(&addr, "/api/bots")?;
-            let selected = wants.selected.load(Relaxed);
-            let detail = if selected == u32::MAX { None } else { get_json::<BotDetail>(&addr, &format!("/api/bots/{selected}")).ok() };
-            {
-                let mut s = snap.lock().unwrap_or_else(|e| e.into_inner());
-                s.bots = bots;
-                s.detail = detail;
-                s.fetched_at = Some(Instant::now());
+/// Polls every `every` on its own thread until the process ends. A message on the returned channel
+/// has what `wants` now asks for fetched at once.
+pub fn spawn_poller(addr: String, every: Duration, wants: Arc<Wants>, snap: Arc<Mutex<Snapshot>>) -> Sender<()> {
+    let (wake, woken) = channel();
+    std::thread::spawn(move || {
+        let set = |f: &dyn Fn(&mut Snapshot)| f(&mut snap.lock().unwrap_or_else(|e| e.into_inner()));
+        let detail = || match wants.selected.load(Relaxed) {
+            u32::MAX => None,
+            selected => get_json::<BotDetail>(&addr, &format!("/api/bots/{selected}")).ok(),
+        };
+        loop {
+            let next = Instant::now() + every;
+            // each part kept as it comes: one endpoint failing doesn't freeze the bot list (TODO 34.36)
+            let result = (|| -> Result<()> {
+                let bots: Vec<BotSummary> = get_json(&addr, "/api/bots")?;
+                let detail = detail();
+                set(&|s| {
+                    s.bots.clone_from(&bots);
+                    s.detail.clone_from(&detail);
+                    s.fetched_at = Some(Instant::now());
+                });
+                let process: ProcessView = get_json(&addr, "/api/process")?;
+                set(&|s| s.process = Some(process.clone()));
+                if wants.time.load(Relaxed) {
+                    let time = get_json::<TimeView>(&addr, "/api/time")?;
+                    set(&|s| s.time = Some(time.clone()));
+                }
+                set(&|s| s.error = None);
+                Ok(())
+            })();
+            if let Err(e) = result {
+                set(&|s| s.error = Some(format!("{addr}: {e}")));
             }
-            let process: ProcessView = get_json(&addr, "/api/process")?;
-            snap.lock().unwrap_or_else(|e| e.into_inner()).process = Some(process);
-            if wants.time.load(Relaxed) {
-                let time = get_json::<TimeView>(&addr, "/api/time")?;
-                snap.lock().unwrap_or_else(|e| e.into_inner()).time = Some(time);
+            loop {
+                match woken.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                    Ok(()) => {
+                        // (several key presses: only where they ended)
+                        while woken.try_recv().is_ok() {}
+                        if let Some(d) = detail() {
+                            set(&|s| s.detail = Some(d.clone()));
+                        }
+                        if wants.time.load(Relaxed) {
+                            if let Ok(t) = get_json::<TimeView>(&addr, "/api/time") {
+                                set(&|s| s.time = Some(t.clone()));
+                            }
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => break,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
             }
-            snap.lock().unwrap_or_else(|e| e.into_inner()).error = None;
-            Ok(())
-        })();
-        if let Err(e) = result {
-            snap.lock().unwrap_or_else(|e| e.into_inner()).error = Some(format!("{addr}: {e}"));
         }
-        std::thread::sleep(every.saturating_sub(started.elapsed()));
     });
+    wake
 }
 
 #[cfg(test)]

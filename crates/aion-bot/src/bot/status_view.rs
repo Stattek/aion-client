@@ -396,6 +396,9 @@ impl Bot<'_> {
             motion: motion_of(&self.state, w.flying),
             doing,
             focus: self.focus(activity),
+            // (filled in by the board)
+            deaths: None,
+            xp_gained: None,
         };
         BotDetail {
             summary,

@@ -197,10 +197,23 @@ pub enum SortKey {
     Hp,
     Map,
     Activity,
+    Deaths,
+    Xp,
 }
 
 impl SortKey {
-    pub const ALL: [SortKey; 8] = [SortKey::Index, SortKey::Name, SortKey::Race, SortKey::Class, SortKey::Level, SortKey::Hp, SortKey::Map, SortKey::Activity];
+    pub const ALL: [SortKey; 10] = [
+        SortKey::Index,
+        SortKey::Name,
+        SortKey::Race,
+        SortKey::Class,
+        SortKey::Level,
+        SortKey::Hp,
+        SortKey::Map,
+        SortKey::Activity,
+        SortKey::Deaths,
+        SortKey::Xp,
+    ];
 
     pub fn next(self) -> SortKey {
         let i = SortKey::ALL.iter().position(|k| *k == self).unwrap_or(0);
@@ -217,11 +230,18 @@ impl SortKey {
             SortKey::Hp => "hp",
             SortKey::Map => "map",
             SortKey::Activity => "activity",
+            SortKey::Deaths => "deaths",
+            SortKey::Xp => "xp",
         }
+    }
+
+    /// Whether the biggest come first without `reverse`: that is what one looks for in these.
+    pub fn biggest_first(self) -> bool {
+        matches!(self, SortKey::Deaths | SortKey::Xp)
     }
 }
 
-/// Sorts by `key` (ties by index), descending with `reverse`.
+/// Sorts by `key` (ties by index), the other way round with `reverse`.
 pub fn sort(bots: &mut [BotSummary], key: SortKey, reverse: bool) {
     bots.sort_by(|a, b| {
         let o = match key {
@@ -233,6 +253,8 @@ pub fn sort(bots: &mut [BotSummary], key: SortKey, reverse: bool) {
             SortKey::Hp => a.hp_pct().cmp(&b.hp_pct()),
             SortKey::Map => a.map_name.cmp(&b.map_name),
             SortKey::Activity => a.activity.cmp(&b.activity),
+            SortKey::Deaths => b.deaths.cmp(&a.deaths),
+            SortKey::Xp => b.xp_gained.cmp(&a.xp_gained),
         };
         let o = if reverse { o.reverse() } else { o };
         o.then(a.index.cmp(&b.index))
@@ -325,6 +347,16 @@ pub fn group_times(bots: &[BotTime], by: GroupBy, only: Option<&HashSet<u32>>) -
     groups.into_values().collect()
 }
 
+/// `950`, `12.3k`, `121.4M`: at most six characters up to a trillion.
+pub fn short(n: f64) -> String {
+    match n.abs() {
+        a if a < 999.5 => format!("{n:.0}"),
+        a if a < 999_950.0 => format!("{:.1}k", n / 1e3),
+        a if a < 999_950_000.0 => format!("{:.1}M", n / 1e6),
+        _ => format!("{:.1}G", n / 1e9),
+    }
+}
+
 /// `1h02m`, `4m05s`, `12s`.
 pub fn duration(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
@@ -408,7 +440,10 @@ mod tests {
         assert_eq!(bots.iter().map(|b| b.index).collect::<Vec<_>>(), vec![1, 2, 3]);
         sort(&mut bots, SortKey::Name, false);
         assert_eq!(bots.iter().map(|b| b.index).collect::<Vec<_>>(), vec![1, 2, 3], "case-insensitive");
-        assert_eq!(SortKey::Activity.next(), SortKey::Index);
+        (bots[0].deaths, bots[1].deaths, bots[2].deaths) = (Some(2), None, Some(7));
+        sort(&mut bots, SortKey::Deaths, false);
+        assert_eq!(bots.iter().map(|b| b.index).collect::<Vec<_>>(), vec![3, 1, 2], "the most first, unknown last");
+        assert_eq!(SortKey::Xp.next(), SortKey::Index);
     }
 
     #[test]
@@ -437,6 +472,11 @@ mod tests {
         assert_eq!(bands.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), vec!["1-9", "10-19", "20-29"], "by level, not text");
         let only: HashSet<u32> = [1, 3].into();
         assert_eq!(group_times(&bots, GroupBy::All, Some(&only))[0].bots, 2);
+    }
+
+    #[test]
+    fn short_numbers() {
+        assert_eq!([0.0, 999.0, 999.9, 12_345.0, 999_999.0, 121_400_000.0].map(short), ["0", "999", "1.0k", "12.3k", "1.0M", "121.4M"]);
     }
 
     #[test]

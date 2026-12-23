@@ -225,6 +225,12 @@ pub struct BotSummary {
     pub doing: String,
     /// What it is working towards: the quest, the job, the grind spot.
     pub focus: String,
+    /// Deaths this run and experience gained this session (`None` from an aion-bot older than
+    /// 2026-12-23, which only had them in `BotDetail`).
+    #[serde(default)]
+    pub deaths: Option<u64>,
+    #[serde(default)]
+    pub xp_gained: Option<u64>,
 }
 
 impl BotSummary {
@@ -400,6 +406,16 @@ mod tests {
         assert!(json.contains("\"WorkOrder\":3.0"), "{json}");
         let back: BotDetail = serde_json::from_str(&json).unwrap();
         assert_eq!(back, d);
+    }
+
+    /// A row from an older aion-bot, without deaths and experience, still reads.
+    #[test]
+    fn older_rows_still_read() {
+        let mut v = serde_json::to_value(BotSummary { index: 400, deaths: Some(3), xp_gained: Some(9), ..Default::default() }).unwrap();
+        let o = v.as_object_mut().unwrap();
+        assert!(o.remove("deaths").is_some() && o.remove("xp_gained").is_some());
+        let back: BotSummary = serde_json::from_value(v).unwrap();
+        assert_eq!((back.index, back.deaths, back.xp_gained), (400, None, None));
     }
 
     #[test]

@@ -1131,3 +1131,8 @@ Bot behaviour still to build, in order.
     Live checks: `nearest` and `waits` in the run report; `the group is spread out: meeting first`, then `the meeting is over met=true`;
     `can't catch up with the group`; `the way there is too dangerous`, but bots still sell; `broker search` with picks, `buying on the
     broker`; 547 and 567 with more HP; fewer groupless deaths; no bot broke.
+41. **A better viewer** (the user, 2026-12-23: slicker, easier to use, the two sides' logos). Built in `aion-botctl` (tested with
+    made-up bots and a fake API, NOT yet with real ones): opening screen and header with ASCII logos (`logo.rs`, after the pictures
+    on aion.fandom.com), rates and graphs, what needs a look (`!`), events (`tracker.rs`), detail views (`v`), help (`?`), mouse,
+    columns that make room for "doing". `BotSummary` has `deaths` and `xp_gained`; without them (an older aion-bot) the two columns
+    are left out. In the game's own logos the Elyos are blue and the Asmodians orange; the viewer keeps green and blue (`theme.rs`).

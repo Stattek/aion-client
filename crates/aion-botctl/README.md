@@ -42,38 +42,54 @@ cargo build --release -p aion-botctl
 |---|---|---|---|
 | `--api <addr>` (or `AION_BOT_API`) | `API` | `127.0.0.1:7878` | The address `aion-bot --api` listens on. `make run API=` turns the API off. |
 | `--every-ms <ms>` | `WATCH_EVERY_MS` | `1000` | Time between updates (200 ms at least). |
+| `--no-animation` | | off | Nothing moves or fades, and no opening screen once the bots answer. |
+| `--no-mouse` | | off | Leaves the mouse to the terminal, to select text without holding Shift. |
 
-You can start `aion-botctl` before the bots: the top line shows "not reachable" until the API
-answers, and it keeps trying. The same happens when the bot process ends.
+You can start `aion-botctl` before the bots: the opening screen with the two sides' logos waits
+until the API answers. It comes back 10 seconds after the bot process ends; any key then shows the
+last data again.
 
 The API is plain HTTP with no password. Leave it on `127.0.0.1`. If you want to watch from another
 machine, bind it to this machine's Tailscale address, since Tailscale encrypts the traffic.
 
 ## Screen
 
-The top line shows the whole run: uptime, bots and how many are in the world, kills, deaths,
-quests done, experience, memory used, and how old the data is.
+From 120x34 on, the header has each side's logo with its bots in the world, their average level and
+how many are dead, and between them experience, quests, kills and deaths: per hour (over the last 10
+minutes, or the whole run during this view's first minute), a graph of those 10 minutes, and the
+total. Smaller terminals get one line. The tab line shows how many bots need a look.
+
+The events above the last line are deaths, level-ups and lost connections since this view started.
+Click one to go to its bot.
+
+Colors are 24-bit when the terminal says it has them (`COLORTERM`), else the nearest of 256.
 
 ### Tab 1: Bots
 
-The table on the left has one row per bot: index, name (the account before a character is
-chosen; gold for a group leader, aqua for another group member), race (Elyos green, Asmodian blue), class (colored by starting class: warriors blue, scouts
-green, mages purple, priests gold, engineers orange, artists pink), level, map (by the server's region: Asmodae blue, Elysea
-green, the Abyss pink, Balaurea red, others such as Panesterra and most instances uncolored), HP and MP bars, flight time (✈ while flying), the current
-activity (each activity in its own color, the same as on the Time tab) and what the bot is doing
-right now. Red rows are dead bots, grey rows are offline
-(logging in, or waiting to reconnect).
+The table has one row per bot: index, name (the account before a character is chosen; gold for a
+group leader, aqua for another group member), race (Elyos green, Asmodian blue), class (colored by
+starting class: warriors blue, scouts green, mages purple, priests gold, engineers orange, artists
+pink), level, map (by the server's region: Asmodae blue, Elysea green, the Abyss pink, Balaurea red,
+others uncolored), HP and MP bars, flight time (✈ while flying), deaths this run, experience this
+session, the current activity (in its color of the Time tab) and what the bot is doing right now. On
+a narrow terminal the less important columns go, so that "doing" stays readable. Red rows are dead
+bots, grey rows are offline (logging in, or waiting to reconnect). A row lights up red for a death
+and gold for a level-up.
 
-The panel on the right (or below, on a narrow terminal) shows the selected bot in full:
-- connection state, map and position, HP, MP, DP, flight time, speeds;
-- the AI state, where it is walking and why, the quest task, the running job and the jobs waiting;
-- its target, what hit it last, how many monsters are targeting it;
-- group members, one per line: name, class, level, an `HP` bar (green, yellow below 60 %, red below
-  30 %) and an `MP` bar (blue); names are gold for the leader and aqua for the others; ★ marks the leader, ▸ the member the bot follows, `(player)` a
-  member who isn't a bot;
-- buffs (▲ green) and debuffs (▼ red) with the time left;
-- kinah, free bag slots, active quests, kills and deaths this run, experience this session, bind
-  point, and how this bot's time splits between activities.
+The panel on the right (or below, on a narrow terminal) shows the selected bot in four views (`v`):
+- **Overview**: why it needs a look, HP, MP and experience, its target and what is on it, the AI's
+  state, goal, quest task and jobs, kinah, bags, speed and bind point.
+- **Group**: one line per member with class, level, HP and MP bars; ★ marks the leader, ▸ the member
+  the bot follows, `(player)` a member who isn't a bot.
+- **Effects**: debuffs (▼ red), then buffs (▲ green), with the time left.
+- **History**: kills, deaths, experience per hour, the jobs done, how its time splits between
+  activities, and its events.
+
+### What needs a look
+
+`!` lists the bots that need one, the worst first; `Enter` or a click goes to the bot. They are:
+offline (reconnecting, or stopped with an error), dead, dead 3 times or more within 10 minutes, below
+30 % HP, or idle for 3 minutes. Deaths and idle time count from when this view started.
 
 ### Tab 2: Time spent
 
@@ -97,13 +113,19 @@ as that thing, so a long walk to a merchant counts as "sell".
 | `Ctrl-f` / `Ctrl-b` (`PgDn` / `PgUp`) | both | a page down / up |
 | `/` | both | edit the filter line (`Enter` keeps it, `Esc` undoes the edit) |
 | `r` / `c` | both | cycle the race / class quick filter (all → each value → all) |
-| `Esc` | both | clear all filters |
-| `s` / `S` | Bots | next sort column (index, name, race, class, level, hp, map, activity) / reverse |
+| `?` | both | all keys |
+| `!` | both | the bots that need a look; `Enter` goes to one, `Esc` closes |
+| `Esc` | both | clear all filters (closes an open window first) |
+| `s` / `S` | Bots | next sort column (index, name, race, class, level, hp, map, activity, deaths, xp) / reverse |
+| `v` / `V` | Bots | next / previous view of the detail panel |
 | `d` | Bots | show or hide the detail panel |
 | `J` / `K` (`]` / `[`) | Bots | scroll the detail panel 3 lines down / up |
 | `Ctrl-e` / `Ctrl-y` | Bots | scroll the detail panel 1 line down / up |
 | `b` | Time | group by all bots / race / class / level band (1-9, 10-19, …) |
 | `f` | Time | apply the Bots tab's filters to the time totals |
+
+The mouse works too: click a bot, tab, column title (again to reverse), detail view or event; the
+wheel moves the selection or scrolls the details. Hold Shift to select text, or use `--no-mouse`.
 
 ## Filter line
 

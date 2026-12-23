@@ -36,6 +36,12 @@ struct Entry {
 }
 
 impl Entry {
+    /// The bot's row, with the deaths and experience the board keeps.
+    fn summary(&self) -> BotSummary {
+        let d = &self.detail;
+        BotSummary { deaths: Some(d.deaths), xp_gained: Some(d.xp_gained), ..d.summary.clone() }
+    }
+
     /// Counts the time since the last update under what the bot was doing, then starts `next`.
     fn switch(&mut self, next: Option<(Activity, Motion)>, at: Instant) {
         if let (Some((a, m)), Some(since)) = (self.now, self.since) {
@@ -124,7 +130,7 @@ impl StatusBoard {
 
     pub fn summaries(&self) -> Vec<BotSummary> {
         let bots = self.bots.read().unwrap_or_else(|e| e.into_inner());
-        bots.values().map(|e| e.detail.summary.clone()).collect()
+        bots.values().map(|e| e.summary()).collect()
     }
 
     pub fn detail(&self, index: u32) -> Option<BotDetail> {
@@ -132,6 +138,7 @@ impl StatusBoard {
         let bots = self.bots.read().unwrap_or_else(|e| e.into_inner());
         bots.get(&index).map(|e| {
             let mut d = e.detail.clone();
+            d.summary = e.summary();
             (d.activity_s, d.motion_s) = e.totals(now);
             d
         })
@@ -218,6 +225,7 @@ mod tests {
         assert!(d.activity_s.contains_key(&Activity::Offline) && d.activity_s.contains_key(&Activity::Grind));
         board.reconnecting(400, "bot0400", 60, "timed out".into());
         let s = &board.summaries()[0];
+        assert_eq!((s.deaths, s.xp_gained), (Some(1), Some(0)), "on the row too");
         assert_eq!(s.activity, Activity::Offline);
         assert!(matches!(&s.conn, Conn::Reconnecting { in_s: 60, .. }));
         assert_eq!(board.detail(400).unwrap().kills, 2, "kept across sessions");

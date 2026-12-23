@@ -4,20 +4,31 @@
 //! the selected bot's details beside it; tab 2 adds up the time the bots spent per activity.
 
 mod http;
+mod logo;
 mod model;
+mod theme;
+mod tracker;
 mod ui;
 
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aion_botview::BotSummary;
 use clap::Parser;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::execute;
+use ratatui::layout::{Position, Rect};
 use ratatui::widgets::TableState;
 
 use crate::http::{Snapshot, Wants};
 use crate::model::{cycle, distinct, Filter, GroupBy, Quick, SortKey};
+use crate::tracker::Tracker;
+
+/// The opening screen stays this long, however fast the bots answer.
+const INTRO: Duration = Duration::from_millis(1800);
+/// No answer for this long: the opening screen again, until a key puts the last data back.
+const GONE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Parser)]
 #[command(about = "Live view of the bots of a running aion-bot (start it with --api)")]
@@ -28,6 +39,12 @@ struct Args {
     /// Milliseconds between updates.
     #[arg(long, default_value_t = 1000)]
     every_ms: u64,
+    /// Nothing moves or fades, and no opening screen once the bots answer.
+    #[arg(long)]
+    no_animation: bool,
+    /// Leave the mouse to the terminal (to select text without holding Shift).
+    #[arg(long)]
+    no_mouse: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -35,6 +52,50 @@ pub enum Tab {
     #[default]
     Bots,
     Time,
+}
+
+/// What the detail panel shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DetailTab {
+    #[default]
+    Overview,
+    Group,
+    Effects,
+    History,
+}
+
+impl DetailTab {
+    pub const ALL: [DetailTab; 4] = [DetailTab::Overview, DetailTab::Group, DetailTab::Effects, DetailTab::History];
+
+    fn step(self, by: usize) -> Self {
+        let i = Self::ALL.iter().position(|t| *t == self).unwrap_or(0);
+        Self::ALL[(i + by) % Self::ALL.len()]
+    }
+}
+
+/// A window over the tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overlay {
+    Help,
+    Attention,
+}
+
+/// What a place on the screen does when clicked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    Tab(Tab),
+    Detail(DetailTab),
+    /// The detail panel (for the wheel).
+    Panel,
+    Sort(SortKey),
+    /// Rows of the bot table, of the time tab's groups: the first one shown.
+    Rows(usize),
+    Groups(usize),
+    /// To this bot.
+    Bot(u32),
+    Open(Overlay),
+    /// An open window (for the wheel).
+    Window,
 }
 
 #[derive(Debug, Default)]
@@ -59,6 +120,20 @@ pub struct App {
     pub group_sel: usize,
     /// Rows the bot table had at the last draw (for paging).
     pub page: usize,
+    pub tracker: Tracker,
+    pub detail_tab: DetailTab,
+    pub overlay: Option<Overlay>,
+    /// The bot selected in the attention list, and how far the help is scrolled.
+    pub attention: Option<u32>,
+    pub help_scroll: u16,
+    /// What can be clicked, as of the last draw; later ones lie on top.
+    pub hits: Vec<(Rect, Hit)>,
+    pub animate: bool,
+    /// Up to when the opening screen shows (`None`: it is over).
+    pub intro: Option<Instant>,
+    /// The "no bots" screen was put away (until they answer again).
+    pub dismissed: bool,
+    pub started: Option<Instant>,
 }
 
 impl App {
@@ -99,6 +174,100 @@ impl App {
         self.detail_scroll = 0;
     }
 
+    /// Whether the opening screen shows: at the start, and while there are no bots to be reached.
+    pub fn splash(&self, snap: &Snapshot, now: Instant) -> bool {
+        let gone = snap.fetched_at.is_none_or(|t| snap.error.is_some() && now.duration_since(t) > GONE);
+        self.intro.is_some_and(|t| now < t) || (gone && !self.dismissed)
+    }
+
+    /// Selects this bot on the Bots tab, without the filters if they hide it.
+    fn go_to(&mut self, index: u32, snap: &Snapshot) {
+        self.tab = Tab::Bots;
+        self.overlay = None;
+        if !self.visible(&snap.bots).iter().any(|b| b.index == index) {
+            self.clear_filters();
+        }
+        self.selected = Some(index);
+        self.detail_scroll = 0;
+    }
+
+    fn clear_filters(&mut self) {
+        self.quick = Quick::default();
+        self.filter_line.clear();
+        self.filter = Filter::default();
+    }
+
+    fn open(&mut self, o: Overlay) {
+        self.overlay = Some(o);
+        self.attention = None;
+        self.help_scroll = 0;
+    }
+
+    fn sort_by(&mut self, key: SortKey) {
+        self.reverse = self.sort == key && !self.reverse;
+        self.sort = key;
+    }
+
+    /// Moves in the open window.
+    fn move_overlay(&mut self, by: isize, snap: &Snapshot) {
+        if self.overlay == Some(Overlay::Help) {
+            self.help_scroll = (self.help_scroll as isize).saturating_add(by).clamp(0, 200) as u16;
+            return;
+        }
+        let list: Vec<u32> = self.tracker.attention(&snap.bots, Instant::now()).iter().map(|(b, _)| b.index).collect();
+        if list.is_empty() {
+            return;
+        }
+        let i = self.attention.and_then(|a| list.iter().position(|b| *b == a)).unwrap_or(0) as isize;
+        self.attention = Some(list[i.saturating_add(by).clamp(0, list.len() as isize - 1) as usize]);
+    }
+
+    /// Handles a click or the wheel.
+    fn mouse(&mut self, m: MouseEvent, snap: &Snapshot) {
+        let at = Position::new(m.column, m.row);
+        let hit = self.hits.iter().rev().find(|(r, _)| r.contains(at)).copied();
+        let wheel: isize = match m.kind {
+            MouseEventKind::ScrollDown => 3,
+            MouseEventKind::ScrollUp => -3,
+            MouseEventKind::Down(MouseButton::Left) => 0,
+            _ => return,
+        };
+        if wheel != 0 {
+            if self.overlay.is_some() {
+                self.move_overlay(wheel.signum(), snap);
+            } else {
+                match hit {
+                    Some((_, Hit::Panel | Hit::Detail(_))) => self.detail_scroll = self.detail_scroll.saturating_add_signed(wheel as i16),
+                    Some((_, Hit::Rows(_) | Hit::Sort(_))) => self.move_selection(&self.visible(&snap.bots), wheel),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        let row = |r: Rect, first: usize| first + (m.row - r.y) as usize;
+        match hit {
+            Some((_, Hit::Tab(t))) => self.tab = t,
+            Some((_, Hit::Detail(t))) => {
+                self.detail_tab = t;
+                self.detail_scroll = 0;
+            }
+            Some((_, Hit::Sort(key))) => self.sort_by(key),
+            Some((r, Hit::Rows(first))) => {
+                if let Some(b) = self.visible(&snap.bots).get(row(r, first)) {
+                    self.selected = Some(b.index);
+                    self.detail_scroll = 0;
+                }
+            }
+            // (`draw_time` keeps it within the groups)
+            Some((r, Hit::Groups(first))) => self.group_sel = row(r, first),
+            Some((_, Hit::Bot(index))) => self.go_to(index, snap),
+            Some((_, Hit::Open(o))) => self.open(o),
+            // a click beside an open window closes it
+            None if self.overlay.is_some() => self.overlay = None,
+            Some((_, Hit::Panel | Hit::Window)) | None => {}
+        }
+    }
+
     /// Handles a key; false to quit.
     fn key(&mut self, k: KeyEvent, snap: &Snapshot) -> bool {
         if let Some(before) = &self.editing {
@@ -115,6 +284,27 @@ impl App {
                 _ => {}
             }
             self.filter = Filter::parse(&self.filter_line);
+            return true;
+        }
+        if self.overlay.is_some() {
+            match k.code {
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return false,
+                KeyCode::Esc | KeyCode::Char('q') => self.overlay = None,
+                KeyCode::Char('?') => self.overlay = if self.overlay == Some(Overlay::Help) { None } else { Some(Overlay::Help) },
+                KeyCode::Char('!') => self.overlay = if self.overlay == Some(Overlay::Attention) { None } else { Some(Overlay::Attention) },
+                KeyCode::Enter if self.overlay == Some(Overlay::Attention) => {
+                    self.move_overlay(0, snap); // (the first one, before any move)
+                    match self.attention {
+                        Some(index) => self.go_to(index, snap),
+                        None => self.overlay = None,
+                    }
+                }
+                _ => {
+                    if let Some(by) = self.motion(k) {
+                        self.move_overlay(by, snap);
+                    }
+                }
+            }
             return true;
         }
         let rows = self.visible(&snap.bots);
@@ -145,10 +335,13 @@ impl App {
             KeyCode::Char('/') => self.editing = Some(self.filter_line.clone()),
             KeyCode::Char('r') => self.quick.race = cycle(&self.quick.race, &distinct(&snap.bots, |b| &b.race)),
             KeyCode::Char('c') => self.quick.class = cycle(&self.quick.class, &distinct(&snap.bots, |b| &b.class)),
-            KeyCode::Esc => {
-                self.quick = Quick::default();
-                self.filter_line.clear();
-                self.filter = Filter::default();
+            KeyCode::Esc => self.clear_filters(),
+            KeyCode::Char('?') => self.open(Overlay::Help),
+            KeyCode::Char('!') => self.open(Overlay::Attention),
+            KeyCode::Char('v') | KeyCode::Char('V') => {
+                self.detail_tab = self.detail_tab.step(if k.code == KeyCode::Char('v') { 1 } else { 3 });
+                self.detail_scroll = 0;
+                self.show_detail = true;
             }
             KeyCode::Char('s') => self.sort = self.sort.next(),
             KeyCode::Char('S') => self.reverse = !self.reverse,
@@ -194,36 +387,82 @@ impl App {
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    theme::init(std::env::var("COLORTERM").ok().as_deref());
     let snap = Arc::new(Mutex::new(Snapshot::default()));
     let wants = Arc::new(Wants::default());
     wants.selected.store(u32::MAX, Relaxed);
-    http::spawn_poller(args.api.clone(), Duration::from_millis(args.every_ms.max(200)), wants.clone(), snap.clone());
+    let wake = http::spawn_poller(args.api.clone(), Duration::from_millis(args.every_ms.max(200)), wants.clone(), snap.clone());
 
     let mut app = App::new(args.api.clone());
+    let started = Instant::now();
+    app.started = Some(started);
+    app.animate = !args.no_animation;
+    app.intro = app.animate.then_some(started + INTRO);
     let mut terminal = ratatui::init();
+    if !args.no_mouse {
+        // (ratatui's own hook puts the rest of the terminal back)
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = execute!(std::io::stdout(), DisableMouseCapture);
+            hook(info);
+        }));
+        let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    }
+    let mut taken = None;
     let result = (|| -> anyhow::Result<()> {
         loop {
-            {
+            let now = Instant::now();
+            let splash = {
                 let s = snap.lock().unwrap_or_else(|e| e.into_inner());
+                if s.fetched_at != taken {
+                    taken = s.fetched_at;
+                    app.tracker.update(&s, now);
+                }
+                if s.error.is_none() && s.fetched_at.is_some() {
+                    app.dismissed = false;
+                }
                 let rows = app.visible(&s.bots);
                 app.sync_selection(&rows);
-                terminal.draw(|f| ui::draw(f, &mut app, &s, &rows))?;
-            }
+                terminal.draw(|f| ui::draw(f, &mut app, &s, &rows, now))?;
+                app.splash(&s, now)
+            };
             let selected = if app.show_detail && app.tab == Tab::Bots { app.selected.unwrap_or(u32::MAX) } else { u32::MAX };
-            wants.selected.store(selected, Relaxed);
-            wants.time.store(app.tab == Tab::Time, Relaxed);
-            if event::poll(Duration::from_millis(200))? {
-                if let Event::Key(k) = event::read()? {
-                    if k.kind == KeyEventKind::Press {
-                        let s = snap.lock().unwrap_or_else(|e| e.into_inner());
-                        if !app.key(k, &s) {
+            let time = app.tab == Tab::Time;
+            if wants.selected.swap(selected, Relaxed) != selected || wants.time.swap(time, Relaxed) != time {
+                let _ = wake.send(());
+            }
+            let moving = app.animate && (splash || app.tracker.pulsing(now));
+            if !event::poll(Duration::from_millis(if moving { 60 } else { 200 }))? {
+                continue;
+            }
+            // (all that waits, then one draw: the wheel sends many)
+            loop {
+                let s = snap.lock().unwrap_or_else(|e| e.into_inner());
+                match event::read()? {
+                    Event::Key(k) if k.kind == KeyEventKind::Press => {
+                        if app.splash(&s, now) {
+                            let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
+                            if k.code == KeyCode::Char('q') || ctrl_c {
+                                return Ok(());
+                            }
+                            (app.intro, app.dismissed) = (None, true);
+                        } else if !app.key(k, &s) {
                             return Ok(());
                         }
                     }
+                    Event::Mouse(m) if !app.splash(&s, now) => app.mouse(m, &s),
+                    _ => {}
+                }
+                drop(s);
+                if !event::poll(Duration::ZERO)? {
+                    break;
                 }
             }
         }
     })();
+    if !args.no_mouse {
+        let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    }
     ratatui::restore();
     result
 }
@@ -268,5 +507,77 @@ mod tests {
         press(&mut app, &snap, KeyCode::Char('J'), KeyModifiers::SHIFT);
         assert_eq!(app.detail_scroll, 3);
         assert!(!press(&mut app, &snap, KeyCode::Char('q'), none));
+    }
+
+    fn at_work(index: u32) -> BotSummary {
+        BotSummary { index, name: format!("Bot{index}"), hp: 100, max_hp: 100, conn: aion_botview::Conn::InWorld, ..Default::default() }
+    }
+
+    /// `!` lists who needs a look, `Enter` goes there even past a filter; `Esc` closes a window
+    /// before it clears filters.
+    #[test]
+    fn windows() {
+        let snap = Snapshot { bots: vec![at_work(1), BotSummary { hp: 5, ..at_work(2) }, BotSummary { dead: true, ..at_work(3) }], ..Default::default() };
+        let mut app = App::new(String::new());
+        let none = KeyModifiers::NONE;
+        app.filter_line = "Bot1".into();
+        app.filter = Filter::parse("Bot1");
+        press(&mut app, &snap, KeyCode::Char('?'), none);
+        assert_eq!(app.overlay, Some(Overlay::Help));
+        press(&mut app, &snap, KeyCode::Esc, none);
+        assert!(app.overlay.is_none() && !app.filter.is_empty());
+        press(&mut app, &snap, KeyCode::Char('!'), none);
+        press(&mut app, &snap, KeyCode::Char('j'), none);
+        press(&mut app, &snap, KeyCode::Enter, none);
+        assert_eq!((app.selected, app.overlay), (Some(2), None), "the dead one, then the hurt one");
+        assert!(app.filter.is_empty(), "it was hidden");
+        press(&mut app, &snap, KeyCode::Char('!'), none);
+        press(&mut app, &snap, KeyCode::Enter, none);
+        assert_eq!(app.selected, Some(3));
+        press(&mut app, &snap, KeyCode::Char('V'), none);
+        assert_eq!(app.detail_tab, DetailTab::History);
+    }
+
+    #[test]
+    fn clicks() {
+        let snap = Snapshot { bots: (0..50).map(at_work).collect(), ..Default::default() };
+        let mut app = App::new(String::new());
+        app.hits = vec![(Rect::new(0, 0, 10, 1), Hit::Tab(Tab::Time)), (Rect::new(0, 5, 40, 10), Hit::Rows(20)), (Rect::new(0, 4, 5, 1), Hit::Sort(SortKey::Level)), (Rect::new(50, 5, 20, 10), Hit::Panel)];
+        let mouse = |app: &mut App, kind, column, row| {
+            app.sync_selection(&app.visible(&snap.bots));
+            app.mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }, &snap)
+        };
+        let click = MouseEventKind::Down(MouseButton::Left);
+        mouse(&mut app, click, 3, 7);
+        assert_eq!(app.selected, Some(22));
+        mouse(&mut app, MouseEventKind::ScrollDown, 3, 7);
+        assert_eq!(app.selected, Some(25));
+        mouse(&mut app, MouseEventKind::ScrollDown, 55, 7);
+        assert_eq!((app.selected, app.detail_scroll), (Some(25), 3));
+        mouse(&mut app, click, 1, 4);
+        assert_eq!((app.sort, app.reverse), (SortKey::Level, false));
+        mouse(&mut app, click, 1, 4);
+        assert!(app.reverse);
+        mouse(&mut app, click, 1, 0);
+        assert_eq!(app.tab, Tab::Time);
+        mouse(&mut app, click, 79, 40);
+        assert_eq!(app.tab, Tab::Time, "nothing there");
+    }
+
+    /// The opening screen: at the start, and when the bots are gone, until a key; the last data
+    /// stays to be looked at.
+    #[test]
+    fn when_the_opening_screen_shows() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut app = App { intro: Some(at(2)), ..App::new(String::new()) };
+        let mut snap = Snapshot { fetched_at: Some(t0), ..Default::default() };
+        assert!(app.splash(&snap, at(1)) && !app.splash(&snap, at(3)));
+        snap.error = Some("refused".into());
+        assert!(!app.splash(&snap, at(9)) && app.splash(&snap, at(11)));
+        app.dismissed = true;
+        assert!(!app.splash(&snap, at(60)));
+        let app = App::new(String::new());
+        assert!(app.splash(&Snapshot::default(), t0), "nothing yet");
     }
 }

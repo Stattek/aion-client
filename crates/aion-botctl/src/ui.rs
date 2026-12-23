@@ -1,70 +1,242 @@
-//! Drawing the two tabs.
+//! Drawing: the header, the two tabs, and the windows and opening screen over them.
 
 use std::collections::HashSet;
+use std::time::Instant;
 
 use aion_botview::{Activity, BotDetail, BotSummary, Conn, GroupRole, Motion};
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Tabs, Wrap};
+use ratatui::widgets::{Cell, Clear, HighlightSpacing, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::Frame;
 
 use crate::http::Snapshot;
-use crate::model::{archetype, class_label, duration, group_times, GroupBy, TimeGroup};
-use crate::{App, Tab};
+use crate::logo::{ASMODIAN_LARGE, ASMODIAN_MEDIUM, ASMODIAN_MINI, ELYOS_LARGE, ELYOS_MEDIUM, ELYOS_MINI};
+use crate::model::{archetype, class_label, duration, group_times, short, GroupBy, SortKey, TimeGroup};
+use crate::theme::{bar, panel, pulse, rgb, selected, spark, Side, ACCENT, ASMODIAN, BAD, DIM, ELYOS, GOOD, KEY, KINAH, LEADER, MANA, MEMBER, WARN};
+use crate::tracker::{conn_text, name, Event, Trouble, What, METRICS};
+use crate::{App, DetailTab, Hit, Overlay, Tab};
 
-const DIM: Style = Style::new().fg(Color::DarkGray);
-const KEY: Style = Style::new().fg(Color::Cyan);
-const ELYOS: Color = Color::Green;
-const ASMODIAN: Color = Color::Blue;
-const MANA: Color = Color::LightBlue;
-/// Names of group leaders and of other group members.
-const LEADER: Color = Color::Indexed(220);
-const MEMBER: Color = Color::Indexed(87);
-const KINAH: Color = Color::Indexed(220);
+const SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
+/// The logos stand in the header, and the events get a panel, from this size on.
+const BANNER: (u16, u16) = (120, 34);
+/// The latest event gets a line from this height on.
+const EVENT_LINE: u16 = 20;
+/// "doing" keeps this much; columns make room for it (`columns`).
+const DOING: u16 = 24;
 
-pub fn draw(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary]) {
-    let [top, tabs, body, foot] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
-    f.render_widget(Paragraph::new(process_line(app, snap)), top);
-    let titles = vec![Line::from(" 1 Bots "), Line::from(" 2 Time spent ")];
-    let selected = if app.tab == Tab::Bots { 0 } else { 1 };
-    f.render_widget(Tabs::new(titles).select(selected).highlight_style(Style::new().fg(Color::Black).bg(Color::Cyan)).divider(" "), tabs);
+pub fn draw(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], now: Instant) {
+    app.hits.clear();
+    let area = f.area();
+    if app.splash(snap, now) {
+        return draw_splash(f, app, snap, now);
+    }
+    let big = area.width >= BANNER.0 && area.height >= BANNER.1;
+    let events = if big { 5 } else { u16::from(area.height >= EVENT_LINE) };
+    let [top, tabs, body, feed, foot] =
+        Layout::vertical([Constraint::Length(if big { 5 } else { 1 }), Constraint::Length(1), Constraint::Fill(1), Constraint::Length(events), Constraint::Length(1)]).areas(area);
+    if big {
+        draw_banner(f, app, snap, top);
+    } else {
+        f.render_widget(Paragraph::new(header_line(app, snap, top.width, now)), top);
+    }
+    draw_tabs(f, app, snap, big, tabs, now);
     match app.tab {
-        Tab::Bots => draw_bots(f, app, snap, rows, body),
+        Tab::Bots => draw_bots(f, app, snap, rows, body, now),
         Tab::Time => draw_time(f, app, snap, body),
     }
-    f.render_widget(Paragraph::new(footer(app)), foot);
-}
-
-fn process_line(app: &App, snap: &Snapshot) -> Line<'static> {
-    let mut spans = vec![Span::styled(format!("aion-bot {} ", app.addr), Style::new().bold())];
-    match &snap.process {
-        Some(p) => {
-            spans.push(Span::raw(format!(
-                "│ up {} │ bots {} in world {} │ kills {} deaths {} quests {} xp {} │ {} MB",
-                duration(p.uptime_s as f64),
-                p.bots,
-                p.in_world,
-                p.counter("kills"),
-                p.counter("deaths"),
-                p.counter("quests_done"),
-                p.counter("xp"),
-                p.rss_mb
-            )));
-            if let Some(at) = snap.fetched_at {
-                spans.push(Span::styled(format!(" │ {:.1}s ago", at.elapsed().as_secs_f32()), DIM));
-            }
-        }
-        None if snap.error.is_none() => spans.push(Span::styled("connecting…", DIM)),
+    draw_events(f, app, feed, now);
+    f.render_widget(Paragraph::new(footer(app, foot.width)), foot);
+    match app.overlay {
+        Some(Overlay::Help) => draw_help(f, app),
+        Some(Overlay::Attention) => draw_attention(f, app, snap, now),
         None => {}
     }
+}
+
+/// `area`'s middle, at most `w` by `h`.
+fn middle(area: Rect, w: u16, h: u16) -> Rect {
+    let (w, h) = (w.min(area.width), h.min(area.height));
+    Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
+}
+
+fn width(spans: &[Span]) -> usize {
+    spans.iter().map(Span::width).sum()
+}
+
+fn spinner(app: &App, now: Instant) -> &'static str {
+    let ms = app.started.filter(|_| app.animate).map_or(0, |t| now.duration_since(t).as_millis() as usize);
+    SPINNER[ms / 120 % SPINNER.len()]
+}
+
+/// Both sides' logos, as big as fits, with a band of light passing over them.
+fn draw_splash(f: &mut Frame, app: &App, snap: &Snapshot, now: Instant) {
+    let area = f.area();
+    let t = app.started.filter(|_| app.animate).map(|t| now.duration_since(t).as_secs_f32());
+    let sizes = [(&ELYOS_LARGE, &ASMODIAN_LARGE, 8), (&ELYOS_MEDIUM, &ASMODIAN_MEDIUM, 6)];
+    let fit = sizes.into_iter().find(|(e, a, gap)| area.width >= e.width() + a.width() + gap && area.height >= e.height().max(a.height()) + 5);
+    let mut text = Vec::new();
+    let mut spread = "A I O N   B O T S";
+    let mut top = area;
+    if let Some((e, a, gap)) = fit {
+        let tall = e.height().max(a.height());
+        let all = middle(area, e.width() + a.width() + gap, tall + 5);
+        for (logo, side, x, wait) in [(e, Side::Elyos, all.x, 0.0), (a, Side::Asmodian, all.right() - a.width(), 0.35)] {
+            // across in about a second, every two and a half
+            let light = t.map(|t| (t - wait).max(0.0) % 2.5 * 75.0 - 8.0);
+            let at = Rect::new(x, all.y + (tall - logo.height()) / 2, logo.width(), logo.height());
+            f.render_widget(Paragraph::new(logo.lines(side, light)), at);
+        }
+        top = Rect::new(area.x, all.y + tall + 1, area.width, 4.min(area.bottom() - all.y - tall - 1));
+        text.push(Line::from(vec![Span::styled("ELYOS", Style::new().fg(ELYOS).bold()), Span::styled("   ⚔   ", Style::new().fg(KINAH)), Span::styled("ASMODIANS", Style::new().fg(ASMODIAN).bold())]));
+    } else if area.width < 20 {
+        spread = "AION BOTS";
+    }
+    text.push(Line::styled(spread, Style::new().fg(KINAH).bold()));
+    let state = match (&snap.error, snap.fetched_at) {
+        (Some(e), at) => {
+            let shown = if at.is_some() { "any key: the last data" } else { "start them with: make run" };
+            text.push(Line::from(vec![Span::styled(format!("{} waiting for the bots  ", spinner(app, now)), Style::new().fg(WARN)), Span::styled(shown, DIM)]));
+            Line::styled(e.clone(), DIM)
+        }
+        (None, None) => Line::styled(format!("{} connecting to {}", spinner(app, now), app.addr), DIM),
+        (None, Some(_)) => Line::styled(format!("{} bots", snap.bots.len()), DIM),
+    };
+    text.push(state);
+    let at = if fit.is_some() { top } else { middle(top, top.width, text.len() as u16) };
+    f.render_widget(Paragraph::new(text).alignment(Alignment::Center), at);
+}
+
+/// How a side is doing: its bots in the world and in all, their average level, how many are dead.
+struct SideStats {
+    online: usize,
+    all: usize,
+    level: f64,
+    dead: usize,
+}
+
+fn side_stats(bots: &[BotSummary], side: Side) -> SideStats {
+    let of: Vec<&BotSummary> = bots.iter().filter(|b| b.race == side.name()).collect();
+    let on: Vec<&&BotSummary> = of.iter().filter(|b| b.conn == Conn::InWorld).collect();
+    let levels: f64 = on.iter().map(|b| b.level as f64).sum();
+    SideStats { online: on.len(), all: of.len(), level: levels / on.len().max(1) as f64, dead: on.iter().filter(|b| b.dead).count() }
+}
+
+/// The big header: a side's logo and numbers at either end, the run's rates in the middle.
+fn draw_banner(f: &mut Frame, app: &App, snap: &Snapshot, area: Rect) {
+    let [e_logo, e, _, mid, _, a, a_logo] = Layout::horizontal([
+        Constraint::Length(ELYOS_MINI.width()),
+        Constraint::Length(17),
+        Constraint::Length(2),
+        Constraint::Fill(1),
+        Constraint::Length(2),
+        Constraint::Length(17),
+        Constraint::Length(ASMODIAN_MINI.width()),
+    ])
+    .areas(area);
+    for (logo, side, logo_at, at, align) in [(&ELYOS_MINI, Side::Elyos, e_logo, e, Alignment::Left), (&ASMODIAN_MINI, Side::Asmodian, a_logo, a, Alignment::Right)] {
+        f.render_widget(Paragraph::new(logo.lines(side, None)), logo_at);
+        let s = side_stats(&snap.bots, side);
+        let title = if side == Side::Elyos { "ELYOS" } else { "ASMODIANS" };
+        let text = vec![
+            Line::styled(title, Style::new().fg(side.color()).bold()),
+            Line::from(vec![Span::raw(s.online.to_string()).bold(), Span::styled(format!(" of {} online", s.all), DIM)]),
+            Line::from(vec![Span::styled("level ", DIM), Span::raw(if s.online > 0 { format!("{:.1}", s.level) } else { "-".into() })]),
+            if s.dead > 0 { Line::styled(format!("{} dead", s.dead), Style::new().fg(BAD).bold()) } else { Line::styled("none dead", DIM) },
+        ];
+        f.render_widget(Paragraph::new(text).alignment(align), at);
+    }
+    let graph = (mid.width as usize).saturating_sub(34).min(60);
+    let mut lines = vec![Line::from(Span::styled(format!("{:<9}{:>9}  {:<graph$} {:>13}", "", "per hour", "last 10 minutes", "this run"), DIM))];
+    for (i, (key, label)) in METRICS.iter().enumerate() {
+        let (per_hour, total, points) = app.tracker.metric(i);
+        lines.push(Line::from(vec![
+            Span::styled(format!("{label:<9}"), DIM),
+            Span::styled(format!("{:>9}", short(per_hour)), Style::new().fg(metric_color(key)).bold()),
+            Span::styled(format!("  {:<graph$}", spark(&points, graph)), Style::new().fg(metric_color(key))),
+            Span::raw(format!(" {:>13}", short(total as f64))),
+        ]));
+    }
+    f.render_widget(Paragraph::new(lines), mid);
+}
+
+fn metric_color(key: &str) -> Color {
+    match key {
+        "xp" => KINAH,
+        "quests_done" => GOOD,
+        "deaths" => BAD,
+        _ => ACCENT,
+    }
+}
+
+/// Connected or not, for how long, how fresh, how big.
+fn status_spans(app: &App, snap: &Snapshot, now: Instant) -> Vec<Span<'static>> {
     if let Some(e) = &snap.error {
-        spans.push(Span::styled(format!(" │ not reachable: {e}"), Style::new().fg(Color::Red)));
+        return vec![Span::styled("● ", Style::new().fg(BAD)), Span::styled(format!("not reachable: {e} "), Style::new().fg(BAD))];
+    }
+    let Some(p) = &snap.process else { return vec![Span::styled(format!("{} connecting… ", spinner(app, now)), DIM)] };
+    let age = snap.fetched_at.map_or(0.0, |t| now.duration_since(t).as_secs_f32());
+    let fresh = if age > 3.0 { WARN } else { GOOD };
+    let mut spans = vec![Span::styled("● ", Style::new().fg(fresh)), Span::raw(format!("{}/{} in world", p.in_world, p.bots)), Span::styled(format!("  up {}", duration(p.uptime_s as f64)), DIM)];
+    if age > 3.0 {
+        spans.push(Span::styled(format!("  {age:.0}s old"), Style::new().fg(WARN)));
+    }
+    spans
+}
+
+/// The header of a small terminal: what fits, the most important first.
+fn header_line(app: &App, snap: &Snapshot, max: u16, now: Instant) -> Line<'static> {
+    let mut spans = status_spans(app, snap, now);
+    let mut parts: Vec<Vec<Span>> = Vec::new();
+    for (i, (key, label)) in METRICS.iter().enumerate() {
+        let (per_hour, ..) = app.tracker.metric(i);
+        parts.push(vec![Span::styled(format!("  {label} "), DIM), Span::styled(format!("{}/h", short(per_hour)), Style::new().fg(metric_color(key)).bold())]);
+    }
+    for side in [Side::Elyos, Side::Asmodian] {
+        let s = side_stats(&snap.bots, side);
+        parts.push(vec![Span::styled(format!("  {} ", side.name()), Style::new().fg(side.color())), Span::raw(format!("{}/{}", s.online, s.all))]);
+    }
+    for p in parts {
+        if width(&spans) + width(&p) > max as usize {
+            break;
+        }
+        spans.extend(p);
     }
     Line::from(spans)
 }
 
-fn footer(app: &App) -> Line<'static> {
+fn draw_tabs(f: &mut Frame, app: &mut App, snap: &Snapshot, status: bool, area: Rect, now: Instant) {
+    let trouble = app.tracker.attention(&snap.bots, now).len();
+    let on = Style::new().fg(rgb([16, 20, 32])).bg(ACCENT).bold();
+    let tab = |t: Tab| if app.tab == t { on } else { DIM };
+    let need = if trouble > 0 { Style::new().fg(rgb([24, 16, 16])).bg(WARN).bold() } else { DIM };
+    let look = match trouble {
+        0 => " ! all well ".to_string(),
+        1 => " ! 1 needs a look ".to_string(),
+        n => format!(" ! {n} need a look "),
+    };
+    let mut spans = Vec::new();
+    let mut x = area.x;
+    for (text, style, hit) in [(" 1 Bots ".to_string(), tab(Tab::Bots), Hit::Tab(Tab::Bots)), (" 2 Time spent ".into(), tab(Tab::Time), Hit::Tab(Tab::Time)), (look, need, Hit::Open(Overlay::Attention))] {
+        let w = text.len() as u16;
+        app.hits.push((Rect::new(x, area.y, w, 1).intersection(area), hit));
+        x += w + 1;
+        spans.push(Span::styled(text, style));
+        spans.push(Span::raw(" "));
+    }
+    if status {
+        let mut s = status_spans(app, snap, now);
+        if let Some(p) = &snap.process {
+            s.push(Span::styled(format!("  {} MB  {}", p.rss_mb, app.addr), DIM));
+        }
+        let room = (area.width as usize).saturating_sub(width(&spans));
+        spans.push(Span::raw(" ".repeat(room.saturating_sub(width(&s) + 1))));
+        spans.extend(s);
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn footer(app: &App, max: u16) -> Line<'static> {
     if app.editing.is_some() {
         return Line::from(vec![
             Span::styled("filter: ", KEY),
@@ -73,37 +245,73 @@ fn footer(app: &App) -> Line<'static> {
             Span::styled("   race: class: lvl:20-30 hp:<50 mp: map: act: conn: or text │ Enter keep, Esc undo", DIM),
         ]);
     }
-    let keys: &[(&str, &str)] = match app.tab {
-        Tab::Bots => &[("q", "quit"), ("Tab l", "time"), ("j k", "select"), ("g G", "top/bottom"), ("^d ^u", "half page"), ("/", "filter"), ("r c", "race/class"), ("Esc", "clear"), ("s S", "sort/reverse"), ("d", "detail"), ("J K", "scroll")],
-        Tab::Time => &[("q", "quit"), ("Tab h", "bots"), ("b", "group by"), ("j k g G", "group"), ("f", "use bot filter"), ("/", "filter"), ("r c", "race/class"), ("Esc", "clear")],
+    let keys: &[(&str, &str)] = match (app.overlay, app.tab) {
+        (Some(Overlay::Help), _) => &[("Esc", "close"), ("j k", "scroll")],
+        (Some(Overlay::Attention), _) => &[("Enter", "go to it"), ("j k", "select"), ("Esc", "close")],
+        (None, Tab::Bots) => &[("?", "help"), ("!", "needs a look"), ("/", "filter"), ("s", "sort"), ("v", "detail view"), ("j k", "select"), ("Tab", "time"), ("q", "quit")],
+        (None, Tab::Time) => &[("?", "help"), ("b", "group by"), ("f", "use bot filter"), ("j k", "group"), ("Tab", "bots"), ("q", "quit")],
     };
     let mut spans = Vec::new();
     for (k, what) in keys {
-        spans.push(Span::styled(format!(" {k} "), KEY));
-        spans.push(Span::raw(format!("{what} ")));
+        let part = [Span::styled(format!(" {k} "), KEY), Span::styled(format!("{what} "), DIM)];
+        if width(&spans) + width(&part) > max as usize {
+            break;
+        }
+        spans.extend(part);
     }
     Line::from(spans)
 }
 
-/// `████░░░░ 62` in `width` cells of bar.
-fn bar(p: u32, width: usize, color: Color) -> Line<'static> {
-    let filled = (p as usize * width).div_ceil(100).min(width);
-    Line::from(vec![
-        Span::styled("█".repeat(filled), Style::new().fg(color)),
-        Span::styled("░".repeat(width - filled), DIM),
-        Span::raw(format!(" {p:>3}")),
-    ])
+fn event_line(e: &Event, now: Instant) -> Line<'static> {
+    let (sign, color, text) = match &e.what {
+        What::Died => ("✖", BAD, "died".to_string()),
+        What::Level(l) => ("▲", KINAH, format!("reached level {l}")),
+        What::Lost(why) => ("●", WARN, why.clone()),
+        What::Back => ("●", GOOD, "back in the world".to_string()),
+    };
+    let ago = duration(now.duration_since(e.at).as_secs_f64());
+    Line::from(vec![Span::styled(format!(" {ago:>6} "), DIM), Span::styled(format!("{sign} "), Style::new().fg(color)), Span::raw(e.name.clone()).bold(), Span::styled(format!(" {text}"), Style::new().fg(color))])
 }
 
-/// `HP ████░ 85%`: a labelled bar of `width` cells.
+/// The latest events: one line, or a panel with as many columns as fit. A click goes to the bot.
+fn draw_events(f: &mut Frame, app: &mut App, area: Rect, now: Instant) {
+    if area.height == 0 {
+        return;
+    }
+    let (inner, columns) = if area.height > 1 {
+        let block = panel(" events ");
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        (inner, (inner.width / 44).max(1))
+    } else {
+        (area, 1)
+    };
+    if app.tracker.events.is_empty() {
+        f.render_widget(Paragraph::new(Line::styled(" no deaths, level-ups or lost connections since this view started", DIM)), inner);
+        return;
+    }
+    let w = inner.width / columns;
+    for (i, e) in app.tracker.events.iter().rev().take((columns * inner.height) as usize).enumerate() {
+        let (column, row) = (i as u16 / inner.height, i as u16 % inner.height);
+        let at = Rect::new(inner.x + column * w, inner.y + row, w.saturating_sub(1), 1);
+        f.render_widget(Paragraph::new(event_line(e, now)), at);
+        app.hits.push((at, Hit::Bot(e.index)));
+    }
+}
+
+/// `████▎   62`: a bar with its percentage.
+fn percent_bar(p: u32, width: usize, color: Color) -> Line<'static> {
+    let mut spans = bar(p as f64, width, color);
+    spans.push(Span::raw(format!(" {p:>3}")));
+    Line::from(spans)
+}
+
+/// `HP ████▎ 85%`: a labelled bar of `width` cells.
 fn gauge(label: &'static str, p: u32, width: usize, color: Color) -> Vec<Span<'static>> {
-    let filled = (p as usize * width).div_ceil(100).min(width);
-    vec![
-        Span::styled(format!("{label} "), DIM),
-        Span::styled("█".repeat(filled), Style::new().fg(color)),
-        Span::styled("░".repeat(width - filled), DIM),
-        Span::styled(format!(" {p:>3}%"), Style::new().fg(color)),
-    ]
+    let mut spans = vec![Span::styled(format!("{label} "), DIM)];
+    spans.extend(bar(p as f64, width, color));
+    spans.push(Span::styled(format!(" {p:>3}%"), Style::new().fg(color)));
+    spans
 }
 
 /// Each activity's own color (256-color palette: 16 colors aren't enough for 19). Errands to
@@ -155,7 +363,7 @@ pub fn map_color(map_type: &str) -> Option<Color> {
         "ASMODAE" => Some(ASMODIAN),
         "ELYSEA" => Some(ELYOS),
         "ABYSS" => Some(Color::Indexed(211)),
-        "BALAUREA" => Some(Color::Red),
+        "BALAUREA" => Some(BAD),
         _ => None,
     }
 }
@@ -192,30 +400,44 @@ fn class_span(class: &str, width: usize) -> Span<'static> {
 
 fn hp_color(p: u32) -> Color {
     match p {
-        0..=29 => Color::Red,
-        30..=59 => Color::Yellow,
-        _ => Color::Green,
+        0..=29 => BAD,
+        30..=59 => WARN,
+        _ => GOOD,
     }
 }
 
+fn race_color(race: &str) -> Option<Color> {
+    [Side::Elyos, Side::Asmodian].into_iter().find(|s| s.name() == race).map(Side::color)
+}
+
 fn filter_line(app: &App, shown: usize, total: usize) -> Line<'static> {
-    let mut spans = vec![Span::styled(format!(" {shown}/{total} shown "), Style::new().bold())];
-    let quick = |label: &str, v: &Option<String>| format!("│ {label}: {} ", v.as_deref().unwrap_or("all"));
-    spans.push(Span::raw(quick("race", &app.quick.race)));
-    spans.push(Span::raw(quick("class", &app.quick.class.as_deref().map(class_label))));
-    spans.push(Span::raw(format!("│ sort: {} {} ", app.sort.name(), if app.reverse { "↓" } else { "↑" })));
+    let mut spans = vec![Span::raw(format!(" {shown}")).bold(), Span::styled(format!(" of {total} bots"), DIM)];
+    let mut part = |label: &str, v: String, set: bool| {
+        spans.push(Span::styled(format!("   {label} "), DIM));
+        spans.push(Span::styled(v, if set { KEY } else { Style::new() }));
+    };
+    part("race", app.quick.race.clone().unwrap_or("all".into()), app.quick.race.is_some());
+    part("class", app.quick.class.as_deref().map_or("all".into(), class_label), app.quick.class.is_some());
+    part("sort", format!("{} {}", app.sort.name(), arrow(app)), false);
     if !app.filter_line.is_empty() {
-        spans.push(Span::raw("│ filter: "));
-        spans.push(Span::styled(app.filter_line.clone(), KEY));
-        spans.push(Span::raw(" "));
+        part("filter", app.filter_line.clone(), true);
     }
     if !app.filter.bad.is_empty() {
-        spans.push(Span::styled(format!("│ not understood: {}", app.filter.bad.join(" ")), Style::new().fg(Color::Red)));
+        spans.push(Span::styled(format!("   not understood: {}", app.filter.bad.join(" ")), Style::new().fg(BAD)));
     }
     Line::from(spans)
 }
 
-fn draw_bots(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], area: Rect) {
+/// ↑ the smallest first, ↓ the biggest.
+fn arrow(app: &App) -> &'static str {
+    if app.reverse != app.sort.biggest_first() {
+        "↓"
+    } else {
+        "↑"
+    }
+}
+
+fn draw_bots(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], area: Rect, now: Instant) {
     let [info, rest] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
     f.render_widget(Paragraph::new(filter_line(app, rows.len(), snap.bots.len())), info);
     let (table_area, detail_area) = if !app.show_detail {
@@ -228,156 +450,279 @@ fn draw_bots(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary],
         (a, Some(b))
     };
     app.page = table_area.height.saturating_sub(3) as usize;
-    draw_table(f, &mut app.table, app.sort.name(), app.reverse, rows, table_area);
+    draw_table(f, app, rows, table_area, now);
     if let Some(area) = detail_area {
-        let selected = app.selected.and_then(|i| rows.iter().find(|b| b.index == i));
-        let detail = snap.detail.as_ref().filter(|d| Some(d.summary.index) == app.selected);
-        let lines = match (detail, selected) {
-            (Some(d), row) => detail_lines(d, row.unwrap_or(&d.summary)),
-            (None, Some(b)) => {
-                let mut l = summary_lines(b);
-                l.push(Line::styled("loading details…", DIM));
-                l
-            }
-            (None, None) => vec![Line::styled("no bot selected", DIM)],
-        };
-        let title = selected.map(|b| format!(" {} ({}) ", if b.name.is_empty() { &b.account } else { &b.name }, b.index)).unwrap_or_default();
-        f.render_widget(Paragraph::new(lines).block(Block::bordered().title(title)).wrap(Wrap { trim: false }).scroll((app.detail_scroll, 0)), area);
+        draw_detail(f, app, snap, rows, area, now);
     }
 }
 
-fn draw_table(f: &mut Frame, state: &mut TableState, sort: &str, reverse: bool, rows: &[BotSummary], area: Rect) {
-    let cols = ["n", "name", "race", "class", "lvl", "map", "hp", "mp", "fp", "activity", "doing"];
-    let header = Row::new(cols.iter().map(|c| {
-        let sorted = *c == sort;
-        let text = if sorted { format!("{c}{}", if reverse { "↓" } else { "↑" }) } else { c.to_string() };
-        Cell::from(text).style(if sorted { Style::new().fg(Color::Cyan).bold() } else { Style::new().bold() })
-    }));
-    let body = rows.iter().map(|b| {
-        let offline = !matches!(b.conn, Conn::InWorld);
-        let hp = b.hp_pct();
-        let fp = if b.max_fp == 0 {
-            Line::raw("")
-        } else {
-            Line::from(vec![
-                Span::raw(format!("{:>3}/{:<3}", b.fp, b.max_fp)),
-                if b.flying { Span::styled(" ✈", Style::new().fg(Color::Cyan)) } else { Span::raw("") },
-            ])
-        };
-        let race = match b.race.as_str() {
-            "Elyos" => Span::styled("Ely", Style::new().fg(ELYOS)),
-            "Asmodian" => Span::styled("Asm", Style::new().fg(ASMODIAN)),
-            r => Span::raw(r.to_string()),
-        };
-        let doing = if offline { b.conn.label().to_string() } else { b.doing.clone() };
-        let row = Row::new(vec![
-            Cell::from(b.index.to_string()),
-            Cell::from(Line::from(name_span(b))),
-            Cell::from(Line::from(race)),
-            Cell::from(Line::from(class_span(&b.class, 0))),
-            Cell::from(format!("{:>3}", b.level)),
-            Cell::from(Line::from(map_span(b, b.map_name.clone()))),
-            Cell::from(if offline { Line::raw("") } else { bar(hp, 6, hp_color(hp)) }),
-            Cell::from(if offline { Line::raw("") } else { bar(b.mp_pct(), 6, MANA) }),
-            Cell::from(fp),
-            Cell::from(Line::from(activity_span(b.activity))),
-            Cell::from(doing),
-        ]);
-        if offline {
-            row.style(DIM)
-        } else if b.dead {
-            row.style(Style::new().fg(Color::Red))
-        } else {
-            row
-        }
-    });
-    let widths = [
-        Constraint::Length(4),
-        Constraint::Length(13),
-        Constraint::Length(4),
-        Constraint::Length(13),
-        Constraint::Length(4),
-        Constraint::Length(16),
-        Constraint::Length(10),
-        Constraint::Length(10),
-        Constraint::Length(9),
-        Constraint::Length(12),
-        Constraint::Fill(1),
-    ];
-    let table = Table::new(body, widths)
-        .header(header)
-        .block(Block::bordered().title(" bots "))
-        .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
-        .highlight_symbol("▶");
-    f.render_stateful_widget(table, area, state);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Column {
+    Index,
+    Name,
+    Race,
+    Class,
+    Level,
+    Map,
+    Hp,
+    Mp,
+    Flight,
+    Deaths,
+    Xp,
+    Activity,
+    Doing,
 }
 
-fn kv(k: &str, v: String) -> Line<'static> {
-    Line::from(vec![Span::styled(format!("{k:<9}"), DIM), Span::raw(v)])
+impl Column {
+    /// From left to right, with their widths (`Doing` takes the rest).
+    const ALL: [(Column, u16); 13] = [
+        (Column::Index, 4),
+        (Column::Name, 13),
+        (Column::Race, 5),
+        (Column::Class, 12),
+        (Column::Level, 4),
+        (Column::Map, 14),
+        (Column::Hp, 10),
+        (Column::Mp, 10),
+        (Column::Flight, 9),
+        (Column::Deaths, 7),
+        (Column::Xp, 6),
+        (Column::Activity, 12),
+        (Column::Doing, 0),
+    ];
+    /// Which go first when it gets narrow.
+    const SPARE: [Column; 11] =
+        [Column::Flight, Column::Mp, Column::Xp, Column::Race, Column::Map, Column::Class, Column::Deaths, Column::Level, Column::Activity, Column::Index, Column::Hp];
+
+    fn title(self) -> &'static str {
+        match self {
+            Column::Mp => "mp",
+            Column::Flight => "flight",
+            Column::Doing => "doing",
+            c => c.sort().map_or("", SortKey::name),
+        }
+    }
+
+    fn sort(self) -> Option<SortKey> {
+        Some(match self {
+            Column::Index => SortKey::Index,
+            Column::Name => SortKey::Name,
+            Column::Race => SortKey::Race,
+            Column::Class => SortKey::Class,
+            Column::Level => SortKey::Level,
+            Column::Map => SortKey::Map,
+            Column::Hp => SortKey::Hp,
+            Column::Deaths => SortKey::Deaths,
+            Column::Xp => SortKey::Xp,
+            Column::Activity => SortKey::Activity,
+            Column::Mp | Column::Flight | Column::Doing => return None,
+        })
+    }
+}
+
+/// The columns that leave `DOING` cells for "doing" in `width`, and their widths. `counts`: whether
+/// the bots tell their deaths and experience (an older aion-bot doesn't).
+fn columns(width: u16, counts: bool) -> Vec<(Column, u16)> {
+    let mut shown: Vec<(Column, u16)> = Column::ALL.into_iter().filter(|(c, _)| counts || !matches!(c, Column::Deaths | Column::Xp)).collect();
+    let used = |shown: &[(Column, u16)]| shown.iter().map(|(_, w)| w + 1).sum::<u16>() - 1;
+    for spare in Column::SPARE {
+        if used(&shown) + DOING <= width {
+            break;
+        }
+        shown.retain(|(c, _)| *c != spare);
+    }
+    let rest = width.saturating_sub(used(&shown));
+    shown.iter().map(|&(c, w)| (c, if c == Column::Doing { rest } else { w })).collect()
+}
+
+fn cell(c: Column, b: &BotSummary) -> Line<'static> {
+    let offline = b.conn != Conn::InWorld;
+    match c {
+        Column::Index => Line::styled(b.index.to_string(), DIM),
+        Column::Name => Line::from(name_span(b)),
+        Column::Race => Line::from(Span::styled(b.race.chars().take(3).collect::<String>(), race_color(&b.race).map_or(Style::new(), |c| Style::new().fg(c)))),
+        Column::Class => Line::from(class_span(&b.class, 0)),
+        Column::Level if b.level == 0 => Line::raw(""),
+        Column::Level => Line::raw(format!("{:>3}", b.level)),
+        Column::Map => Line::from(map_span(b, b.map_name.clone())),
+        Column::Hp | Column::Mp | Column::Flight if offline => Line::raw(""),
+        Column::Hp => percent_bar(b.hp_pct(), 6, hp_color(b.hp_pct())),
+        Column::Mp => percent_bar(b.mp_pct(), 6, MANA),
+        Column::Flight if b.max_fp == 0 => Line::raw(""),
+        Column::Flight => Line::from(vec![Span::raw(format!("{:>3}/{:<3}", b.fp, b.max_fp)), if b.flying { Span::styled(" ✈", Style::new().fg(ACCENT)) } else { Span::raw("") }]),
+        Column::Deaths => match b.deaths.unwrap_or(0) {
+            0 => Line::styled(format!("{:>6}", "-"), DIM),
+            n => Line::raw(format!("{n:>6}")),
+        },
+        Column::Xp => Line::raw(format!("{:>6}", b.xp_gained.map(|x| short(x as f64)).unwrap_or_default())),
+        Column::Activity => Line::from(activity_span(b.activity)),
+        Column::Doing => Line::raw(if offline { b.conn.label().to_string() } else { b.doing.clone() }),
+    }
+}
+
+fn draw_table(f: &mut Frame, app: &mut App, rows: &[BotSummary], area: Rect, now: Instant) {
+    let block = panel(" bots ");
+    let inner = block.inner(area);
+    let cols = columns(inner.width.saturating_sub(1), rows.iter().any(|b| b.deaths.is_some()));
+    let header = Row::new(cols.iter().map(|(c, _)| {
+        if c.sort() == Some(app.sort) {
+            Cell::from(format!("{}{}", c.title(), arrow(app))).style(KEY)
+        } else {
+            Cell::from(c.title()).style(DIM)
+        }
+    }));
+    let body = rows.iter().map(|b| {
+        let row = Row::new(cols.iter().map(|(c, _)| Cell::from(cell(*c, b))));
+        let style = if b.conn != Conn::InWorld {
+            DIM
+        } else if b.dead {
+            Style::new().fg(BAD)
+        } else {
+            Style::new()
+        };
+        match app.tracker.pulse(b.index, now).filter(|_| app.animate) {
+            Some((What::Died, t)) => row.style(style.patch(pulse([150, 32, 40], t))),
+            Some((_, t)) => row.style(style.patch(pulse([150, 118, 24], t))),
+            None => row.style(style),
+        }
+    });
+    let table = Table::new(body, cols.iter().map(|(_, w)| Constraint::Length(*w)))
+        .header(header)
+        .block(block)
+        .row_highlight_style(selected())
+        .highlight_symbol(Span::styled("▌", Style::new().fg(ACCENT)))
+        .highlight_spacing(HighlightSpacing::Always);
+    f.render_stateful_widget(table, area, &mut app.table);
+    if inner.height == 0 {
+        return;
+    }
+    let list = Rect { y: inner.y + 1, height: (inner.height - 1).min(rows.len().saturating_sub(app.table.offset()) as u16), ..inner };
+    app.hits.push((list, Hit::Rows(app.table.offset())));
+    let mut x = inner.x + 1;
+    for (c, w) in &cols {
+        if let Some(key) = c.sort() {
+            app.hits.push((Rect::new(x, inner.y, *w, 1).intersection(inner), Hit::Sort(key)));
+        }
+        x += w + 1;
+    }
+}
+
+fn draw_detail(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], area: Rect, now: Instant) {
+    let row = app.selected.and_then(|i| rows.iter().find(|b| b.index == i));
+    let detail = snap.detail.as_ref().filter(|d| Some(d.summary.index) == app.selected);
+    let block = panel(row.map(|b| format!(" {} ({}) ", name(b), b.index)).unwrap_or_default());
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    app.hits.push((area, Hit::Panel));
+    let Some(b) = row.or(detail.map(|d| &d.summary)) else {
+        f.render_widget(Paragraph::new(Line::styled("no bot selected", DIM)), inner);
+        return;
+    };
+    let [tabs, text] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(inner);
+    let mut x = tabs.x;
+    let mut spans = Vec::new();
+    for t in DetailTab::ALL {
+        let label = match (t, detail) {
+            (DetailTab::Overview, _) => " Overview ".to_string(),
+            (DetailTab::Group, Some(BotDetail { group: Some(g), .. })) => format!(" Group {} ", g.members.len() + 1),
+            (DetailTab::Group, _) => " Group ".into(),
+            (DetailTab::Effects, Some(d)) if !d.effects.is_empty() => format!(" Effects {} ", d.effects.len()),
+            (DetailTab::Effects, _) => " Effects ".into(),
+            (DetailTab::History, _) => " History ".into(),
+        };
+        app.hits.push((Rect::new(x, tabs.y, label.len() as u16, 1).intersection(tabs), Hit::Detail(t)));
+        x += label.len() as u16;
+        spans.push(Span::styled(label, if t == app.detail_tab { Style::new().fg(ACCENT).bold().underlined() } else { DIM }));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), tabs);
+    let mut lines = match app.detail_tab {
+        DetailTab::Overview => {
+            let trouble = app.tracker.trouble(b, now);
+            let mut l = Vec::new();
+            if !trouble.is_empty() {
+                l.push(trouble_line(&trouble));
+            }
+            l.extend(summary_lines(b));
+            l.extend(detail.map(overview_lines).unwrap_or_default());
+            l
+        }
+        DetailTab::Group => detail.map(group_lines).unwrap_or_default(),
+        DetailTab::Effects => detail.map(effect_lines).unwrap_or_default(),
+        DetailTab::History => {
+            let mut l = detail.map(history_lines).unwrap_or_default();
+            l.push(Line::raw(""));
+            l.push(Line::styled("since this view started", DIM));
+            let events: Vec<Line> = app.tracker.events.iter().rev().filter(|e| e.index == b.index).map(|e| event_line(e, now)).collect();
+            l.extend(if events.is_empty() { vec![Line::styled("  no deaths, level-ups or lost connections", DIM)] } else { events });
+            l
+        }
+    };
+    if detail.is_none() {
+        lines.push(Line::styled(format!("{} loading details…", spinner(app, now)), DIM));
+    }
+    // (about how many rows it takes when wrapped: the end stays in sight)
+    let wide = text.width.max(1) as usize;
+    let tall: usize = lines.iter().map(|l| l.width().div_ceil(wide).max(1)).sum();
+    app.detail_scroll = app.detail_scroll.min(tall.saturating_sub(text.height as usize) as u16);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((app.detail_scroll, 0)), text);
+}
+
+fn trouble_line(t: &[Trouble]) -> Line<'static> {
+    Line::from(vec![Span::styled(" ! ", Style::new().fg(rgb([24, 16, 16])).bg(WARN).bold()), Span::styled(format!(" {}", t.iter().map(Trouble::text).collect::<Vec<_>>().join(", ")), Style::new().fg(WARN))])
+}
+
+fn key(k: &str) -> Span<'static> {
+    Span::styled(format!("{k:<9}"), DIM)
+}
+
+fn kv(k: &str, v: impl Into<String>) -> Line<'static> {
+    Line::from(vec![key(k), Span::raw(v.into())])
 }
 
 /// Everything the bot's table row shows, and more. `b` is the row itself when it is still listed,
 /// so the pane and the row agree even when the detail was fetched a moment earlier.
 fn summary_lines(b: &BotSummary) -> Vec<Line<'static>> {
-    let race = match b.race.as_str() {
-        "Elyos" => Style::new().fg(ELYOS),
-        "Asmodian" => Style::new().fg(ASMODIAN),
-        _ => Style::new(),
-    };
     let role = match b.group_role {
         GroupRole::Leader => "  group leader",
         GroupRole::Member => "  in a group",
         GroupRole::Solo => "",
     };
     let mut l = vec![
-        Line::from(vec![Span::styled(format!("{:<9}", "bot"), DIM), name_span(b), Span::raw(format!("  n {}", b.index)), Span::styled(role, DIM)]),
+        Line::from(vec![key("bot"), name_span(b), Span::raw(format!("  n {}  {}", b.index, b.account)), Span::styled(role, DIM)]),
         Line::from(vec![
-            Span::styled(format!("{:<9}", "who"), DIM),
-            Span::raw(format!("{} ", b.account)),
-            Span::styled(b.race.clone(), race),
+            key("who"),
+            Span::styled(b.race.clone(), race_color(&b.race).map_or(Style::new(), |c| Style::new().fg(c))),
             Span::raw(" "),
             class_span(&b.class, 0),
-            Span::raw(format!(" lvl {}{}", b.level, b.exp_pct.map(|e| format!(" ({e:.1} %)")).unwrap_or_default())),
-        ]),
-        kv(
-            "conn",
-            match &b.conn {
-                Conn::Reconnecting { in_s, last_error } => format!("reconnecting in {in_s} s: {last_error}"),
-                Conn::Stopped { last_error: Some(e) } => format!("stopped: {e}"),
-                c => c.label().to_string(),
-            },
-        ),
-        Line::from(vec![
-            Span::styled(format!("{:<9}", "where"), DIM),
-            map_span(b, b.map_name.clone()),
-            Span::raw(format!(" ({}) {:.0}, {:.0}, {:.0}", b.map_id, b.x, b.y, b.z)),
+            Span::raw(format!(" lvl {}", b.level)),
         ]),
     ];
-    let points = |label: &str, cur: u32, max: u32, p: u32, color: Color| {
-        let mut spans = vec![Span::styled(format!("{label:<9}"), DIM)];
-        spans.extend(bar(p, 10, color).spans);
-        spans.push(Span::styled(format!(" %  {cur}/{max}"), Style::new().fg(color)));
+    if b.conn != Conn::InWorld {
+        l.push(Line::from(vec![key("conn"), Span::styled(conn_text(&b.conn), Style::new().fg(WARN))]));
+    }
+    l.push(Line::from(vec![key("where"), map_span(b, b.map_name.clone()), Span::styled(format!(" ({}) {:.0}, {:.0}, {:.0}", b.map_id, b.x, b.y, b.z), DIM)]));
+    let points = |label: &str, p: f64, text: String, color: Color| {
+        let mut spans = vec![key(label)];
+        spans.extend(bar(p, 20, color));
+        spans.push(Span::styled(format!(" {p:>3.0} %"), Style::new().fg(color)));
+        spans.push(Span::raw(format!("  {text}")));
         Line::from(spans)
     };
-    l.push(points("HP", b.hp, b.max_hp, b.hp_pct(), hp_color(b.hp_pct())));
-    l.push(points("MP", b.mp, b.max_mp, b.mp_pct(), MANA));
-    l.push(kv("DP", b.dp.to_string()));
-    let mut flight = format!("{}/{} s", b.fp, b.max_fp);
-    if b.flying {
-        flight.push_str("  flying");
+    l.push(points("HP", b.hp_pct() as f64, format!("{}/{}", b.hp, b.max_hp), hp_color(b.hp_pct())));
+    l.push(points("MP", b.mp_pct() as f64, format!("{}/{}", b.mp, b.max_mp), MANA));
+    if let Some(e) = b.exp_pct {
+        l.push(points("XP", e as f64, b.xp_gained.map(|x| format!("{} gained", short(x as f64))).unwrap_or_default(), KINAH));
     }
-    l.push(kv("flight", flight));
-    let mut flags = Vec::new();
+    let flying = if b.flying { "  flying" } else { "" };
+    l.push(Line::from(vec![key("flight"), Span::raw(format!("{}/{} s{flying}", b.fp, b.max_fp)), Span::styled("   DP ", DIM), Span::raw(b.dp.to_string())]));
+    let mut now = vec![key("activity"), activity_span(b.activity), Span::raw(format!(" / {}", b.motion.name()))];
     if b.dead {
-        flags.push("dead");
+        now.push(Span::styled("  dead", Style::new().fg(BAD).bold()));
     }
     if b.resting {
-        flags.push("resting");
+        now.push(Span::styled("  resting", DIM));
     }
-    if !flags.is_empty() {
-        l.push(kv("", flags.join(", ")));
-    }
-    l.push(Line::from(vec![Span::styled(format!("{:<9}", "activity"), DIM), activity_span(b.activity), Span::raw(format!(" / {}", b.motion.name()))]));
+    l.push(Line::from(now));
     if !b.focus.is_empty() {
         l.push(kv("focus", b.focus.clone()));
     }
@@ -385,13 +730,25 @@ fn summary_lines(b: &BotSummary) -> Vec<Line<'static>> {
     l
 }
 
-fn detail_lines(d: &BotDetail, row: &BotSummary) -> Vec<Line<'static>> {
-    let mut l = summary_lines(row);
-    if let Some(s) = d.ground_speed {
-        l.push(kv("speed", format!("{s:.1} m/s{}", d.fly_speed.map(|f| format!(", flying {f:.1}")).unwrap_or_default())));
+/// What the AI is up to and what the bot has.
+fn overview_lines(d: &BotDetail) -> Vec<Line<'static>> {
+    let mut l = vec![Line::raw("")];
+    if let Some(t) = &d.target {
+        let mut spans = vec![key("target")];
+        spans.extend(bar(t.hp_pct as f64, 10, BAD));
+        spans.push(Span::raw(format!(" {:>3} %  {} lvl {}, {:.0} m{}", t.hp_pct, t.name, t.level, t.distance, if t.player { " (player)" } else { "" })));
+        l.push(Line::from(spans));
     }
-    l.push(Line::raw(""));
+    if d.targeted_by > 0 {
+        l.push(Line::from(vec![key("aggro"), Span::styled(format!("{} monsters on us", d.targeted_by), Style::new().fg(if d.targeted_by > 1 { BAD } else { WARN }))]));
+    }
+    if let Some((t, ago)) = &d.attacked_by {
+        l.push(kv("hit by", format!("{} lvl {} {} % ({ago} s ago)", t.name, t.level, t.hp_pct)));
+    }
     l.push(kv("state", d.state.clone()));
+    if let Some(g) = &d.goal {
+        l.push(kv("goal", g.clone()));
+    }
     if let Some(t) = &d.task {
         l.push(kv("task", t.clone()));
     }
@@ -401,100 +758,178 @@ fn detail_lines(d: &BotDetail, row: &BotSummary) -> Vec<Line<'static>> {
     if !d.jobs_waiting.is_empty() {
         l.push(kv("waiting", d.jobs_waiting.clone()));
     }
-    if !d.jobs_ran.is_empty() {
-        l.push(kv("jobs ran", d.jobs_ran.clone()));
-    }
-    if let Some(t) = &d.target {
-        l.push(kv("target", format!("{} lvl {} {} % {:.0} m{}", t.name, t.level, t.hp_pct, t.distance, if t.player { " (player)" } else { "" })));
-    }
-    if let Some((t, ago)) = &d.attacked_by {
-        l.push(kv("hit by", format!("{} lvl {} {} % ({ago} s ago)", t.name, t.level, t.hp_pct)));
-    }
-    if d.targeted_by > 0 {
-        l.push(kv("aggro", format!("{} monsters on us", d.targeted_by)));
-    }
-    if let Some(g) = &d.group {
-        l.push(Line::raw(""));
-        let kind = if g.alliance { "alliance" } else { "group" };
-        l.push(Line::from(vec![
-            Span::styled(format!("{:<9}", "group"), DIM),
-            Span::raw(format!("{kind} {}, {} others", g.id, g.members.len())),
-            Span::styled("   ★ leader  ▸ followed  (player) not a bot", DIM),
-        ]));
-        if g.members.iter().all(|m| m.object_id != g.leader) {
-            l.push(Line::styled("  ★ the bot itself leads", DIM));
-        }
-        for m in &g.members {
-            let lead = if m.object_id == g.leader { "★" } else { " " };
-            let followed = if g.following == Some(m.object_id) { "▸" } else { " " };
-            let style = if m.online { Style::new() } else { DIM };
-            let name = if m.name.is_empty() { format!("#{}", m.object_id) } else { m.name.clone() };
-            let name_style = match (m.online, m.object_id == g.leader) {
-                (false, _) => DIM,
-                (true, true) => Style::new().fg(LEADER),
-                (true, false) => Style::new().fg(MEMBER),
-            };
-            let mut spans = vec![
-                Span::raw(format!("  {lead}{followed} ")),
-                Span::styled(format!("{name:<14} "), name_style),
-                if m.online { class_span(&m.class, 13) } else { Span::styled(format!("{:<13}", class_label(&m.class)), DIM) },
-                Span::styled(format!(" {:>2} ", m.level), style),
-            ];
-            if m.online {
-                spans.extend(gauge("HP", m.hp_pct, 5, hp_color(m.hp_pct)));
-                spans.push(Span::raw("  "));
-                spans.extend(gauge("MP", m.mp_pct, 5, MANA));
-                if m.flying {
-                    spans.push(Span::styled("  ✈ flying", Style::new().fg(Color::Cyan)));
-                }
-            } else {
-                spans.push(Span::styled("offline", DIM));
-            }
-            if !m.bot {
-                spans.push(Span::styled("  (player)", style));
-            }
-            l.push(Line::from(spans));
-        }
+    if let Some(sp) = &d.spirit {
+        l.push(kv("spirit", sp.clone()));
     }
     l.push(Line::raw(""));
-    if d.effects.is_empty() {
-        l.push(kv("effects", "none".into()));
-    } else {
-        l.push(kv("effects", String::new()));
-        for e in &d.effects {
-            let color = if e.debuff { Color::Red } else { Color::Green };
-            let left = e.secs_left.map(|s| duration(s as f64)).unwrap_or_else(|| "-".into());
-            l.push(Line::from(vec![
-                Span::styled(format!("  {} ", if e.debuff { "▼" } else { "▲" }), Style::new().fg(color)),
-                Span::styled(format!("{} {}", e.name, e.level), Style::new().fg(color)),
-                Span::styled(format!("  {left}{}", if e.own || e.debuff { "" } else { " (from another)" }), DIM),
-            ]));
+    l.push(Line::from(vec![key("kinah"), Span::styled(d.kinah.to_string(), Style::new().fg(KINAH)), Span::raw(format!("  free slots {}  quests {}", d.free_slots, d.quests_active))]));
+    if let Some(s) = d.ground_speed {
+        l.push(kv("speed", format!("{s:.1} m/s{}", d.fly_speed.map(|f| format!(", flying {f:.1}")).unwrap_or_default())));
+    }
+    if let Some(b) = &d.bind_point {
+        l.push(kv("bound at", b.clone()));
+    }
+    l
+}
+
+fn group_lines(d: &BotDetail) -> Vec<Line<'static>> {
+    let Some(g) = &d.group else { return vec![Line::styled("not in a group", DIM)] };
+    let kind = if g.alliance { "alliance" } else { "group" };
+    let mut l = vec![Line::from(vec![Span::raw(format!("{kind} {}, {} others", g.id, g.members.len())), Span::styled("   ★ leader  ▸ followed  (player) not a bot", DIM)])];
+    if g.members.iter().all(|m| m.object_id != g.leader) {
+        l.push(Line::styled("★ the bot itself leads", DIM));
+    }
+    for m in &g.members {
+        let lead = if m.object_id == g.leader { "★" } else { " " };
+        let followed = if g.following == Some(m.object_id) { "▸" } else { " " };
+        let style = if m.online { Style::new() } else { DIM };
+        let name = if m.name.is_empty() { format!("#{}", m.object_id) } else { m.name.clone() };
+        let name_style = match (m.online, m.object_id == g.leader) {
+            (false, _) => DIM,
+            (true, true) => Style::new().fg(LEADER),
+            (true, false) => Style::new().fg(MEMBER),
+        };
+        let mut spans = vec![
+            Span::raw(format!("{lead}{followed} ")),
+            Span::styled(format!("{name:<14} "), name_style),
+            if m.online { class_span(&m.class, 13) } else { Span::styled(format!("{:<13}", class_label(&m.class)), DIM) },
+            Span::styled(format!(" {:>2} ", m.level), style),
+        ];
+        if m.online {
+            spans.extend(gauge("HP", m.hp_pct, 5, hp_color(m.hp_pct)));
+            spans.push(Span::raw("  "));
+            spans.extend(gauge("MP", m.mp_pct, 5, MANA));
+            if m.map_id != d.summary.map_id {
+                spans.push(Span::styled("  other map", Style::new().fg(WARN)));
+            }
+            if m.flying {
+                spans.push(Span::styled("  ✈ flying", Style::new().fg(ACCENT)));
+            }
+        } else {
+            spans.push(Span::styled("offline", DIM));
         }
+        if !m.bot {
+            spans.push(Span::styled("  (player)", style));
+        }
+        l.push(Line::from(spans));
+    }
+    l
+}
+
+fn effect_lines(d: &BotDetail) -> Vec<Line<'static>> {
+    let mut l = Vec::new();
+    for e in d.effects.iter().filter(|e| e.debuff).chain(d.effects.iter().filter(|e| !e.debuff)) {
+        let style = Style::new().fg(if e.debuff { BAD } else { GOOD });
+        let left = e.secs_left.map(|s| duration(s as f64)).unwrap_or_else(|| "-".into());
+        l.push(Line::from(vec![
+            Span::styled(format!("{left:>7}  "), DIM),
+            Span::styled(format!("{} {} {}", if e.debuff { "▼" } else { "▲" }, e.name, e.level), style),
+            Span::styled(if e.own || e.debuff { "" } else { "  (from another)" }, DIM),
+        ]));
+    }
+    if l.is_empty() {
+        l.push(Line::styled("no effects", DIM));
     }
     if d.abnormals != 0 {
         l.push(kv("abnormal", format!("{:#x}", d.abnormals)));
     }
-    l.push(Line::raw(""));
-    l.push(Line::from(vec![
-        Span::styled(format!("{:<9}", "kinah"), DIM),
-        Span::styled(d.kinah.to_string(), Style::new().fg(KINAH)),
-        Span::raw(format!("  free slots {}  quests {}", d.free_slots, d.quests_active)),
-    ]));
-    l.push(kv("run", format!("kills {} deaths {}  xp {} this session ({})", d.kills, d.deaths, d.xp_gained, duration(d.session_s as f64))));
-    if let Some(b) = &d.bind_point {
-        l.push(kv("bound at", b.clone()));
-    }
-    if let Some(sp) = &d.spirit {
-        l.push(kv("spirit", sp.clone()));
+    l
+}
+
+fn history_lines(d: &BotDetail) -> Vec<Line<'static>> {
+    let hours = (d.session_s as f64 / 3600.0).max(1.0 / 3600.0);
+    let mut l = vec![
+        kv("run", format!("kills {}  deaths {}", d.kills, d.deaths)),
+        kv("session", format!("{}  XP {} ({}/h)", duration(d.session_s as f64), short(d.xp_gained as f64), short(d.xp_gained as f64 / hours))),
+    ];
+    if !d.jobs_ran.is_empty() {
+        l.push(kv("jobs ran", d.jobs_ran.clone()));
     }
     let total: f64 = d.activity_s.values().sum();
     if total > 0.0 {
+        l.push(Line::raw(""));
         let mut a: Vec<(&Activity, &f64)> = d.activity_s.iter().filter(|(_, s)| **s >= 1.0).collect();
         a.sort_by(|x, y| y.1.total_cmp(x.1));
-        let parts: Vec<String> = a.iter().take(6).map(|(k, s)| format!("{} {:.0} %", k.name(), **s * 100.0 / total)).collect();
-        l.push(kv("time", format!("{} of {}", parts.join(", "), duration(total))));
+        for (k, s) in a {
+            let p = s * 100.0 / total;
+            let mut spans = vec![Span::styled(format!("{:<13}", k.name()), Style::new().fg(activity_color(*k)))];
+            spans.extend(bar(p, 20, activity_color(*k)));
+            spans.push(Span::raw(format!(" {p:>3.0} %")));
+            spans.push(Span::styled(format!("  {}", duration(*s)), DIM));
+            l.push(Line::from(spans));
+        }
     }
     l
+}
+
+/// An empty window `w` by `h` in the middle of the screen, and its inside.
+fn window(f: &mut Frame, app: &mut App, title: &str, w: u16, h: u16) -> Rect {
+    let at = middle(f.area(), w, h);
+    let block = panel(title).border_style(Style::new().fg(ACCENT));
+    let inner = block.inner(at);
+    f.render_widget(Clear, at);
+    f.render_widget(block, at);
+    // (nothing behind it can be clicked)
+    app.hits = vec![(at, Hit::Window)];
+    inner
+}
+
+fn draw_attention(f: &mut Frame, app: &mut App, snap: &Snapshot, now: Instant) {
+    let list = app.tracker.attention(&snap.bots, now);
+    let (w, h) = (f.area().width.saturating_sub(4).min(110), (list.len() as u16 + 2).clamp(5, f.area().height.saturating_sub(2).clamp(5, 32)));
+    let at = app.attention.and_then(|i| list.iter().position(|(b, _)| b.index == i)).unwrap_or(0);
+    let inner = window(f, app, &format!(" {} need a look ", list.len()), w, h);
+    if list.is_empty() {
+        let text = vec![Line::styled("✔ all well", Style::new().fg(GOOD).bold()), Line::styled("nobody dead, offline, low on HP, idle for 3 minutes or dying over and over", DIM)];
+        f.render_widget(Paragraph::new(text).alignment(Alignment::Center).wrap(Wrap { trim: true }), inner);
+        return;
+    }
+    let ids: Vec<u32> = list.iter().map(|(b, _)| b.index).collect();
+    let rows = list.iter().map(|(b, t)| {
+        let color = if t[0] >= Trouble::LowHp(0) { WARN } else { BAD };
+        Row::new(vec![
+            Cell::from(Line::styled(b.index.to_string(), DIM)),
+            Cell::from(Line::from(name_span(b))),
+            Cell::from(Line::styled(t.iter().map(Trouble::text).collect::<Vec<_>>().join(", "), Style::new().fg(color))),
+            Cell::from(Line::styled(if b.conn == Conn::InWorld { b.doing.clone() } else { String::new() }, DIM)),
+        ])
+    });
+    let table = Table::new(rows, [Constraint::Length(4), Constraint::Length(13), Constraint::Fill(1), Constraint::Fill(1)])
+        .row_highlight_style(selected())
+        .highlight_symbol(Span::styled("▌", Style::new().fg(ACCENT)))
+        .highlight_spacing(HighlightSpacing::Always);
+    let mut state = TableState::default().with_selected(Some(at));
+    f.render_stateful_widget(table, inner, &mut state);
+    for (row, index) in (0..inner.height).zip(ids.into_iter().skip(state.offset())) {
+        app.hits.push((Rect { y: inner.y + row, height: 1, ..inner }, Hit::Bot(index)));
+    }
+}
+
+const HELP: &[(&str, &[(&str, &str)])] = &[
+    ("Everywhere", &[("?", "this help"), ("!", "bots that need a look; Enter goes there"), ("Tab, 1 2, h l", "switch tabs"), ("/", "filter line: Enter keeps, Esc undoes"), ("r  c", "next race / class"), ("Esc", "clear all filters"), ("q, Ctrl-c", "quit")]),
+    ("Move", &[("j k, ↓ ↑", "next / previous"), ("g G", "top / bottom"), ("Ctrl-d Ctrl-u", "half a page"), ("Ctrl-f Ctrl-b", "a page")]),
+    ("Bots", &[("s  S", "sort by the next column / turn round"), ("v  V", "next / previous detail view"), ("J K, ] [", "scroll the details by 3"), ("Ctrl-e Ctrl-y", "scroll the details by 1"), ("d", "hide or show the details")]),
+    ("Time spent", &[("b", "group by race, class, level"), ("f", "only the bots the filters show")]),
+    ("Filter line", &[("class:cleric", "also race: map: act: conn:"), ("lvl:20-30", "or 25, <30, >=40"), ("hp:<50", "percent, also mp:"), ("any word", "name, account, number, doing")]),
+    ("Mouse", &[("click", "bot, tab, column title, event"), ("wheel", "move, or scroll the details"), ("Shift + drag", "select text (most terminals)")]),
+];
+
+fn draw_help(f: &mut Frame, app: &mut App) {
+    let section = |(title, keys): &(&'static str, &'static [(&'static str, &'static str)])| {
+        let mut l = vec![Line::styled(*title, Style::new().fg(KINAH).bold())];
+        l.extend(keys.iter().map(|(k, what)| Line::from(vec![Span::styled(format!(" {k:<14}"), KEY), Span::raw(*what)])));
+        l.push(Line::raw(""));
+        l
+    };
+    let columns = if f.area().width >= 116 { 2 } else { 1 };
+    let parts: Vec<Vec<Line>> = if columns == 2 { vec![HELP[..3].iter().flat_map(section).collect(), HELP[3..].iter().flat_map(section).collect()] } else { vec![HELP.iter().flat_map(section).collect()] };
+    let tall = parts.iter().map(Vec::len).max().unwrap_or(0) as u16;
+    let inner = window(f, app, " keys ", 56 * columns + 2, tall + 1);
+    app.help_scroll = app.help_scroll.min(tall.saturating_sub(inner.height + 1));
+    for (i, lines) in parts.into_iter().enumerate() {
+        let at = Rect::new(inner.x + 1 + 56 * i as u16, inner.y, 55, inner.height).intersection(inner);
+        f.render_widget(Paragraph::new(lines).scroll((app.help_scroll, 0)), at);
+    }
 }
 
 /// The time groups the time tab shows now (shared with the key handler for the selection).
@@ -508,13 +943,11 @@ fn draw_time(f: &mut Frame, app: &mut App, snap: &Snapshot, area: Rect) {
     let [info, rest] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
     let groups = time_groups(app, snap);
     app.group_sel = app.group_sel.min(groups.len().saturating_sub(1));
-    let mut spans = vec![Span::styled(format!(" grouped by {} ", app.group_by.name()), Style::new().bold())];
-    spans.push(Span::raw(format!("│ bot filter {} ", if app.time_filtered { "on" } else { "off" })));
-    if app.time_filtered {
-        spans.push(Span::raw(format!("({}) ", filter_summary(app))));
-    }
+    let mut spans = vec![Span::styled(" grouped by ", DIM), Span::raw(app.group_by.name()).bold(), Span::styled("   bot filter ", DIM)];
+    spans.push(if app.time_filtered { Span::styled(filter_summary(app), KEY) } else { Span::raw("off") });
     if let Some(t) = &snap.time {
-        spans.push(Span::raw(format!("│ run {} ", duration(t.uptime_s as f64))));
+        spans.push(Span::styled("   run ", DIM));
+        spans.push(Span::raw(duration(t.uptime_s as f64)));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), info);
     let Some(group) = groups.get(app.group_sel) else {
@@ -525,18 +958,24 @@ fn draw_time(f: &mut Frame, app: &mut App, snap: &Snapshot, area: Rect) {
         rest
     } else {
         let [left, right] = Layout::horizontal([Constraint::Length(34), Constraint::Fill(1)]).areas(rest);
-        let by_class = app.group_by == GroupBy::Class;
         let rows = groups.iter().map(|g| {
-            let name = if by_class { Line::from(class_span(&g.name, 0)) } else { Line::raw(g.name.clone()) };
+            let name = match app.group_by {
+                GroupBy::Class => Line::from(class_span(&g.name, 0)),
+                _ => Line::styled(g.name.clone(), race_color(&g.name).map_or(Style::new(), |c| Style::new().fg(c))),
+            };
             Row::new(vec![Cell::from(name), Cell::from(g.bots.to_string()), Cell::from(hours(g.total_s()))])
         });
+        let block = panel(format!(" by {} ", app.group_by.name()));
+        let inner = block.inner(left);
         let table = Table::new(rows, [Constraint::Fill(1), Constraint::Length(5), Constraint::Length(8)])
-            .header(Row::new(["group", "bots", "bot-h"]).style(Style::new().bold()))
-            .block(Block::bordered().title(format!(" by {} ", app.group_by.name())))
-            .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
-            .highlight_symbol("▶");
+            .header(Row::new(["group", "bots", "bot-h"]).style(DIM))
+            .block(block)
+            .row_highlight_style(selected())
+            .highlight_symbol(Span::styled("▌", Style::new().fg(ACCENT)));
         let mut state = TableState::default().with_selected(Some(app.group_sel));
         f.render_stateful_widget(table, left, &mut state);
+        let shown = inner.height.saturating_sub(1).min((groups.len() - state.offset()) as u16);
+        app.hits.push((Rect { y: inner.y + 1, height: shown, ..inner }, Hit::Groups(state.offset())));
         right
     };
     let total = group.total_s();
@@ -575,28 +1014,27 @@ fn hours(s: f64) -> String {
     format!("{:.1}", s / 3600.0)
 }
 
-/// Rows of (name, seconds, bots on it now), biggest first, with each row's share of `total`.
 /// A row of a share table: name, seconds, bots on it now, the name's color.
 type Share = (String, f64, usize, Option<Color>);
 
+/// Rows of `Share`, biggest first, with each row's share of `total`.
 fn draw_share_table(f: &mut Frame, title: &str, what: &str, mut items: Vec<Share>, total: f64, area: Rect) {
     items.retain(|(_, s, now, _)| *s >= 0.5 || *now > 0);
     items.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let bar_w = area.width.saturating_sub(12 + 10 + 7 + 6 + 8).clamp(5, 40) as usize;
+    let bar_w = area.width.saturating_sub(12 + 10 + 7 + 6 + 8).clamp(5, 60);
     let rows = items.iter().map(|(name, s, now, color)| {
         let p = if total > 0.0 { *s * 100.0 / total } else { 0.0 };
-        let filled = ((p / 100.0) * bar_w as f64).round() as usize;
         Row::new(vec![
             Cell::from(name.clone()).style(color.map_or(Style::new(), |c| Style::new().fg(c))),
             Cell::from(duration(*s)),
             Cell::from(format!("{p:>5.1}")),
-            Cell::from(Line::from(vec![Span::styled("█".repeat(filled.min(bar_w)), Style::new().fg(color.unwrap_or(Color::Cyan))), Span::styled("░".repeat(bar_w - filled.min(bar_w)), DIM)])),
+            Cell::from(Line::from(bar(p, bar_w as usize, color.unwrap_or(ACCENT)))),
             Cell::from(if *now > 0 { now.to_string() } else { String::new() }),
         ])
     });
-    let table = Table::new(rows, [Constraint::Length(12), Constraint::Length(10), Constraint::Length(7), Constraint::Length(bar_w as u16 + 1), Constraint::Length(6)])
-        .header(Row::new(vec![what.to_string(), "time".into(), "%".into(), "share".into(), "now".into()]).style(Style::new().bold()))
-        .block(Block::bordered().title(title.to_string()));
+    let table = Table::new(rows, [Constraint::Length(12), Constraint::Length(10), Constraint::Length(7), Constraint::Length(bar_w + 1), Constraint::Length(6)])
+        .header(Row::new(vec![what.to_string(), "time".into(), "%".into(), "share".into(), "now".into()]).style(DIM))
+        .block(panel(title));
     f.render_widget(table, area);
 }
 
@@ -663,7 +1101,7 @@ mod tests {
                 })
                 .collect(),
         };
-        Snapshot { bots, process: Some(ProcessView { bots: 3, ..Default::default() }), time: Some(time), detail: Some(detail), error: None, fetched_at: None }
+        Snapshot { bots, process: Some(ProcessView { bots: 3, ..Default::default() }), time: Some(time), detail: Some(detail), error: None, fetched_at: Some(Instant::now()) }
     }
 
     #[test]
@@ -691,7 +1129,7 @@ mod tests {
     fn maps_are_colored_by_region() {
         assert_eq!(map_color("ASMODAE"), Some(ASMODIAN));
         assert_eq!(map_color("ELYSEA"), Some(ELYOS));
-        assert_eq!(map_color("BALAUREA"), Some(Color::Red));
+        assert_eq!(map_color("BALAUREA"), Some(BAD));
         assert!(map_color("ABYSS").is_some());
         assert_eq!(map_color("PANESTERRA"), None);
         assert_eq!(map_color(""), None);
@@ -710,7 +1148,7 @@ mod tests {
         let mut d = snap.detail.clone().unwrap();
         d.kinah = 123456;
         let b = BotSummary { mp: 70, max_mp: 90, group_role: GroupRole::Leader, ..snap.bots[0].clone() };
-        let lines = detail_lines(&d, &b);
+        let lines: Vec<Line> = summary_lines(&b).into_iter().chain(overview_lines(&d)).collect();
         let text: String = lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>() + "\n").collect();
         for (col, want) in [
             ("n", b.index.to_string()),
@@ -727,45 +1165,168 @@ mod tests {
         ] {
             assert!(text.contains(&want), "column {col}: {want:?} not in\n{text}");
         }
-        assert!(text.contains("HP       ███░░░░░░░  30 %  30/100"), "{text}");
+        assert!(text.contains(&format!("HP       ██████{}  30 %  30/100", " ".repeat(14))), "{text}");
         let name = lines.iter().flat_map(|l| &l.spans).find(|s| s.content == "Bot400").unwrap();
         assert_eq!(name.style.fg, Some(LEADER), "the name in its group color");
         let kinah = lines.iter().flat_map(|l| &l.spans).find(|s| s.content == "123456").unwrap();
         assert_eq!(kinah.style.fg, Some(KINAH));
     }
 
-    /// Both tabs, every grouping, wide and narrow screens: nothing panics, the data shows.
+    fn screen(term: &Terminal<TestBackend>) -> String {
+        let buf = term.backend().buffer();
+        (0..buf.area.height).map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>().trim_end().to_string() + "\n").collect()
+    }
+
+    fn shot(w: u16, h: u16, app: &mut App, snap: &Snapshot) -> String {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let rows = app.visible(&snap.bots);
+        app.sync_selection(&rows);
+        term.draw(|f| draw(f, app, snap, &rows, Instant::now())).unwrap();
+        for (r, hit) in &app.hits {
+            assert!(r.is_empty() || (r.right() <= w && r.bottom() <= h), "{hit:?} off the screen: {r:?}");
+        }
+        screen(&term)
+    }
+
+    /// Both tabs, every grouping, detail view and window, wide and narrow screens: nothing panics,
+    /// the data shows.
     #[test]
-    fn draws_both_tabs() {
+    fn draws_everything() {
         let snap = snapshot();
-        for (w, h) in [(200, 50), (80, 24), (30, 8)] {
-            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        for (w, h) in [(200, 50), (120, 40), (80, 24), (30, 8), (5, 3)] {
             let mut app = App::new("127.0.0.1:7878".into());
             app.selected = Some(400);
+            app.tracker.update(&snap, Instant::now());
             for tab in [Tab::Bots, Tab::Time] {
                 app.tab = tab;
-                for _ in 0..4 {
-                    let rows = app.visible(&snap.bots);
-                    app.sync_selection(&rows);
-                    term.draw(|f| draw(f, &mut app, &snap, &rows)).unwrap();
-                    app.group_by = app.group_by.next();
-                }
-            }
-            if w == 200 {
-                app.tab = Tab::Bots;
-                let rows = app.visible(&snap.bots);
-                term.draw(|f| draw(f, &mut app, &snap, &rows)).unwrap();
-                let text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
-                assert!(text.contains("Bot401") && text.contains("Blessing") && text.contains("reconnecting"), "{text}");
-                assert!(text.contains("HP █████  85%") && text.contains("MP ██░░░  40%") && text.contains("(player)") && text.contains("offline"), "{text}");
-                if std::env::var("SHOW_SCREEN").is_ok() {
-                    let buf = term.backend().buffer();
-                    for y in 0..buf.area.height {
-                        let line: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect();
-                        println!("{}", line.trim_end());
+                for overlay in [None, Some(Overlay::Help), Some(Overlay::Attention)] {
+                    app.overlay = overlay;
+                    for d in DetailTab::ALL {
+                        app.detail_tab = d;
+                        shot(w, h, &mut app, &snap);
+                        app.group_by = app.group_by.next();
                     }
                 }
             }
+            (app.tab, app.overlay, app.detail_tab) = (Tab::Bots, None, DetailTab::Overview);
+            let text = shot(w, h, &mut app, &snap);
+            if w >= 80 {
+                assert!(text.contains("Bot401") && text.contains("reconnecting") && text.contains("walking to talk to"), "{w}x{h}\n{text}");
+                assert!(text.contains("1 needs a look"), "402 is offline\n{text}");
+            }
+            if w == 200 {
+                assert!(text.contains("ASMODIANS") && text.contains("1 of 1 online"), "{text}");
+                app.detail_tab = DetailTab::Group;
+                let text = shot(w, h, &mut app, &snap);
+                assert!(text.contains("HP ████▎  85%") && text.contains("MP ██     40%") && text.contains("(player)") && text.contains("offline"), "{text}");
+                app.detail_tab = DetailTab::Effects;
+                assert!(shot(w, h, &mut app, &snap).contains("Blessing"));
+            }
         }
+    }
+
+    #[test]
+    fn opening_screen() {
+        let mut app = App::new("127.0.0.1:7878".into());
+        for (w, h, logos) in [(120, 40, true), (80, 24, true), (40, 12, false), (10, 2, false)] {
+            let text = shot(w, h, &mut app, &Snapshot::default());
+            assert_eq!(text.contains("ELYOS   ⚔   ASMODIANS"), logos, "{text}");
+        }
+        let lost = Snapshot { error: Some("127.0.0.1:7878: refused".into()), ..Default::default() };
+        let text = shot(80, 24, &mut app, &lost);
+        assert!(text.contains("waiting for the bots") && text.contains("refused"), "{text}");
+    }
+
+    /// "doing" keeps its room; the least important columns go first.
+    #[test]
+    fn columns_make_room() {
+        for w in [60, 78, 100, 140, 200] {
+            let c = columns(w, true);
+            assert!(c.iter().map(|(_, w)| w + 1).sum::<u16>() - 1 <= w && c.last().is_some_and(|c| c.0 == Column::Doing && c.1 >= DOING), "{w}: {c:?}");
+        }
+        assert_eq!(columns(200, true).len(), 13);
+        assert_eq!(columns(200, false).len(), 11, "an older aion-bot");
+        assert!(columns(78, true).iter().any(|c| c.0 == Column::Hp) && columns(78, true).iter().all(|c| c.0 != Column::Flight));
+        assert!(!columns(3, true).is_empty());
+    }
+
+    /// Made-up bots at many sizes, to look at: `SHOW_SCREEN=1 cargo test -p aion-botctl screens -- --nocapture`.
+    #[test]
+    fn screens() {
+        if std::env::var("SHOW_SCREEN").is_err() {
+            return;
+        }
+        let t0 = Instant::now();
+        let ago = |s| t0.checked_sub(std::time::Duration::from_secs(s)).unwrap_or(t0);
+        let mut snap = snapshot();
+        let doing = ["attacking Mosbear (62 %)", "walking to talk to Suthran for 24021 The Missing Prisoner", "following Botlead, 12 m", "selling to Morn"];
+        let classes = ["CLERIC", "RANGER", "GLADIATOR", "SORCERER", "TEMPLAR", "BARD", "GUNNER"];
+        let acts = [Activity::Grind, Activity::Quest, Activity::FollowGroup, Activity::Sell];
+        let maps = [("Beluslan", "ASMODAE"), ("Eltnen", "ELYSEA"), ("Reshanta", "ABYSS")];
+        snap.bots.extend((403..430).map(|i| {
+            let k = i as usize;
+            BotSummary {
+                index: i,
+                name: format!("Bot{}", ["ra", "ulf", "mina", "tor", "vex", "ila"][k % 6]),
+                race: if k % 2 == 0 { "Elyos" } else { "Asmodian" }.into(),
+                class: classes[k % 7].into(),
+                level: 20 + (k % 23) as u16,
+                exp_pct: Some((k * 7 % 100) as f32),
+                conn: Conn::InWorld,
+                map_name: maps[k % 3].0.into(),
+                map_type: maps[k % 3].1.into(),
+                hp: (k * 37 % 80 + 21) as u32,
+                max_hp: 100,
+                mp: (k * 53 % 100) as u32,
+                max_mp: 100,
+                dead: i == 411,
+                group_role: [GroupRole::Leader, GroupRole::Member, GroupRole::Solo][k % 3],
+                activity: if i == 411 { Activity::Dead } else { acts[k % 4] },
+                doing: doing[k % 4].into(),
+                deaths: Some((k % 5) as u64),
+                xp_gained: Some(k as u64 * 9173),
+                ..Default::default()
+            }
+        }));
+        crate::theme::init(Some("truecolor"));
+        let mut app = App::new("127.0.0.1:7878".into());
+        for i in 0..60u64 {
+            let mut s = Snapshot { bots: snap.bots.clone(), ..Default::default() };
+            if i > 57 {
+                s.bots[5].deaths = Some(5 + i - 57);
+                s.bots[7].level += 1;
+            }
+            let n = i as i64;
+            let counters = vec![("xp".into(), n * 330_000 + n % 7 * 90_000), ("quests_done".into(), n * 2 / 3), ("kills".into(), n * 21 + n % 5 * 9), ("deaths".into(), n / 4)];
+            s.process = Some(ProcessView { uptime_s: 3000 + i * 10, rss_mb: 512, bots: 30, in_world: 29, counters });
+            app.tracker.update(&s, ago(600 - i * 10));
+            snap.process = s.process;
+            snap.bots = s.bots;
+        }
+        app.selected = Some(408);
+        let show = |what: &str, w, h, app: &mut App, snap: &Snapshot| {
+            println!("=== {what} {w}x{h}\n{}", shot(w, h, app, snap));
+            // (and with colors, for a picture)
+            if let Ok(dir) = std::env::var("SHOW_SCREEN_DIR") {
+                let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                let rows = app.visible(&snap.bots);
+                term.draw(|f| draw(f, app, snap, &rows, Instant::now())).unwrap();
+                let buf = term.backend().buffer();
+                let cells: String = (0..h).map(|y| (0..w).map(|x| format!("{:?}\t{:?}\t{}\u{1f}", buf[(x, y)].fg, buf[(x, y)].bg, buf[(x, y)].symbol())).collect::<String>() + "\n").collect();
+                std::fs::write(format!("{dir}/{what}.cells"), cells).unwrap();
+            }
+        };
+        show("opening", 120, 36, &mut App::new("127.0.0.1:7878".into()), &Snapshot::default());
+        show("opening-small", 80, 24, &mut App::new("127.0.0.1:7878".into()), &Snapshot::default());
+        show("bots", 200, 48, &mut app, &snap);
+        show("bots-120", 120, 40, &mut app, &snap);
+        show("bots-80", 80, 24, &mut app, &snap);
+        show("bots-30", 30, 12, &mut app, &snap);
+        app.overlay = Some(Overlay::Attention);
+        show("attention", 120, 40, &mut app, &snap);
+        app.overlay = Some(Overlay::Help);
+        show("help", 120, 40, &mut app, &snap);
+        (app.overlay, app.tab, app.group_by) = (None, Tab::Time, GroupBy::Race);
+        show("time", 120, 40, &mut app, &snap);
     }
 }
