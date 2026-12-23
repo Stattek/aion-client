@@ -174,11 +174,14 @@ impl App {
         v
     }
 
-    /// Keeps the selection on the same bot, else the nearest row.
+    /// Keeps the selection on the same bot, else the nearest row. The World tab can do without one.
     pub fn sync_selection(&mut self, rows: &[BotSummary]) {
         if rows.is_empty() {
             self.table.select(None);
             self.selected = None;
+            return;
+        }
+        if self.tab == Tab::World && self.selected.is_none() {
             return;
         }
         let row = self
@@ -406,6 +409,7 @@ impl App {
             KeyCode::Char('/') => self.editing = Some(self.filter_line.clone()),
             KeyCode::Char('r') => self.quick.race = cycle(&self.quick.race, &distinct(&snap.bots, |b| &b.race)),
             KeyCode::Char('c') => self.quick.class = cycle(&self.quick.class, &distinct(&snap.bots, |b| &b.class)),
+            KeyCode::Esc if self.tab == Tab::World && self.unselect() => {}
             KeyCode::Esc => self.clear_filters(),
             KeyCode::Char('?') => self.open(Overlay::Help),
             KeyCode::Char('!') => self.open(Overlay::Attention),

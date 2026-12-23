@@ -150,7 +150,7 @@ list, then the trails.
 | `r` / `c` | all | cycle the race / class quick filter (all → each value → all) |
 | `?` | all | all keys |
 | `!` | all | the bots that need a look; `Enter` goes to one, `Esc` closes |
-| `Esc` | all | clear all filters (closes an open window first) |
+| `Esc` | all | clear all filters (closes an open window first; on World it first lets go of the selected X, then of the bot) |
 | `s` / `S` | Bots | next sort column (index, name, race, class, level, hp, map, activity, deaths, xp) / reverse |
 | `v` / `V` | Bots | next / previous view of the detail panel |
 | `d` | Bots | show or hide the detail panel |

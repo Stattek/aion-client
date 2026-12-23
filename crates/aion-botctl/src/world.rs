@@ -473,6 +473,16 @@ impl App {
         self.world.marker = Some(death);
     }
 
+    /// Lets go of the selected X, else of the selected bot; false when there is neither. The view
+    /// stays where it is.
+    pub fn unselect(&mut self) -> bool {
+        if self.world.marker.take().is_some() {
+            return true;
+        }
+        self.world.follow = false;
+        self.selected.take().is_some()
+    }
+
     /// Moves the selection among the bots on the map shown.
     pub fn move_on_map(&mut self, rows: &[BotSummary], by: isize) {
         let here: Vec<u32> = rows.iter().filter(|b| self.world.map.is_some_and(|m| on_map(b, m))).map(|b| b.index).collect();
@@ -539,7 +549,7 @@ impl App {
             'f' => {
                 self.world.tour = false;
                 self.world.pinned = None;
-                self.world.follow = !self.world.follow;
+                self.world.follow = !self.world.follow && self.selected.is_some();
                 self.world.marker = None;
                 if self.world.follow && self.world.zoom < FOLLOW_ZOOM {
                     self.world.zoom = FOLLOW_ZOOM;
@@ -1988,6 +1998,42 @@ mod tests {
         assert!(screen(&mut a, &snap, 100, 40, now).join("\n").contains("Bot1 (level 30) to Mosbear at Divine Fortress, "));
         let wide = screen(&mut a, &snap, 200, 56, now);
         assert!(wide.iter().any(|l| l.chars().skip(164).collect::<String>().contains("Divine Fortress")));
+    }
+
+    /// Escape lets go of an X, then of the bot, then clears the filters; the next drawing doesn't
+    /// select a bot again, the Bots tab does.
+    #[test]
+    fn escape() {
+        let now = Instant::now();
+        let snap = Snapshot { bots: vec![bot(1, ELTNEN, 900.0, 900.0), bot(2, ELTNEN, 1500.0, 1500.0)], deaths: Some(vec![death(1, ELTNEN, 700.0, 700.0, 100.0, now)]), ..Default::default() };
+        let mut a = App { animate: false, ..app(&snap, now) };
+        (a.world.map, a.selected) = (Some(ELTNEN), Some(2));
+        let go = |a: &mut App| {
+            a.sync_selection(&a.visible(&snap.bots));
+            screen(a, &snap, 160, 50, now);
+        };
+        go(&mut a);
+        press(&mut a, &snap, KeyCode::Char('f'));
+        go(&mut a);
+        let view = a.world.view;
+        a.world.marker = Some(0);
+        a.filter_line = "lvl:>1".into();
+        press(&mut a, &snap, KeyCode::Esc);
+        assert_eq!((a.world.marker, a.selected), (None, Some(2)));
+        press(&mut a, &snap, KeyCode::Esc);
+        go(&mut a);
+        assert_eq!((a.selected, a.world.follow, a.filter_line.as_str()), (None, false, "lvl:>1"));
+        assert_eq!(a.world.view, view, "it stays there");
+        press(&mut a, &snap, KeyCode::Char('f'));
+        assert!(!a.world.follow, "nobody to follow");
+        press(&mut a, &snap, KeyCode::Esc);
+        assert!(a.filter_line.is_empty());
+        press(&mut a, &snap, KeyCode::Char('j'));
+        assert!(a.selected.is_some());
+        press(&mut a, &snap, KeyCode::Esc);
+        a.tab = Tab::Bots;
+        go(&mut a);
+        assert_eq!(a.selected, Some(2), "the list needs one");
     }
 
     /// Dragging and H J K L move a zoomed map, and end following; the place under the mouse stays there.

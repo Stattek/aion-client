@@ -257,8 +257,8 @@ fn footer(app: &App, max: u16) -> Line<'static> {
         (Some(Overlay::Attention), _) => &[("Enter", "go to it"), ("j k", "select"), ("Esc", "close")],
         (None, Tab::Bots) => &[("?", "help"), ("!", "needs a look"), ("/", "filter"), ("s", "sort"), ("v", "detail view"), ("j k", "select"), ("Tab", "next tab"), ("q", "quit")],
         (None, Tab::Time) => &[("?", "help"), ("b", "group by"), ("f", "use bot filter"), ("j k", "group"), ("Tab", "next tab"), ("q", "quit")],
-        (None, Tab::World) if app.world.map == Some(400010000) && !app.world.navmesh => &[("?", "help"), ("[ ]", "map"), ("z", "layer"), ("+ -", "zoom"), ("HJKL", "move"), ("b", "map/navmesh"), ("p", "names"), ("f", "follow"), ("a", "tour"), ("n", "next X"), ("x", "hide X"), ("j k", "bot"), ("Enter", "details"), ("q", "quit")],
-        (None, Tab::World) => &[("?", "help"), ("[ ]", "map"), ("+ -", "zoom"), ("HJKL", "move"), ("b", "map/navmesh"), ("p", "names"), ("f", "follow"), ("a", "tour"), ("n", "next X"), ("x", "hide X"), ("j k", "bot"), ("Enter", "details"), ("q", "quit")],
+        (None, Tab::World) if app.world.map == Some(400010000) && !app.world.navmesh => &[("?", "help"), ("[ ]", "map"), ("z", "layer"), ("+ -", "zoom"), ("HJKL", "move"), ("b", "map/navmesh"), ("p", "names"), ("f", "follow"), ("a", "tour"), ("n", "next X"), ("x", "hide X"), ("j k", "bot"), ("Esc", "unselect"), ("Enter", "details"), ("q", "quit")],
+        (None, Tab::World) => &[("?", "help"), ("[ ]", "map"), ("+ -", "zoom"), ("HJKL", "move"), ("b", "map/navmesh"), ("p", "names"), ("f", "follow"), ("a", "tour"), ("n", "next X"), ("x", "hide X"), ("j k", "bot"), ("Esc", "unselect"), ("Enter", "details"), ("q", "quit")],
     };
     let mut spans = Vec::new();
     for (k, what) in keys {
@@ -932,6 +932,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("a", "tour of where things happen"),
             ("n N", "next / previous X"),
             ("x", "hide or show where bots died"),
+            ("Esc", "unselect the X or bot, then clear all filters"),
             ("Enter", "the bot's details"),
         ],
     ),
