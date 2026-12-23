@@ -15,12 +15,20 @@
 //! stacks of one item merged
 //! (CM_SPLIT_ITEM) → per item CM_BROKER_SELL_WINDOW (lowest price listed) →
 //! CM_REGISTER_BROKER_ITEM → CM_BROKER_SEARCH for what we want → CM_BUY_BROKER_ITEM.
+//!
+//! Buying gear: one search takes 300 item ids, and a level-40 bot in old gear has 2 000 to 3 000 upgrades. Only
+//! the 250 best were asked for, rare pieces nobody lists: 112 of 125 searches found nothing, while
+//! about 14 pieces a ranger in old gear could use were listed in that hour (2026-12-23). So a visit
+//! sends several searches (`MAX_SEARCHES`) and picks from all answers: slots far behind first
+//! (`Bot::slots_behind`), within a price limit (`price_cap`) and `gear_budget`. What the broker had
+//! nothing for, a merchant may sell (`Bot::merchant_gear`).
 //! Listings last 8 days (`gameserver.broker.registration_expiration_days`). The server puts an
 //! expired one into the seller's settle list at the broker (not into the mail), and shows the
 //! settle icon at login (SM_BROKER_SERVICE 5): that sends a bot to the broker, and what comes
 //! back unsold goes to a merchant.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use aion_client::{ClientError, Session};
@@ -30,9 +38,9 @@ use aion_proto::game::sm::{BrokerPacket, Listing, OwnListing, ServerPacket};
 use aion_proto::game::types::{Position, Race};
 use tracing::{debug, info, warn};
 
-use super::jobs::{Ask, JobKind};
+use super::jobs::{Ask, JobKind, ERRAND_DETOUR};
 use super::bags::{buffs_for, KINAH, LOW_FREE, NEAR_FREE};
-use super::gear::worth_it;
+use super::gear::{choose, gear_budget, kinah_reserve, GearOffer};
 use super::{within_reach, Bot, Goal, State, FLIGHT_OVERHEAD, NPC_REACH, RUN_SPEED};
 use crate::quests::Location;
 
@@ -51,13 +59,21 @@ const BUY_EVERY: Duration = Duration::from_secs(30 * 60);
 const NEAR_BROKER: f32 = 500.0;
 /// Broker stacks that make a visit worth it.
 const LIST_AT: usize = 3;
-/// Kinah never spent on the broker, and the share of the rest a visit may spend.
-const KINAH_RESERVE: u64 = 2000;
-const BUY_SHARE_PERCENT: u64 = 40;
 /// Buff scrolls of our class to carry.
 const BUFF_SCROLLS: u64 = 5;
-/// Gear item ids searched for at most (the best gains).
-const GEAR_CANDIDATES: usize = BROKER_SEARCH_MAX_IDS - 50;
+/// Searches per visit at most, further result pages included.
+pub(super) const MAX_SEARCHES: usize = 20;
+/// Results come 36 at a time, from a page of 9 on (`BrokerService.getRequestedPage`).
+const RESULTS: u32 = 36;
+const RESULT_PAGES: u16 = 4;
+/// The most we pay for a piece, in percent of its template price (a merchant's price; bots list at
+/// half of it): for a slot far behind, and else.
+const BEHIND_CAP_PERCENT: u64 = 150;
+const CAP_PERCENT: u64 = 100;
+/// A listing one of our bots is about to buy is left to it this long.
+const CLAIM_FOR: Duration = Duration::from_secs(60);
+/// After the broker had nothing for a slot, merchants may fill it this long.
+const LACKS_FOR: Duration = Duration::from_secs(2 * 60 * 60);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(6);
 const WINDOW_WAIT: Duration = Duration::from_secs(2);
 const RETRY_BROKER_AFTER: Duration = Duration::from_secs(10 * 60);
@@ -73,6 +89,9 @@ const AWAY_EVERY: Duration = Duration::from_secs(60 * 60);
 const AWAY_DISTANCE: f32 = 10_000.0;
 /// How often to look whether a visit is due (it scans the map's spawns and the cube).
 const CHECK_EVERY: Duration = Duration::from_secs(30);
+
+/// Listings our bots are about to buy: listing id → who (character name), since when.
+static CLAIMS: LazyLock<Mutex<HashMap<u32, (String, Instant)>>> = LazyLock::new(Mutex::default);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Broker {
@@ -132,7 +151,30 @@ struct Visit {
     bought: usize,
     no_more_listing: bool,
     searched: bool,
-    to_buy: Vec<(u32, u64, u64)>,
+    /// What we want, as of this visit's first search.
+    wants: HashMap<u32, Want>,
+    /// Searches still to send: item ids, first result page.
+    searches: Vec<(Vec<u32>, u16)>,
+    /// The search under way.
+    search: (Vec<u32>, u16),
+    /// Searches answered, and the listings they found.
+    answers: usize,
+    sent: usize,
+    found: Vec<Listing>,
+    picked: bool,
+    to_buy: Vec<Buy>,
+}
+
+/// The first far broker trip after login is spread over this long (2026-12-23: 46 of the 83 bots
+/// that went left within a minute).
+const FIRST_VISITS_OVER: u64 = 20 * 60;
+/// Brokers looked at when the way to the nearest is too dangerous.
+const SAFE_BROKERS: usize = 3;
+
+/// When after login `name` may set out on its first far trip: the same every run.
+fn first_look_after(name: &str) -> Duration {
+    let h = name.bytes().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64));
+    Duration::from_secs(h.wrapping_mul(97) % FIRST_VISITS_OVER)
 }
 
 #[derive(Debug, Default)]
@@ -149,7 +191,13 @@ pub(super) struct MarketPlan {
     away_failed: Option<Instant>,
     last_visit: Option<Instant>,
     next_check: Option<Instant>,
+    /// No far trip before this, right after login (`first_look_after`).
+    first_look: Option<Instant>,
+    /// The broker whose way was too dangerous at the last look (`danger`).
+    risky: Option<u32>,
     last_buy_check: Option<Instant>,
+    /// Slots far behind the broker had nothing suitable for: when we looked.
+    lacks: HashMap<u64, Instant>,
     /// Our listings when we last looked.
     own: Vec<OwnListing>,
     /// The server says sold or expired listings wait at the broker (the settle icon).
@@ -186,7 +234,8 @@ impl MarketPlan {
     }
 
     pub(super) fn new(test: bool, price_factor: f32, relist_hours: u32, relist_percent: u32, name: String) -> Self {
-        Self { test, price_factor, relist_hours, relist_percent, name, ..Default::default() }
+        let first_look = Some(Instant::now() + first_look_after(&name));
+        Self { test, price_factor, relist_hours, relist_percent, name, first_look, ..Default::default() }
     }
 
     /// Whether a listing of ours has been up `--broker-relist-hours`: by our own clock when we
@@ -254,35 +303,63 @@ fn merge_pick(stacks: &[(u32, u32, u64)], max_stack: impl Fn(u32) -> u64, skip: 
     None
 }
 
-/// What we would buy: a gear upgrade for a slot (its gain), or a buff scroll of ours.
+/// What we would buy: a gear upgrade for a slot (its gain, whether the slot is far behind, the most we
+/// pay), or a buff scroll of ours.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Want {
-    Gear { slot: u64, gain: f32 },
+    Gear { slot: u64, gain: f32, behind: bool, cap: u64 },
     Scroll,
 }
 
-/// Listings to buy `(listing id, count, cost)` within `budget`: per slot the gear with the best
-/// gain per kinah (best slots first), then the cheapest buff scrolls up to `scrolls` pieces.
-/// Never `me`'s own listings.
-fn pick_buys(listings: &[Listing], wants: &HashMap<u32, Want>, mut budget: u64, mut scrolls: u64, me: &str) -> Vec<(u32, u64, u64)> {
-    let mut out = Vec::new();
-    let mut gear: Vec<(&Listing, u64, f32)> = listings
+/// A listing to buy.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Buy {
+    listing: u32,
+    item: u32,
+    count: u64,
+    cost: u64,
+}
+
+/// The most we pay for a piece whose template price is `price`.
+fn price_cap(price: u64, behind: bool) -> u64 {
+    let percent = if behind { BEHIND_CAP_PERCENT } else { CAP_PERCENT };
+    price * percent / 100
+}
+
+/// The ids of `wants` in the order to search for them: scrolls, then gear for slots far behind, then
+/// the rest, the biggest gains first; in lists one search takes.
+fn searches(wants: &HashMap<u32, Want>) -> Vec<Vec<u32>> {
+    let mut ids: Vec<(u8, f32, u32)> = wants
         .iter()
-        .filter(|l| l.seller != me && l.count > 0)
+        .map(|(&id, w)| match w {
+            Want::Scroll => (0, 0.0, id),
+            Want::Gear { gain, behind: true, .. } => (1, *gain, id),
+            Want::Gear { gain, .. } => (2, *gain, id),
+        })
+        .collect();
+    ids.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
+    ids.chunks(BROKER_SEARCH_MAX_IDS).take(MAX_SEARCHES).map(|c| c.iter().map(|x| x.2).collect()).collect()
+}
+
+/// Listings to buy within `budget` (`gear_budget`): gear first (`choose`, none above its price
+/// limit), then the cheapest buff scrolls up to `scrolls` pieces. Never `me`'s own listings, nor
+/// the ones in `taken`.
+fn pick_buys(listings: &[Listing], wants: &HashMap<u32, Want>, budget: (u64, u64), mut scrolls: u64, me: &str, taken: &HashSet<u32>) -> Vec<Buy> {
+    let listings: Vec<&Listing> = listings.iter().filter(|l| l.seller != me && l.count > 0 && !taken.contains(&l.id)).collect();
+    let offers = listings
+        .iter()
         .filter_map(|l| match wants.get(&l.item_id) {
-            Some(Want::Gear { slot, gain }) => Some((l, *slot, *gain)),
+            Some(&Want::Gear { slot, gain, behind, cap }) if l.total_price <= cap.saturating_mul(l.count) => Some(GearOffer { id: l.id, slot, gain, behind, cost: l.total_price }),
             _ => None,
         })
         .collect();
-    gear.sort_by(|a, b| (b.2 / b.0.total_price.max(1) as f32).total_cmp(&(a.2 / a.0.total_price.max(1) as f32)));
-    let mut slots = HashSet::new();
-    for (l, slot, _) in gear {
-        if l.total_price <= budget && slots.insert(slot) {
-            budget -= l.total_price;
-            out.push((l.id, l.count, l.total_price));
-        }
-    }
-    let mut scroll_rows: Vec<&Listing> = listings.iter().filter(|l| l.seller != me && l.count > 0 && wants.get(&l.item_id) == Some(&Want::Scroll)).collect();
+    let mut out: Vec<Buy> = choose(offers, budget)
+        .iter()
+        .filter_map(|o| listings.iter().find(|l| l.id == o.id))
+        .map(|l| Buy { listing: l.id, item: l.item_id, count: l.count, cost: l.total_price })
+        .collect();
+    let mut budget = budget.1.saturating_sub(out.iter().map(|b| b.cost).sum());
+    let mut scroll_rows: Vec<&Listing> = listings.into_iter().filter(|l| wants.get(&l.item_id) == Some(&Want::Scroll)).collect();
     scroll_rows.sort_by_key(|l| l.total_price / l.count);
     for l in scroll_rows {
         if scrolls == 0 {
@@ -293,7 +370,7 @@ fn pick_buys(listings: &[Listing], wants: &HashMap<u32, Want>, mut budget: u64, 
         if n > 0 {
             budget -= unit * n;
             scrolls -= n;
-            out.push((l.id, n, unit * n));
+            out.push(Buy { listing: l.id, item: l.item_id, count: n, cost: unit * n });
         }
     }
     out
@@ -386,17 +463,30 @@ impl Bot<'_> {
     }
 
     /// The nearest broker on this map with a way to it (`nearest_reachable`); those without one are
-    /// remembered.
-    fn reachable_broker(&mut self) -> Option<(Broker, Way)> {
-        let brokers = self.brokers();
+    /// remembered. `careful`: not one whose way is too dangerous (`way_too_dangerous`), which
+    /// `MarketPlan::risky` then names when no other is left.
+    fn reachable_broker(&mut self, careful: bool) -> Option<(Broker, Way)> {
+        let mut brokers = self.brokers();
         let here = self.world.position;
         let map = self.world.world_id;
-        let (found, cut_off) = nearest_reachable(brokers, &here, |b| self.broker_path(b));
-        for npc in cut_off {
-            info!(npc, map, "no path to this broker: looking for another");
-            self.market.cut_off.insert((map, npc), Instant::now());
+        self.market.risky = None;
+        for _ in 0..SAFE_BROKERS {
+            let (found, cut_off) = nearest_reachable(brokers.clone(), &here, |b| self.broker_path(b));
+            for npc in cut_off {
+                info!(npc, map, "no path to this broker: looking for another");
+                self.market.cut_off.insert((map, npc), Instant::now());
+                brokers.retain(|b| b.npc != npc);
+            }
+            let (b, way) = found?;
+            if !careful || way.is_some() || !self.way_too_dangerous(JobKind::Broker, b.npc, b.spot) {
+                self.market.risky = None;
+                return Some((b, way));
+            }
+            self.market.risky.get_or_insert(b.npc);
+            // (nor one next to it: the same way)
+            brokers.retain(|o| o.spot.distance(&b.spot) > ERRAND_DETOUR);
         }
-        found
+        None
     }
 
     /// The broker errand: plan a visit when there is something to list, collect, relist or buy,
@@ -435,14 +525,23 @@ impl Bot<'_> {
                 || (stacks > 0 && free <= NEAR_FREE)
                 || settle
                 || self.market.own.iter().any(|l| self.market.relist_due(l))
-                || (self.market.last_buy_check.is_none_or(|t| t.elapsed() > BUY_EVERY) && self.kinah_now() > KINAH_RESERVE);
+                || (self.market.last_buy_check.is_none_or(|t| t.elapsed() > BUY_EVERY) && self.kinah_now() > kinah_reserve(self.world.stats.level));
             let on_quest = self.on_quest();
             // (paths are looked for only when a trip to the nearest one is wanted at all)
             let nearest = self.brokers().iter().map(|b| b.spot.distance(&here)).min_by(f32::total_cmp);
+            let early = self.market.first_look.is_some_and(|t| Instant::now() < t);
+            if early && !test && free > LOW_FREE && nearest.is_none_or(|d| d > ERRAND_DETOUR) {
+                return Ok(false);
+            }
             if nearest.is_some_and(|d| !broker_wanted(test, stacks, free, d, worth, settle)) {
                 return Ok(false);
             }
-            let Some((b, way)) = self.reachable_broker() else {
+            let Some((b, way)) = self.reachable_broker(!test) else {
+                if let Some(npc) = self.market.risky {
+                    self.jobs.hold(JobKind::Broker, Instant::now());
+                    self.post_errand(JobKind::Broker, npc, false);
+                    return Ok(false);
+                }
                 return self.set_out_for_away_broker(s, test, stacks, free, on_quest);
             };
             let distance = way.unwrap_or_else(|| b.spot.distance(&here));
@@ -455,6 +554,7 @@ impl Bot<'_> {
             info!(npc = b.npc, stacks, free, kinah = self.kinah_now(), distance = distance as i32, by_flight = way.is_some(), on_quest, test, "going to the broker");
             self.market.pending = Some((b, Instant::now()));
             self.market.by_flight = way.is_some();
+            self.post_errand(JobKind::Broker, b.npc, true);
         }
         let Some((b, _)) = self.market.pending else { return Ok(false) };
         let visible = self.world.nearest_with_template(&[b.npc], 150.0, &|_| true).map(|n| (n.info.object_id, n.position));
@@ -504,7 +604,7 @@ impl Bot<'_> {
             self.away_failed("it took too long");
             return Ok(false);
         }
-        if let Some((b, way)) = self.reachable_broker() {
+        if let Some((b, way)) = self.reachable_broker(false) {
             info!(npc = b.npc, map = self.world.world_id, distance = way.unwrap_or_else(|| b.spot.distance(&self.world.position)) as i32, by_flight = way.is_some(), "going to the broker");
             self.market.away = None;
             self.market.away_failed = None;
@@ -653,24 +753,37 @@ impl Bot<'_> {
                 return Ok(());
             }
         }
-        if !self.market.visit.searched && self.market.last_buy_check.is_none_or(|t| t.elapsed() > BUY_EVERY) {
+        // (with a slot far behind at every visit, else now and then)
+        let due = |b: &Self| b.slots_behind() != 0 || b.market.last_buy_check.is_none_or(|t| t.elapsed() > BUY_EVERY);
+        if !self.market.visit.searched && due(self) {
             self.market.visit.searched = true;
             self.market.last_buy_check = Some(Instant::now());
-            let ids: Vec<u32> = self.buy_wants().keys().copied().collect();
-            if !ids.is_empty() && self.kinah_now() > KINAH_RESERVE && self.free_slots() > 1 {
-                debug!(candidates = ids.len(), "searching the broker");
-                s.send(cm::broker_search(object_id, 6, 0, &ids))?;
-                self.set_market_stage(MarketStage::Searching);
-                return Ok(());
+            if self.kinah_now() > kinah_reserve(self.world.stats.level) && self.free_slots() > 1 {
+                let wants = self.buy_wants();
+                let mut lists = searches(&wants);
+                debug!(candidates = wants.len(), searches = lists.len(), behind = self.slots_behind(), "searching the broker");
+                lists.reverse(); // popped from the end: best first
+                self.market.visit.wants = wants;
+                self.market.visit.searches = lists.into_iter().map(|ids| (ids, 0)).collect();
             }
         }
-        if let Some((id, count, cost)) = self.market.visit.to_buy.pop() {
-            if cost <= self.kinah_now().saturating_sub(KINAH_RESERVE) && self.free_slots() > 0 {
-                info!(listing = id, count, cost, kinah = self.kinah_now(), "buying on the broker");
-                s.send(cm::buy_broker_item(object_id, id, count))?;
-                self.stats.bought.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.market.visit.bought += 1;
-                self.set_market_stage(MarketStage::Buying(id));
+        if let Some((ids, page)) = self.market.visit.searches.pop().filter(|_| self.market.visit.sent < MAX_SEARCHES) {
+            s.send(cm::broker_search(object_id, 6, page, &ids))?;
+            self.market.visit.sent += 1;
+            self.market.visit.search = (ids, page);
+            self.set_market_stage(MarketStage::Searching);
+            return Ok(());
+        }
+        if self.market.visit.answers > 0 && !self.market.visit.picked {
+            self.market.visit.picked = true;
+            self.pick_listings();
+        }
+        if let Some(b) = self.market.visit.to_buy.pop() {
+            if b.cost <= self.kinah_now().saturating_sub(kinah_reserve(self.world.stats.level)) && self.free_slots() > 0 {
+                let name = self.template(b.item).map(|t| t.name.clone()).unwrap_or_default();
+                info!(listing = b.listing, item = b.item, name, count = b.count, cost = b.cost, kinah = self.kinah_now(), "buying on the broker");
+                s.send(cm::buy_broker_item(object_id, b.listing, b.count))?;
+                self.set_market_stage(MarketStage::Buying(b.listing));
                 return Ok(());
             }
         }
@@ -691,27 +804,61 @@ impl Bot<'_> {
         Ok(())
     }
 
-    /// What we would buy, by item id: gear upgrades for slots (the best gains) and our class's
-    /// buff scrolls while we carry few.
+    /// The searches are answered: what to buy of what they found, leaving out what another of our
+    /// bots is about to buy; and which slots far behind the broker had nothing for.
+    fn pick_listings(&mut self) {
+        let now = Instant::now();
+        let budget = gear_budget(self.kinah_now(), self.world.stats.level);
+        let scrolls = BUFF_SCROLLS.saturating_sub(self.carried_scrolls());
+        let behind = self.slots_behind();
+        let me = &self.market.name;
+        let (found, wants) = (&self.market.visit.found, &self.market.visit.wants);
+        // (chosen and claimed under one lock: two bots at the broker don't pick the same piece)
+        let mut picks = {
+            let mut claims = CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
+            claims.retain(|_, (_, t)| t.elapsed() < CLAIM_FOR);
+            let taken: HashSet<u32> = claims.iter().filter(|(_, (who, _))| who != me).map(|(id, _)| *id).collect();
+            let picks = pick_buys(found, wants, budget, scrolls, me, &taken);
+            claims.extend(picks.iter().map(|b| (b.listing, (me.clone(), now))));
+            picks
+        };
+        let dear = found.iter().filter(|l| matches!(wants.get(&l.item_id), Some(Want::Gear { cap, .. }) if l.total_price > cap.saturating_mul(l.count))).count();
+        info!(found = found.len(), picks = picks.len(), budget = budget.0, budget_other = budget.1, searches = self.market.visit.sent, too_dear = dear, behind, "broker search");
+        for l in found.iter().take(10) {
+            debug!(item = l.item_id, count = l.count, price = l.total_price, avg = l.avg_price, seller = %crate::coord::BotName(&l.seller), split = l.split, "broker listing");
+        }
+        let filled = picks.iter().fold(0u64, |mask, b| match wants.get(&b.item) {
+            Some(Want::Gear { slot, .. }) => mask | slot,
+            _ => mask,
+        });
+        for bit in (0..64).map(|i| 1u64 << i).filter(|b| behind & b != 0) {
+            if filled & bit != 0 {
+                self.market.lacks.remove(&bit);
+            } else {
+                self.market.lacks.insert(bit, now);
+            }
+        }
+        picks.reverse(); // popped from the end: best first
+        self.market.visit.to_buy = picks;
+    }
+
+    /// The broker had nothing suitable for `slot` lately, or none can be reached: a merchant may do.
+    pub(super) fn broker_lacks(&self, slot: u64) -> bool {
+        self.market.out_of_reach() || self.market.lacks.get(&slot).is_some_and(|t| t.elapsed() < LACKS_FOR)
+    }
+
+    /// What we would buy, by item id: gear upgrades for slots and our class's buff scrolls while we
+    /// carry few.
     fn buy_wants(&self) -> HashMap<u32, Want> {
         let Some(brain) = self.brain.as_ref() else { return HashMap::new() };
         let data = brain.data();
         let level = self.world.stats.level.clamp(1, 255) as u8;
-        let mut gear: Vec<(u32, Want)> = data
-            .items
-            .items
-            .values()
-            .filter(|t| t.tradeable() && t.level <= level && t.gear().is_some())
-            .filter_map(|t| {
-                let (slot, score, current) = self.gear_gain(t)?;
-                worth_it(score, current).then(|| (t.id, Want::Gear { slot, gain: score - current.unwrap_or(0.0) }))
-            })
+        let tradeable = data.items.items.values().filter(|t| t.tradeable() && t.price > 0 && t.level <= level && t.gear().is_some());
+        let mut wants: HashMap<u32, Want> = self
+            .upgrades(tradeable)
+            .into_iter()
+            .map(|u| (u.item, Want::Gear { slot: u.slot, gain: u.gain, behind: u.behind, cap: price_cap(u.price, u.behind) }))
             .collect();
-        gear.sort_by(|a, b| match (b.1, a.1) {
-            (Want::Gear { gain: x, .. }, Want::Gear { gain: y, .. }) => x.total_cmp(&y),
-            _ => std::cmp::Ordering::Equal,
-        });
-        let mut wants: HashMap<u32, Want> = gear.into_iter().take(GEAR_CANDIDATES).collect();
         // a stigma for a free slot that no stigma in the cube fills, when the fee stays affordable
         // (all stigmas count as one slot: one per visit)
         let free = self.free_stigma_slots();
@@ -722,9 +869,9 @@ impl Bot<'_> {
                     .items
                     .values()
                     .filter(|t| t.tradeable() && t.is_stigma() && !held.contains(&t.id))
-                    .map(|t| (t.id, self.stigma_score(t)))
+                    .map(|t| (t, self.stigma_score(t)))
                     .filter(|(_, score)| *score > 0.0)
-                    .map(|(id, score)| (id, Want::Gear { slot: aion_data::slot::ALL_STIGMAS, gain: score })),
+                    .map(|(t, score)| (t.id, Want::Gear { slot: aion_data::slot::ALL_STIGMAS, gain: score, behind: false, cap: price_cap(t.price, true) })),
             );
         }
         let buffs = buffs_for(is_magical_class(self.class_now()));
@@ -811,20 +958,22 @@ impl Bot<'_> {
                 }
                 self.market_next(s)?;
             }
-            (BrokerPacket::Searched { items, .. }, MarketStage::Searching) => {
-                let budget = self.kinah_now().saturating_sub(KINAH_RESERVE) * BUY_SHARE_PERCENT / 100;
-                let scrolls = BUFF_SCROLLS.saturating_sub(self.carried_scrolls());
-                let mut picks = pick_buys(items, &self.buy_wants(), budget, scrolls, &self.market.name);
-                debug!(found = items.len(), picks = picks.len(), budget, "broker search");
-                for l in items.iter().take(10) {
-                    debug!(item = l.item_id, count = l.count, price = l.total_price, avg = l.avg_price, seller = %l.seller, split = l.split, "broker listing");
+            (BrokerPacket::Searched { total, page, items }, MarketStage::Searching) => {
+                let v = &mut self.market.visit;
+                v.answers += 1;
+                v.found.extend(items.iter().filter(|l| v.wants.contains_key(&l.item_id)).cloned());
+                // more than one answer holds: the next ones after it
+                if *total > *page as u32 * 9 + RESULTS && !items.is_empty() {
+                    v.searches.push((std::mem::take(&mut v.search.0), page + RESULT_PAGES));
                 }
-                picks.reverse(); // popped from the end: best first
-                self.market.visit.to_buy = picks;
                 self.market_next(s)?;
             }
             // the server shows the search again after a purchase
-            (BrokerPacket::Searched { .. }, MarketStage::Buying(_)) => self.market_next(s)?,
+            (BrokerPacket::Searched { .. }, MarketStage::Buying(_)) => {
+                self.stats.bought.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.market.visit.bought += 1;
+                self.market_next(s)?;
+            }
             _ => {}
         }
         Ok(())
@@ -868,6 +1017,10 @@ impl Bot<'_> {
             MarketStage::Merging(from) if self.world.inventory.get(&from).is_none_or(|(_, n)| *n != self.market.visit.merge_had) => {
                 self.market.visit.merged += 1;
                 self.stats.relisted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.market_next(s)?;
+            }
+            MarketStage::Buying(listing) if since.elapsed() > ANSWER_TIMEOUT => {
+                info!(listing, kinah = self.kinah_now(), "the broker purchase didn't go through: sold to someone else?");
                 self.market_next(s)?;
             }
             _ if since.elapsed() > ANSWER_TIMEOUT => {
@@ -956,26 +1109,45 @@ mod tests {
 
     #[test]
     fn buying() {
-        let wants: HashMap<u32, Want> = [
-            (10, Want::Gear { slot: 8, gain: 20.0 }),
-            (11, Want::Gear { slot: 8, gain: 30.0 }),
-            (12, Want::Gear { slot: 32, gain: 5.0 }),
-            (50, Want::Scroll),
-        ]
-        .into();
+        let gear = |slot, gain, behind, cap| Want::Gear { slot, gain, behind, cap };
+        let wants: HashMap<u32, Want> =
+            [(10, gear(8, 20.0, false, 5000)), (11, gear(8, 30.0, false, 5000)), (12, gear(32, 5.0, false, 150)), (13, gear(4096, 9.0, true, 900)), (50, Want::Scroll)].into();
         let listings = [
-            listing(1, 10, 1000, 1, "Other", false),  // 0.020 gain/kinah
-            listing(2, 11, 3000, 1, "Other", false),  // 0.010: same slot, worse value
-            listing(3, 12, 100, 1, "Other", false),   // 0.050
-            listing(4, 12, 50, 1, "Me", false),       // ours
-            listing(5, 99, 10, 1, "Other", false),    // not wanted
-            listing(6, 50, 400, 4, "Other", true),    // 100 each, split
-            listing(7, 50, 300, 10, "Other", false),  // 30 each, but 10 > wanted and no split
+            listing(1, 10, 1000, 1, "Other", false),
+            listing(2, 11, 3000, 1, "Other", false), // same slot, worse value
+            listing(3, 12, 100, 1, "Other", false),
+            listing(4, 12, 50, 1, "Me", false),      // ours
+            listing(5, 99, 10, 1, "Other", false),   // not wanted
+            listing(6, 50, 400, 4, "Other", true),   // 100 each, split
+            listing(7, 50, 300, 10, "Other", false), // 30 each, but 10 > wanted and no split
+            listing(8, 13, 901, 1, "Other", false),  // above its price limit
         ];
-        let picks = pick_buys(&listings, &wants, 2000, 3, "Me");
-        assert_eq!(picks, vec![(3, 1, 100), (1, 1, 1000), (6, 3, 300)]);
+        let none = HashSet::new();
+        let ids = |budget, scrolls, taken: &HashSet<u32>| pick_buys(&listings, &wants, budget, scrolls, "Me", taken).iter().map(|b| (b.listing, b.count, b.cost)).collect::<Vec<_>>();
+        assert_eq!(ids((4000, 2000), 3, &none), [(1, 1, 1000), (3, 1, 100), (6, 3, 300)]);
         // a small budget buys what fits
-        assert_eq!(pick_buys(&listings, &wants, 150, 0, "Me"), vec![(3, 1, 100)]);
+        assert_eq!(ids((200, 150), 0, &none), [(3, 1, 100)]);
+        // another bot is buying those
+        assert_eq!(ids((4000, 4000), 0, &HashSet::from([1, 3])), [(2, 1, 3000)]);
+        // a slot far behind goes first, whatever the others gain
+        let mut cheaper = listings.to_vec();
+        cheaper[7].total_price = 900;
+        assert_eq!(pick_buys(&cheaper, &wants, (4000, 2000), 0, "Me", &none)[0], Buy { listing: 8, item: 13, count: 1, cost: 900 });
+        assert_eq!((price_cap(1000, true), price_cap(1000, false), price_cap(0, true)), (1500, 1000, 0));
+    }
+
+    /// Every wanted id is searched for, slots far behind first, in lists one search takes.
+    #[test]
+    fn searches_cover_the_wants() {
+        let mut wants: HashMap<u32, Want> = (0..700).map(|i| (i, Want::Gear { slot: 8, gain: i as f32, behind: i < 10, cap: 1 })).collect();
+        wants.insert(1000, Want::Scroll);
+        let lists = searches(&wants);
+        assert_eq!(lists.iter().map(Vec::len).collect::<Vec<_>>(), [300, 300, 101]);
+        assert_eq!(lists[0][..12], [1000, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 699]);
+        assert_eq!(lists[2][100], 10);
+        let many = (0..10_000).map(|i| (i, Want::Scroll)).collect();
+        assert_eq!(searches(&many).len(), MAX_SEARCHES);
+        assert!(searches(&HashMap::new()).is_empty());
     }
 
     /// The nearest broker with a way to it; cut-off ones nearer than it are noted, farther ones not

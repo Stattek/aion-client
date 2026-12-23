@@ -45,6 +45,14 @@ const MAIN_SLOTS: [u64; 7] = [slot::MAIN_HAND, slot::HELMET, slot::TORSO, slot::
 const OUTDATED: u8 = 10;
 /// Under-geared with an outdated weapon, or with this many outdated slots.
 const OUTDATED_SLOTS: usize = 3;
+/// Kinah no gear purchase touches: per level (20 000 at 40: two teleports, 3 531 each in Beluslan on
+/// 2026-12-23, and some Greater elixirs at 1 500), at least `RESERVE_MIN`. Bots were stranded broke.
+const RESERVE_PER_LEVEL: u64 = 500;
+const RESERVE_MIN: u64 = 2000;
+/// Percent of the kinah above the reserve one visit may spend on gear: for slots far behind, and
+/// for the rest.
+const BEHIND_SHARE: u64 = 70;
+const UPGRADE_SHARE: u64 = 40;
 /// Below this level the logs show too few bots to go by, and new characters start with empty slots.
 const UNDER_GEARED_FROM: u8 = 20;
 
@@ -211,11 +219,84 @@ pub(super) fn worth_it(new: f32, current: Option<f32>) -> bool {
     }
 }
 
+/// Kinah kept for teleports, potions and binding at `level`.
+pub(super) fn kinah_reserve(level: u16) -> u64 {
+    (level as u64 * RESERVE_PER_LEVEL).max(RESERVE_MIN)
+}
+
+/// What a visit may spend on gear: (on slots far behind, on anything else), shares of the same
+/// kinah: what goes to the first counts against the second.
+pub(super) fn gear_budget(kinah: u64, level: u16) -> (u64, u64) {
+    let free = kinah.saturating_sub(kinah_reserve(level));
+    (free * BEHIND_SHARE / 100, free * UPGRADE_SHARE / 100)
+}
+
+/// A piece better than what we wear, own or will get (`Bot::upgrades`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Upgrade {
+    pub item: u32,
+    pub slot: u64,
+    pub gain: f32,
+    /// The slot is far behind our level (`outdated`).
+    pub behind: bool,
+    /// The template's price.
+    pub price: u64,
+}
+
+/// A piece for sale: `id` is the listing's (broker) or the item's (merchant).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct GearOffer {
+    pub id: u32,
+    pub slot: u64,
+    pub gain: f32,
+    pub behind: bool,
+    pub cost: u64,
+}
+
+/// Which offers to buy within `budget` (`gear_budget`), one per slot: slots far behind first, then by
+/// gain per kinah. A tenth of the budget is added to each price, so that among pieces that are small
+/// change for us the better one wins, not the cheapest.
+pub(super) fn choose(mut offers: Vec<GearOffer>, budget: (u64, u64)) -> Vec<GearOffer> {
+    let value = |o: &GearOffer| o.gain / (o.cost + budget.0 / 10).max(1) as f32;
+    offers.sort_by(|a, b| b.behind.cmp(&a.behind).then(value(b).total_cmp(&value(a))));
+    let (mut spent, mut slots) = (0u64, 0u64);
+    offers.retain(|o| {
+        let limit = if o.behind { budget.0 } else { budget.1 };
+        let take = slots & o.slot == 0 && spent + o.cost <= limit;
+        if take {
+            spent += o.cost;
+            slots |= o.slot;
+        }
+        take
+    });
+    offers
+}
+
+/// Of `items`, what is worth wearing over what is worn and over `coming` (the best score owned or
+/// about to be earned, by slot). `behind`: the slots far behind.
+fn upgrades_for<'t>(w: &Wearer, items: impl IntoIterator<Item = &'t ItemTemplate>, coming: &HashMap<u64, f32>, behind: u64) -> Vec<Upgrade> {
+    items
+        .into_iter()
+        .filter_map(|t| {
+            let (slot, score, worn) = w.gain(t)?;
+            let current = match (worn, coming.get(&slot)) {
+                (None, None) => None,
+                (a, b) => Some(a.unwrap_or(0.0).max(b.copied().unwrap_or(0.0))),
+            };
+            worth_it(score, current).then(|| Upgrade { item: t.id, slot, gain: score - current.unwrap_or(0.0), behind: behind & slot != 0, price: t.price })
+        })
+        .collect()
+}
+
+/// Whether what a main slot holds (its item level, none: empty) is far behind `level`.
+fn outdated(level: u8, item: Option<u8>) -> bool {
+    item.is_none_or(|l| level.saturating_sub(l) >= OUTDATED)
+}
+
 /// Whether someone of `level` wears too old gear: `worn` has the item level in each of
 /// `MAIN_SLOTS` (none: empty), the weapon first (`OUTDATED`, `OUTDATED_SLOTS`).
 fn gear_outdated(level: u8, worn: &[Option<u8>; MAIN_SLOTS.len()]) -> bool {
-    let outdated = |item: &Option<u8>| item.is_none_or(|l| level.saturating_sub(l) >= OUTDATED);
-    level >= UNDER_GEARED_FROM && (outdated(&worn[0]) || worn.iter().filter(|i| outdated(i)).count() >= OUTDATED_SLOTS)
+    level >= UNDER_GEARED_FROM && (outdated(level, worn[0]) || worn.iter().filter(|i| outdated(level, **i)).count() >= OUTDATED_SLOTS)
 }
 
 impl GearPlan {
@@ -347,13 +428,69 @@ impl Bot<'_> {
     /// (Templates through `travel`: the brain is taken out during quest tasks, and every slot would
     /// look empty then. Nothing worn at all: the inventory hasn't come yet.)
     pub(super) fn under_geared(&self) -> bool {
-        let Some(travel) = self.travel.as_ref().filter(|_| !self.world.equipped.is_empty()) else { return false };
-        let worn = MAIN_SLOTS.map(|bit| {
+        self.main_slot_levels().is_some_and(|worn| gear_outdated(self.world.stats.level.clamp(1, 255) as u8, &worn))
+    }
+
+    /// The item level worn in each of `MAIN_SLOTS`; `None` when the inventory hasn't come yet.
+    fn main_slot_levels(&self) -> Option<[Option<u8>; MAIN_SLOTS.len()]> {
+        let travel = self.travel.as_ref().filter(|_| !self.world.equipped.is_empty())?;
+        Some(MAIN_SLOTS.map(|bit| {
             let (obj, _) = self.world.equipped.iter().find(|(_, s)| **s & bit != 0)?;
             let (item_id, _) = self.world.inventory.get(obj)?;
             travel.data.items.get(*item_id).map(|t| t.level)
-        });
-        gear_outdated(self.world.stats.level.clamp(1, 255) as u8, &worn)
+        }))
+    }
+
+    /// The main slots far behind our level (bits).
+    pub(super) fn slots_behind(&self) -> u64 {
+        let level = self.world.stats.level.clamp(1, 255) as u8;
+        let Some(worn) = self.main_slot_levels().filter(|_| level >= UNDER_GEARED_FROM) else { return 0 };
+        MAIN_SLOTS.iter().zip(worn).filter(|(_, item)| outdated(level, *item)).fold(0u64, |mask, (slot, _)| mask | slot)
+    }
+
+    /// Of `items`, the pieces worth buying: better than what we wear, than what waits in the cube, and
+    /// than what a gear quest we can do now gives (the user, 2026-12-23: gear is earned in play first).
+    pub(super) fn upgrades<'t>(&self, items: impl IntoIterator<Item = &'t ItemTemplate>) -> Vec<Upgrade> {
+        let Some(brain) = self.brain.as_ref() else { return Vec::new() };
+        let rewards = if brain.gear_quest_ready() { brain.gear_reward_items(&self.world) } else { Vec::new() };
+        let owned = self.world.inventory.iter().filter(|(obj, _)| !self.world.equipped.contains_key(obj) && !self.gear.refused.contains_key(obj)).map(|(_, (item, _))| *item);
+        // (one the server refuses to put on isn't bought again)
+        let refused: Vec<u32> = self.gear.refused.keys().filter_map(|obj| self.world.inventory.get(obj)).map(|(item, _)| *item).collect();
+        let behind = self.slots_behind();
+        self.with_wearer(|w| {
+            let mut coming: HashMap<u64, f32> = HashMap::new();
+            for (slot, score, _) in owned.chain(rewards).filter_map(|i| self.template(i)).filter_map(|t| w.gain(t)) {
+                let best = coming.entry(slot).or_insert(score);
+                *best = best.max(score);
+            }
+            upgrades_for(w, items.into_iter().filter(|t| !refused.contains(&t.id)), &coming, behind)
+        })
+    }
+
+    /// Gear to buy from merchant `npc`, `(item id, 1)`, with `spent` kinah of the visit already going
+    /// elsewhere: only for slots far behind the broker had nothing for lately (`broker_lacks`), as
+    /// shop gear is plain and costs twice what bots ask on the broker.
+    pub(super) fn merchant_gear(&self, npc: u32, spent: u64) -> Vec<(u32, u64)> {
+        let wanted = MAIN_SLOTS.iter().filter(|s| self.slots_behind() & **s != 0 && self.broker_lacks(**s)).fold(0u64, |mask, s| mask | s);
+        let level = self.world.stats.level;
+        let budget = (gear_budget(self.world.item_count(super::bags::KINAH).saturating_sub(spent), level).0, 0);
+        let Some(brain) = self.brain.as_ref().filter(|_| wanted != 0 && budget.0 > 0) else { return Vec::new() };
+        let data = brain.data();
+        let sold = data
+            .quests
+            .sold_by
+            .iter()
+            .filter(|(_, npcs)| npcs.contains(&npc))
+            .filter_map(|(item, _)| data.items.get(*item))
+            // (rented pieces, "Spiritual Sphere (14 days)", are gone again soon)
+            .filter(|t| t.price > 0 && t.gear().is_some() && !t.name.ends_with(" days)"));
+        let offers = self
+            .upgrades(sold)
+            .into_iter()
+            .filter(|u| u.slot & wanted != 0)
+            .map(|u| GearOffer { id: u.item, slot: u.slot, gain: u.gain, behind: true, cost: self.world.service_price(u.price) })
+            .collect();
+        choose(offers, budget).into_iter().map(|o| (o.id, 1)).collect()
     }
 
     /// What `Wearer` needs, from our class, level, race, skills and what we wear, for `f`.
@@ -518,6 +655,50 @@ mod tests {
         // a new character's empty slots, and an item above our level
         assert!(!gear_outdated(19, &[None; MAIN_SLOTS.len()]) && gear_outdated(20, &[None; MAIN_SLOTS.len()]));
         assert!(!gear_outdated(25, &all(30)));
+    }
+
+    #[test]
+    fn what_gear_may_cost() {
+        assert_eq!((kinah_reserve(1), kinah_reserve(40)), (2000, 20_000));
+        assert_eq!(gear_budget(120_000, 40), (70_000, 40_000));
+        assert_eq!(gear_budget(20_000, 40), (0, 0), "the reserve stays");
+        let offer = |id, slot, gain, behind, cost| GearOffer { id, slot, gain, behind, cost };
+        let ids = |offers, budget| choose(offers, budget).iter().map(|o| o.id).collect::<Vec<_>>();
+        let budget = (70_000, 40_000);
+        // small change: the much better piece, not the cheapest; a huge price for little more: not
+        assert_eq!(ids(vec![offer(1, slot::TORSO, 10.0, true, 500), offer(2, slot::TORSO, 100.0, true, 5000)], budget), [2]);
+        assert_eq!(ids(vec![offer(1, slot::TORSO, 90.0, true, 5000), offer(2, slot::TORSO, 100.0, true, 60_000)], budget), [1]);
+        // slots far behind first; the others only within their smaller share of what is left
+        let both = |cost| vec![offer(1, slot::NECKLACE, 500.0, false, cost), offer(2, slot::PANTS, 50.0, true, 30_000)];
+        assert_eq!(ids(both(10_000), budget), [2, 1]);
+        assert_eq!(ids(both(10_001), budget), [2]);
+        assert!(ids(vec![offer(1, slot::TORSO, 90.0, true, 70_001)], budget).is_empty());
+    }
+
+    /// What waits in the cube or a gear quest gives counts as worn.
+    #[test]
+    fn upgrades_beat_what_is_coming() {
+        let old = item(1, "CH_TORSO", 10, &[("PHYSICAL_DEFENSE", 50.0)]);
+        let new = item(2, "CH_TORSO", 20, &[("PHYSICAL_DEFENSE", 90.0)]);
+        let of = |coming: &[(u64, f32)], behind| wearing(26, &["CHAIN"], &[(slot::TORSO, &old)], |w| upgrades_for(w, [&new], &coming.iter().copied().collect(), behind));
+        assert_eq!(of(&[], slot::TORSO), [Upgrade { item: 2, slot: slot::TORSO, gain: 40.0, behind: true, price: 0 }]);
+        assert_eq!(of(&[(slot::TORSO, 60.0)], 0), [Upgrade { item: 2, slot: slot::TORSO, gain: 30.0, behind: false, price: 0 }]);
+        assert!(of(&[(slot::TORSO, 90.0)], slot::TORSO).is_empty());
+    }
+
+    /// Against the server data: a level-40 ranger has far more pieces of level 20+ to wear than one
+    /// broker search takes, and one visit's searches cover them all.
+    #[test]
+    fn real_upgrades_need_several_searches() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = aion_data::GameData::load(std::path::Path::new(&dir)).unwrap();
+        let knows = |m: &Mastery| matches!(m, Mastery::Armor(k) if k == "LEATHER");
+        let weapon_ok = |t: &ItemTemplate| t.group == "BOW";
+        let worn = |_: u64| None;
+        let w = Wearer { class: 5, level: 40, asmodian: true, knows: &knows, dual: false, weapon_ok: &weapon_ok, worn: &worn };
+        let n = upgrades_for(&w, data.items.items.values().filter(|t| t.tradeable() && t.price > 0 && t.level >= 20), &HashMap::new(), 0).len();
+        let one = aion_proto::game::cm::BROKER_SEARCH_MAX_IDS;
+        assert!(n > 3 * one && n < super::super::market::MAX_SEARCHES * one, "{n}");
     }
 
     /// A test item: `group` (`EARRING`, `CH_TORSO`, …) wearable from `level` by every class,

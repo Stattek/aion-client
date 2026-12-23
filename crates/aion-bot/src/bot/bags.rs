@@ -62,6 +62,10 @@ const BROKER_HOLD: usize = 6;
 const KINAH_RESERVE: u64 = 1000;
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(6);
 const RETRY_MERCHANT_AFTER: Duration = Duration::from_secs(10 * 60);
+/// The way to the merchant is too dangerous (`danger`): this many others are looked at (a path search
+/// each), at most this much farther.
+const OTHER_MERCHANTS: usize = 2;
+const OTHER_FARTHER: f32 = 1000.0;
 const PLAN_FOR: Duration = Duration::from_secs(10 * 60);
 /// After a sale, passing a merchant isn't reason enough to sell again for this long (what is
 /// left either isn't worth a slot or the server's sell limit holds it back).
@@ -116,6 +120,8 @@ pub(super) struct BagPlan {
     no_trips: HashMap<u32, Instant>,
     /// When the server last said the cube is full.
     server_full: Option<Instant>,
+    /// How dangerous the ways to merchants and brokers are (`danger`).
+    pub(super) ways: super::danger::Ways,
     /// When we last handed in a quest (`ERRAND_WINDOW`).
     pub(super) quest_done_at: Option<Instant>,
 }
@@ -582,14 +588,37 @@ impl Bot<'_> {
     }
 
     /// Where to sell: the nearest merchant, or one at most `ERRAND_DETOUR` farther that has potions
-    /// we are short of (2026-12-23: most merchants the level 40+ bots sold to have none).
-    fn merchant_for_sale(&mut self) -> Option<Merchant> {
+    /// we are short of (2026-12-23: most merchants the level 40+ bots sold to have none). `careful`:
+    /// another one when the way there is too dangerous (`way_too_dangerous`), `None` when all are.
+    fn merchant_for_sale(&mut self, careful: bool) -> Option<Merchant> {
         let here = self.world.position;
         let mut near = self.merchants();
         near.sort_by(|a, b| a.spot.distance(&here).total_cmp(&b.spot.distance(&here)));
         let first = *near.first()?;
         let reach = first.spot.distance(&here) + ERRAND_DETOUR;
-        near.into_iter().take_while(|m| m.spot.distance(&here) <= reach).find(|m| !self.restock(m.npc).is_empty()).or(Some(first))
+        let best = near.iter().take_while(|m| m.spot.distance(&here) <= reach).find(|m| !self.restock(m.npc).is_empty()).copied().unwrap_or(first);
+        if !careful || !self.way_too_dangerous(JobKind::Sell, best.npc, best.spot) {
+            return Some(best);
+        }
+        // (not one next to it: the same way)
+        near.retain(|m| m.spot.distance(&best.spot) > ERRAND_DETOUR && m.spot.distance(&here) <= first.spot.distance(&here) + OTHER_FARTHER);
+        near.dedup_by_key(|m| m.npc);
+        near.truncate(OTHER_MERCHANTS);
+        let other = near.into_iter().find(|m| !self.way_too_dangerous(JobKind::Sell, m.npc, m.spot));
+        if other.is_none() {
+            // (a member next to us who wants there too makes it two)
+            self.post_errand(JobKind::Sell, best.npc, false);
+        }
+        other
+    }
+
+    /// The merchant a group member next to us is setting out for: we go along with what we have to
+    /// sell, two are safer than one (`danger::Board`).
+    fn merchant_with_member(&mut self) -> Option<Merchant> {
+        let npc = self.member_sets_out(JobKind::Sell)?;
+        let here = self.world.position;
+        let m = self.merchants().into_iter().filter(|m| m.npc == npc).min_by(|a, b| a.spot.distance(&here).total_cmp(&b.spot.distance(&here)))?;
+        (!self.way_too_dangerous(JobKind::Sell, m.npc, m.spot)).then_some(m)
     }
 
     /// The bag errand: plan a sale when the cube fills, walk to the merchant, or throw junk away
@@ -604,6 +633,8 @@ impl Bot<'_> {
         // (sales that free nothing: no new plan until throwing away resets the count, TODO 34.3)
         // too poor to get off this map (`needs_fare`): whatever sells, now
         let fare = self.needs_fare().is_some();
+        // every way to a merchant is too dangerous: junk goes meanwhile, gear is kept
+        let mut cut_off = false;
         if self.bags.pending.is_none() && (test || ((fare || free <= NEAR_FREE) && self.bags.failed_sales < 2)) {
             let stacks = self.stacks();
             // what the sale would take, not just anything sellable: stacks held for the broker
@@ -613,14 +644,28 @@ impl Bot<'_> {
             let stuck = to_drop_on_the_way(&stacks, 1).is_empty();
             // (any merchant at hand sets it off, even if the one with the potions is a bit farther)
             let near = |b: &Self, m: &Merchant| m.spot.distance(&b.world.position) <= NEAR && b.bags.last_sale.is_none_or(|t| t.elapsed() > NEAR_AGAIN_AFTER);
+            // (one who sold just now doesn't turn round for it)
+            let along = sell && !on_quest && self.bags.last_sale.is_none_or(|t| t.elapsed() > NEAR_AGAIN_AFTER);
+            let along = if along { self.merchant_with_member() } else { None };
             let wanted = (sell || test) && self.nearest_merchant().is_some_and(|m| fare || sell_wanted(test, free, near(self, &m), stuck));
-            if let Some(m) = if wanted { self.merchant_for_sale() } else { None } {
+            let picked = match along {
+                Some(m) => Some(m),
+                // (stranded without the fare, a test, or a full cube with nothing but gear and the
+                // like left to throw away: whatever the way is like, the deaths rule still ends it)
+                None if wanted => self.merchant_for_sale(!test && !fare && !(free == 0 && stuck)),
+                None => None,
+            };
+            if let Some(m) = picked {
                 let distance = m.spot.distance(&self.world.position);
                 let must = test || fare || (free == 0 && stuck);
                 if self.jobs.ask(JobKind::Sell, Instant::now(), Ask { on_quest, distance, must }) {
-                    info!(npc = m.npc, free, distance = distance as i32, on_quest, test, "bags filling up: going to sell");
+                    info!(npc = m.npc, free, distance = distance as i32, on_quest, test, along = along.is_some(), "bags filling up: going to sell");
                     self.bags.pending = Some((m, Instant::now()));
+                    self.post_errand(JobKind::Sell, m.npc, true);
                 }
+            } else if wanted {
+                cut_off = true;
+                self.jobs.hold(JobKind::Sell, Instant::now());
             }
         }
         // on a quest and no merchant near: room by throwing away the least valuable, the quest
@@ -637,7 +682,8 @@ impl Bot<'_> {
             if free <= DISCARD_AT {
                 // gear only with the cube full and nobody to sell it to (a sale that waits for its
                 // turn is still to come)
-                let no_sale = self.bags.failed_sales >= 2 || self.nearest_merchant().is_none();
+                // (nor for a dangerous way alone: gear is what sells)
+                let no_sale = !cut_off && (self.bags.failed_sales >= 2 || self.nearest_merchant().is_none());
                 return self.discard(s, DISCARD_TO - free, free == 0 && no_sale);
             }
             return Ok(false);
@@ -793,7 +839,7 @@ impl Bot<'_> {
             (sm::TRADELIST, SellStage::BuyList) => {
                 let rows = std::mem::take(&mut self.bags.buying);
                 if !rows.is_empty() {
-                    info!(?rows, kinah = self.world.item_count(KINAH), "buying potions");
+                    info!(?rows, kinah = self.world.item_count(KINAH), "buying potions and gear");
                     s.send(cm::buy_item(object_id, &rows))?;
                 }
                 self.set_sell_stage(SellStage::Bought);
@@ -851,6 +897,9 @@ impl Bot<'_> {
                 }
             }
         }
+        // gear for slots far behind that the broker had nothing for (`merchant_gear`)
+        let spent = rows.iter().filter_map(|(i, n)| data.items.get(*i).map(|t| t.price * n)).sum();
+        rows.extend(self.merchant_gear(npc, spent));
         rows
     }
 

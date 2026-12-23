@@ -32,7 +32,7 @@ use aion_client::movement::RUN_SPEED;
 use aion_client::{ClientError, Session};
 use aion_nav::{LeapLimits, NavMap};
 use aion_proto::game::cm;
-use aion_proto::game::types::Race;
+use aion_proto::game::types::{Position, Race};
 use tracing::{debug, info};
 
 use super::bags::KINAH;
@@ -49,6 +49,11 @@ const LANDED_TRAPPED_FOR: Duration = Duration::from_secs(60);
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 /// The bound obelisk this close on the same map: Return would put us where we are.
 const BIND_HERE: f32 = 30.0;
+/// This far from where we seemed trapped, we aren't: the clock starts anew from there (2026-12-23:
+/// 548 was four islands into a planned way across the Abyss, and 557 and 545 had just flown up to
+/// where their quest wanted them, when Return took them back: every "no path" to the leader on the
+/// way had counted, and no walk was found that ended it).
+const MOVED_ON: f32 = 150.0;
 /// Waited past the cast time for the teleport before giving up on a cast.
 const CAST_SLACK: Duration = Duration::from_secs(5);
 /// Flights or leaps in a row without a walk found afterwards: where they lead is no way out
@@ -85,6 +90,8 @@ fn glide_drop(fp: u32) -> f32 {
 pub(super) struct Trap {
     /// Since when no goal that leads elsewhere has found a path.
     since: Option<Instant>,
+    /// Where we were then (`moved_on`).
+    from: Option<Position>,
     /// Flights and leaps since the last way out.
     hops: u8,
     tried_at: Option<Instant>,
@@ -135,12 +142,27 @@ impl Trap {
     /// ground (island hops, rings, windstreams, up to a monster), or we got teleported.
     pub(super) fn cleared(&mut self) {
         self.since = None;
+        self.from = None;
         self.hops = 0;
         self.return_failed = false;
         self.logged = false;
         self.abroad = false;
         self.broke = false;
         self.dead_end = false;
+    }
+
+    /// We are at `at` now: the clock starts anew once that is `MOVED_ON` from where it started.
+    fn moved_on(&mut self, at: Position, now: Instant) {
+        if self.since.is_none() {
+            return;
+        }
+        let from = *self.from.get_or_insert(at);
+        if from.distance_2d(&at) > MOVED_ON {
+            self.since = Some(now);
+            self.from = Some(at);
+            self.hops = 0;
+            self.dead_end = false;
+        }
     }
 
     /// Stuck right after arriving: nothing here was a way anywhere to begin with. Lasts until we
@@ -290,6 +312,7 @@ impl Bot<'_> {
     /// Trapped for long enough: cast Return or Escape. True when a cast started.
     pub(super) fn escape_step(&mut self, s: &Session) -> Result<bool, ClientError> {
         let now = Instant::now();
+        self.trap.moved_on(self.world.position, now);
         if !self.trap.due(now) {
             return Ok(false);
         }
@@ -379,6 +402,23 @@ impl Bot<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Getting on over ledges, islands or flights without a walk is no trap; staying about is.
+    #[test]
+    fn moving_on_is_no_trap() {
+        let t0 = Instant::now();
+        let at = |x: f32| Position { x, y: 0.0, z: 0.0, heading: 0 };
+        let mut trap = Trap::default();
+        trap.blocked(t0);
+        trap.moved_on(at(0.0), t0);
+        trap.moved_on(at(100.0), t0 + Duration::from_secs(100));
+        assert!(trap.due(t0 + TRAPPED_FOR), "still about there");
+        let later = t0 + Duration::from_secs(250);
+        trap.moved_on(at(320.0), later);
+        assert!(!trap.due(t0 + TRAPPED_FOR), "the next island");
+        trap.moved_on(at(320.0), later + TRAPPED_FOR);
+        assert!(trap.due(later + TRAPPED_FOR), "and stuck there");
+    }
 
     #[test]
     fn trapped_after_five_minutes_without_a_way_out() {

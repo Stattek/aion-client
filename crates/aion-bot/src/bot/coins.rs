@@ -43,6 +43,8 @@ const REFUSED_FOR: Duration = Duration::from_secs(60 * 60);
 
 /// One trip to a coin shop on another map per this long.
 const TRIP_EVERY: Duration = Duration::from_secs(30 * 60);
+/// Kinah a trip needs: the teleports there and back (3 531 the dearest seen, 2026-12-23) and some left.
+const TRIP_KINAH: u64 = 10_000;
 /// A trip that hasn't got us to the shop's map is given up after this long.
 const TRIP_FOR: Duration = Duration::from_secs(20 * 60);
 
@@ -190,7 +192,10 @@ impl Bot<'_> {
 
     /// Whether a trip to another map's coin shop may be thought of now (see the module doc).
     fn coin_trip_due(&self) -> bool {
-        self.coins.last_trip.is_none_or(|t| t.elapsed() >= TRIP_EVERY) && self.under_geared() && self.brain.as_ref().is_some_and(|b| !b.gear_quest_ready())
+        self.coins.last_trip.is_none_or(|t| t.elapsed() >= TRIP_EVERY)
+            && self.world.item_count(super::bags::KINAH) >= TRIP_KINAH
+            && self.under_geared()
+            && self.brain.as_ref().is_some_and(|b| !b.gear_quest_ready())
     }
 
     fn plan_coin_buy(&mut self, b: CoinBuy, now: Instant) {

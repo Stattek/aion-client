@@ -40,6 +40,7 @@ mod coins;
 mod commands;
 mod consumables;
 mod crafting;
+mod danger;
 mod doors;
 mod escape;
 mod gathering;
@@ -2209,6 +2210,8 @@ impl Bot<'_> {
                             stretch = Some((route, "no path: walking the last stretch straight"));
                         } else if let Some(route) = first_stretch(&nav, from, to).filter(|r| !self.route_blocked(from, r)) {
                             stretch = Some((route, "no path: walking straight off this piece first"));
+                        } else if let Some(route) = both_stretches(&nav, from, to).filter(|r| !self.route_blocked(from, r)) {
+                            stretch = Some((route, "no path: straight off this piece and the last stretch straight"));
                         }
                     }
                 }
@@ -2219,7 +2222,9 @@ impl Bot<'_> {
                 // 2026-12-22: 186 "no path" lines following between the two)
                 let cut_off = raw.is_none()
                     && matches!(goal, Goal::Follow | Goal::Sell { .. } | Goal::Broker { .. } | Goal::Warehouse { .. } | Goal::Train { .. } | Goal::Buy { .. } | Goal::Bind { .. });
-                let detour = goal.detour_quest().or_else(|| (cut_off || (matches!(goal, Goal::Follow) && self.player_led())).then_some(0));
+                // (a follower far behind its group too, where that is quicker: TODO 40)
+                let catching_up = matches!(goal, Goal::Follow | Goal::Rally) && self.far_behind();
+                let detour = goal.detour_quest().or_else(|| (cut_off || catching_up || (matches!(goal, Goal::Follow) && self.player_led())).then_some(0));
                 if let Some(quest) = detour.filter(|_| speed == RUN_SPEED) {
                     let walk = raw.as_ref().map(|c| path_len([from.x, from.y, from.z], c));
                     if walk.is_none_or(|w| w > FLIGHT_MIN_WALK) {
@@ -2360,8 +2365,13 @@ impl Bot<'_> {
             if !good(bound) {
                 break;
             }
-            let end = |f: &Flight| walk_len(f.end, to).or_else(|| near.then(|| within_reach(nav, f.end, to, NPC_REACH)).flatten().map(|c| path_len(p(f.end), &c)));
-            let (Some(a), Some(b)) = (walk_len(from, f.start), end(&f)) else { continue };
+            let Some(a) = walk_len(from, f.start).filter(|a| good(cost(*a, &f, f.end.distance(&to)))) else { continue };
+            // (nor on a piece cut off from the rest, which the walk from there crosses straight:
+            // 2026-12-23, 14022's Kimeia 203996, given up from Eltnen's town by five bots)
+            let end = walk_len(f.end, to)
+                .or_else(|| near.then(|| within_reach(nav, f.end, to, NPC_REACH)).flatten().map(|c| path_len(p(f.end), &c)))
+                .or_else(|| (near && walk.is_none()).then(|| last_stretch(nav, f.end, to)).flatten().map(|c| path_len(p(f.end), &c)));
+            let Some(b) = end else { continue };
             if good(cost(a, &f, b)) {
                 return Some(f);
             }
@@ -4440,6 +4450,15 @@ fn first_stretch(nav: &NavMap, from: Position, to: Position) -> Option<Vec<[f32;
     None
 }
 
+/// Both: straight off the small piece we stand on, then `last_stretch` from the first open ground
+/// (2026-12-23: from beside flight NPC 205250 in Eltnen to Kimeia 203996, each on its own bit).
+fn both_stretches(nav: &NavMap, from: Position, to: Position) -> Option<Vec<[f32; 3]>> {
+    let start = [from.x, from.y, from.z];
+    let p = stretch_points(nav, from).into_iter().find(|&p| nav.find_path(start, p).is_none() && !nav.confined(p, 100.0))?;
+    let path = last_stretch(nav, Position { x: p[0], y: p[1], z: p[2], heading: 0 }, to)?;
+    Some(std::iter::once(p).chain(path).collect())
+}
+
 /// Points every `step` meters along a path from `from` through `corners`.
 fn sample_path(from: [f32; 3], corners: &[[f32; 3]], step: f32) -> Vec<[f32; 3]> {
     let mut out = vec![from];
@@ -4632,6 +4651,34 @@ mod tests {
         assert!(!loot_still_open(&State::Looting { corpse: 8, since: now }, 7));
         assert!(!loot_still_open(&State::Idle { until: now }, 7));
         assert!(!loot_still_open(&State::Attacking { target: 9, since: now, next_hit: now }, 7));
+    }
+
+    /// Kimeia (203996, quest 14022) stands on her own bit of navmesh, and so does flight NPC 205250
+    /// at the other end of Eltnen (2026-12-23: 546 and 574 gave her up from there).
+    #[test]
+    fn from_one_bit_of_navmesh_to_another() {
+        let navdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav");
+        let Ok(file) = aion_nav::NavFile::read(&aion_nav::NavFile::path(&navdir, 210020000)) else {
+            eprintln!("no nav/210020000.nav, skipping");
+            return;
+        };
+        let nav = NavMap::new(file);
+        nav.load_all();
+        let at = |x, y| nav.snap([x, y, 260.0]).or_else(|| [100.0, 150.0, 200.0, 300.0, 350.0, 400.0].iter().find_map(|&z| nav.snap([x, y, z])));
+        let kimeia = Position { x: 178.628, y: 1218.71, z: 290.2959, heading: 0 };
+        let from = at(928.0, 2224.0).map(|p| Position { x: p[0], y: p[1], z: p[2], heading: 0 }).expect("ground beside 205250");
+        let t = Instant::now();
+        let (last, first) = (last_stretch(&nav, from, kimeia).is_some(), first_stretch(&nav, from, kimeia).is_some());
+        let failed = t.elapsed();
+        let t = Instant::now();
+        let both = both_stretches(&nav, from, kimeia);
+        eprintln!("from {from:?}: last {last}, first {first} in {failed:?}; both {:?} corners in {:?}", both.as_ref().map(Vec::len), t.elapsed());
+        assert!(last || first || both.is_some());
+        // a goal nothing leads to costs little
+        let nowhere = Position { z: kimeia.z + 400.0, ..kimeia };
+        let t = Instant::now();
+        assert!(both_stretches(&nav, from, nowhere).is_none() && last_stretch(&nav, from, nowhere).is_none());
+        eprintln!("nowhere in {:?}", t.elapsed());
     }
 
     #[test]

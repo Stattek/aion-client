@@ -14,7 +14,12 @@
 //! in 45 min for 24022).
 //! A goal of a solo quest (one that sends the player into an instance of their own) never
 //! drives: that member steps away and plays it alone while the others go on (`away`).
+//! A driver far from the others makes them all walk (2026-12-23: a change of driver began 136 of 504
+//! separations of over 100 m), so one with company goes first, and one that waited `STARVED` for the
+//! wheel before that. A spread-out group meets first (`Meeting`), and members on an errand or
+//! doing their own quests for now (`Aside`) aren't waited for.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -39,6 +44,46 @@ const LEAST_TURN: Duration = Duration::from_secs(60);
 const STALE: Duration = Duration::from_secs(60);
 /// Getting this much closer to its goal counts as the driver moving on.
 const CLOSER: f32 = 10.0;
+/// Members this near a driver keep it company.
+const COMPANY: f32 = 100.0;
+/// A member with a goal that hasn't driven for this long goes first (2026-12-23: 20 of the 56 members
+/// that left their group with stalled quests had never driven).
+const STARVED: Duration = Duration::from_secs(20 * 60);
+/// A meeting takes this long at most …
+pub const MEET_MOST: Duration = Duration::from_secs(4 * 60);
+/// … and the next one is called this much later.
+const MEET_AGAIN: Duration = Duration::from_secs(5 * 60);
+/// A meeting its driver didn't keep up for this long is over (it went on an errand, or away).
+const MEET_STALE: Duration = Duration::from_secs(45);
+/// A member is aside for this long after it last said so.
+const ASIDE_STALE: Duration = Duration::from_secs(90);
+
+/// Why a member can't come along now, though it isn't on a solo quest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Aside {
+    /// Off to a merchant, broker, master, …
+    Errand,
+    /// Couldn't catch up: its own quests for a while.
+    OwnQuests,
+}
+
+/// Where a spread-out group gathers before its driver heads for a quest.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Meeting {
+    pub map: u32,
+    pub at: Position,
+    since: Instant,
+    /// When the driver last kept it up.
+    seen: Instant,
+    /// Up to when its time was taken off the driver's turn.
+    counted: Instant,
+}
+
+impl Meeting {
+    fn live(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.seen) < MEET_STALE && now.saturating_duration_since(self.since) < MEET_MOST
+    }
+}
 
 /// A bot's next quest goal.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +91,8 @@ pub struct Want {
     pub quest: u32,
     pub map: u32,
     pub at: Position,
+    /// Where the bot is (on `map`).
+    pub here: Position,
     /// The goal quest's status, vars and items held (a change is progress).
     pub progress: u64,
     /// Every quest the bot has in progress.
@@ -92,12 +139,60 @@ struct GroupCoord {
     pull: Option<PullCall>,
     /// Tough monsters the party left be (pull key), and when.
     pulls_skipped: HashMap<u32, Instant>,
+    meeting: Option<Meeting>,
+    /// When the last meeting was called or ended.
+    met: Option<Instant>,
+    /// Members that can't come along now, and when they last said so.
+    aside: HashMap<u32, (Aside, Instant)>,
+    /// Member → since when it takes part (for `STARVED`).
+    joined: HashMap<u32, Instant>,
 }
+
+/// `GroupCoord::rank`: lower drives first.
+type Rank = (u8, Reverse<u64>);
 
 impl GroupCoord {
     /// Driven `STALLED_AFTER` without moving (`idle`).
     fn is_stalled(&self, w: &Want) -> bool {
         self.idle.get(&(w.quest, w.progress)).is_some_and(|(i, _)| *i >= STALLED_AFTER)
+    }
+
+    fn is_aside(&self, member: u32, now: Instant) -> bool {
+        self.aside.get(&member).is_some_and(|(_, t)| now.saturating_duration_since(*t) < ASIDE_STALE)
+    }
+
+    /// How a member comes in for the wheel: 0 when it waited `STARVED` for it (the longest wait first,
+    /// or those sharing a quest would take turns for ever), 1 with company, 2 when most members
+    /// that could come are far from it.
+    fn rank(&self, member: u32, w: &Want, now: Instant) -> Rank {
+        let others: Vec<&Want> =
+            self.wants.iter().filter(|(m, _)| **m != member && !self.is_aside(**m, now)).filter_map(|(_, (w, _))| w.as_ref().filter(|w| !w.solo)).collect();
+        let near = others.iter().filter(|o| o.map == w.map && o.here.distance(&w.here) <= COMPANY).count();
+        if near * 2 < others.len() {
+            return (2, Reverse(0));
+        }
+        let since = self.last_turn.get(&member).or(self.joined.get(&member));
+        match since.map(|t| now.saturating_duration_since(*t)).filter(|d| *d >= STARVED) {
+            Some(waited) => (0, Reverse(waited.as_secs())),
+            None => (1, Reverse(0)),
+        }
+    }
+
+    /// The time of a meeting isn't the driver's: its turn, and the clocks of its goal, stand still.
+    fn hold_turn(&mut self, now: Instant) {
+        let Some(m) = self.meeting.as_mut().filter(|m| m.live(now)) else { return };
+        let held = now.saturating_duration_since(m.counted);
+        m.counted = now;
+        let later = |t: &mut Instant| *t = (*t + held).min(now);
+        if let Some((_, t)) = &mut self.driver {
+            later(t);
+        }
+        if let Some((_, _, t)) = &mut self.driver_progress {
+            later(t);
+        }
+        if let Some((_, _, _, t)) = &mut self.driver_closest {
+            later(t);
+        }
     }
 }
 
@@ -356,6 +451,78 @@ impl Coordinator {
         groups.get(&group).and_then(|g| g.wants.get(&member)).is_some_and(|(w, t)| t.elapsed() < STALE && w.as_ref().is_some_and(|w| w.solo))
     }
 
+    /// `me` can't come along for now (repeated while that is so), or can again (`None`).
+    pub fn set_aside(&self, group: u32, me: u32, why: Option<Aside>) {
+        let mut groups = self.groups.lock().unwrap();
+        let aside = &mut groups.entry(group).or_default().aside;
+        match why {
+            Some(why) => {
+                aside.insert(me, (why, Instant::now()));
+            }
+            None => {
+                aside.remove(&me);
+            }
+        }
+    }
+
+    /// Whether `member` is on an errand or does its own quests for now: nobody waits for it.
+    pub fn aside(&self, group: u32, member: u32) -> bool {
+        let groups = self.groups.lock().unwrap();
+        groups.get(&group).is_some_and(|g| g.is_aside(member, Instant::now()))
+    }
+
+    /// The group's meeting, while it is on.
+    pub fn meeting(&self, group: u32) -> Option<Meeting> {
+        let groups = self.groups.lock().unwrap();
+        groups.get(&group).and_then(|g| g.meeting).filter(|m| m.live(Instant::now()))
+    }
+
+    /// Whether the group may meet (again): not within `MEET_AGAIN` of the last time.
+    pub fn may_meet(&self, group: u32) -> bool {
+        self.may_meet_at(group, Instant::now())
+    }
+
+    fn may_meet_at(&self, group: u32, now: Instant) -> bool {
+        let groups = self.groups.lock().unwrap();
+        groups.get(&group).and_then(|g| g.met).is_none_or(|t| now.saturating_duration_since(t) >= MEET_AGAIN)
+    }
+
+    /// The driver calls the group to `at`; none when it met lately.
+    pub fn call_meeting(&self, group: u32, map: u32, at: Position) -> Option<Meeting> {
+        self.call_meeting_at(group, map, at, Instant::now())
+    }
+
+    fn call_meeting_at(&self, group: u32, map: u32, at: Position, now: Instant) -> Option<Meeting> {
+        if !self.may_meet_at(group, now) {
+            return None;
+        }
+        let mut groups = self.groups.lock().unwrap();
+        let g = groups.entry(group).or_default();
+        g.met = Some(now);
+        g.meeting = Some(Meeting { map, at, since: now, seen: now, counted: now });
+        g.meeting
+    }
+
+    /// The driver still holds the meeting (one that ran out stays over).
+    pub fn keep_meeting(&self, group: u32) {
+        self.keep_meeting_at(group, Instant::now());
+    }
+
+    fn keep_meeting_at(&self, group: u32, now: Instant) {
+        let mut groups = self.groups.lock().unwrap();
+        if let Some(m) = groups.get_mut(&group).and_then(|g| g.meeting.as_mut()).filter(|m| m.live(now)) {
+            m.seen = now;
+        }
+    }
+
+    pub fn end_meeting(&self, group: u32) {
+        let mut groups = self.groups.lock().unwrap();
+        if let Some(g) = groups.get_mut(&group).filter(|g| g.meeting.is_some()) {
+            g.meeting = None;
+            g.met = Some(Instant::now());
+        }
+    }
+
     /// The member who drives now (`members`: the whole group, us included), choosing the next
     /// one when the turn is over. `None` when no bot has anything to do.
     pub fn driver(&self, group: u32, members: &[u32]) -> Option<u32> {
@@ -367,6 +534,11 @@ impl Coordinator {
         let g = groups.entry(group).or_default();
         g.wants.retain(|m, (_, t)| members.contains(m) && now.saturating_duration_since(*t) < STALE);
         g.idle.retain(|_, (_, t)| now.saturating_duration_since(*t) < STALLED_FOR);
+        g.joined.retain(|m, _| g.wants.contains_key(m));
+        for m in g.wants.keys() {
+            g.joined.entry(*m).or_insert(now);
+        }
+        g.hold_turn(now);
         if let Some((d, since)) = g.driver {
             // a solo goal ends the turn like having none; so does a goal outside the instance
             // while another member still has one in it
@@ -414,7 +586,7 @@ impl Coordinator {
             g.last_turn.insert(d, now);
         }
         let from = g.driver.and_then(|(d, _)| g.wants.get(&d)).and_then(|(w, _)| w.clone());
-        let next = pick_driver(&g.wants, &g.last_turn, g.driver.map(|(d, _)| d), from.as_ref(), &|w| g.is_stalled(w));
+        let next = pick_driver(&g.wants, &g.last_turn, g.driver.map(|(d, _)| d), from.as_ref(), &|w| g.is_stalled(w), &|m, w| g.rank(m, w, now));
         g.driver = next.map(|d| (d, now));
         g.driver_progress = None;
         g.driver_closest = None;
@@ -511,6 +683,7 @@ impl Coordinator {
         let mut groups = self.groups.lock().unwrap();
         if let Some(g) = groups.get_mut(&group) {
             g.wants.remove(&me);
+            g.aside.remove(&me);
             if g.driver.is_some_and(|(d, _)| d == me) {
                 g.driver = None;
             }
@@ -523,7 +696,7 @@ impl Coordinator {
 
 /// The next driver: a member with a (group) goal other than `previous` (unless it is the only one, or
 /// all others' goals are `stalled` and its own isn't); one whose goal isn't stalled, then one whose goal takes the party first (a group quest, an instance: what the party is together
-/// for), then the one whose goal quest or instance most other members also have, then the nearest to the previous driver's
+/// for), then by `rank` (`GroupCoord::rank`: waited long, in company, far from the others), then the one whose goal quest or instance most other members also have, then the nearest to the previous driver's
 /// goal `from` (100 m bands), then the least recent driver.
 /// A member inside a group instance has a goal in there: the party stays (nobody whose goal
 /// leads out, or who stands outside, drives).
@@ -531,7 +704,7 @@ fn stay_inside(wants: &HashMap<u32, (Option<Want>, Instant)>) -> bool {
     wants.values().any(|(w, _)| w.as_ref().is_some_and(|w| !w.solo && w.inside && !w.leaves))
 }
 
-fn pick_driver(wants: &HashMap<u32, (Option<Want>, Instant)>, last_turn: &HashMap<u32, Instant>, previous: Option<u32>, from: Option<&Want>, stalled: &dyn Fn(&Want) -> bool) -> Option<u32> {
+fn pick_driver(wants: &HashMap<u32, (Option<Want>, Instant)>, last_turn: &HashMap<u32, Instant>, previous: Option<u32>, from: Option<&Want>, stalled: &dyn Fn(&Want) -> bool, rank: &dyn Fn(u32, &Want) -> Rank) -> Option<u32> {
     let stay = stay_inside(wants);
     let with_goal: Vec<(u32, Want)> = wants.iter().filter_map(|(m, (w, _))| w.clone().filter(|w| !w.solo && !(stay && (w.leaves || !w.inside))).map(|w| (*m, w))).collect();
     let shares = |ow: &Want, w: &Want| ow.quests.contains(&w.quest) || (w.instance.is_some() && ow.instance == w.instance);
@@ -549,7 +722,7 @@ fn pick_driver(wants: &HashMap<u32, (Option<Want>, Instant)>, last_turn: &HashMa
         .into_iter()
         .min_by_key(|(m, w)| {
             let waited = last_turn.get(m).map_or(u64::MAX, |t| t.elapsed().as_secs());
-            (stalled(w), !w.party, std::cmp::Reverse(sharing(*m, w)), (distance(w) / 100.0) as u64, std::cmp::Reverse(waited), *m)
+            (stalled(w), !w.party, rank(*m, w), Reverse(sharing(*m, w)), (distance(w) / 100.0) as u64, Reverse(waited), *m)
         })
         .map(|(m, _)| *m)
 }
@@ -584,7 +757,7 @@ mod tests {
     }
 
     fn want(quest: u32, map: u32, x: f32) -> Option<Want> {
-        Some(Want { quest, map, at: Position { x, y: 0.0, z: 0.0, heading: 0 }, progress: 0, quests: vec![quest], solo: false, party: false, instance: None, inside: false, leaves: false, by_hop: false, distance: x })
+        Some(Want { quest, map, at: Position { x, y: 0.0, z: 0.0, heading: 0 }, here: Position { x: 0.0, y: 0.0, z: 0.0, heading: 0 }, progress: 0, quests: vec![quest], solo: false, party: false, instance: None, inside: false, leaves: false, by_hop: false, distance: x })
     }
 
     fn solo(quest: u32) -> Option<Want> {
@@ -747,6 +920,84 @@ mod tests {
         assert!(!c.groups.lock().unwrap()[&9].is_stalled(&want(100, 5, 0.0).unwrap()));
     }
 
+    fn standing(w: Option<Want>, x: f32) -> Option<Want> {
+        w.map(|w| Want { here: Position { x, y: 0.0, z: 0.0, heading: 0 }, ..w })
+    }
+
+    /// (TODO 40) The wheel goes to someone in company before one the others would have to walk to,
+    /// unless nobody else has a goal; members aside don't count.
+    #[test]
+    fn a_driver_in_company_first() {
+        let t0 = Instant::now();
+        // 3 has the nearest goal, but stands 2 km off
+        let goals = |_: u64| vec![(1, None), (2, want(200, 5, 500.0)), (3, standing(want(300, 5, 0.0), 2000.0)), (4, standing(want(400, 5, 900.0), 20.0))];
+        let c = Coordinator::default();
+        assert_eq!(drive(&c, t0, 0..5, &goals)[0].0, 2);
+        let c = Coordinator::default();
+        assert_eq!(drive(&c, t0, 0..60, &|_| vec![(1, None), (3, standing(want(300, 5, 0.0), 2000.0))]), vec![(3, 60)]);
+        // most are aside: whoever is left counts
+        let c = Coordinator::default();
+        drive(&c, t0, 0..5, &goals);
+        let rank = |m: u32| {
+            let groups = c.groups.lock().unwrap();
+            let g = &groups[&9];
+            g.rank(m, g.wants[&m].0.as_ref().unwrap(), t0).0
+        };
+        assert_eq!((rank(2), rank(3)), (1, 2));
+        c.set_aside(9, 2, Some(Aside::Errand));
+        c.set_aside(9, 4, Some(Aside::OwnQuests));
+        assert!(c.aside(9, 2) && rank(3) == 1);
+        c.set_aside(9, 2, None);
+        assert!(!c.aside(9, 2) && rank(3) == 2);
+    }
+
+    /// (TODO 40) A member whose quest nobody shares still gets the wheel within a while.
+    #[test]
+    fn nobody_waits_for_the_wheel_for_ever() {
+        let t0 = Instant::now();
+        let c = Coordinator::default();
+        // 1, 2 and 3 share a quest that moves all the time, 4 has one of its own
+        let spells = drive(&c, t0, 0..3600, &|s| {
+            let shared = || want(100, 5, 300.0).map(|w| Want { progress: s / 60, ..w });
+            vec![(1, shared()), (2, shared()), (3, shared()), (4, want(400, 5, 300.0))]
+        });
+        let before: u64 = spells.iter().take_while(|(d, _)| *d != 4).map(|(_, n)| n).sum();
+        assert!(spells.iter().any(|(d, _)| *d == 4) && before <= STARVED.as_secs() + MAX_TURN.as_secs(), "{spells:?}");
+    }
+
+    /// (TODO 40) A meeting ends by itself, whether its driver keeps it up or not, isn't called again
+    /// at once, and doesn't cost the driver its turn.
+    #[test]
+    fn meetings_end() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let spot = Position { x: 1.0, y: 2.0, z: 3.0, heading: 0 };
+        let live = |c: &Coordinator, now: Instant| c.groups.lock().unwrap()[&9].meeting.is_some_and(|m| m.live(now));
+        let c = Coordinator::default();
+        assert!(c.call_meeting_at(9, 5, spot, at(0)).is_some());
+        assert!(live(&c, at(44)) && !live(&c, at(45)), "its driver went away");
+        c.keep_meeting_at(9, at(50));
+        assert!(!live(&c, at(51)), "over is over");
+        assert!(c.call_meeting_at(9, 5, spot, at(299)).is_none() && c.call_meeting_at(9, 5, spot, at(300)).is_some());
+        let last = (300..2000).take_while(|&s| {
+            c.keep_meeting_at(9, at(s));
+            live(&c, at(s))
+        });
+        assert_eq!(last.count() as u64, MEET_MOST.as_secs());
+        // 1 drives; three minutes of its four are a meeting
+        let c = Coordinator::default();
+        let goals = |_: u64| vec![(1, want(100, 5, 300.0)), (2, want(200, 5, 900.0))];
+        assert_eq!(drive(&c, t0, 0..60, &goals), vec![(1, 60)]);
+        c.call_meeting_at(9, 5, spot, at(60));
+        for s in (60..240).step_by(5) {
+            c.keep_meeting_at(9, at(s));
+            assert_eq!(drive(&c, t0, s..s + 5, &goals)[0].0, 1);
+        }
+        c.end_meeting(9);
+        let after = drive(&c, t0, 240..600, &goals);
+        assert!(after[0].0 == 1 && (170..=190).contains(&after[0].1), "{after:?}");
+    }
+
     #[test]
     fn nearest_goal_next() {
         let mut wants = HashMap::new();
@@ -754,7 +1005,7 @@ mod tests {
         wants.insert(3, (want(1, 5, 120.0), Instant::now()));
         wants.insert(4, (want(1, 6, 0.0), Instant::now()));
         let last = HashMap::new();
-        assert_eq!(pick_driver(&wants, &last, Some(1), want(1, 5, 100.0).as_ref(), &|_| false), Some(3));
+        assert_eq!(pick_driver(&wants, &last, Some(1), want(1, 5, 100.0).as_ref(), &|_| false, &|_, _| (1, Reverse(0))), Some(3));
         // a goal quest two others also have beats a nearer one nobody shares
         let mut wants = HashMap::new();
         wants.insert(2, (want(7, 5, 900.0), Instant::now()));
@@ -765,7 +1016,7 @@ mod tests {
         w5.quests.push(7);
         wants.insert(4, (Some(w4), Instant::now()));
         wants.insert(5, (Some(w5), Instant::now()));
-        assert_eq!(pick_driver(&wants, &last, Some(1), want(1, 5, 100.0).as_ref(), &|_| false), Some(2));
+        assert_eq!(pick_driver(&wants, &last, Some(1), want(1, 5, 100.0).as_ref(), &|_| false, &|_, _| (1, Reverse(0))), Some(2));
     }
 
     #[test]

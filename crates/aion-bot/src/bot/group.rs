@@ -23,6 +23,12 @@
 //! path, they fly, they are in a solo instance) it waits where it is, fighting what attacks, and
 //! tries again every turn instead of going off on its own quests.
 //!
+//! Staying together (TODO 40; 2026-12-23: 72 of 166 deaths were over 100 m from the nearest member, 49
+//! without a group): when most members that can come are over `MEET_FAR` from the driver, it calls a
+//! meeting (`Bot::meet_step`, `coord::Meeting`) where most are, at an obelisk or at a member, before
+//! it heads for a quest. A follower far behind has `CHASE_MOST` to catch up, and then does its own
+//! quests on that map for `OWN_FOR` (`Chase`). Neither goes for players' parties and instance runs.
+//!
 //! Party quests (`instance.rs`, `Brain::held`): a bot with a `[Group]` quest or a quest in a group
 //! instance and no party of `PARTY_MIN` recruits for it by name (`LFG <instance> #<map> @<map>`);
 //! bots wanting the same instance apply from other maps too and travel to the leader. The
@@ -42,13 +48,13 @@ use aion_client::combat::SkillTarget;
 use aion_client::{ClientError, Session, WorldEvent};
 use aion_proto::game::cm::{self, find_group};
 use aion_proto::game::sm::{Application, Recruitment};
-use aion_data::QuestTemplate;
-use aion_proto::game::types::Position;
+use aion_data::{QuestRace, QuestTemplate};
+use aion_proto::game::types::{Position, Race};
 use rand::Rng;
 use tracing::{debug, info, warn};
 
 use super::{AirRoute, Bot, Goal, State};
-use crate::coord::{BotName, QuestView, Want, COORD};
+use crate::coord::{Aside, BotName, QuestView, Want, COORD, MEET_MOST};
 use crate::quests::{Brain, Location, Task};
 use crate::Behavior;
 
@@ -85,8 +91,11 @@ const GROUP_SPREAD: f32 = 30.0;
 /// … and it goes on after this long without any of them getting nearer (or healthier).
 const WAIT_FOR_GROUP: Duration = Duration::from_secs(30);
 /// Without a healer in the group it waits this long at most while they do get nearer (one coming
-/// back from the obelisk; with a healer `WAIT_FOR_GROUP` is the most) …
+/// back from the obelisk) …
 const WAIT_NO_HEALER: Duration = Duration::from_secs(180);
+/// … and with a healer this long (30 s until 2026-12-23, when 138 of 182 waits ended without the
+/// others: catching up from over 100 m takes 107 s in the median).
+const WAIT_HEALER: Duration = Duration::from_secs(90);
 /// … and after giving up, only this much later again (or once everyone had caught up).
 const WAIT_AGAIN: Duration = Duration::from_secs(5 * 60);
 /// This much nearer (m, plus HP %) is progress.
@@ -108,6 +117,37 @@ const HELP_RANGE: f32 = 30.0;
 const HELPER_HP: u32 = 50;
 /// The monsters listed in the `killed by` line turned on us within this.
 const DEATH_ATTACKERS: Duration = Duration::from_secs(60);
+/// The driver calls a meeting when most members that can come are farther from it than this (m) …
+const MEET_FAR: f32 = 100.0;
+/// … and a member is there within this.
+const MEET_NEAR: f32 = 40.0;
+/// Nobody is called from farther than this (as the crow flies; 200 s of running, `MEET_MOST` is 240).
+const MEET_REACH: f32 = 1200.0;
+/// An obelisk may be this much farther than a member's place in the open.
+const MEET_SAFER: f32 = 300.0;
+/// A follower farther from the driver than this has fallen behind (`Chase`) …
+const CHASE_FAR: f32 = 100.0;
+/// … and one doing its own quests meanwhile joins in again when the group is this near.
+const CHASE_NEAR: f32 = 60.0;
+/// Time to catch up: nine in ten that did on 2026-12-23 took less …
+const CHASE_MOST: Duration = Duration::from_secs(5 * 60);
+/// … and time to go without getting nearer by `CHASE_PROGRESS` (the driver runs as fast as we do).
+const CHASE_IDLE: Duration = Duration::from_secs(60);
+const CHASE_PROGRESS: f32 = 20.0;
+/// This much farther from one look (a second or so) to the next: revived, teleported, or another driver.
+const CHASE_JUMP: f32 = 60.0;
+/// Dying this often on the way: no more chasing (19 of 50 that set out after a revive died again).
+const CHASE_DEATHS: u32 = 2;
+/// Couldn't catch up: our own quests for this long, then we try again.
+const OWN_FOR: Duration = Duration::from_secs(5 * 60);
+/// Far enough behind for a flight transport to be worth a look.
+const CHASE_FLY: f32 = 400.0;
+/// A flight we set out for keeps its walk this long; the next one only after `CHASE_FLY_AGAIN`
+/// (2026-12-23: 96 of 203 flights came within 5 min of the bot's last one).
+const CHASE_FLY_FOR: Duration = Duration::from_secs(2 * 60);
+const CHASE_FLY_AGAIN: Duration = Duration::from_secs(10 * 60);
+/// How often `group_tick` looks at the chase.
+const CHASE_EVERY: Duration = Duration::from_secs(1);
 /// Members under this HP % get healed; under `HEAL_URGENT` the lowest goes first.
 /// A quest shared before isn't shared again within this, even for a member who joined since.
 const RESHARE_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -169,10 +209,14 @@ const OWN_GOAL_NEARBY: f32 = 25.0;
 const AWAY_LIMIT: Duration = Duration::from_secs(20 * 60);
 /// On another map than the leader (neither away) this long: leave.
 const SEPARATED_LIMIT: Duration = Duration::from_secs(10 * 60);
-/// None of our quests moved for this long while we had something to do: leave.
-const STALLED_LIMIT: Duration = Duration::from_secs(30 * 60);
-/// After leaving a group for one of these reasons, keep out of groups this long.
+/// None of our quests moved for this long while we had something to do: leave. (30 min until
+/// 2026-12-23: with six members taking turns of 4 to 10 min that is before some ever drive. 56 of 63
+/// leaves were for this, and 34 of the 49 deaths without a group came within 10 min of one.)
+const STALLED_LIMIT: Duration = Duration::from_secs(60 * 60);
+/// After leaving a group for one of these reasons, keep out of groups this long …
 const REJOIN_AFTER: Duration = Duration::from_secs(10 * 60);
+/// … but after `Stalled`, where any other group will do, not alone for longer than it takes.
+const REJOIN_STALLED: Duration = Duration::from_secs(2 * 60);
 
 /// Why a member leaves its group on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +225,13 @@ enum LeaveReason {
     Outleveled,
     Separated,
     Stalled,
+}
+
+impl LeaveReason {
+    /// How long to keep out of groups afterwards.
+    fn rejoin_after(self) -> Duration {
+        if self == Self::Stalled { REJOIN_STALLED } else { REJOIN_AFTER }
+    }
 }
 
 /// What `leave_reason` looks at.
@@ -219,13 +270,14 @@ fn leave_reason(st: &Standing) -> Option<LeaveReason> {
     None
 }
 
-/// Changes whenever any of our quests moves (status, vars) or one is finished.
-fn quests_fingerprint(world: &aion_client::World) -> u64 {
+/// Changes whenever any of our quests moves (status, vars, `items` collected for them) or one is
+/// finished.
+fn quests_fingerprint(world: &aion_client::World, items: u64) -> u64 {
     let moving = world.quests.values().fold(0u64, |h, q| {
         h ^ (q.quest_id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ ((q.status as u64) << 32 | q.vars as u64)
     });
-    moving ^ (world.completed.len() as u64) << 48
+    moving ^ (world.completed.len() as u64) << 48 ^ items.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
 /// What a bot in a group does this turn.
@@ -354,6 +406,122 @@ impl GroupWait {
     }
 }
 
+/// A follower's way back to a group it has fallen behind. Only time on the way counts (not
+/// fights or errands), and it always ends: `CHASE_MOST` in all, `CHASE_IDLE` without getting nearer,
+/// or `CHASE_DEATHS`. Then its own quests for `OWN_FOR`, unless the group comes by, so it changes
+/// its mind every few minutes at most.
+#[derive(Debug, Default)]
+struct Chase {
+    /// On the way, in all and since we last got nearer.
+    chased: Duration,
+    idle: Duration,
+    /// The nearest we got, and the last distance (none on another map).
+    best: Option<f32>,
+    last: Option<f32>,
+    /// Behind now (or on another map).
+    behind: bool,
+    deaths: u32,
+    looked: Option<Instant>,
+    /// Doing our own quests since.
+    own: Option<Instant>,
+    /// Set out for a flight transport.
+    flight: Option<Instant>,
+}
+
+impl Chase {
+    /// With the group, or nobody to follow. (The last flight still counts.)
+    fn reset(&mut self) {
+        *self = Self { flight: self.flight, ..Default::default() };
+    }
+
+    /// `distance` to where we follow to (none on another map), `on_the_way` there now. True when
+    /// we just gave it up.
+    fn step(&mut self, distance: Option<f32>, on_the_way: bool, now: Instant) -> bool {
+        let spent = self.looked.map_or(Duration::ZERO, |t| now.saturating_duration_since(t)).min(CHASE_EVERY * 5);
+        let near = if self.own.is_some() { CHASE_NEAR } else { CHASE_FAR };
+        if distance.is_some_and(|d| d <= near) || self.own.is_some_and(|t| now.saturating_duration_since(t) >= OWN_FOR) {
+            self.reset();
+            return false;
+        }
+        self.looked = Some(now);
+        self.behind = true;
+        if self.own.is_some() {
+            return false;
+        }
+        if let Some(d) = distance {
+            let jumped = self.last.is_none_or(|l| d > l + CHASE_JUMP);
+            if jumped || self.best.is_none_or(|b| d <= b - CHASE_PROGRESS) {
+                self.best = Some(d);
+                self.idle = Duration::ZERO;
+            }
+        }
+        self.last = distance;
+        if on_the_way {
+            self.chased += spent;
+            // (the way to a teleporter or a flight may lead away from the group)
+            if distance.is_some() && !self.flying_soon(now) {
+                self.idle += spent;
+            }
+        }
+        if self.chased >= CHASE_MOST || self.idle >= CHASE_IDLE || self.deaths >= CHASE_DEATHS {
+            self.own = Some(now);
+            return true;
+        }
+        false
+    }
+
+    fn died(&mut self) {
+        if self.behind {
+            self.deaths += 1;
+        }
+    }
+
+    fn flying_soon(&self, now: Instant) -> bool {
+        self.flight.is_some_and(|t| now.saturating_duration_since(t) < CHASE_FLY_FOR)
+    }
+
+    /// Setting out for, or on, a flight transport.
+    fn took_flight(&mut self, now: Instant) {
+        if self.flight.is_none_or(|t| now.saturating_duration_since(t) >= CHASE_FLY_AGAIN) {
+            self.flight = Some(now);
+        }
+    }
+
+    /// Whether a flight transport may shorten the way.
+    fn may_fly(&self, now: Instant) -> bool {
+        self.own.is_none()
+            && self.last.is_some_and(|d| d >= CHASE_FLY)
+            && (self.flying_soon(now) || self.flight.is_none_or(|t| now.saturating_duration_since(t) >= CHASE_FLY_AGAIN))
+    }
+}
+
+/// Where a spread-out group meets, and what is there: with most of `people` (the driver first)
+/// when they stand together, else the obelisk or the member's place with the shortest longest way.
+/// None when most, or the driver, would have farther than `MEET_REACH`.
+fn meeting_point(people: &[Position], obelisks: &[Position]) -> Option<(Position, &'static str)> {
+    let most = |n: usize| n * 2 > people.len();
+    let around = |p: &Position, r: f32| people.iter().filter(|q| q.distance(p) <= r).count();
+    let me = people.first()?;
+    if let Some(p) = people.iter().filter(|p| most(around(p, MEET_FAR)) && p.distance(me) <= MEET_REACH).max_by_key(|p| around(p, MEET_FAR)) {
+        return Some((*p, "most of us"));
+    }
+    let safe = obelisks.iter().map(|p| (*p, "an obelisk", 0.0));
+    let open = people.iter().map(|p| (*p, "a member", MEET_SAFER));
+    safe.chain(open)
+        .filter(|(p, ..)| p.distance(me) <= MEET_REACH && most(around(p, MEET_REACH)))
+        .min_by(|a, b| {
+            let left_out = |p: &Position| people.len() - around(p, MEET_REACH);
+            let way = |p: &Position| people.iter().map(|q| q.distance(p)).filter(|d| *d <= MEET_REACH).fold(0.0, f32::max);
+            left_out(&a.0).cmp(&left_out(&b.0)).then((way(&a.0) + a.2).total_cmp(&(way(&b.0) + b.2)))
+        })
+        .map(|(p, what, _)| (p, what))
+}
+
+/// Whether too many of the members that can come are missing (`far` of `able`).
+fn most_missing(far: usize, able: usize) -> bool {
+    far * 2 > able
+}
+
 /// Whether to rest early now (`low`), `since` when we have been trying: until well, or for
 /// `EARLY_REST_MOST` (then not again before we were well once).
 fn early_rest(since: &mut Option<Instant>, low: bool, now: Instant) -> bool {
@@ -399,6 +567,12 @@ pub(super) struct GroupPlan {
     no_group_until: Instant,
     /// The driver's wait for its members.
     wait: GroupWait,
+    /// … and at a meeting it called.
+    meet: GroupWait,
+    /// On our way to the group's meeting (not a pull).
+    to_meeting: bool,
+    /// Catching up with the group, or our own quests meanwhile.
+    chase: Chase,
     /// Trying to rest early, without a healer near, since.
     resting_since: Option<Instant>,
     /// Our character name (our own entries on the board carry it).
@@ -521,6 +695,9 @@ impl GroupPlan {
             has_goal: false,
             no_group_until: now,
             wait: GroupWait::default(),
+            meet: GroupWait::default(),
+            to_meeting: false,
+            chase: Chase::default(),
             resting_since: None,
             group_id: None,
             next_touch: now,
@@ -547,6 +724,7 @@ impl GroupPlan {
     }
 
     pub(super) fn died(&mut self) {
+        self.chase.died();
         self.deaths.push(Instant::now());
         self.deaths.retain(|t| t.elapsed() < STRUGGLE_WINDOW);
     }
@@ -843,6 +1021,7 @@ impl Bot<'_> {
                 quest: 0,
                 map: self.world.world_id,
                 at,
+                here: at,
                 progress: 0,
                 quests,
                 solo: false,
@@ -888,6 +1067,7 @@ impl Bot<'_> {
             quest,
             map: self.world.world_id,
             at,
+            here: self.world.position,
             progress,
             quests,
             solo,
@@ -990,6 +1170,11 @@ impl Bot<'_> {
             want.as_ref().is_some_and(|w| w.solo) || self.in_solo_instance(self.world.world_id);
         self.group_plan.has_goal = want.is_some();
         COORD.post(gid, me, want);
+        // (errands come before the group's turn: whatever we were off for is done, or waits)
+        if self.group_plan.chase.own.is_none() {
+            COORD.set_aside(gid, me, None);
+        }
+        self.group_plan.to_meeting = false;
         if away {
             if self.group_plan.away_since.is_none() {
                 info!(
@@ -1019,6 +1204,9 @@ impl Bot<'_> {
                 info!(quest = want_quest, "driving the group's quests");
             }
             self.guide = None;
+            if self.meet_step(s)? {
+                return Ok(GroupTurn::Busy);
+            }
             if self.wait_for_group() {
                 // (resting meanwhile, as in a wait for a pull)
                 if self.world.hp_percent() < 98 || self.mp_percent() < 98 {
@@ -1366,11 +1554,12 @@ impl Bot<'_> {
         let size = self.group_size();
         if let Some(gid) = self.world.group.as_ref().map(|g| g.id) {
             self.share_quests(s, now)?;
+            self.chase_tick(s, gid, now)?;
             // our quest goal stays posted while we are busy (it is recomputed between tasks)
             if now >= self.group_plan.next_touch {
                 COORD.touch(gid, me);
                 self.group_plan.next_touch = now + Duration::from_secs(10);
-                let fp = quests_fingerprint(&self.world);
+                let fp = quests_fingerprint(&self.world, self.collected_items());
                 if fp != self.group_plan.progress.0 {
                     self.group_plan.progress = (fp, now);
                 }
@@ -1410,7 +1599,7 @@ impl Bot<'_> {
                 }
                 self.group_plan.leaving = Some((gid, now, tries + 1));
                 let p = &mut self.group_plan;
-                p.no_group_until = now + REJOIN_AFTER;
+                p.no_group_until = now + reason.rejoin_after();
                 p.away_since = None;
                 p.separated_since = None;
                 return Ok(());
@@ -1640,7 +1829,10 @@ impl Bot<'_> {
             .members
             .values()
             .filter(|m| {
-                m.online && m.info.map_id == self.world.world_id && !COORD.away(g.id, m.info.object_id)
+                m.online
+                    && m.info.map_id == self.world.world_id
+                    && !COORD.away(g.id, m.info.object_id)
+                    && !COORD.aside(g.id, m.info.object_id)
             })
             .filter_map(|m| {
                 let left = if m.info.hp == 0 {
@@ -1664,7 +1856,7 @@ impl Bot<'_> {
                 Some((m.info.object_id, left))
             })
             .collect();
-        let most = if healer { WAIT_FOR_GROUP } else { WAIT_NO_HEALER };
+        let most = if healer { WAIT_HEALER } else { WAIT_NO_HEALER };
         let wait = self.group_plan.wait.step(&behind, most, Instant::now());
         if wait && !waiting {
             debug!(behind = ?names, healer, "waiting for the group");
@@ -1672,6 +1864,188 @@ impl Bot<'_> {
             debug!(caught_up = behind.is_empty(), "no longer waiting for the group");
         }
         wait
+    }
+
+    /// What we hold of everything our quests collect.
+    fn collected_items(&self) -> u64 {
+        let Some(brain) = self.brain.as_ref() else { return 0 };
+        self.world
+            .quests
+            .keys()
+            .filter_map(|q| brain.data().quests.get(*q))
+            .flat_map(|t| t.collect.iter())
+            .map(|(item, _)| self.world.item_count(*item))
+            .sum()
+    }
+
+    /// Whether we are in any instance.
+    fn in_instance(&self) -> bool {
+        self.brain.as_ref().is_some_and(|b| b.data().travel.is_instance(self.world.world_id))
+    }
+
+    /// The obelisks of our race on this map (in towns and camps).
+    fn obelisk_spots(&self) -> Vec<Position> {
+        let Some(brain) = self.brain.as_ref() else { return Vec::new() };
+        let data = brain.data();
+        let race = if self.race == Race::Asmodian { QuestRace::Asmodians } else { QuestRace::Elyos };
+        data.travel
+            .bind_points
+            .keys()
+            .filter(|npc| data.quests.npc(**npc).is_none_or(|t| t.serves(race)))
+            .flat_map(|npc| data.quests.spots(*npc, self.world.world_id))
+            .map(|s| Position { x: s.x, y: s.y, z: s.z, heading: 0 })
+            .collect()
+    }
+
+    /// We drive, and most members that can come are far away: the group meets first. Always over
+    /// after `MEET_MOST`, or `WAIT_FOR_GROUP` without anyone getting nearer, and not again for a
+    /// while (`coord`), so nothing hangs on it. Returns true when it took the turn.
+    fn meet_step(&mut self, s: &Session) -> Result<bool, ClientError> {
+        let Some(gid) = self.world.group.as_ref().map(|g| g.id) else { return Ok(false) };
+        if self.behavior != Behavior::Quest || self.party_run() || self.in_instance() {
+            COORD.end_meeting(gid);
+            return Ok(false);
+        }
+        let (map, here) = (self.world.world_id, self.world.position);
+        // (players in the group don't know of it; the dead come from their obelisk, and count then)
+        let able: Vec<(u32, Position)> = self
+            .world
+            .group
+            .iter()
+            .flat_map(|g| g.members.values())
+            .filter(|m| m.online && m.info.map_id == map && m.info.hp > 0)
+            .map(|m| (m.info.object_id, m.info.position))
+            .filter(|(id, _)| COORD.is_bot(gid, *id) && !COORD.away(gid, *id) && !COORD.aside(gid, *id))
+            .collect();
+        let meeting = match COORD.meeting(gid) {
+            Some(m) if m.map != map => {
+                COORD.end_meeting(gid);
+                return Ok(false);
+            }
+            Some(m) => m,
+            None => {
+                let far = able.iter().filter(|(_, p)| p.distance(&here) > MEET_FAR).count();
+                if !most_missing(far, able.len()) || !COORD.may_meet(gid) {
+                    return Ok(false);
+                }
+                let people: Vec<Position> = std::iter::once(here).chain(able.iter().map(|(_, p)| *p)).collect();
+                let Some((at, what)) = meeting_point(&people, &self.obelisk_spots()) else {
+                    return Ok(false);
+                };
+                let Some(m) = COORD.call_meeting(gid, map, at) else { return Ok(false) };
+                self.group_plan.meet = GroupWait::default();
+                info!(far, able = able.len(), what, ?at, distance = at.distance(&here), "the group is spread out: meeting first");
+                m
+            }
+        };
+        COORD.keep_meeting(gid);
+        let to_go = meeting.at.distance(&here);
+        let mut behind: Vec<Behind> =
+            able.iter().map(|(id, p)| (*id, Some(p.distance(&meeting.at)))).filter(|(_, d)| d.is_some_and(|d| d > MEET_NEAR)).collect();
+        let missing = behind.len();
+        let met = to_go <= MEET_NEAR && !most_missing(missing, able.len());
+        if to_go > MEET_NEAR {
+            behind.push((self.world.me, Some(to_go)));
+        }
+        if met || !self.group_plan.meet.step(&behind, MEET_MOST, Instant::now()) {
+            info!(met, missing, able = able.len(), "the meeting is over");
+            COORD.end_meeting(gid);
+            return Ok(false);
+        }
+        if to_go > MEET_NEAR {
+            self.group_plan.to_meeting = true;
+            self.move_to(s, meeting.at, FOLLOW_DIST / 2.0, Goal::Rally)?;
+            if !self.on_the_way() {
+                info!(at = ?meeting.at, "no way to the meeting: calling it off");
+                COORD.end_meeting(gid);
+            }
+            return Ok(true);
+        }
+        if self.world.hp_percent() < 98 || self.mp_percent() < 98 {
+            self.sit_down(s)?;
+        }
+        self.state = State::Idle { until: Instant::now() + Duration::from_secs(1) };
+        Ok(true)
+    }
+
+    /// Off on an errand: walking to it, or at it.
+    fn on_errand(&self) -> bool {
+        match &self.state {
+            State::Moving { goal, .. } => matches!(
+                goal,
+                Goal::Sell { .. } | Goal::Broker { .. } | Goal::Warehouse { .. } | Goal::Train { .. } | Goal::Bind { .. } | Goal::Siege { .. }
+            ),
+            State::Selling { .. } | State::Brokering { .. } | State::Storing { .. } | State::Training { .. } | State::Binding { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Whatever we do: tells the others when we can't come along (`Aside`), keeps a meeting we
+    /// called going while we walk or fight, and watches how our way back to the group goes.
+    fn chase_tick(&mut self, s: &Session, gid: u32, now: Instant) -> Result<(), ClientError> {
+        if self.group_plan.chase.looked.is_some_and(|t| now.saturating_duration_since(t) < CHASE_EVERY) {
+            return Ok(());
+        }
+        let me = self.world.me;
+        let errand = self.on_errand();
+        if errand {
+            COORD.set_aside(gid, me, Some(Aside::Errand));
+        }
+        let Some(guide) = self.guide_id() else {
+            if !errand && self.group_plan.away_since.is_none() {
+                COORD.keep_meeting(gid);
+            }
+            self.group_plan.chase.reset();
+            // (looked at, for `CHASE_EVERY`)
+            self.group_plan.chase.looked = Some(now);
+            return Ok(());
+        };
+        if self.player_led() || self.party_run() || self.in_instance() {
+            self.group_plan.chase.reset();
+            self.group_plan.chase.looked = Some(now);
+            return Ok(());
+        }
+        let map = self.world.world_id;
+        let meeting = COORD.meeting(gid).filter(|m| m.map == map);
+        let to = meeting.map(|m| m.at).or_else(|| {
+            let m = self.world.group.as_ref()?.members.get(&guide)?;
+            (m.info.map_id == map).then_some(m.info.position)
+        });
+        let distance = to.map(|p| p.distance(&self.world.position));
+        let (follows, rallies, rides) = match &self.state {
+            State::Moving { goal: Goal::Follow, .. } => (true, false, false),
+            State::Moving { goal: Goal::Rally, .. } => (false, self.group_plan.to_meeting, false),
+            State::Moving { goal: Goal::Flight { quest: 0, .. }, .. } => (false, false, !errand),
+            _ => (false, false, false),
+        };
+        let hops = matches!(&self.state, State::Moving { goal: Goal::Hop { quest: 0, .. }, .. });
+        let p = &mut self.group_plan;
+        if rides {
+            p.chase.took_flight(now);
+        }
+        let gave_up = p.chase.step(distance, follows || rallies || rides || hops, now);
+        p.chase.looked = Some(now);
+        if gave_up {
+            info!(?distance, chased_s = p.chase.chased.as_secs(), deaths = p.chase.deaths, "can't catch up with the group: own quests meanwhile");
+        }
+        if p.chase.own.is_some() {
+            COORD.set_aside(gid, me, Some(Aside::OwnQuests));
+        }
+        // on the wrong way now: given up, called to a meeting, or the meeting we walk to is over
+        let called = follows && meeting.is_some() && distance.is_some_and(|d| d > MEET_NEAR);
+        let over = rallies && meeting.is_none();
+        if (gave_up && (follows || rallies || rides || hops) || called || over) && !self.world.flying {
+            self.group_plan.to_meeting = false;
+            self.stop_moving(s)?;
+            self.state = State::Idle { until: now };
+        }
+        Ok(())
+    }
+
+    /// Far enough behind the bot we follow for a flight transport to be worth taking, and not
+    /// just off another one.
+    pub(super) fn far_behind(&self) -> bool {
+        self.guide.is_some() && !self.player_led() && self.group_plan.chase.may_fly(Instant::now())
     }
 
     /// Without a healer near, sits down to rest before the next fight already at `NO_HEALER_HP`
@@ -1979,6 +2353,10 @@ impl Bot<'_> {
         if player {
             self.leader_moved(leader.map_id);
         }
+        // fallen too far behind: our own quests for a while (`Chase`)
+        if !player && self.group_plan.chase.own.is_some() {
+            return Ok(FollowerTurn::LeaderOutOfReach);
+        }
         let travel = self.brain.as_ref().map(|b| &b.data().travel);
         // (an instance for an alliance takes no group either)
         let leader_solo = travel
@@ -2095,6 +2473,18 @@ impl Bot<'_> {
             } else {
                 FollowerTurn::LeaderOutOfReach
             });
+        }
+        // the group meets somewhere: there, not after the driver
+        let gid = self.world.group.as_ref().map(|g| g.id);
+        if let Some(m) = gid.and_then(|g| COORD.meeting(g)).filter(|m| !player && m.map == self.world.world_id) {
+            let distance = m.at.distance(&self.world.position);
+            if distance <= MEET_NEAR / 2.0 {
+                return Ok(FollowerTurn::WithLeader);
+            }
+            debug!(distance, "to the group's meeting");
+            self.group_plan.to_meeting = true;
+            self.move_to(s, m.at, FOLLOW_DIST / 2.0, Goal::Rally)?;
+            return Ok(if self.on_the_way() { FollowerTurn::Busy } else { FollowerTurn::LeaderOutOfReach });
         }
         // (a player who took a flight transport: to where it lands, by the same transport)
         let to = self
@@ -2219,6 +2609,95 @@ mod tests {
         assert!(w.step(&[(1, Some(100.0))], WAIT_NO_HEALER, at(200)) && w.since == Some(at(200)));
     }
 
+    /// Runs a chase second by second, `distance(s)` away; when it was given up, for how long our
+    /// own quests ran each time.
+    fn chase(secs: u64, distance: &dyn Fn(u64) -> Option<f32>) -> (Vec<u64>, u64) {
+        let t0 = Instant::now();
+        let mut c = Chase::default();
+        let (mut gave_up, mut own) = (Vec::new(), 0);
+        for s in 0..secs {
+            let on_the_way = c.own.is_none();
+            if c.step(distance(s), on_the_way, t0 + Duration::from_secs(s)) {
+                gave_up.push(s);
+            }
+            own += u64::from(c.own.is_some());
+        }
+        (gave_up, own)
+    }
+
+    /// (TODO 40) Catching up ends one way or the other, and we don't change our mind all the time.
+    #[test]
+    fn chasing_the_group_ends() {
+        // it waits: caught up from 1200 m at 6 m/s
+        assert_eq!(chase(300, &|s| Some((1200.0 - 6.0 * s as f32).max(5.0))), (vec![], 0));
+        // it runs on as fast as we do: a minute, five of our own quests, and so on
+        let (gave_up, _) = chase(1500, &|_| Some(800.0));
+        assert_eq!(gave_up[0], 60);
+        assert!(gave_up.windows(2).all(|w| w[1] - w[0] >= OWN_FOR.as_secs() + 60), "{gave_up:?}");
+        // nearer all the time, but endless; and another map
+        assert_eq!(chase(302, &|s| Some(3000.0 - s as f32)).0, vec![300]);
+        assert_eq!(chase(302, &|_| None).0, vec![300]);
+        // it comes by while we do our own quests: with it again, without going back and forth at the edge
+        let (gave_up, own) = chase(900, &|s| Some(if s < 100 { 500.0 } else if s < 200 { 90.0 } else { 30.0 }));
+        assert_eq!((gave_up, own), (vec![60], 140));
+    }
+
+    /// Fights and errands on the way don't count, a revive starts the minute over, two deaths end it.
+    #[test]
+    fn a_chase_counts_the_way_only() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut c = Chase::default();
+        assert!((0..500).all(|s| !c.step(Some(500.0), false, at(s))));
+        assert!((500..550).all(|s| !c.step(Some(500.0), true, at(s))));
+        c.died();
+        assert!((550..605).all(|s| !c.step(Some(900.0), true, at(s))), "from the obelisk");
+        c.died();
+        assert!(c.step(Some(900.0), true, at(605)) && c.own.is_some());
+        // near the group, a death isn't the way's fault
+        let mut c = Chase::default();
+        c.step(Some(20.0), false, at(0));
+        c.died();
+        c.died();
+        assert!(!c.step(Some(300.0), true, at(1)));
+    }
+
+    /// One flight at a time: its walk may lead away, and none back at once.
+    #[test]
+    fn flights_of_a_chase() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut c = Chase::default();
+        c.step(Some(300.0), true, at(0));
+        assert!(!c.may_fly(at(0)), "near enough to walk");
+        c.step(Some(900.0), true, at(1));
+        assert!(c.may_fly(at(1)));
+        c.took_flight(at(1));
+        assert!((2..100).all(|s| !c.step(Some(900.0 + s as f32), true, at(s))), "walking to the transport");
+        assert!(c.may_fly(at(100)) && !c.may_fly(at(121)));
+        c.took_flight(at(110));
+        c.reset();
+        c.step(Some(900.0), true, at(400));
+        assert!(!c.may_fly(at(400)) && c.may_fly(at(601)));
+    }
+
+    #[test]
+    fn where_to_meet() {
+        let p = |x: f32| Position { x, y: 0.0, z: 0.0, heading: 0 };
+        // three of five stand together: there, though an obelisk is nearer to us
+        let (at, what) = meeting_point(&[p(0.0), p(500.0), p(510.0), p(520.0), p(900.0)], &[p(50.0)]).unwrap();
+        assert!((500.0..=520.0).contains(&at.x) && what == "most of us");
+        // all over the place: the obelisk between them, or a member when that is much nearer
+        let people = [p(0.0), p(400.0), p(1000.0)];
+        assert_eq!(meeting_point(&people, &[p(700.0), p(5000.0)]), Some((p(700.0), "an obelisk")));
+        assert_eq!(meeting_point(&people, &[p(-900.0)]), Some((p(400.0), "a member")));
+        // too far for one of them: without it; too far for most: no meeting
+        assert_eq!(meeting_point(&[p(0.0), p(300.0), p(9000.0)], &[]).map(|(_, w)| w), Some("a member"));
+        assert_eq!(meeting_point(&[p(0.0), p(5000.0), p(9000.0)], &[p(4000.0)]), None);
+        // "most": one of one, two of three, not one of two
+        assert!(most_missing(1, 1) && most_missing(2, 3) && !most_missing(1, 2) && !most_missing(0, 0));
+    }
+
     #[test]
     fn resting_early_ends() {
         let t0 = Instant::now();
@@ -2292,7 +2771,7 @@ mod tests {
     #[test]
     fn teleporters_away_are_no_goal_nearby() {
         let at = Position { x: 10.0, ..Default::default() };
-        let want = Want { quest: 1465, map: 5, at, progress: 0, quests: vec![], solo: false, party: false, instance: None, inside: false, leaves: false, by_hop: false, distance: 10.0 };
+        let want = Want { quest: 1465, map: 5, at, here: at, progress: 0, quests: vec![], solo: false, party: false, instance: None, inside: false, leaves: false, by_hop: false, distance: 10.0 };
         let here = Position::default();
         assert!(goal_nearby(&want, 5, &here));
         assert!(!goal_nearby(&want, 6, &here));
@@ -2358,12 +2837,14 @@ mod tests {
             party_run: false,
         };
         assert_eq!(leave_reason(&st(None, Some(11), min(2), min(5))), None);
+        assert_eq!(leave_reason(&st(None, Some(11), None, min(40))), None, "not everyone has driven yet");
+        assert!(LeaveReason::Stalled.rejoin_after() < LeaveReason::Outleveled.rejoin_after());
         assert_eq!(
             leave_reason(&st(min(21), Some(11), None, None)),
             Some(LeaveReason::AwayTooLong)
         );
         // away for a while: nothing else counts
-        assert_eq!(leave_reason(&st(min(5), Some(20), min(15), min(40))), None);
+        assert_eq!(leave_reason(&st(min(5), Some(20), min(15), min(70))), None);
         assert_eq!(
             leave_reason(&st(None, Some(14), None, None)),
             Some(LeaveReason::Outleveled)
@@ -2371,7 +2852,7 @@ mod tests {
         // on an instance run nobody walks off, whatever else is true
         let run = Standing {
             party_run: true,
-            ..st(None, Some(14), min(15), min(40))
+            ..st(None, Some(14), min(15), min(70))
         };
         assert_eq!(leave_reason(&run), None);
         assert_eq!(
@@ -2379,7 +2860,7 @@ mod tests {
             Some(LeaveReason::Separated)
         );
         assert_eq!(
-            leave_reason(&st(None, None, None, min(31))),
+            leave_reason(&st(None, None, None, min(61))),
             Some(LeaveReason::Stalled)
         );
     }

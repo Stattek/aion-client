@@ -32,10 +32,13 @@
 //! 5 to 11 times each and never got there; 48 of the 92 level 40+ deaths were on that errand.) The
 //! merchant has the same by map in `bags` (`BagPlan::trip_death`).
 //!
+//! A job whose way is too dangerous now (`danger`) is held (`JobQueue::hold`): it keeps its place and
+//! its wait, but doesn't stand in the way of the others.
+//!
 //! Adding a job: a `JobKind` with its row in `JobKind::weights`, `ask` right before the step sets
 //! out, `done` when it ends or fails.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use tracing::{debug, info};
@@ -183,6 +186,8 @@ pub(super) struct JobQueue {
     /// Deaths while a job ran, and the jobs called off for them (until).
     deaths: Vec<(JobKind, Instant)>,
     off: HashMap<JobKind, Instant>,
+    /// Waiting jobs whose way was too dangerous when last looked at (`hold`).
+    held: HashSet<JobKind>,
 }
 
 impl JobQueue {
@@ -200,6 +205,12 @@ impl JobQueue {
         Some(kind)
     }
 
+    /// `kind` is wanted, but the way there is too dangerous now (`danger`): it waits on, and the others
+    /// go first until its step asks again.
+    pub(super) fn hold(&mut self, kind: JobKind, now: Instant) {
+        self.note(kind, now);
+        self.held.insert(kind);
+    }
 
     /// A turn of the bot begins, in which the steps can ask (`able`; not in the air). The time since
     /// the last one hardly counts as "not asked for" (`TURN_GAP_COUNTS`), and not at all when the
@@ -229,6 +240,7 @@ impl JobQueue {
         if !a.must && !near && self.off.get(&kind).is_some_and(|until| now < *until) {
             return false;
         }
+        self.held.remove(&kind);
         if let Some((k, since)) = self.running {
             if now.duration_since(since) > RUNNING_FOR {
                 self.running = None;
@@ -247,7 +259,7 @@ impl JobQueue {
         let heaviest = self
             .queued
             .iter()
-            .filter(|(k, (_, last))| **k != kind && !self.forgotten(*last, now))
+            .filter(|(k, (_, last))| **k != kind && !self.held.contains(k) && !self.forgotten(*last, now))
             .all(|(k, (s, _))| {
                 let theirs = k.rank(now.duration_since(*s));
                 theirs.partial_cmp(&mine).is_none_or(|o| o != std::cmp::Ordering::Greater)
@@ -291,6 +303,7 @@ impl JobQueue {
             self.running = None;
         }
         self.queued.remove(&kind);
+        self.held.remove(&kind);
     }
 
     pub(super) fn running(&self) -> Option<JobKind> {
@@ -474,6 +487,28 @@ mod tests {
         assert!(q.ask(JobKind::Broker, mins(t0, 70), FREE), "an hour later");
         // two deaths far apart don't count together
         assert_eq!((q.died(mins(t0, 71)), q.died(mins(t0, 105))), (None, None));
+    }
+
+    /// (TODO 40) A merchant behind too many monsters: the broker goes meanwhile, and once the way is
+    /// safer the wait counts.
+    #[test]
+    fn a_held_job_waits_without_blocking() {
+        let t0 = Instant::now();
+        let mut q = JobQueue::default();
+        q.ask(JobKind::Sell, t0, QUEST);
+        assert!(!q.ask(JobKind::Broker, t0, FREE), "the merchant weighs more");
+        for m in 0..8 {
+            q.hold(JobKind::Sell, mins(t0, m));
+        }
+        assert!(q.ask(JobKind::Broker, mins(t0, 7), FREE));
+        q.done(JobKind::Broker);
+        assert_eq!(q.summary(mins(t0, 7)).1, "merchant 420s");
+        assert!(q.ask(JobKind::Sell, mins(t0, 8), QUEST), "overdue by now");
+        // asked for again it counts again
+        q.done(JobKind::Sell);
+        q.hold(JobKind::Sell, mins(t0, 9));
+        q.ask(JobKind::Sell, mins(t0, 9), QUEST);
+        assert!(!q.ask(JobKind::Broker, mins(t0, 9), FREE));
     }
 
     /// A job that could have been asked for and wasn't is forgotten: after 2 min of turns, or a few

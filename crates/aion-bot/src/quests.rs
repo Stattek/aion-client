@@ -46,6 +46,8 @@ const SHELVE_FOR: Duration = Duration::from_secs(600);
 /// Quests we can't do at all as things stand (stuck past their last step, gathering beyond our
 /// skill) are left alone this long.
 const SHELVE_LONG: Duration = Duration::from_secs(3600);
+/// Given up this often already, a quest whose targets we don't find is left alone for `SHELVE_LONG`.
+const NO_TARGET_GIVE_UPS: u32 = 2;
 /// Deaths on one quest within `DEATH_WINDOW` before it is held back for `SHELVE_LONG` (`died_on`).
 const MAX_DEATHS: usize = 3;
 const DEATH_WINDOW: Duration = Duration::from_secs(30 * 60);
@@ -1310,7 +1312,11 @@ impl Brain {
         let n = self.failures.entry(quest).or_insert(0);
         *n += 1;
         if *n >= MAX_FAILURES {
-            self.shelve(quest, why);
+            // (given up again and again with no target: no way to them that we know of, 2026-12-23:
+            // 14023's skyrays, on a floor of the Eracus temple nothing in the navmesh leads down
+            // to, 23 times, 540 alone 7)
+            let hopeless = why == NO_TARGET && self.give_ups.get(&quest).is_some_and(|n| *n >= NO_TARGET_GIVE_UPS);
+            self.shelve_for(quest, why, if hopeless { SHELVE_LONG } else { SHELVE_FOR }, true);
         }
     }
 
@@ -2461,9 +2467,9 @@ impl Brain {
         let data = self.data.clone();
         let t = data.quests.get(q.quest_id)?;
         let s = &t.script;
-        let (tried, reported, visited, used_items, rings_done, ridden, cast) = {
+        let (tried, talked, reported, visited, used_items, rings_done, ridden, cast) = {
             let a = self.attempts(q);
-            (a.skip(world), a.reported, a.visited.clone(), a.used_items.clone(), a.rings, a.windstreams.clone(), a.skills.clone())
+            (a.skip(world), a.tried_npcs.clone(), a.reported, a.visited.clone(), a.used_items.clone(), a.rings, a.windstreams.clone(), a.skills.clone())
         };
         let var0 = q.var(0);
         let hinted: Vec<u32> = s.npc_vars.iter().filter(|(_, v)| v.iter().any(|&step| q.at_step(step))).map(|(n, _)| *n).collect();
@@ -2578,6 +2584,10 @@ impl Brain {
             return Some(collect_task(&data.quests, quest, droppers, gathered));
         }
 
+        // (for talks only: the giver may also sell what the quest wants)
+        let mut tried = tried;
+        tried.extend(self.idle_npcs(world, t, q, &hinted, &talked));
+
         // NPCs the handler checks at this step; holding all the items to bring, the people come
         // before quest objects (which would only produce the items again)
         if self.collect_done(world, quest) {
@@ -2676,6 +2686,39 @@ impl Brain {
             }
         }
         None
+    }
+
+    /// The quest's NPCs that have nothing for it as it stands (in progress), whom `active_task`
+    /// would only try for want of anything else (2026-12-23, 210 of 490 talks in 67 min led
+    /// nowhere).
+    ///
+    /// The server's own quest types say so (`ReportTo`, `MonsterHunt`, `ItemCollecting`): the giver
+    /// answers only where it is the hand-in too, and the hand-in not before the kills are made and
+    /// the items there (1465's giver 203903 was talked to 24 times and 16905's 203901 14 times: what
+    /// they want is on the other race's land).
+    ///
+    /// In a Java handler, while the NPC it names for this step hasn't been talked to (not spawned,
+    /// no way there from here), the ones it names for other steps only, and the giver: 14042's
+    /// prisoner is only there while the other race holds the fortress, and 512, 542 and 548 crossed
+    /// the Abyss for Dactyl, whom step 2 had already been told to, 19 min each way.
+    fn idle_npcs(&self, world: &World, t: &QuestTemplate, q: &QuestEntry, hinted: &[u32], talked: &[u32]) -> Vec<u32> {
+        let s = &t.script;
+        match s.kind.as_str() {
+            "report_to" | "monster_hunt" | "item_collecting" if !s.end_npcs.is_empty() => {
+                let to_kill = s.kind == "monster_hunt" && t.kills.iter().any(|k| !(t.data_driven && k.step < q.var(0)) && k.left(q.vars) > 0);
+                let to_bring = s.kind == "item_collecting" && t.collect.iter().any(|&(item, n)| world.item_count(item) < n as u64);
+                let early: &[u32] = if to_kill || to_bring { &s.end_npcs } else { &[] };
+                s.start_npcs.iter().filter(|n| !s.end_npcs.contains(n)).chain(early).copied().collect()
+            }
+            "java" if hinted.iter().any(|n| !talked.contains(n)) => {
+                let checks = |n: u32| s.npc_vars.iter().any(|(m, _)| *m == n);
+                let acts_now = |n: u32| {
+                    s.button_vars.iter().any(|(m, _, vars)| *m == n && vars.iter().any(|&step| q.at_step(step))) || s.counter_npcs.iter().any(|&(m, ..)| m == n)
+                };
+                s.talk_npcs.iter().copied().filter(|&n| !hinted.contains(&n) && (checks(n) || s.start_npcs.contains(&n)) && !acts_now(n)).collect()
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// The zone on this map the quest's items have to be used in, by the name prefix the handler
@@ -3899,6 +3942,60 @@ mod tests {
         brain.npc_useless(&world, 1498, 204004);
         world.position = Position { x: 264.9, y: 2793.9, z: 272.9, heading: 0 };
         assert_ne!(brain.active_task(&world, &q), talk);
+    }
+
+    /// Against the server data: NPCs with nothing for the quest as it stands aren't talked to.
+    #[test]
+    fn no_talks_with_npcs_of_other_steps() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let mut brain = Brain::new(data, QuestFocus::Fastest, Race::Elyos, 11);
+        let talks = |task: Option<Task>| if let Some(Task::Talk { npc, .. }) = task { Some(npc) } else { None };
+        let at = |quest_id, vars| QuestEntry { quest_id, status: quest_status::START, vars };
+
+        // 14042: Dactyl at step 2, at step 3 the prisoner, who isn't there: nobody
+        let mut world = World::new(1, 400010000, Position { x: 2876.0, y: 1024.9, z: 1528.0, heading: 0 });
+        world.stats.level = 29;
+        world.quests.insert(14042, at(14042, 2));
+        assert_eq!(talks(brain.active_task(&world, &at(14042, 2))), Some(278590));
+        world.quests.insert(14042, at(14042, 3));
+        assert_eq!(talks(brain.active_task(&world, &at(14042, 3))), None);
+
+        // 14022 in Eltnen's town: Kimeia out of reach from there, not back to Diomedes
+        let mut world = World::new(1, 210020000, Position { x: 344.5, y: 2723.5, z: 263.9, heading: 0 });
+        world.stats.level = 29;
+        let q = at(14022, 1);
+        world.quests.insert(14022, q);
+        assert_eq!(talks(brain.active_task(&world, &q)), Some(203996));
+        let Some(Location::Spot(spot)) = brain.locate(&world, 203996) else { panic!() };
+        assert!(!brain.spot_unreachable(&world, 203996, spot));
+        brain.npc_useless(&world, 14022, 203996);
+        assert_eq!(talks(brain.active_task(&world, &q)), None);
+
+        // the giver of a report (1465), of a hunt with nothing killed (16905)
+        for quest in [1465, 16905] {
+            world.quests.insert(quest, at(quest, 0));
+            assert_eq!(talks(brain.active_task(&world, &at(quest, 0))), None, "{quest}");
+        }
+        // of items to bring (1455): once we have them
+        world.quests.insert(1455, at(1455, 0));
+        assert_ne!(talks(brain.active_task(&world, &at(1455, 0))), Some(798049));
+        world.inventory.insert(9, (152000304, 4));
+        assert_eq!(talks(brain.active_task(&world, &at(1455, 0))), Some(798049));
+    }
+
+    /// A quest whose targets are never found: ten minutes twice, then an hour.
+    #[test]
+    fn no_target_again_and_again() {
+        let (mut brain, _) = world_quests();
+        for (round, wait) in [(1, SHELVE_FOR), (2, SHELVE_FOR), (3, SHELVE_LONG)] {
+            brain.shelved.clear();
+            for _ in 0..MAX_FAILURES {
+                brain.failed(10, NO_TARGET);
+            }
+            let left = brain.shelved[&10].duration_since(Instant::now());
+            assert!(left <= wait && left + Duration::from_secs(60) > wait, "round {round}: {left:?}");
+        }
     }
 
     /// Against the server data: 24021's Deputy Lamipedon has one spot: waited for there, not from

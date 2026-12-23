@@ -1106,3 +1106,28 @@ Bot behaviour still to build, in order.
     stigmas nobody wears fill the 24 slots in time; fighting whole packs alone.
     Live checks: `keeps killing us: no such trips`; `too poor for any way off this map`, then 541 and 563 with XP; `our quest gets
     nowhere: another member drives`; work orders per hour; warehouse visits that move something, once per trip.
+40. **Run review 2026-12-22 22:45, groups together, safer errands, broker gear** (logs/aion-bots-20261222-224458.log, 87 bots,
+    67 min, 9ecc0cf: the first live run of 37-39). `scripts/run_report.py` sums runs up the same way every time.
+    Against the first 66 min of the run before: deaths 238 -> 166 (level 40+ 136 -> 72), on errands 102 -> 35, quests handed in
+    137 -> 172, XP 75 M -> 121 M, no bot without XP (541 and 563 are off again). One run each: part of it may be chance.
+    Found: 72 deaths over 100 m from the nearest member, 46 without a group. 56 of 63 members that left a group had `Stalled`
+    quests (30 min; turns at the wheel take longer), and most groupless deaths came within 10 min of that. 112 of 125 broker
+    searches found nothing: only the 250 best upgrades were asked for, which nobody lists.
+    Built (418 tests, quest audit identical to 9ecc0cf and 98f66a8, NOT live-tested):
+    1. **Groups** (`coord.rs`, `group.rs`): the driver calls a meeting when most are over 100 m away (4 min at most, 5 min apart);
+       a follower that can't catch up (5 min, 60 s without getting nearer, 2 deaths) does its own quests for 5 min (`Chase`);
+       flights to catch up; drivers in company first, one that waited 20 min for the wheel before all; stalled after 60 min.
+    2. **Dangerous ways** (`danger.rs`): an errand's route is worth its worst 20 m of aggressive monsters. The limit refuses 30 of
+       35 routes that killed and 2 of 57 that didn't, but was chosen on those same routes. Then another merchant or broker, or
+       the job is held (`JobQueue::hold`). Danger alone never throws gear away; a full cube with only gear left goes anyway.
+       Members near each other go together. The first far broker trip is spread over 20 min after login.
+    3. **Gear** (`gear.rs`, `market.rs`): up to 20 searches a visit, slots far behind (empty or 10+ levels old) first, at most 150 % of
+       the template price for those, else 100 %; 500 kinah per level stay in reserve. Merchants only for what the broker lacked.
+    4. **Quests** (`quests.rs`): no more talks with NPCs of other steps (`idle_npcs`; 14042 step 3 waits for fortress 1141); Kimeia
+       (14022) is reached from Eltnen's town and from 205250 (`both_stretches`); trapped only where we haven't moved 150 m.
+    Still open: 1469 (400 and 402 stood at the Fire Temple's door with 4 of 5 and never went in); 14023's skyrays on a temple floor
+    without a known way in; 566's group hunted level 16 monsters for no XP; flights up to Eltnen's town just as the leader comes
+    down (40 round trips within 10 min); 508's work order and the full warehouse from 39.
+    Live checks: `nearest` and `waits` in the run report; `the group is spread out: meeting first`, then `the meeting is over met=true`;
+    `can't catch up with the group`; `the way there is too dangerous`, but bots still sell; `broker search` with picks, `buying on the
+    broker`; 547 and 567 with more HP; fewer groupless deaths; no bot broke.
