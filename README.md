@@ -4,7 +4,7 @@ A headless Aion 4.8 client in Rust and a bot that plays on a Beyond Aion server,
 testing of the server.
 
 The protocol behavior (packet order, field values, timers) follows the retail client as mapped in the
-Ghidra project `aion_4_8.rep` (skill `aion-client-re`, references `minimal-client.md`, `chat-server.md`,
+Ghidra project `ghidra_project/aion_4_8.rep` (its own git repo, ignored here; skill `aion-client-re`, references `minimal-client.md`, `chat-server.md`,
 `server-differences.md`); byte layouts follow the server's `readImpl`/`writeImpl`.
 
 ## Crates
