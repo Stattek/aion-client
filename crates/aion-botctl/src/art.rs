@@ -97,9 +97,10 @@ pub fn faint(light: f32, color: [u8; 3]) -> [u8; 3] {
     toned(FAINT.0 + (FAINT.1 - FAINT.0) * light, color)
 }
 
-/// The same behind the characters: very dark. `None` where the picture is black.
+/// The same behind the characters: very dark. `None` where the picture is black (cut away): a dark
+/// place still has its color, or the map would have holes.
 pub fn tint(light: f32, color: [u8; 3]) -> Option<[u8; 3]> {
-    (light > 0.02).then(|| toned(BEHIND.0 + (BEHIND.1 - BEHIND.0) * light, color))
+    (color.iter().any(|c| *c > 4)).then(|| toned(BEHIND.0 + (BEHIND.1 - BEHIND.0) * light, color))
 }
 
 /// A color's hue at brightness `to`.
@@ -181,7 +182,7 @@ mod tests {
     fn water() {
         assert!(is_water([74, 188, 210]) && is_water([30, 70, 120]));
         assert!(!is_water([90, 140, 70]) && !is_water([200, 210, 230]) && !is_water([10, 12, 30]) && !is_water([150, 120, 80]));
-        assert!(tint(0.0, [9, 9, 9]).is_none());
+        assert!(tint(0.0, [0, 0, 0]).is_none() && tint(0.0, [9, 9, 9]).is_some(), "no holes in the shadows");
         assert!(luma(tint(1.0, [200, 180, 120]).unwrap().map(|v| v as f32)) < 50.0);
     }
 

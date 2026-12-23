@@ -806,9 +806,10 @@ impl Canvas {
                 let at = (corner[k] + [2.0, 1.0][k] * s - a.origin[k]) / size[k];
                 (at.min(1.0 - at) / EDGE).clamp(0.0, 1.0)
             });
-            let light = light * edge[0].min(edge[1]);
+            let edge = edge[0].min(edge[1]);
+            let light = light * edge;
             self.art[i] = Some((letter(light), faint_rgb(faint(light, color))));
-            self.ground[i] = tint(light, color);
+            self.ground[i] = tint(light, color).filter(|_| edge > 0.1).map(|t| t.map(|v| (v as f32 * (edge * 2.0).min(1.0)) as u8));
             self.water[i] = is_water(color);
             self.lava[i] = is_lava(self.view.map, corner, color);
         }
