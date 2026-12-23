@@ -141,7 +141,7 @@ fn draw_banner(f: &mut Frame, app: &App, snap: &Snapshot, area: Rect) {
         let text = vec![
             Line::styled(title, Style::new().fg(side.color()).bold()),
             Line::from(vec![Span::raw(s.online.to_string()).bold(), Span::styled(format!(" of {} online", s.all), DIM)]),
-            Line::from(vec![Span::styled("level ", DIM), Span::raw(if s.online > 0 { format!("{:.1}", s.level) } else { "-".into() })]),
+            Line::from(vec![Span::styled("avg. level ", DIM), Span::raw(if s.online > 0 { format!("{:.1}", s.level) } else { "-".into() })]),
             if s.dead > 0 { Line::styled(format!("{} dead", s.dead), Style::new().fg(BAD).bold()) } else { Line::styled("none dead", DIM) },
         ];
         f.render_widget(Paragraph::new(text).alignment(align), at);
