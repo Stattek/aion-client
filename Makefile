@@ -53,6 +53,8 @@ THREADS     ?= $(shell nproc)
 API         ?= 127.0.0.1:7878
 # ms between updates in `make watch`
 WATCH_EVERY_MS ?= 1000
+# pictures of the maps for its World tab (`make maps` makes them from maps/images)
+MAPS        ?= maps
 EXTRA       ?=
 RUST_LOG    ?= info,aion_bot=debug
 # memory guards: the bot's own watchdog, and a hard address-space cap from the kernel
@@ -73,7 +75,7 @@ BOTCTL = ./target/release/aion-botctl
 export AION_STATIC_DATA = $(STATIC_DATA)
 export AION_GEO = $(SERVER_DATA)/geo
 
-.PHONY: doors shields help build test watch run run-group run-broker run-escape run-siege run-train run-craft run-instance run-elite audit audit-xp nav
+.PHONY: maps doors shields help build test watch run run-group run-broker run-escape run-siege run-train run-craft run-instance run-elite audit audit-xp nav
 
 help:
 	@echo "make build      release build of the bot"
@@ -88,6 +90,7 @@ help:
 	@echo "make run-elite    same, with --elite-first (the first bot recruits a group and takes it to the nearest ELITE of its level; the party's tank pulls)"
 	@echo "make run-instance same, with --instance-first (the first bot gets a party for the nearest group instance of its level and leads it in)"
 	@echo "make watch      live view of a running \`make run\` (aion-botctl on API=$(API)): bots, their stats, buffs, tasks, time spent; see crates/aion-botctl/README.md"
+	@echo "make maps       the maps behind the bots in its World tab, from the images in $(MAPS)/images"
 	@echo "make audit      per-race quest coverage report"
 	@echo "make nav        build missing navmeshes into $(NAV)/ (all maps: ~20 min, 1.3 GB), and doors.txt"
 	@echo "make doors      only $(NAV)/doors.txt: the boxes of every door in the geodata (a second; bots ignore doors without it)"
@@ -119,10 +122,14 @@ run: build $(LOG_DIR)
 		--duration $(DURATION) --max-rss-mb $(MAX_RSS_MB) --stagger-ms $(STAGGER_MS) \
 		--broker-price-factor $(BROKER_PRICE_FACTOR) --broker-relist-hours $(BROKER_RELIST_HOURS) --broker-relist-percent $(BROKER_RELIST_PERCENT) $(CHAT_FLAG) $(PROFESSION_FLAGS) $(INSTANCE_FLAG) $(PVP_FLAG) $(API_FLAG) --player-loot $(PLAYER_LOOT) $(EXTRA) 2>&1 | tee "$(LOG_DIR)/$(LOG)"
 
+# the World tab's map pictures, from the images in $(MAPS)/images (crates/aion-botctl/README.md)
+maps:
+	$(CARGO) run --release -p aion-botctl --bin aion-map-images -- --images $(MAPS)/images --out $(MAPS)
+
 # in a second terminal while `make run` is going
 watch:
 	$(CARGO) build --release -p aion-botctl
-	$(BOTCTL) --api $(API) --every-ms $(WATCH_EVERY_MS)
+	$(BOTCTL) --api $(API) --every-ms $(WATCH_EVERY_MS) --maps $(MAPS)
 
 run-group:
 	$(MAKE) run EXTRA="--recruit-first $(EXTRA)"

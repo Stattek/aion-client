@@ -4,6 +4,8 @@
 //! down. A character cell is 2 by 4 braille dots, which are about square.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aion_botview::{BotSummary, Conn, DeathView, GroupRole, Motion, TerrainView};
@@ -14,6 +16,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 
+use crate::art::{letter, Art};
 use crate::http::Snapshot;
 use crate::model::{class_label, duration, short};
 use crate::theme::{bar, mix, panel, pulse, rgb, selected, Side, ACCENT, ASMODIAN, BAD, DIM, ELYOS, GOOD, KEY, KINAH, MEMBER, WARN};
@@ -232,6 +235,11 @@ pub struct World {
     tour_until: Option<Instant>,
     tour_event: Option<Instant>,
     pub hide_deaths: bool,
+    /// The navmesh behind the bots instead of the game's map.
+    pub navmesh: bool,
+    /// Where the pictures of the maps are, and those looked for so far.
+    pub art_dir: PathBuf,
+    art: HashMap<u32, Option<Arc<Art>>>,
     /// The death whose X is selected.
     pub marker: Option<usize>,
     view: Option<View>,
@@ -380,6 +388,7 @@ impl App {
                 self.world.by_hand();
                 (self.world.zoom, self.world.middle) = (ZOOMS.0, None);
             }
+            'b' => self.world.navmesh = !self.world.navmesh,
             'f' => {
                 self.world.tour = false;
                 self.world.follow = !self.world.follow;
@@ -470,8 +479,13 @@ struct Canvas {
     cells: Vec<(u8, u8, Color)>,
     /// Behind the dots.
     ground: Vec<Option<[u8; 3]>>,
+    /// The game's map, where there are no dots.
+    art: Vec<Option<(char, Color)>>,
     view: View,
 }
+
+/// The game's map is this faint, from its darkest to its brightest.
+const ART: ([u8; 3], [u8; 3]) = ([38, 43, 55], [98, 106, 126]);
 
 const LAND: u8 = 1;
 const PATH: u8 = 2;
@@ -482,7 +496,7 @@ const RING: u8 = 5;
 impl Canvas {
     fn new(area: Rect, view: View) -> Self {
         let n = area.width as usize * area.height as usize;
-        Self { area, cells: vec![(0, 0, Color::Reset); n], ground: vec![None; n], view }
+        Self { area, cells: vec![(0, 0, Color::Reset); n], ground: vec![None; n], art: vec![None; n], view }
     }
 
     /// The dot (across, down) of a place.
@@ -569,6 +583,17 @@ impl Canvas {
         }
     }
 
+    /// The game's map in faint characters.
+    fn picture(&mut self, a: &Art) {
+        let (w, h) = (self.area.width as usize, self.area.height as usize);
+        let s = self.view.scale;
+        let (left, top) = (self.view.middle[1] - w as f32 * s, self.view.middle[0] - h as f32 * 2.0 * s);
+        for (i, cell) in self.art.iter_mut().enumerate() {
+            let corner = [top + (i / w) as f32 * 4.0 * s, left + (i % w) as f32 * 2.0 * s];
+            *cell = a.light(corner, [4.0 * s, 2.0 * s]).map(|l| (letter(l), rgb(mix(ART.0, ART.1, l))));
+        }
+    }
+
     /// Lines every 512 m, for a map without a picture of its land.
     fn grid(&mut self, size: f32) {
         let color = rgb([52, 58, 74]);
@@ -596,11 +621,13 @@ impl Canvas {
     }
 
     fn paint(&self, buf: &mut Buffer) {
-        for (i, ((_, bits, color), ground)) in self.cells.iter().zip(&self.ground).enumerate() {
+        for (i, (((_, bits, color), ground), art)) in self.cells.iter().zip(&self.ground).zip(&self.art).enumerate() {
             let at = (self.area.x + (i % self.area.width as usize) as u16, self.area.y + (i / self.area.width as usize) as u16);
             let cell = &mut buf[at];
             if *bits != 0 {
                 cell.set_char(char::from_u32(0x2800 + *bits as u32).unwrap_or(' ')).set_fg(*color);
+            } else if let Some((letter, color)) = art {
+                cell.set_char(*letter).set_fg(*color);
             }
             if let Some(g) = ground {
                 cell.set_bg(rgb(*g));
@@ -723,6 +750,25 @@ fn ease(from: View, to: View, dt: f32) -> View {
     View { map: to.map, middle: [0, 1].map(|i| from.middle[i] + (to.middle[i] - from.middle[i]) * k), scale }
 }
 
+/// The picture's corner and size, wide enough for the bots beside it (a picture can show only the
+/// part of a map people go to), in steps so that it doesn't move with them.
+fn framed(art: Option<&Art>, size: f32, here: &[&BotSummary]) -> ([f32; 2], [f32; 2]) {
+    const STEP: f32 = 128.0;
+    let Some(a) = art else { return ([0.0; 2], [size; 2]) };
+    let (mut low, mut high) = (a.origin, [a.origin[0] + a.size()[0], a.origin[1] + a.size()[1]]);
+    for b in here {
+        for (i, v) in [b.x, b.y].into_iter().enumerate().filter(|(_, v)| (0.0..=size).contains(v)) {
+            if v < low[i] {
+                low[i] = (v / STEP).floor() * STEP;
+            }
+            if v > high[i] {
+                high[i] = (v / STEP).ceil() * STEP;
+            }
+        }
+    }
+    (low, [high[0] - low[0], high[1] - low[1]])
+}
+
 /// The view of `land` (corner and size) at `zoom` around `middle`, for `area` cells.
 fn view_of(map: u32, land: ([f32; 2], [f32; 2]), area: Rect, zoom: f32, middle: Option<[f32; 2]>) -> View {
     let dots = [area.height as f32 * 4.0, area.width as f32 * 2.0];
@@ -759,7 +805,10 @@ fn draw_map(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
     if dead_here > 0 {
         title.push(Span::styled(format!("X {dead_here} "), Style::new().fg(BAD).bold()));
     }
-    let mut state = Vec::new();
+    let w = &mut app.world;
+    let art = w.art.entry(map).or_insert_with(|| Art::load(&w.art_dir, map).map(Arc::new)).clone();
+    let mut state = vec![Span::styled(if w.navmesh { " navmesh " } else if art.is_some() { " map " } else { " no map image " }, DIM)];
+    let art = art.filter(|_| !w.navmesh);
     if app.world.tour {
         state.push(Span::styled(" tour ", KEY));
     }
@@ -798,6 +847,7 @@ fn draw_map(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
         here.iter().map(|b| b.x.max(b.y)).fold(500.0, f32::max) + 50.0
     });
     let land = match picture {
+        _ if art.is_some() => framed(art.as_deref(), size, &here),
         Some(Some(t)) => (t.0.origin, [t.0.rows as f32 * t.0.cell, t.0.cols as f32 * t.0.cell]),
         _ => ([0.0; 2], [size; 2]),
     };
@@ -816,9 +866,10 @@ fn draw_map(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
     app.hits.push((inner, Hit::World));
 
     let mut c = Canvas::new(inner, view);
-    match picture {
-        Some(Some(t)) => c.land(t),
-        _ => c.grid(size),
+    match (&art, picture) {
+        (Some(a), _) => c.picture(a),
+        (None, Some(Some(t))) => c.land(t),
+        (None, _) => c.grid(size),
     }
     let place = |b: &BotSummary| app.world.spots.get(&b.index).filter(|s| s.map == map).map_or([b.x, b.y], |s| if app.animate { s.shown(now) } else { s.to });
     let base = [40, 46, 60];
@@ -940,6 +991,9 @@ fn draw_map(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
     let chosen = app.selected.filter(|_| app.world.marker.is_none()).and_then(|i| here.iter().find(|b| b.index == i));
     if let Some((b, at)) = chosen.and_then(|b| Some((b, c.cell(place(b))?))) {
         buf[at].set_bg(rgb([235, 240, 255]));
+        if b.dead && art.is_some() && buf[at].symbol().is_ascii() {
+            buf[at].set_symbol(" ");
+        }
         if !b.dead {
             buf[at].set_fg(rgb(mix(side_rgb(b), [0, 0, 0], 0.55)));
         }
@@ -1297,6 +1351,64 @@ mod tests {
         assert!(!screen(&mut a, &later, 160, 40, at(105)).join("\n").contains("▲ Bot1"));
     }
 
+    /// The game's map behind the bots, no navmesh; `b` for the navmesh, as without a picture.
+    #[test]
+    fn map_or_navmesh() {
+        let now = Instant::now();
+        let land = Terrain::new(TerrainView { map_id: ELTNEN, origin: [0.0, 0.0], cell: 100.0, rows: 31, cols: 31, heights: "t".repeat(31 * 31) });
+        let bots = vec![BotSummary { dead: true, ..bot(1, ELTNEN, 1000.0, 1000.0) }, bot(2, ELTNEN, 1500.0, 1500.0), bot(3, ELTNEN, 2000.0, 2000.0)];
+        let snap = Snapshot { bots, terrain: HashMap::from([(ELTNEN, land)]), deaths: Some(vec![death(2, ELTNEN, 700.0, 700.0, 100.0, now)]), ..Default::default() };
+        let mut data = b"0 0 31 100 100\n".to_vec();
+        data.extend([255; 10000]);
+        let art = Art::read(&data).map(Arc::new);
+        let cells = |a: &mut App| {
+            let mut term = Terminal::new(TestBackend::new(160, 60)).unwrap();
+            let rows = a.visible(&snap.bots);
+            term.draw(|f| draw(f, a, &snap, &rows, f.area(), now)).unwrap();
+            // (without the title)
+            term.backend().buffer().content()[160..].to_vec()
+        };
+        let new = |art: &Option<Arc<Art>>| {
+            let mut a = App { animate: false, selected: Some(1), ..app(&snap, now) };
+            a.world.hide_deaths = true;
+            a.world.zoom = 4.0;
+            a.world.middle = Some([1500.0, 1500.0]);
+            a.world.art.insert(ELTNEN, art.clone());
+            a
+        };
+        let (mut with, mut without) = (new(&art), new(&None));
+        let (map, plain) = (cells(&mut with), cells(&mut without));
+        let ground = rgb(mix([24, 28, 38], [78, 84, 100], 0.9));
+        assert!(plain.iter().any(|c| c.bg == ground) && !map.iter().any(|c| c.bg == ground), "no navmesh on the map");
+        let faint = rgb(ART.1);
+        assert!(map.iter().filter(|c| c.symbol() == "@" && c.fg == faint).count() > 1000);
+        assert!(screen(&mut with, &snap, 160, 60, now)[0].contains(" map "));
+        assert!(screen(&mut without, &snap, 160, 60, now)[0].contains(" no map image "));
+        let all = screen(&mut with, &snap, 160, 60, now).join("\n");
+        assert!(all.contains(" Bot1 ") && all.contains("Bot2") && all.contains("Bot3"), "names stay whole: {all}");
+        assert!(map.iter().filter(|c| c.bg == rgb([235, 240, 255])).all(|c| c.symbol() == " "), "nothing on the dead bot's cell");
+        // the bots' dots win over the characters
+        assert!(map.iter().any(|c| c.fg == rgb(side_rgb(&snap.bots[1])) && !c.symbol().is_ascii()));
+        with.world.hide_deaths = false;
+        assert!(screen(&mut with, &snap, 160, 60, now).join("\n").contains('X'));
+        with.world.hide_deaths = true;
+
+        press(&mut with, &snap, KeyCode::Char('b'));
+        assert_eq!(cells(&mut with), plain, "the navmesh mode is what it was");
+        assert!(screen(&mut with, &snap, 160, 60, now)[0].contains(" navmesh "));
+        press(&mut with, &snap, KeyCode::Char('b'));
+        assert_eq!(cells(&mut with), map);
+    }
+
+    /// A picture of part of a map still shows the bots beside it.
+    #[test]
+    fn bots_beside_the_picture() {
+        let art = Art::read(b"1000 1000 100 10 10\n@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@").unwrap();
+        let (inside, north, lost) = (bot(1, ELTNEN, 1500.0, 1500.0), bot(2, ELTNEN, 700.0, 1500.0), bot(3, ELTNEN, 1500.0, 99999.0));
+        assert_eq!(framed(Some(&art), 3072.0, &[&inside, &lost]), ([1000.0; 2], [1000.0; 2]));
+        assert_eq!(framed(Some(&art), 3072.0, &[&inside, &north]), ([640.0, 1000.0], [1360.0, 1000.0]));
+    }
+
     /// Every size, with and without land, moving or not, in the middle of a flash.
     #[test]
     fn draws_at_any_size() {
@@ -1313,6 +1425,7 @@ mod tests {
                     let mut a = App { animate, started: Some(now), ..app(&snap, now) };
                     a.selected = Some(2);
                     a.tracker.update(&snap, now);
+                    a.world.art.insert(ELTNEN, Art::read(b"500 0 900 2 2\n az@").filter(|_| w % 4 != 0).map(Arc::new));
                     for ms in [0, 200, 700, 2000] {
                         a.world.zoom = 1.0 + ms as f32 / 150.0;
                         screen(&mut a, &snap, w, h, now + Duration::from_millis(ms));

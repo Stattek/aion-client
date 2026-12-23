@@ -257,7 +257,7 @@ fn footer(app: &App, max: u16) -> Line<'static> {
         (Some(Overlay::Attention), _) => &[("Enter", "go to it"), ("j k", "select"), ("Esc", "close")],
         (None, Tab::Bots) => &[("?", "help"), ("!", "needs a look"), ("/", "filter"), ("s", "sort"), ("v", "detail view"), ("j k", "select"), ("Tab", "next tab"), ("q", "quit")],
         (None, Tab::Time) => &[("?", "help"), ("b", "group by"), ("f", "use bot filter"), ("j k", "group"), ("Tab", "next tab"), ("q", "quit")],
-        (None, Tab::World) => &[("?", "help"), ("[ ]", "map"), ("+ -", "zoom"), ("f", "follow"), ("a", "tour"), ("n", "next X"), ("x", "hide X"), ("j k", "bot"), ("Enter", "details"), ("q", "quit")],
+        (None, Tab::World) => &[("?", "help"), ("[ ]", "map"), ("+ -", "zoom"), ("b", "map/navmesh"), ("f", "follow"), ("a", "tour"), ("n", "next X"), ("x", "hide X"), ("j k", "bot"), ("Enter", "details"), ("q", "quit")],
     };
     let mut spans = Vec::new();
     for (k, what) in keys {
@@ -923,6 +923,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("[ ]", "previous / next map"),
             ("{ }", "previous / next map with bots"),
             ("+ -  0", "zoom in / out, the whole map"),
+            ("b", "background: the game's map / the navmesh"),
             ("f", "follow the selected bot"),
             ("a", "tour of where things happen"),
             ("n N", "next / previous X"),
@@ -1353,6 +1354,8 @@ mod tests {
         let now = Instant::now();
         app.tab = Tab::World;
         (app.animate, app.started) = (true, Some(t0));
+        // (and the pictures of `SHOW_MAPS`)
+        app.world.art_dir = std::env::var("SHOW_MAPS").unwrap_or_default().into();
         let places = [(210020000, "Eltnen", "ELYSEA", 1300.0, 1500.0), (220040000, "Beluslan", "ASMODAE", 700.0, 800.0), (400010000, "Reshanta", "ABYSS", 1000.0, 2800.0)];
         for (id, ..) in places {
             let land = std::env::var("SHOW_TERRAIN").ok().and_then(|d| std::fs::read(format!("{d}/{id}.json")).ok()).and_then(|j| serde_json::from_slice(&j).ok()).and_then(world::Terrain::new);
@@ -1383,6 +1386,13 @@ mod tests {
         show("world-120", 120, 40, &mut app, &snap);
         show("world-80", 80, 24, &mut app, &snap);
         show("world-30", 30, 12, &mut app, &snap);
+        app.world.navmesh = true;
+        show("world-navmesh", 200, 56, &mut app, &snap);
+        app.world.navmesh = false;
+        for (id, what) in [(220040000, "beluslan"), (110010000, "sanctum"), (210010000, "poeta"), (120010000, "pandaemonium"), (600090000, "kaldor"), (110020000, "cloister")] {
+            app.world.map = Some(id);
+            show(&format!("world-{what}"), 200, 56, &mut app, &snap);
+        }
         app.world.map = Some(400010000);
         show("world-abyss", 200, 56, &mut app, &snap);
         (app.world.map, app.world.follow, app.world.zoom) = (Some(210020000), true, 5.0);

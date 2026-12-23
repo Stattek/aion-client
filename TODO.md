@@ -1141,4 +1141,7 @@ Bot behaviour still to build, in order.
     `/api/terrain/{map}` (`aion-nav/src/raster.rs`, 0.3 s at most, once per map, off the bots' threads) and `BotSummary::group`; an older
     aion-bot gives a grid and the deaths seen since the viewer started. On the game's maps x grows SOUTH and y EAST (checked with the
     server's north/south and east/west zone names). Tested with made-up bots and a fake API, NOT yet with real ones.
+    Since then (the user, 2026-12-23): the game's own maps in faint ASCII behind the bots, `b` for the navmesh as before. Pictures
+    from aion.fandom.com, placed by `map-images.json` (checked against navmeshes and zone names), made by `make maps` into `maps/`
+    (not in git). Missing: Cloister of Kaisinel, Convent of Marchutan. Pandaemonium is a drawn map: a zone map would be better.
     Later: a faction war (Elyos against Asmodians on XP, quests, deaths, a winner each hour); a run replayed on the map from its log.

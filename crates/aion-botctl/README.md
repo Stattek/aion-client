@@ -44,6 +44,7 @@ cargo build --release -p aion-botctl
 | `--every-ms <ms>` | `WATCH_EVERY_MS` | `1000` | Time between updates (200 ms at least). |
 | `--no-animation` | | off | Nothing moves or fades, and no opening screen once the bots answer. |
 | `--no-mouse` | | off | Leaves the mouse to the terminal, to select text without holding Shift. |
+| `--maps <dir>` (or `AION_MAPS`) | `MAPS` | `maps` | Pictures of the maps for the World tab (see [Map pictures](#map-pictures)). |
 
 You can start `aion-botctl` before the bots: the opening screen with the two sides' logos waits
 until the API answers. It comes back 10 seconds after the bot process ends; any key then shows the
@@ -103,8 +104,11 @@ as that thing, so a long walk to a merchant counts as "sell".
 
 ### Tab 3: World
 
-A live map of one game map, north up. The land comes from the bots' navmeshes (higher ground is
-lighter); a map without one gets a plain grid.
+A live map of one game map, north up. `b` switches what is behind the bots (the title says which):
+- **map**: the game's own map in faint ASCII. A map without a picture (`no map image`) shows the navmesh.
+- **navmesh**: where bots can walk (higher ground is lighter); a map without one gets a plain grid.
+
+On it:
 - **Bots** are squares in their side's color that glide along with a fading trail; ◇ is a flying one,
   and one that flickers orange is fighting. Lines join a group's members within 100 m of its leader;
   farther ones hang on loose yellow dots. From zoom 3 on every bot has its name.
@@ -144,6 +148,7 @@ list, then the trails.
 | `]` / `[` | World | next / previous map in the list |
 | `}` / `{` | World | next / previous map with bots on it |
 | `+` / `-`, `0` | World | zoom in (to the selected bot or X) / out, the whole map |
+| `b` | World | what is behind the bots: the game's map or the navmesh |
 | `f` | World | follow the selected bot, to other maps too |
 | `a` | World | tour: goes where bots die or level up, else from map to map |
 | `n` / `N` | World | next / previous X, the latest first |
@@ -152,6 +157,21 @@ list, then the trails.
 
 The mouse works too: click a bot, tab, column title (again to reverse), detail view or event; the
 wheel moves the selection, scrolls the details or zooms the map. Hold Shift to select text, or use `--no-mouse`.
+
+## Map pictures
+
+`make maps` turns the pictures in `maps/images` into `maps/<map id>.map`, which the World tab reads
+(restart the viewer to see new ones). It crops them to the map and removes icons and printed names.
+`maps/` is not in git, since the art is the game publisher's.
+
+`map-images.json` lists each picture: its file name, where it comes from, and where it lies. In a new
+checkout, save each `source` under its `file` name in `maps/images` first; `make maps` names the missing
+ones. To add a map, put the picture there and add an entry:
+- `crop`: the map in the picture, in pixels (left, top, right, bottom).
+- `north_west` and `size`: the game coordinates (x, y) of the crop's north-west corner, and its meters
+  south and east. The game's full zone maps are `[0, 0]` and the map's size.
+- `hide` (icons, like `crop`), `outline` (corners of a map drawn on paper), `turned` (south is up) and
+  `blue_sky` (Reshanta) are optional.
 
 ## Filter line
 

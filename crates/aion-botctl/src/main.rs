@@ -4,6 +4,7 @@
 //! the selected bot's details beside it; tab 2 adds up the time the bots spent per activity; tab 3
 //! is a live map.
 
+mod art;
 mod http;
 mod logo;
 mod model;
@@ -48,6 +49,9 @@ struct Args {
     /// Leave the mouse to the terminal (to select text without holding Shift).
     #[arg(long)]
     no_mouse: bool,
+    /// Pictures of the maps for the World tab (made by aion-map-images).
+    #[arg(long, default_value = "maps", env = "AION_MAPS")]
+    maps: std::path::PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -441,6 +445,7 @@ fn main() -> anyhow::Result<()> {
     let started = Instant::now();
     app.started = Some(started);
     app.animate = !args.no_animation;
+    app.world.art_dir = args.maps;
     app.intro = app.animate.then_some(started + INTRO);
     let mut terminal = ratatui::init();
     if !args.no_mouse {
