@@ -168,12 +168,14 @@ wheel moves the selection, scrolls the details or zooms the map. Hold Shift to s
 
 `make maps` turns the pictures in `maps/images` into `maps/<map id>.map` (`<map id>-<layer>.map` for Reshanta), which the
 World tab reads (restart the viewer to see new ones). It crops them to the map and removes icons and printed names.
-`maps/` is not in git, since the art is the game publisher's. Files made before the maps had color don't
+Pictures already in `maps/images` are used as they are; missing ones are downloaded from the Aion wiki with
+`curl` and kept there (`make maps DOWNLOAD=0` leaves those maps out instead). `maps/` is not in git, since the
+art is the game publisher's. Files made before the maps had color don't
 count (`no map image`): run `make maps` again.
 
-`map-images.json` lists each picture: its file name, where it comes from, and where it lies. In a new
-checkout, save each `source` under its `file` name in `maps/images` first; `make maps` names the missing
-ones. To add a map, put the picture there and add an entry:
+`map-images.json` lists each picture: its file name, where it comes from, and where it lies. To use a
+picture of your own, save it under that `file` name and fit the entry to it. To add a map, put its picture
+in `maps/images` and add an entry:
 - `crop`: the map in the picture, in pixels (left, top, right, bottom).
 - `north_west` and `size`: the game coordinates (x, y) of the crop's north-west corner, and its meters
   south and east. The game's full zone maps are `[0, 0]` and the map's size.

@@ -1,10 +1,13 @@
 //! Turns pictures of the game's maps into the grids the World tab draws in ASCII: `aion-map-images`
 //! reads `map-images.json` and writes `maps/<map id>.map` (`<map id>-<layer>.map` for Reshanta).
 //!
+//! A picture that is already in `maps/images` is used as it is; only the missing ones are downloaded.
+//!
 //! Only the map itself is kept: the crop leaves out window frames, and icons (`hide`) and printed
 //! names are filled in from what is around them.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{ensure, Context};
 use clap::Parser;
@@ -26,6 +29,9 @@ struct Args {
     /// Where the grids go.
     #[arg(long, default_value = "maps")]
     out: PathBuf,
+    /// Leave out the maps whose pictures are missing instead of downloading them.
+    #[arg(long)]
+    no_download: bool,
 }
 
 /// The picture of one place.
@@ -68,10 +74,15 @@ fn main() -> anyhow::Result<()> {
     let list: Vec<Entry> = serde_json::from_str(&list).context("the list of pictures")?;
     let mut missing = 0;
     for e in &list {
-        if !args.images.join(&e.image.file).is_file() {
-            println!("{}: no {} (from {})", e.name, args.images.join(&e.image.file).display(), e.image.source);
-            missing += 1;
-            continue;
+        let picture = args.images.join(&e.image.file);
+        if !picture.is_file() {
+            let got = if args.no_download { Err(anyhow::anyhow!("not downloaded")) } else { download(&e.image.source, &picture) };
+            if let Err(why) = got {
+                println!("{}: no {} (from {}): {why:#}", e.name, picture.display(), e.image.source);
+                missing += 1;
+                continue;
+            }
+            println!("{}: downloaded {}", e.name, picture.display());
         }
         let grid = convert(e, &args.images).with_context(|| e.name.clone())?;
         for map in &e.maps {
@@ -81,6 +92,27 @@ fn main() -> anyhow::Result<()> {
         println!("{}: {:?}", e.name, e.maps);
     }
     println!("{} of {} done", list.len() - missing, list.len());
+    Ok(())
+}
+
+/// Fetches a picture with `curl`. Only a whole one that reads as what its name says is kept.
+fn download(source: &str, to: &Path) -> anyhow::Result<()> {
+    let got = Command::new("curl")
+        .args(["--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--max-time", "60", "--", source])
+        .output()
+        .context("running curl")?;
+    ensure!(got.status.success(), "{}", String::from_utf8_lossy(&got.stderr).trim());
+    keep(&got.stdout, to)
+}
+
+fn keep(picture: &[u8], to: &Path) -> anyhow::Result<()> {
+    image::load_from_memory_with_format(picture, image::ImageFormat::from_path(to)?).context("not the picture expected")?;
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let part = to.with_extension("part");
+    std::fs::write(&part, picture)?;
+    std::fs::rename(&part, to)?;
     Ok(())
 }
 
@@ -259,6 +291,21 @@ mod tests {
         assert!(!within(&l, 8.0, 8.0) && !within(&l, -1.0, 2.0));
     }
 
+    /// An error page or half a picture is not kept.
+    #[test]
+    fn only_whole_pictures() {
+        let dir = std::env::temp_dir().join(format!("aion-map-images-{}", std::process::id()));
+        let to = dir.join("images").join("a.png");
+        let mut png = std::io::Cursor::new(Vec::new());
+        RgbImage::from_pixel(40, 40, image::Rgb([1, 2, 3])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png = png.into_inner();
+        assert!(keep(b"<html>not found</html>", &to).is_err() && keep(&png[..png.len() / 2], &to).is_err());
+        assert!(!to.exists());
+        keep(&png, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), png);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The committed list reads, and no two entries claim a map.
     #[test]
     fn the_list_is_sound() {
@@ -268,6 +315,6 @@ mod tests {
         maps.sort_unstable();
         maps.dedup();
         assert_eq!((maps.len(), n), (28, 28));
-        assert!(list.iter().all(|e| e.size[0] > 0.0 && e.size[1] > 0.0));
+        assert!(list.iter().all(|e| e.image.source.starts_with("https://") && e.size[0] > 0.0 && e.size[1] > 0.0));
     }
 }
