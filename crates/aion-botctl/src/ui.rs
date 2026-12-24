@@ -135,13 +135,15 @@ fn median(mut of: Vec<f64>) -> Option<f64> {
 
 /// The big header: a side's logo and numbers at either end, the run's rates in the middle.
 fn draw_banner(f: &mut Frame, app: &App, snap: &Snapshot, area: Rect) {
+    // "lvl med 31.5 avg 30.4", or without "med" where the graph needs the room
+    let (wide, level) = if area.width >= 128 { (21, "lvl med ") } else { (17, "lvl ") };
     let [e_logo, e, _, mid, _, a, a_logo] = Layout::horizontal([
         Constraint::Length(ELYOS_MINI.width()),
-        Constraint::Length(17),
+        Constraint::Length(wide),
         Constraint::Length(2),
         Constraint::Fill(1),
         Constraint::Length(2),
-        Constraint::Length(17),
+        Constraint::Length(wide),
         Constraint::Length(ASMODIAN_MINI.width()),
     ])
     .areas(area);
@@ -152,9 +154,8 @@ fn draw_banner(f: &mut Frame, app: &App, snap: &Snapshot, area: Rect) {
         let text = vec![
             Line::styled(title, Style::new().fg(side.color()).bold()),
             Line::from(vec![Span::raw(s.online.to_string()).bold(), Span::styled(format!(" of {} online", s.all), DIM)]),
-            // (as wide as the column at most: "med 31.5 avg 30.4")
             s.level.map_or(Line::styled("no levels", DIM), |(median, average)| {
-                Line::from(vec![Span::styled("med ", DIM), Span::raw(median.to_string()), Span::styled(" avg ", DIM), Span::raw(format!("{average:.1}"))])
+                Line::from(vec![Span::styled(level, DIM), Span::raw(median.to_string()), Span::styled(" avg ", DIM), Span::raw(format!("{average:.1}"))])
             }),
             if s.dead > 0 { Line::styled(format!("{} dead", s.dead), Style::new().fg(BAD).bold()) } else { Line::styled("none dead", DIM) },
         ];
