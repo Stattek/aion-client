@@ -124,7 +124,8 @@ On it:
   shows which part is in sight, and the bots.
 - **Bots** are squares in their side's color that glide along with a fading trail; ◇ is a flying one,
   and one that flickers orange is fighting. Lines join a group's members within 100 m of its leader;
-  farther ones hang on loose yellow dots. From zoom 3 on every bot has its name.
+  farther ones hang on loose yellow dots. From zoom 3 on every bot has its name. The selected one is
+  bigger and nearly white, in a ring on a glow of its side's color.
 - **Deaths** stay for the whole run as a red `X`, or `X5` for five near each other. A fresh one flashes
   white and red with rings, and its X blinks for 3 seconds. Select one (click, `n`) to see who died
   there, when and to what. A level-up is a gold burst.

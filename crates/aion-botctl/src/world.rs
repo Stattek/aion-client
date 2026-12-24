@@ -689,6 +689,10 @@ struct Canvas {
     view: View,
 }
 
+/// The ring around the selected bot, in dots: wide enough to share no character with the bot in its
+/// middle, wherever in its character that is.
+const HALO: f32 = 6.0;
+
 /// The game's map fades out over this part of its size.
 const EDGE: f32 = 0.035;
 
@@ -697,9 +701,10 @@ const LAND: u8 = 1;
 const FAR: u8 = 2;
 const PATH: u8 = 3;
 const LINK: u8 = 4;
-/// Around the bots: sparks, and the selected one's ring.
+/// Around the bots: sparks, and the selected one's rings.
 const SPARK: u8 = 5;
 const BOT: u8 = 6;
+/// The selected bot too.
 const RING: u8 = 7;
 
 impl Canvas {
@@ -753,6 +758,19 @@ impl Canvas {
         for i in 0..n {
             let (s, c) = (i as f32 / n as f32 * std::f32::consts::TAU).sin_cos();
             self.set(x + radius * c, y + radius * s, layer, color);
+        }
+    }
+
+    /// A round dot, four across, for the selected bot; `hollow` for a flying one.
+    fn big_dot(&mut self, at: [f32; 2], hollow: bool, color: Color) {
+        let (x, y) = self.dot(at);
+        // (whole dots first: rounded one by one they can come out lopsided)
+        let (left, top) = ((x - 1.5).floor(), (y - 1.5).floor());
+        for (i, j) in (0..16).map(|i| (i % 4, i / 4)) {
+            let (side, end) = (i % 3 == 0, j % 3 == 0);
+            if !(side && end) && (side || end || !hollow) {
+                self.set(left + i as f32 + 0.5, top + j as f32 + 0.5, RING, color);
+            }
         }
     }
 
@@ -980,11 +998,11 @@ struct Labels {
 }
 
 impl Labels {
-    /// `text` right of the cell, or left of it; not at all when neither is free (unless `must`).
-    fn beside(&mut self, buf: &mut Buffer, (x, y): (u16, u16), text: &str, style: Style, must: bool) {
+    /// `text` right of the cell, `gap` further on, or left of it; not at all when neither is free (unless `must`).
+    fn beside(&mut self, buf: &mut Buffer, (x, y): (u16, u16), gap: u16, text: &str, style: Style, must: bool) {
         let w = Line::raw(text).width() as u16;
-        let right = Rect::new(x + 2, y, w, 1);
-        let left = Rect::new(x.saturating_sub(w + 1), y, w, 1);
+        let right = Rect::new(x + gap, y, w, 1);
+        let left = Rect::new(x.saturating_sub(w + gap - 1), y, w, 1);
         let fits = |r: &Rect| r.x >= self.area.x && r.right() <= self.area.right();
         let free = |r: &&Rect| fits(r) && !self.taken.iter().any(|t| t.intersects(**r));
         let Some(at) = [right, left].iter().find(free).or([right, left].iter().find(|r| must && fits(r))).copied() else { return };
@@ -1284,7 +1302,21 @@ fn draw_map(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
         }
     }
     let ms = app.started.map_or(0, |t| now.duration_since(t).as_millis() as u64);
-    for b in here.iter().filter(|b| !b.dead) {
+    let chosen = app.selected.filter(|_| app.world.marker.is_none()).and_then(|i| here.iter().find(|b| b.index == i));
+    if let Some(b) = chosen {
+        // (made of dots, not of whole characters: a bot mostly stands across two or four of them)
+        c.glow(place(b), 2.6, side_rgb(b), 0.5);
+        // (in a fight it flickers like the others, and has no sparks on it)
+        let flicker = !b.dead && b.motion == Motion::Fighting && app.animate && ms / 160 % 2 == 0;
+        c.ring(place(b), HALO, SPARK, rgb(if flicker { [255, 176, 72] } else { mix(side_rgb(b), [255, 255, 255], 0.6) }));
+    }
+    for b in here.iter().filter(|b| !b.dead || Some(b.index) == chosen.map(|b| b.index)) {
+        if Some(b.index) == chosen.map(|b| b.index) {
+            // bigger and nearly white
+            let color = rgb(if b.dead { [255, 120, 120] } else { mix(side_rgb(b), [255, 255, 255], 0.75) });
+            c.big_dot(place(b), b.flying, color);
+            continue;
+        }
         let (x, y) = c.dot(place(b));
         let mut color = side_rgb(b);
         if b.motion == Motion::Fighting && app.animate && (ms / 160 + b.index as u64) % 2 == 0 {
@@ -1306,7 +1338,9 @@ fn draw_map(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
         let mut brawls: Vec<Vec<[f32; 2]>> = Vec::new();
         for b in &fighting {
             let at = place(b);
-            c.sparks(at, ms / 140 * 1009 + b.index as u64);
+            if Some(b.index) != chosen.map(|b| b.index) {
+                c.sparks(at, ms / 140 * 1009 + b.index as u64);
+            }
             match brawls.iter_mut().find(|g| distance(g[0], at) < BRAWL.0) {
                 Some(g) => g.push(at),
                 None => brawls.push(vec![at]),
@@ -1317,10 +1351,10 @@ fn draw_map(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
             let middle = g.iter().fold([0.0; 2], |m, p| [m[0] + p[0] / n, m[1] + p[1] / n]);
             c.glow(middle, 4.0 + n.min(8.0) * 0.4, [255, 120, 40], 0.32 + 0.08 * (ms as f32 / 400.0).sin());
         }
-        if let Some(b) = app.selected.filter(|_| app.world.marker.is_none()).and_then(|i| here.iter().find(|b| b.index == i)) {
+        if let Some(b) = chosen {
             let t = (ms % 2400) as f32 / 1600.0;
             if t < 1.0 {
-                c.ring(place(b), 3.0 + t * 9.0, SPARK, rgb(mix(side_rgb(b), [36, 42, 56], 0.25 + t * 0.75)));
+                c.ring(place(b), HALO + t * 8.0, SPARK, rgb(mix(side_rgb(b), [36, 42, 56], 0.25 + t * 0.75)));
             }
         }
     }
@@ -1394,36 +1428,27 @@ fn draw_map(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
             hits.push((at, Hit::Marker(*group.last().unwrap_or(&0))));
         }
     }
-    let chosen = app.selected.filter(|_| app.world.marker.is_none()).and_then(|i| here.iter().find(|b| b.index == i));
     if let Some((b, at)) = chosen.and_then(|b| Some((b, c.cell(place(b))?))) {
-        buf[at].set_bg(rgb([235, 240, 255]));
-        if b.dead && buf[at].symbol().is_ascii() {
-            buf[at].set_symbol(" ");
-        }
-        if !b.dead {
-            buf[at].set_fg(rgb(mix(side_rgb(b), [0, 0, 0], 0.55)));
-        }
-        labels.beside(buf, at, &format!(" {} ", name(b)), Style::new().fg(rgb([16, 20, 32])).bg(rgb(side_rgb(b))).bold(), true);
+        // (its name outside the ring, other names and those of places too)
+        labels.beside(buf, at, 4, &format!(" {} ", name(b)), Style::new().fg(rgb([16, 20, 32])).bg(rgb(side_rgb(b))).bold(), true);
+        labels.taken.push(Rect::new(at.0.saturating_sub(3), at.1.saturating_sub(2), 7, 5).intersection(inner));
     }
     for (d, _) in &fresh {
         if let Some(at) = c.cell([d.d.x, d.d.y]) {
-            labels.beside(buf, at, &d.d.name, Style::new().fg(rgb([255, 120, 120])).bold(), false);
+            labels.beside(buf, at, 2, &d.d.name, Style::new().fg(rgb([255, 120, 120])).bold(), false);
         }
     }
     for (b, level, _) in &rose {
         if let Some(at) = c.cell(place(b)) {
-            labels.beside(buf, at, &format!("{} level {level}", name(b)), Style::new().fg(KINAH).bold(), false);
+            labels.beside(buf, at, 2, &format!("{} level {level}", name(b)), Style::new().fg(KINAH).bold(), false);
         }
     }
     if app.world.zoom >= NAMES_ZOOM {
         for b in here.iter().filter(|b| Some(b.index) != chosen.map(|b| b.index)) {
             if let Some(at) = c.cell(place(b)) {
-                labels.beside(buf, at, name(b), Style::new().fg(rgb(mix(side_rgb(b), [255, 255, 255], 0.3))), false);
+                labels.beside(buf, at, 2, name(b), Style::new().fg(rgb(mix(side_rgb(b), [255, 255, 255], 0.3))), false);
             }
         }
-    }
-    if let Some((_, at)) = chosen.and_then(|b| Some((b, c.cell(place(b))?))) {
-        labels.taken.push(Rect::new(at.0, at.1, 1, 1));
     }
     c.write_names(buf, &labels.taken);
     for (at, text, style) in marks {
@@ -1982,6 +2007,25 @@ mod tests {
         let dead = snap(vec![bot(1, BELUSLAN, 100.0, 100.0)], vec![death(1, BELUSLAN, mine[0], mine[1], 100.0, now)]);
         let all = screen(&mut new(&dead), &dead, 200, 56, now).join("\n");
         assert!(all.contains('X') && !all.contains("Malek Min"), "{all}");
+    }
+
+    /// The selected bot is marked whole wherever in its character it stands: one dot shape in the
+    /// middle of a ring, no block of one character.
+    #[test]
+    fn the_selected_bot_is_marked_whole() {
+        let empty = |c: &Canvas| c.cells.iter().filter(|(_, bits, _)| *bits != 0).count();
+        let area = Rect::new(0, 0, 20, 10);
+        for i in 0..32 {
+            let (dx, dy) = ((i % 4) as f32 * 0.5, (i / 4) as f32 * 0.5);
+            let mut c = Canvas::new(area, View { middle: [0.0, 0.0], scale: 1.0, map: 0 });
+            c.ring([dy, dx], HALO, SPARK, Color::White);
+            let ring = empty(&c);
+            let before: Vec<_> = c.cells.iter().map(|c| c.1).collect();
+            c.big_dot([dy, dx], false, Color::Red);
+            let bot: Vec<_> = c.cells.iter().zip(&before).filter(|(c, _)| c.0 == RING).collect();
+            assert!(ring > 0 && bot.iter().all(|(_, was)| **was == 0), "the ring stays whole at {dx} {dy}");
+            assert_eq!(bot.iter().map(|(c, _)| c.1.count_ones()).sum::<u32>(), 12, "all of it at {dx} {dy}");
+        }
     }
 
     /// The card of a bot and the text of an X say where.
