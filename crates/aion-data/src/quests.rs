@@ -463,7 +463,8 @@ pub struct NpcTemplate {
     /// `srange`: how near a monster notices (and an aggressive one attacks) us, in metres (5-10
     /// mostly; 15, 20, 50 for some). `CreatureEventHandler.isInSeeRange`.
     pub aggro_range: u16,
-    /// `sangle`: the cone in front it sees in, in degrees (240 mostly; 0 = blind).
+    /// `sangle`: the cone in front it sees in, in degrees (240 mostly; 0 = blind; 360 where the template
+    /// has none, as most guards).
     pub aggro_angle: u16,
     /// `arange`: how far it hits from, metres (spirits 2: melee).
     pub attack_range: u16,
@@ -1474,7 +1475,8 @@ fn load_npcs(path: &Path) -> Result<HashMap<u32, NpcTemplate>> {
                             max_hp: 0,
                             monster: attr(&e, b"type").as_deref() == Some("MONSTER"),
                             aggro_range: attr(&e, b"srange").and_then(|v| v.parse().ok()).unwrap_or(0),
-                            aggro_angle: attr(&e, b"sangle").and_then(|v| v.parse().ok()).unwrap_or(0),
+                            // (`NpcTemplate.aggroAngle` is 360 where the template has none)
+                            aggro_angle: attr(&e, b"sangle").and_then(|v| v.parse().ok()).unwrap_or(360),
                             attack_range: attr(&e, b"arange").and_then(|v| v.parse().ok()).unwrap_or(0),
                         },
                     );

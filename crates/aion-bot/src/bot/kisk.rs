@@ -54,8 +54,10 @@ const COOLDOWN: Duration = Duration::from_secs(30 * 60);
 const JUST_PLACED: Duration = Duration::from_secs(10);
 /// One of a team places at a time: the others wait this long for their kisk to appear.
 const CLAIM_FOR: Duration = Duration::from_secs(20);
-/// A kisk this far from where we gather (or nearer) is one for this siege.
-const KISK_NEAR: f32 = 700.0;
+/// A kisk this far from where we land (or nearer) is one for this siege.
+const KISK_NEAR: f32 = 900.0;
+/// Once the siege is on we go this far out of our way to bind to one.
+const PASSING: f32 = 40.0;
 /// Not worth binding to with less time left.
 const TIME_LEFT: Duration = Duration::from_secs(5 * 60);
 /// Within sight of where it should stand.
@@ -66,10 +68,12 @@ pub(super) const REVIVE_WAIT: Duration = Duration::from_secs(17);
 
 /// Before the siege: this much farther from guards and monsters than they notice us, and this far
 /// outside every FORT zone (bots stop up to 10 m from the spot); at most this walk to the gate.
+/// (Where no ground is that clear, as off one gate of 1132, `CLEAR_LEAST` does.)
 const CLEAR: f32 = 20.0;
+const CLEAR_LEAST: f32 = 8.0;
 const FORT_MARGIN: f32 = 15.0;
 const EARLY_WALK: f32 = 900.0;
-/// During it: where kisks aren't allowed at the gathering place, the nearest ground within this.
+/// During it: where kisks aren't allowed at the landing place, the nearest ground within this.
 const LATE_REACH: f32 = 80.0;
 const AT_PLACE: f32 = 3.0;
 
@@ -132,7 +136,7 @@ pub(super) struct KiskPlan {
     /// No merchant near where we arrived.
     no_shop: bool,
     failed_buys: u32,
-    /// Kisks aren't allowed where we gather: going here with ours.
+    /// Kisks aren't allowed where we landed: going here with ours.
     place_at: Option<Position>,
     casting: Option<Cast>,
     refused: u32,
@@ -234,6 +238,20 @@ pub(super) fn early_spot(
     open: impl Fn(&[f32; 3]) -> bool,
     clear: impl Fn([f32; 3], &[[f32; 3]]) -> bool,
 ) -> Option<Position> {
+    [CLEAR, CLEAR_LEAST].into_iter().find_map(|margin| early_spot_with(nav, gate, foes, forts, margin, &allowed, &open, &clear))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn early_spot_with(
+    nav: &NavMap,
+    gate: [f32; 3],
+    foes: &[([f32; 3], f32)],
+    forts: &[&Prism],
+    margin: f32,
+    allowed: impl Fn([f32; 3]) -> bool,
+    open: impl Fn(&[f32; 3]) -> bool,
+    clear: impl Fn([f32; 3], &[[f32; 3]]) -> bool,
+) -> Option<Position> {
     let mut best: Option<(f32, [f32; 3])> = None;
     for r in (4..=45).map(|i| i as f32 * 20.0) {
         // (no shorter walk farther out)
@@ -252,7 +270,7 @@ pub(super) fn early_spot(
                 if best.is_some_and(|(len, _)| path_len(q, &[gate]) >= len) {
                     continue;
                 }
-                if !outside_forts(forts, q) || !allowed(q) || !open(&q) || foes.iter().any(|(at, reach)| path_len(*at, &[q]) <= reach + CLEAR) {
+                if !outside_forts(forts, q) || !allowed(q) || !open(&q) || foes.iter().any(|(at, reach)| path_len(*at, &[q]) <= reach + margin) {
                     continue;
                 }
                 let Some(way) = nav.find_path(q, gate) else { continue };
@@ -333,7 +351,7 @@ impl Bot<'_> {
     }
 
     /// On a siege, on its map, before going for the gate: binds to our team's kisk, buys or places one.
-    /// `spot`: where we gather (or wait for the siege, `early`), `there`: we are at it. True when it gave
+    /// `spot`: where we land (or wait for the siege, `early`), `there`: we are at it. True when it gave
     /// us something to do.
     pub(super) fn kisk_step(&mut self, s: &Session, loc: u32, early: bool, spot: Position, there: bool) -> Result<bool, ClientError> {
         let now = Instant::now();
@@ -344,7 +362,7 @@ impl Bot<'_> {
         if self.world.bound_kisk().is_some_and(|(k, _)| k.map == map && k.position.distance(&spot) <= KISK_NEAR) {
             return Ok(false);
         }
-        if let Some((id, at)) = self.kisk_to_bind(spot, now) {
+        if let Some((id, at)) = self.kisk_to_bind(spot, early, now) {
             if self.go_to_kisk(s, loc, id, at)? {
                 return Ok(true);
             }
@@ -352,16 +370,23 @@ impl Bot<'_> {
         if self.kisk_shopping(s, loc, now)? {
             return Ok(true);
         }
-        // (that place may be farther off than those who gather may stand)
+        // (that place may be some way off the landing place)
         if there || self.kisk.place_at.is_some_and(|p| p.distance(&self.world.position) <= AT_PLACE) {
             return self.place_kisk(s, loc, early, now);
         }
         Ok(false)
     }
 
-    /// The nearest kisk of our team that takes us, near where we gather and near us (from farther off we
+    /// Whether we have a kisk to place near `spot`, where our team has none we can bind to.
+    pub(super) fn kisk_to_place(&self, spot: Position) -> bool {
+        let now = Instant::now();
+        let bound = self.world.bound_kisk().is_some_and(|(k, _)| k.map == self.world.world_id && k.position.distance(&spot) <= KISK_NEAR);
+        !bound && self.kisk.may_place(now) && self.kisk_in_cube().is_some() && self.kisk_to_bind(spot, true, now).is_none()
+    }
+
+    /// The nearest kisk of our team that takes us, near where we land and near us (from farther off we
     /// come by air, and look for it when we have landed).
-    fn kisk_to_bind(&self, spot: Position, now: Instant) -> Option<(u32, Position)> {
+    fn kisk_to_bind(&self, spot: Position, early: bool, now: Instant) -> Option<(u32, Position)> {
         let (me, map, here) = (self.world.me, self.world.world_id, self.world.position);
         let members = self.team_members();
         let alliance = self.world.group.as_ref().is_some_and(|g| g.alliance);
@@ -369,7 +394,7 @@ impl Bot<'_> {
         standing.retain(|_, k| k.expires > now);
         standing
             .iter()
-            .filter(|(id, k)| k.map == map && k.at.distance(&spot) <= KISK_NEAR && k.at.distance(&here) <= KISK_NEAR && usable(k, me, &members, alliance, now) && self.kisk.failed_binds.get(id).is_none_or(|n| *n < TRIES))
+            .filter(|(id, k)| k.map == map && k.at.distance(&spot) <= KISK_NEAR && k.at.distance(&here) <= if early { KISK_NEAR } else { PASSING } && usable(k, me, &members, alliance, now) && self.kisk.failed_binds.get(id).is_none_or(|n| *n < TRIES))
             .min_by(|a, b| a.1.at.distance(&here).total_cmp(&b.1.at.distance(&here)))
             .map(|(id, k)| (*id, k.at))
     }
@@ -753,7 +778,7 @@ mod tests {
 
     /// Against the server data and the Reshanta navmesh: for every gate of the lower fortresses, whoever
     /// holds them, a place to wait with a kisk before the siege (outside all FORT zones) and one for a
-    /// kisk at the gathering place during it, where kisks are allowed, clear of what attacks us, with a
+    /// kisk at the landing place during it, where kisks are allowed, clear of what attacks us, with a
     /// walk to the gate; and a merchant with kisks near where each race arrives.
     #[test]
     fn kisk_places_of_the_lower_fortresses() {
@@ -790,12 +815,12 @@ mod tests {
                         let walk = path_len(q, &nav.find_path(q, g).unwrap());
                         eprintln!("{fort} {owner:?}, {race:?}, gate {i}: early {early:?}, {walk:.0} m to the gate ({ms} ms)");
                         assert!(allowed(q) && walk <= EARLY_WALK && !forts.iter().any(|f| f.inside(q[0], q[1], q[2])));
-                        assert!(foes.iter().all(|(f, reach)| path_len(*f, &[q]) > reach + CLEAR), "{fort} gate {i}: noticed");
+                        assert!(foes.iter().all(|(f, reach)| path_len(*f, &[q]) > reach + CLEAR_LEAST), "{fort} gate {i}: noticed");
 
                         let muster = siege::gather_spot(&nav, g, [boss.x, boss.y, boss.z], &foes, |p| siege::open_sky(&shields, p), clear).unwrap();
                         let m = [muster.x, muster.y, muster.z];
-                        let late = late_spot(&nav, m, &foes, allowed).unwrap_or_else(|| panic!("{fort} {owner:?}, {race:?}: no kisk near the gathering place of gate {i}"));
-                        eprintln!("    late {late:?}, {:.0} m from the gathering place", late.distance(&muster));
+                        let late = late_spot(&nav, m, &foes, allowed).unwrap_or_else(|| panic!("{fort} {owner:?}, {race:?}: no kisk near the landing place of gate {i}"));
+                        eprintln!("    late {late:?}, {:.0} m from the landing place", late.distance(&muster));
                         let q = [late.x, late.y, late.z];
                         assert!(allowed(q) && nav.find_path(q, g).is_some());
                         assert!(foes.iter().all(|(f, reach)| path_len(*f, &[q]) > *reach), "{fort} gate {i}: noticed");

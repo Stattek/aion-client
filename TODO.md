@@ -1263,11 +1263,23 @@ Bot behaviour still to build, in order.
     1. **Who**: two bots of a group bring a Group Kisk, two of an alliance an Alliance Kisk, a bot alone a Group Kisk (Personal ones aren't sold in
        Reshanta). Bought where they arrive, with 50,000 kinah left after it. Without one a bot goes to the siege all the same.
     2. **Early**: SM_FORTRESS_STATUS announces sieges on the hour before. Bots set out 30 min before the start and wait outside every FORT zone
-       (enemy kisks inside are destroyed at the start), 100 to 740 m on foot from the gate; then they gather as before.
-    3. **Late** (also `//siege start`): placed at the gathering place, or at most 80 m from it where that is in a no-bind zone.
-    4. **Deaths**: back at the kisk 17 s after dying, then the next wave. `MAX_DEATHS` doesn't count while it has revives left.
+       (enemy kisks inside are destroyed at the start), 120 to 650 m on foot from the gate; then all go (53).
+    3. **Late** (also `//siege start`): placed where they land outside the gate (53), or at most 80 m from it where that is in a no-bind zone.
+    4. **Deaths**: back at the kisk 17 s after dying, then straight to the gate. `MAX_DEATHS` doesn't count while it has revives left.
     Live checks: `siege: bought a kisk`, `siege: our kisk stands`, `bound to a kisk`, `back to life at our kisk`; `the kisk wasn't placed` by `why`;
     `siege: waiting for it to start` before a scheduled one.
     Still open: bots a player leads don't go early; with both kisks of a team gone new ones are bought only by who comes past a merchant.
 51. **Artifacts before a siege** (not built, next; the user): take those around the fortress first, the other race's too, and put the kisks there.
 52. **Attacking enemy kisks** (not built): in a siege, destroy the other race's kisks near the fortress.
+53. **Sieges, third run: no waiting once it is on** (logs/aion-bots-20261224-032335.log, 1141 from 09:41; a build without 48 and 50). 91 of 150
+    deaths in Reshanta were within 25 m of a gathering place, 76 by one guard (264740, 448,689 HP) 17 m from the Asmodians'. Built (NOT live-tested):
+    1. **Templates without `sangle` see all round** (360, `NpcTemplate.aggroAngle`); we read 0, "never notices us": 23,427 of 39,517 aggressive
+       ones, most guards. Replayed on 1,668 logged quest walks: 112 refused instead of 95, 0.2 % longer in all; limits left as they were.
+    2. **No gathering, waves or stops during a siege** (the user: it only costs time; replaces 46.2, 47.2 and the wait in 47.3). `approach` takes the
+       gate with the safer way and lands out of all notice; from there, the waiting place or a kisk they walk to the gate (`to_the_gate`), led round
+       the guards. Who carries a kisk places it where it lands; others bind within 40 m of their way. Waiting is only for before the siege.
+    3. **Together**: a guard or monster at one of ours is fought by all within 30 m (`ally_foe`), also while waiting and on the way. Guards with over
+       25,000 HP for each of us near are left alone unless they attack or stand within 5 m of the way (`beatable`).
+    Live checks: `siege: the way our race takes` (`safe=true`), minutes from `joining the siege` to `siege: at the gate`, `helping a bot under attack`,
+    deaths by killer (264740 above all), `force` at the gate; quest walks: count `a dangerous way` with `refused=true`.
+    Still open: late bots come a few at a time; helpers may die one after another to a guard too strong for them.

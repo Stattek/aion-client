@@ -141,6 +141,16 @@ pub(super) struct Foe {
 }
 
 impl Foe {
+    /// Someone of template `t` (`npc`) that attacks us on sight.
+    pub(super) fn new(npc: u32, t: Option<&NpcTemplate>, at: [f32; 3]) -> Self {
+        let elite = t.is_some_and(|t| !matches!(t.rating.as_str(), "" | "NORMAL" | "JUNK"));
+        Self { npc, at, reach: aggro_reach(t).min(REACH_MAX), level: t.map_or(40, |t| t.level), elite, fixed: None }
+    }
+
+    pub(super) fn reach(&self) -> f32 {
+        self.reach
+    }
+
     fn place(at: [f32; 3]) -> Self {
         Self { npc: 0, at, reach: REACH_MAX, level: 0, elite: false, fixed: Some(DEADLY_WEIGHT) }
     }
@@ -151,12 +161,10 @@ pub(super) fn foes(data: &QuestData, map: u32, race: QuestRace) -> Vec<Foe> {
     let mut out = Vec::new();
     for (&npc, spots) in &data.spawns {
         let Some(t) = data.npc(npc).filter(|t| attacks(t, race)) else { continue };
-        let reach = aggro_reach(Some(t)).min(REACH_MAX);
-        if reach <= 0.0 {
+        if aggro_reach(Some(t)) <= 0.0 {
             continue;
         }
-        let elite = !matches!(t.rating.as_str(), "" | "NORMAL" | "JUNK");
-        out.extend(spots.iter().filter(|s| s.map_id == map).map(|s| Foe { npc, at: [s.x, s.y, s.z], reach, level: t.level, elite, fixed: None }));
+        out.extend(spots.iter().filter(|s| s.map_id == map).map(|s| Foe::new(npc, Some(t), [s.x, s.y, s.z])));
     }
     out
 }
@@ -278,6 +286,15 @@ pub(super) fn safer_route(
         }
     }
     best
+}
+
+/// How dangerous the walk from `from` to `to` is for someone of `level`, led round what it can be: the
+/// weight of its worst spot. `None`: no walk.
+pub(super) fn way_danger(nav: &NavMap, foes: &[Foe], level: u8, from: [f32; 3], to: [f32; 3]) -> Option<f32> {
+    let route: Vec<[f32; 3]> = std::iter::once(from).chain(nav.find_path(from, to)?).collect();
+    let judge = |r: &[[f32; 3]], start: f32| worst_spot(foes, level, start, r);
+    let round = safer_route(&route, LIMIT, 0.0, judge, |a, b| nav.find_path(a, b), |p| nav.snap(p)).unwrap_or(route);
+    Some(judge(&round, 0.0).map_or(0.0, |w| w.weight))
 }
 
 /// Whether a spot of this `weight` is too much for a bot of `level` with `max_hp` (0: unknown) and
@@ -429,17 +446,20 @@ impl Bot<'_> {
         self.errands_near(kind).into_iter().find(|p| p.set_out).map(|p| p.npc)
     }
 
-    /// What makes ways dangerous on this map: its aggressive monsters, and where we keep dying.
+    /// What makes ways dangerous on this map: its aggressive monsters, where we keep dying, and on a
+    /// siege what stands in the fortress.
     pub(super) fn foes_here(&self) -> Option<Arc<Vec<Foe>>> {
         let map = self.world.world_id;
         let asmodian = self.race == Race::Asmodian;
         let data = &self.travel.as_ref()?.data;
         let known = FOES.lock().unwrap_or_else(|e| e.into_inner()).entry((map, asmodian)).or_insert_with(|| Arc::new(foes(&data.quests, map, if asmodian { QuestRace::Asmodians } else { QuestRace::Elyos }))).clone();
-        let places = self.dares.places(map, Instant::now());
-        if places.is_empty() {
+        // (in a siege we die where the fortress is: that is no reason to stay away)
+        let siege = self.siege_guards();
+        let places = if siege.is_empty() { self.dares.places(map, Instant::now()) } else { Vec::new() };
+        if places.is_empty() && siege.is_empty() {
             return Some(known);
         }
-        Some(Arc::new(known.iter().copied().chain(places.into_iter().map(Foe::place)).collect()))
+        Some(Arc::new(known.iter().copied().chain(places.into_iter().map(Foe::place)).chain(siege).collect()))
     }
 
     /// `path` from `from`, led round its dangerous spots where that is possible.
@@ -468,7 +488,7 @@ impl Bot<'_> {
     /// (`way_too_dangerous`) and are only led round.
     pub(super) fn safe_way(&mut self, nav: &NavMap, from: Position, path: Vec<[f32; 3]>, goal: &Goal) -> Option<Vec<[f32; 3]>> {
         let start = [from.x, from.y, from.z];
-        let long = path_len(start, &path) >= LONG_WALK && goal.on_foot() && !matches!(goal, Goal::Wander | Goal::Leap { .. } | Goal::Siege { .. }) && !matches!(goal, Goal::Attack(t) if self.siege_target(*t));
+        let long = path_len(start, &path) >= LONG_WALK && goal.on_foot() && !matches!(goal, Goal::Wander | Goal::Leap { .. }) && !matches!(goal, Goal::Attack(t) if self.siege_target(*t));
         // (instances are full of packs, and their quests go through them; a player leads where they like,
         // but to a siege we find the way ourselves)
         let instance = self.travel.as_ref().is_some_and(|t| t.data.travel.is_instance(self.world.world_id));
