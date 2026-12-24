@@ -108,19 +108,27 @@ fn draw_splash(f: &mut Frame, app: &App, snap: &Snapshot, now: Instant) {
     f.render_widget(Paragraph::new(text).alignment(Alignment::Center), at);
 }
 
-/// How a side is doing: its bots in the world and in all, their average level, how many are dead.
+/// How a side is doing: its bots in the world and in all, their median level, how many are dead.
 struct SideStats {
     online: usize,
     all: usize,
-    level: f64,
+    /// `None` with no bot in the world.
+    level: Option<f64>,
     dead: usize,
 }
 
 fn side_stats(bots: &[BotSummary], side: Side) -> SideStats {
     let of: Vec<&BotSummary> = bots.iter().filter(|b| b.race == side.name()).collect();
     let on: Vec<&&BotSummary> = of.iter().filter(|b| b.conn == Conn::InWorld).collect();
-    let levels: f64 = on.iter().map(|b| b.level as f64).sum();
-    SideStats { online: on.len(), all: of.len(), level: levels / on.len().max(1) as f64, dead: on.iter().filter(|b| b.dead).count() }
+    SideStats { online: on.len(), all: of.len(), level: median(on.iter().map(|b| b.level as f64).collect()), dead: on.iter().filter(|b| b.dead).count() }
+}
+
+/// The middle one, or halfway between the middle two.
+fn median(mut of: Vec<f64>) -> Option<f64> {
+    of.sort_by(f64::total_cmp);
+    let half = of.len() / 2;
+    let high = *of.get(half)?;
+    Some(if of.len() % 2 == 0 { (of[half - 1] + high) / 2.0 } else { high })
 }
 
 /// The big header: a side's logo and numbers at either end, the run's rates in the middle.
@@ -142,7 +150,7 @@ fn draw_banner(f: &mut Frame, app: &App, snap: &Snapshot, area: Rect) {
         let text = vec![
             Line::styled(title, Style::new().fg(side.color()).bold()),
             Line::from(vec![Span::raw(s.online.to_string()).bold(), Span::styled(format!(" of {} online", s.all), DIM)]),
-            Line::from(vec![Span::styled("avg. level ", DIM), Span::raw(if s.online > 0 { format!("{:.1}", s.level) } else { "-".into() })]),
+            Line::from(vec![Span::styled("median level ", DIM), Span::raw(s.level.map_or("-".into(), |l| l.to_string()))]),
             if s.dead > 0 { Line::styled(format!("{} dead", s.dead), Style::new().fg(BAD).bold()) } else { Line::styled("none dead", DIM) },
         ];
         f.render_widget(Paragraph::new(text).alignment(align), at);
@@ -1275,6 +1283,13 @@ mod tests {
         assert_eq!(columns(200, false).len(), 11, "an older aion-bot");
         assert!(columns(78, true).iter().any(|c| c.0 == Column::Hp) && columns(78, true).iter().all(|c| c.0 != Column::Flight));
         assert!(!columns(3, true).is_empty());
+    }
+
+    #[test]
+    fn the_middle_level() {
+        assert_eq!(median(vec![]), None);
+        assert_eq!(median(vec![50.0, 10.0, 11.0]), Some(11.0));
+        assert_eq!(median(vec![50.0, 10.0, 12.0, 11.0]), Some(11.5));
     }
 
     /// Made-up bots at many sizes, to look at: `SHOW_SCREEN=1 cargo test -p aion-botctl screens -- --nocapture`.
