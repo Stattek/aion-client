@@ -100,7 +100,7 @@ help:
 	@echo "make build       release build of the bot and the viewer"
 	@echo "make test        unit tests and the checks against the server data"
 	@echo "make run         run the bots, log to logs/ (FIRST=siege etc.: a test for the first bot)"
-	@echo "make watch       live view of a running 'make run', in a second terminal (crates/aion-botctl/README.md)"
+	@echo "make watch       TUI live view of a running 'make run', in a second terminal (crates/aion-botctl/README.md)"
 	@echo "make nav         what the bots need to find their way: missing navmeshes (all: ~20 min, 1.3 GB), doors, fortress shields"
 	@echo "make maps        map pictures for the viewer's World tab, missing images downloaded (DOWNLOAD=0: not)"
 	@echo "make audit       quest coverage per race; LEVEL=20: what quests and hunting spots give per hour at that level"
