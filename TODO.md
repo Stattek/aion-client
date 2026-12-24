@@ -1204,8 +1204,7 @@ Bot behaviour still to build, in order.
     6. **Too hard** (`HOLD_UNTIL_LEVEL`): two deaths in there at one level hold the quest until the next one (or until gear that was behind
        our level no longer is). Kept over a relog (`TOO_HARD`), not over a restart of the program.
     Live checks: count `guide: next step` by `step`; no logout on the way to a key; one bot at `all done`; two deaths, then no more entries.
-    Still open: a dialog page that comes after an object's use bar is dropped (`State::Using` takes no pages). Not in Kromede's Trial (the
-    corpse has no bar), but it may be why some object quests make no progress.
+    First live (logs/aion-bots-20261223-234037.log and -20261224-011826.log): 11 visits, none past step 1; see 48.
 46. **Sieges: from the gate to the boss together** (logs/aion-bots-20261223-234037.log, 1132, 87 joins): the gate and the generator fell,
     then 37 bots stood in the courtyard until the end, without one hit on the boss. Built (NOT live-tested):
     1. **The boss is worth the walk** (`bot.rs` `walk_worth_it`): it is 39 m from the courtyard in a straight line and 231 m on foot, and
@@ -1222,3 +1221,17 @@ Bot behaviour still to build, in order.
     Still open: bots arrive one at a time at a gathering spot among level 40 guards and die there before the others come; kisks (group
     kisks per party) and artifacts before the siege are planned next.
 47. **Alliances** (not built): bot parties on the same siege join in one alliance; alliance kisks (24 members) need it.
+48. **Three quest blockers; deaths far from the group** (the same two logs, and 20261223-141002). Built (NOT live-tested):
+    1. **Kromede's gatekeeper** (`bot/guide.rs` `walk_up_first`): seen through the wall and attacked from there, a walk of over twice the
+       straight line, which `walk_worth_it` refuses for a fight: given up after 7 tries. A boss with more than 40 m to walk is now walked up
+       to like a place, to 25 m, fighting what is on the way (a fight's own walk ignores it), then rest and fight. And worth any walk.
+    2. **24022, the Dead Fire** (`QuestTemplate::step_items`): it wants Red Abex Meat (182215365), which only a `quest_drop` with a
+       `collecting_step` tells of. 6 bots at step 3, none past it. Hunted first now. The only quest like it.
+    3. **Pages after a use bar** (`bot.rs` `resume_talk`): dropped before, now the talk goes on. A text search finds 1141, 1158, 1561,
+       2122, 2919, 3090, 3208, 20034 and 21111.
+    Looked into, nothing built: deaths over 100 m from the nearest member (215 of 341, then 72 of 153). Distance is where they happen, not
+    why: 76 and 70 % are lost to one or two monsters. No single cause stands out: out of mana 13 / 18 %, a refused attack 17 / 19 %;
+    31 / 23 % had also died within the 10 min before. Not known: how much of their time bots spend that far away.
+    Still open: healers go on casting heals that the server refuses in an abnormal state (1300066: 493 and 190 times), several a second; the
+    mine around (1470, 1050), 23 and 12 deaths, always the same eight or so level 39-43 bots, for 24051, 2643, 28601 and 28602.
+    Live checks: `guide: next step` with `step` over 1; 24022 at var0=4; `a page after the use bar`, then a quest update.

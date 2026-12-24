@@ -245,6 +245,9 @@ pub struct QuestTemplate {
     pub kills: Vec<QuestKill>,
     /// `(item id, count)` to bring.
     pub collect: Vec<(u32, u32)>,
+    /// Items a Java handler checks for that only drop at one step (`collecting_step`) and aren't in
+    /// `collect`: one of each is hunted at that step (24022: the meat for the Dead Fire).
+    pub step_items: Vec<u32>,
     /// Who drops the collected items.
     pub drops: Vec<QuestDrop>,
     /// Items given at the start to be used somewhere.
@@ -306,6 +309,7 @@ impl QuestTemplate {
             data_driven: false,
             kills: Vec::new(),
             collect: Vec::new(),
+            step_items: Vec::new(),
             drops: Vec::new(),
             work_items: Vec::new(),
             selectable_rewards: 0,
@@ -863,6 +867,7 @@ static RE_FOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"for\s*\(\s*(?:fin
 static RE_NPC_EVENT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"registerQuestNpc\(\s*([\w.]+)\s*\)\s*\.\s*addOn(\w+?)(?:Event)?\(").unwrap());
 static RE_ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"registerQuestItem\(\s*([\w.]+)\s*,").unwrap());
+static RE_ITEM_CHECK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"getItemCountByItemId\(\s*(\w+)\s*\)").unwrap());
 static RE_REGISTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"qe\.register(\w+)\(([^;]*)\)\s*;").unwrap());
 static RE_STR_ARRAY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"String\s*\[\]\s*(\w+)\s*=\s*\{([^}]*)\}").unwrap());
 static RE_FOLLOW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"defaultStartFollowEvent\([^,]+,[^,]+,\s*(\w+)").unwrap());
@@ -1042,6 +1047,12 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
             continue;
         };
         let Some(q) = quests.get_mut(&quest_id) else { continue };
+        let checked: Vec<u32> = RE_ITEM_CHECK.captures_iter(&text).flat_map(|c| resolve(&c[1], &consts, &arrays, &loops)).collect();
+        for d in q.drops.iter().filter(|d| d.step.is_some() && checked.contains(&d.item)) {
+            if !q.step_items.contains(&d.item) && q.collect.iter().all(|(item, _)| *item != d.item) {
+                q.step_items.push(d.item);
+            }
+        }
         let s = &mut q.script;
         if s.kind.is_empty() {
             s.kind = "java".into();

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use aion_client::combat::{auto_attack_hit_ms, Context, Other, Refusal, SkillBook, SkillTarget};
 use aion_client::movement::{approach_point, Mover, RUN_SPEED};
+use aion_client::world::Dialog;
 use aion_client::{ClientError, Identity, Session, World, WorldEvent};
 use aion_proto::game::cm;
 use aion_data::{Counter, GameData};
@@ -2355,7 +2356,7 @@ impl Bot<'_> {
                 let corners = raw
                     .map(|c| trim_path(from, c.into_iter().map(|[x, y, z]| Position { x, y, z, heading: 0 }).collect(), stop_short))
                     .filter(|c| match goal {
-                        Goal::Attack(t) => walk_worth_it(path_len([from.x, from.y, from.z], &to_points(c)), from.distance(&to), self.siege_target(t)),
+                        Goal::Attack(t) => walk_worth_it(path_len([from.x, from.y, from.z], &to_points(c)), from.distance(&to), self.siege_target(t) || self.guide_target(t)),
                         _ => true,
                     });
                 let Some(corners) = corners else {
@@ -2504,7 +2505,25 @@ impl Bot<'_> {
         Ok(())
     }
 
+    /// A quest object with a use bar shows its page once the bar is over (`QuestItemNpcAI`): the talk
+    /// that the bar interrupted goes on with it.
+    fn resume_talk(&mut self, d: &Dialog) {
+        if !page_after_bar(&self.state, d) {
+            return;
+        }
+        let Some(npc) = self.world.npcs.get(&d.object_id).map(|n| n.info.template_id) else { return };
+        debug!(quest = d.quest_id, npc, page = d.page, "a page after the use bar");
+        // (the object has shown its page already: nothing to ask it for)
+        let (mut run, _) = TalkRun::start(d.object_id, npc, d.quest_id, 0, Vec::new(), 0);
+        run.items = self.inventory_total();
+        run.set_quest_talk(self.quest_talk(d.quest_id, npc));
+        self.state = State::Talking(run);
+    }
+
     fn on_event(&mut self, s: &Session, ev: WorldEvent) -> Result<(), ClientError> {
+        if let WorldEvent::DialogPage(d) = &ev {
+            self.resume_talk(d);
+        }
         match ev {
             WorldEvent::IDied => {
                 if matches!(self.state, State::Dead { .. }) {
@@ -4793,10 +4812,16 @@ fn plan_air_route_with(t: &aion_data::TravelData, map: u32, from: Position, to: 
     wait.map(|secs| AirRoute::Wait(Duration::from_secs_f32((secs - fp as f32) * 2.0 + 2.0)))
 }
 
+/// A quest's page while we wait for the effect of an object we used. (Page 0 closes a window; one
+/// about no quest is the object's greeting.)
+fn page_after_bar(state: &State, d: &Dialog) -> bool {
+    matches!(state, State::Using { .. }) && d.page != 0 && d.quest_id != 0
+}
+
 /// Whether a monster `straight` m away is worth a walk of `walk` m: not one far round (behind a wall,
-/// on another floor), unless it is what we go for in a siege (`siege`).
-fn walk_worth_it(walk: f32, straight: f32, siege: bool) -> bool {
-    siege || walk <= 2.0 * straight + 10.0
+/// on another floor), unless it is what we came for (`wanted`: in a siege, a guide's step).
+fn walk_worth_it(walk: f32, straight: f32, wanted: bool) -> bool {
+    wanted || walk <= 2.0 * straight + 10.0
 }
 
 fn to_points(path: &[Position]) -> Vec<[f32; 3]> {
@@ -5151,6 +5176,21 @@ mod tests {
         w.npcs.insert(22, npc(22, p(12.0, -2.0), 8, 5));
         w.npcs.insert(23, npc(23, p(-20.0, 0.0), 0, 5));
         assert_eq!(w.nearest_attackable(30.0, 7, &|id| id == 21 || id == 22).map(|n| n.info.object_id), Some(23));
+    }
+
+    /// The page a quest object shows after its use bar is answered (item 45); a window closing, a
+    /// greeting, or a page while we aren't using anything changes nothing.
+    #[test]
+    fn a_page_after_the_use_bar() {
+        let now = Instant::now();
+        let using = State::Using { quest: 1141, until: now, items: 0 };
+        let page = |page, quest_id| Dialog { object_id: 5, page, quest_id };
+        assert!(page_after_bar(&using, &page(1352, 1141)));
+        assert!(!page_after_bar(&using, &page(0, 1141)) && !page_after_bar(&using, &page(1011, 0)));
+        assert!(!page_after_bar(&State::Idle { until: now }, &page(1352, 1141)));
+        // and the talk presses that page's button
+        let (mut run, _) = TalkRun::start(5, 700000, 1141, 0, vec![(dialog_action::SETPRO1 + 1, vec![1])], 1);
+        assert!(matches!(run.on_page(page(1352, 1141), &|_| quest_status::START), TalkStep::Send(_)));
     }
 
     #[test]

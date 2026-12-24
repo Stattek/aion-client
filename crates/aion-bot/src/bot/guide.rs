@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 use aion_client::{ClientError, Session, World};
 use aion_data::guide::{self, Act, Guide, Place, Progress, Run, Step};
+use aion_nav::query::path_len;
+use aion_nav::NavMap;
 use aion_proto::game::sm::{quest_status, QuestEntry};
 use aion_proto::game::types::Position;
 use tracing::{debug, info};
@@ -30,6 +32,12 @@ const BOSS_HP: u32 = 95;
 const BOSS_MP: u32 = 90;
 /// No longer than this in one go, whatever keeps us from it.
 const REST_MAX: Duration = Duration::from_secs(180);
+/// A boss we see but have farther to walk to than this is walked up to first, to `NEAR_BOSS`, like
+/// any place: a fight's own walk takes no notice of the monsters on the way. (2026-12-24: from 60 to
+/// 100 m away the gatekeeper is seen through the wall, up to 500 m of walk before him; 7 of 11 visits
+/// ended there.)
+const FIGHT_WALK: f32 = 40.0;
+const NEAR_BOSS: f32 = 25.0;
 /// This near to where an NPC should be, we would see it.
 const IN_SIGHT: f32 = 12.0;
 /// Not there after this long: gone (the server sends what is around within a second or two).
@@ -179,6 +187,11 @@ fn turn(guide: &'static Guide, world: &World, plan: &GuidePlan, held: bool) -> T
     }
 }
 
+/// Whether the walk to a boss is a long one (`FIGHT_WALK`).
+fn walk_up_first(nav: &NavMap, from: Place, boss: Place) -> bool {
+    nav.find_path(from, boss).is_some_and(|way| path_len(from, &way) > FIGHT_WALK)
+}
+
 impl Bot<'_> {
     /// `id` is what the guide wants dead now, or in one pack with it and no other tough monster:
     /// its instance is for one player, no party will ever come.
@@ -189,6 +202,12 @@ impl Bot<'_> {
         }
         let target = |id: &u32| self.world.npcs.get(id).is_some_and(|n| n.info.template_id == step.npc);
         target(&id) || tough.iter().all(target)
+    }
+
+    /// `id` is what the guide's step is about: worth any walk.
+    pub(super) fn guide_target(&self, id: u32) -> bool {
+        let step = self.guided.now.as_ref().map(|d| d.step).filter(|s| s.act == Act::Kill && guide::on_map(self.world.world_id).is_some());
+        step.is_some_and(|s| self.world.npcs.get(&id).is_some_and(|n| n.info.template_id == s.npc))
     }
 
     /// The guide's turn. True when it took it.
@@ -265,6 +284,11 @@ impl Bot<'_> {
         let alive = self.world.nearest_with_template(&[step.npc], f32::MAX, &|n| !n.dead && n.hp_percent > 0).map(|n| (n.info.object_id, n.position));
         if let Some((id, pos)) = alive {
             self.guided_now().missing = None;
+            let me = self.world.position;
+            let far = !self.fighting_us(id) && self.nav_map().is_some_and(|nav| walk_up_first(&nav, [me.x, me.y, me.z], [pos.x, pos.y, pos.z]));
+            if far {
+                return self.guide_move(s, pos, NEAR_BOSS, Goal::Reach { quest, npc: None });
+            }
             if !self.fighting_us(id) && self.rest_first(s)? {
                 return Ok(());
             }
@@ -492,6 +516,30 @@ mod tests {
         assert_eq!(at(&world(quest_status::START, 1), &plan, false), Turn::Leave { quest: 28602, why: "x" });
         // not its quest's business
         assert_eq!(at(&world(quest_status::COMPLETE, 0), &plan, false), Turn::NotOurs);
+    }
+
+    /// Against `nav/300230000.nav`: from where the bots of 2026-12-24 saw the gatekeeper and gave up,
+    /// he is walked up to, and from there he is near enough to fight.
+    #[test]
+    fn the_gatekeeper_behind_the_wall() {
+        let navdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav");
+        let Ok(file) = aion_nav::NavFile::read(&aion_nav::NavFile::path(&navdir, MAP)) else {
+            eprintln!("no nav/{MAP}.nav, skipping");
+            return;
+        };
+        let nav = NavMap::new(file);
+        nav.load_all();
+        let boss = guide::on_map(MAP).unwrap().steps[0].at;
+        let pos = |[x, y, z]: Place| Position { x, y, z, heading: 0 };
+        for from in [[332.4811, 271.31635, 193.05928], [367.10544, 265.72147, 190.98865], [350.6623, 257.06332, 192.75525]] {
+            let way = nav.find_path(from, boss).unwrap();
+            let walk = path_len(from, &way);
+            // as a plain fight it was refused
+            assert!(!super::super::walk_worth_it(walk, pos(from).distance(&pos(boss)), false), "{from:?}: {walk} m");
+            assert!(walk_up_first(&nav, from, boss));
+            let end = super::super::trim_path(pos(from), way.into_iter().map(pos).collect(), NEAR_BOSS).pop().unwrap();
+            assert!(!walk_up_first(&nav, [end.x, end.y, end.z], boss), "stops at {end:?}");
+        }
     }
 
     #[test]

@@ -2414,7 +2414,7 @@ impl Brain {
                 secs += s;
             }
         }
-        for &(item, count) in &t.collect {
+        for (item, count) in t.collect.iter().copied().chain(t.step_items.iter().map(|&i| (i, 1))) {
             let have: u64 = world.inventory.values().filter(|(id, _)| *id == item).map(|(_, n)| *n).sum();
             let missing = (count as u64).saturating_sub(have) as f64;
             if missing == 0.0 {
@@ -2653,7 +2653,7 @@ impl Brain {
             }
         }
         let mut objectives_done = true;
-        for &(item, count) in &t.collect {
+        for (item, count) in t.collect.iter().copied().chain(t.step_items.iter().map(|&i| (i, 1))) {
             if world.item_count(item) >= count as u64 {
                 continue;
             }
@@ -4219,6 +4219,32 @@ mod tests {
         // a map of our level
         world.stats.level = 40;
         assert_eq!(brain.leave_task(&world), None);
+    }
+
+    /// Against the server data: 24022's Dead Fire wants a piece of meat that only drops at that step and
+    /// that no `collect_item` tells of (2026-12-24: 6 bots at the fire without it, none got past it).
+    #[test]
+    fn the_meat_before_the_fire() {
+        const QUEST: u32 = 24022;
+        const MEAT: u32 = 182215365;
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        // no other quest is asked for more than before
+        let with: Vec<(u32, Vec<u32>)> = data.quests.quests.values().filter(|t| !t.step_items.is_empty()).map(|t| (t.id, t.step_items.clone())).collect();
+        assert_eq!(with, [(QUEST, vec![MEAT])]);
+
+        let mut brain = Brain::new(data.clone(), QuestFocus::Fastest, Race::Asmodian, 1);
+        let fire = data.quests.spots(700246, 220020000).next().unwrap();
+        let mut world = World::new(1, 220020000, Position { x: fire.x, y: fire.y, z: fire.z, heading: 0 });
+        world.stats.level = 30;
+        let at = |var| QuestEntry { quest_id: QUEST, status: quest_status::START, vars: var };
+        // at step 3 without the meat: whoever drops it; with it: the fire
+        assert_eq!(brain.active_task(&world, &at(3)), Some(Task::Kill { quest: QUEST, npcs: vec![212431, 212432] }));
+        world.inventory.insert(9, (MEAT, 1));
+        assert_eq!(brain.active_task(&world, &at(3)), Some(Task::Talk { quest: QUEST, npc: 700246, accept: false }));
+        // at no other step
+        world.inventory.clear();
+        assert!(!matches!(brain.active_task(&world, &at(2)), Some(Task::Kill { .. })));
     }
 
     /// Against the server data: Kromede's Trial has two exits to the same place, the near one first
