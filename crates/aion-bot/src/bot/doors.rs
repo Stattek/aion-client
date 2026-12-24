@@ -14,10 +14,13 @@
 //! monster that drops its key is hunted (the key is looted like anything else, and the door then
 //! opens for us), or what makes the instance's script open it is done — a monster killed, a
 //! lever used (`DoorData::unlocks`). When that can't be reached or isn't known, the door stays a
-//! wall and the quests behind it give up as before.
+//! wall and the quests behind it give up as before. The way to it can be shut by another door
+//! (Kromede's Trial: the captain with the key of door 325 stands behind door 326): that one comes
+//! first, then the one behind it (`DoorPlan::chain`).
 //!
 //! Door states come with SM_GATHERABLE_INFO as doors come into sight (`World::doors`); a door
-//! not seen yet has no say, the bot walks up and looks. The boxes of the doors' meshes are in
+//! not seen yet has no say, the bot walks up and looks. What we noted about an instance's doors
+//! goes when we come into it anew (`DoorPlan::stale`). The boxes of the doors' meshes are in
 //! `nav/doors.txt` (`aion-nav-build --doors`); without that file doors are ignored.
 
 use std::collections::HashMap;
@@ -50,6 +53,8 @@ const REFUSED_FOR: Duration = Duration::from_secs(5 * 60);
 const BLOCKING_FOR: Duration = Duration::from_secs(2 * 60);
 /// A door whose opener we couldn't get at is left alone for this long.
 const UNLOCK_RETRY: Duration = Duration::from_secs(10 * 60);
+/// So many doors at most, each on the way to what opens the one before.
+const MAX_CHAIN: usize = 4;
 
 /// What a door is to us.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +88,17 @@ pub(super) fn path_crosses(door: &DoorBox, from: [f32; 3], corners: &[[f32; 3]])
     })
 }
 
+/// The first of `doors` that the way from `from` along `corners` goes through.
+fn first_crossed(doors: &[DoorBox], from: [f32; 3], corners: &[[f32; 3]], ground: impl Fn(f32, f32, f32) -> Option<f32>) -> Option<u32> {
+    let mut a = from;
+    corners.iter().find_map(|&b| {
+        let start = std::mem::replace(&mut a, b);
+        // (two on one straight leg: by how far along it they stand)
+        let along = |d: &DoorBox| (d.center[0] - start[0]) * (b[0] - start[0]) + (d.center[1] - start[1]) * (b[1] - start[1]);
+        doors.iter().filter(|d| d.crossed_along(start, &[b], DOOR_PAD, &ground)).min_by(|x, y| along(x).total_cmp(&along(y))).map(|d| d.id)
+    })
+}
+
 #[derive(Debug, Default)]
 pub(super) struct DoorPlan {
     /// The map the notes below are about.
@@ -97,10 +113,56 @@ pub(super) struct DoorPlan {
     logged: Option<u32>,
     /// The shut door a path of ours last ran into, and when.
     blocking: Option<(u32, Instant)>,
-    /// The door we are getting open (logged once).
+    /// The doors we are getting open: the one that stood in our way, then the one on the way to
+    /// what opens it, and so on. The last one is worked on.
+    chain: Vec<u32>,
+    /// When we last set out for what opens the last of them.
+    worked: Option<Instant>,
+    /// The door we last logged as being worked on.
     unlocking: Option<u32>,
     /// Doors whose key or opener we couldn't get at, and when.
     unlock_failed: HashMap<u32, Instant>,
+}
+
+impl DoorPlan {
+    /// Whether these notes are about another visit: another map, or a door noted here that isn't
+    /// known any more. (The world forgets its doors on SM_PLAYER_SPAWN only, which the server sends
+    /// for another map or instance, not for a teleport or revive within one.)
+    fn stale(&self, map: u32, seen: &HashMap<u32, bool>) -> bool {
+        let mut noted = self.asked.keys().chain(self.refused.keys()).chain(self.unlock_failed.keys()).chain(&self.chain).chain(&self.logged);
+        self.map != map || noted.any(|d| !seen.contains_key(d)) || self.blocking.is_some_and(|(d, _)| !seen.contains_key(&d))
+    }
+
+    /// Takes the first door of the chain that is no longer shut off it, and those after it (they
+    /// were only in the way to its key). Returns that door.
+    fn settle(&mut self, standing: impl Fn(u32) -> Standing) -> Option<(u32, Standing)> {
+        let (i, door, now) = self.chain.iter().enumerate().map(|(i, &d)| (i, d, standing(d))).find(|(_, _, now)| *now != Standing::Shut)?;
+        self.chain.truncate(i);
+        Some((door, now))
+    }
+
+    /// The way to what opens the last door of the chain is shut by `door`: that one first. False
+    /// when that leads nowhere: it is waiting for us in the chain itself (each behind the other),
+    /// we failed at it lately, or there are too many.
+    fn go_deeper(&mut self, door: u32) -> bool {
+        let ok = self.chain.len() < MAX_CHAIN && !self.chain.contains(&door) && !self.failed_lately(door);
+        if ok {
+            self.chain.push(door);
+        }
+        ok
+    }
+
+    fn failed_lately(&self, door: u32) -> bool {
+        self.unlock_failed.get(&door).is_some_and(|t| t.elapsed() < UNLOCK_RETRY)
+    }
+
+    /// Nothing gets the last door of the chain open, so none before it either.
+    fn give_up(&mut self) {
+        let now = Instant::now();
+        self.unlock_failed.extend(self.chain.drain(..).map(|d| (d, now)));
+        self.blocking = None;
+        self.unlocking = None;
+    }
 }
 
 /// What to do for a shut door: use a lever when there is one, else kill what opens it or drops
@@ -121,8 +183,12 @@ fn xyz(p: &Position) -> [f32; 3] {
 
 impl Bot<'_> {
     fn door_notes(&mut self) -> &mut DoorPlan {
-        if self.doors.map != self.world.world_id {
-            self.doors = DoorPlan { map: self.world.world_id, ..Default::default() };
+        let map = self.world.world_id;
+        if self.doors.stale(map, &self.world.doors) {
+            if self.doors.map == map {
+                debug!(map, chain = ?self.doors.chain, "in here anew: forgetting what we noted about its doors");
+            }
+            self.doors = DoorPlan { map, ..Default::default() };
         }
         &mut self.doors
     }
@@ -143,71 +209,87 @@ impl Bot<'_> {
         nav.doors(self.world.world_id).iter().filter(|d| self.world.doors.get(&d.id) == Some(&false)).copied().collect()
     }
 
-    /// A door we know to be shut for us that a path from `from` goes through (not one whose
+    /// The first door we know to be shut for us that a path from `from` goes through (not one whose
     /// doorway we already stand in: then the way leads out of it).
     pub(super) fn shut_door_on(&mut self, from: Position, corners: &[[f32; 3]]) -> Option<u32> {
         let from = xyz(&from);
         let nav = self.nav_map()?;
-        let crosses = |d: &DoorBox| d.crossed_along(from, corners, DOOR_PAD, |x, y, z| nav.ground_z(x, y, z));
-        let door = self
-            .closed_doors()
-            .into_iter()
-            .find(|d| !d.near(from, DOOR_PAD) && self.door_standing(d.id) == Standing::Shut && crosses(d))?;
+        let shut: Vec<DoorBox> = self.closed_doors().into_iter().filter(|d| !d.near(from, DOOR_PAD) && self.door_standing(d.id) == Standing::Shut).collect();
+        let door = first_crossed(&shut, from, corners, |x, y, z| nav.ground_z(x, y, z))?;
         let map = self.world.world_id;
         let notes = self.door_notes();
-        if notes.logged.replace(door.id) != Some(door.id) {
-            info!(map, door = door.id, "a shut door on the way: no path through it");
+        if notes.logged.replace(door) != Some(door) {
+            info!(map, door, "a shut door on the way: no path through it");
         }
-        notes.blocking = Some((door.id, Instant::now()));
-        Some(door.id)
+        notes.blocking = Some((door, Instant::now()));
+        Some(door)
     }
 
     /// Before the quests: the shut door our way last ran into, when we know what opens it —
-    /// hunt the monster with its key, kill what the instance opens it for, or use its lever.
+    /// hunt the monster with its key, kill what the instance opens it for, or use its lever. A
+    /// shut door on the way there is opened first.
     pub(super) fn unlock_step(&mut self, s: &Session, brain: &mut Brain) -> Result<bool, ClientError> {
         let map = self.world.world_id;
-        if self.doors.map != map {
-            return Ok(false);
-        }
-        let Some((door, seen)) = self.doors.blocking else { return Ok(false) };
-        if seen.elapsed() > BLOCKING_FOR || self.door_standing(door) != Standing::Shut {
-            if self.doors.unlocking.take() == Some(door) && self.door_standing(door) != Standing::Shut {
-                info!(map, door, "the door is no longer shut for us");
-            }
-            self.doors.blocking = None;
-            return Ok(false);
-        }
-        if self.doors.unlock_failed.get(&door).is_some_and(|t| t.elapsed() < UNLOCK_RETRY) {
-            return Ok(false);
-        }
-        let data = brain.data();
-        let unlocks = data.doors.unlocks(map, door);
-        let key = data.doors.get(map, door).and_then(|t| t.key_item());
-        let here = |npc: u32| data.quests.spots(npc, map).next().is_some() || self.world.npcs.values().any(|n| n.info.template_id == npc);
-        let Some(task) = unlock_task(&unlocks, here) else {
-            debug!(map, door, ?key, known = unlocks.len(), "nothing we know opens this door");
-            self.doors.unlock_failed.insert(door, Instant::now());
-            return Ok(false);
-        };
-        if self.doors.unlocking.replace(door) != Some(door) {
-            info!(map, door, ?key, ?task, "getting the shut door open");
-        }
-        // (a path to it through the same door is refused like any other, and the try ends)
-        let started = self.do_task(s, brain, task)?;
-        // this door stays the goal while we are at it (our walk may have met another shut one)
-        self.doors.blocking = Some((door, if started { Instant::now() } else { seen }));
-        if !started {
-            info!(map, door, ?key, "can't get at what opens the door");
-            self.doors.unlock_failed.insert(door, Instant::now());
+        self.door_notes();
+        let now: HashMap<u32, Standing> = self.doors.chain.iter().map(|&d| (d, self.door_standing(d))).collect();
+        if let Some((door, now)) = self.doors.settle(|d| now[&d]) {
+            info!(map, door, open = now == Standing::Open, left = ?self.doors.chain, "the door no longer stops us");
             self.doors.unlocking = None;
-            self.quest_task = None;
         }
-        Ok(started)
+        if self.doors.worked.is_none_or(|t| t.elapsed() > BLOCKING_FOR) {
+            self.doors.chain.clear();
+        }
+        if self.doors.chain.is_empty() {
+            let Some((door, seen)) = self.doors.blocking else { return Ok(false) };
+            if seen.elapsed() > BLOCKING_FOR || self.door_standing(door) != Standing::Shut {
+                self.doors.blocking = None;
+                return Ok(false);
+            }
+            if !self.doors.go_deeper(door) {
+                return Ok(false);
+            }
+        }
+        // (ends: every round makes the chain longer or gives it up)
+        while let Some(&door) = self.doors.chain.last() {
+            let data = brain.data();
+            let unlocks = data.doors.unlocks(map, door);
+            let key = data.doors.get(map, door).and_then(|t| t.key_item());
+            let here = |npc: u32| data.quests.spots(npc, map).next().is_some() || self.world.npcs.values().any(|n| n.info.template_id == npc);
+            let Some(task) = unlock_task(&unlocks, here) else {
+                debug!(map, door, ?key, known = unlocks.len(), "nothing we know opens this door");
+                break;
+            };
+            if self.doors.unlocking.replace(door) != Some(door) {
+                info!(map, door, ?key, ?task, chain = ?self.doors.chain, "getting the shut door open");
+            }
+            let since = Instant::now();
+            self.doors.blocking = None;
+            let started = self.do_task(s, brain, task)?;
+            // (a hunt counts as started also when the way to a target in sight was refused)
+            let met = self.doors.blocking.take().map(|(d, _)| d);
+            if started && (met.is_none() || self.on_the_way() || !matches!(self.state, State::Idle { .. })) {
+                self.doors.worked = Some(Instant::now());
+                return Ok(true);
+            }
+            let Some(inner) = met.filter(|&d| self.doors.go_deeper(d)) else {
+                info!(map, door, ?key, ?met, "can't get at what opens the door");
+                break;
+            };
+            debug!(map, door, inner, "another shut door on the way to what opens this one: that one first");
+            // the door was in the way, nothing is wrong with the target or its spot
+            self.blacklist.retain(|_, t| *t < since);
+            self.visited_spots.retain(|(_, t)| *t < since);
+        }
+        self.doors.give_up();
+        self.quest_task = None;
+        Ok(false)
     }
 
     /// While walking: opens the closed door our way leads through once we are close, or stops in
     /// front of one that is shut for us.
     pub(super) fn door_step(&mut self, s: &Session) -> Result<(), ClientError> {
+        // (every step, wherever we are: this is where we notice that we changed maps)
+        self.door_notes();
         let State::Moving { mover, .. } = &self.state else { return Ok(()) };
         if self.world.flying || self.world.doors.is_empty() {
             return Ok(());
@@ -329,6 +411,73 @@ mod tests {
         assert_eq!(unlock_task(&[Unlock::Kill(5), Unlock::Kill(6), Unlock::Use(7)], |n| n != 7), Some(Task::Kill { quest: 0, npcs: vec![5, 6] }));
         assert_eq!(unlock_task(&[Unlock::Kill(5)], |_| false), None);
         assert_eq!(unlock_task(&[], all), None);
+    }
+
+    fn plan(chain: &[u32]) -> DoorPlan {
+        DoorPlan { map: 1, chain: chain.to_vec(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_door_behind_a_door() {
+        // Kromede's Trial: the key of 325 is behind 326, whose key lies open
+        let mut p = plan(&[]);
+        assert!(p.go_deeper(325) && p.go_deeper(326));
+        assert_eq!(p.chain, [325, 326]);
+        let shut = |_: u32| Standing::Shut;
+        assert_eq!(p.settle(shut), None);
+        // its key in the cube: back to the first one
+        assert_eq!(p.settle(|d| if d == 326 { Standing::Opens } else { Standing::Shut }), Some((326, Standing::Opens)));
+        assert_eq!(p.chain, [325]);
+        assert_eq!(p.settle(|_| Standing::Open), Some((325, Standing::Open)));
+        assert!(p.chain.is_empty());
+        // the first one open: no need for the others
+        let mut p = plan(&[1, 2, 3]);
+        assert_eq!(p.settle(|d| if d == 1 { Standing::Open } else { Standing::Shut }), Some((1, Standing::Open)));
+        assert!(p.chain.is_empty());
+    }
+
+    #[test]
+    fn doors_that_need_each_other() {
+        let mut p = plan(&[]);
+        assert!(p.go_deeper(1) && p.go_deeper(2));
+        assert!(!p.go_deeper(1) && !p.go_deeper(2), "each behind the other, or behind itself");
+        p.give_up();
+        assert!(p.chain.is_empty() && p.failed_lately(1) && p.failed_lately(2));
+        assert!(!p.go_deeper(1), "not again for a while");
+        // and not without end
+        let mut p = plan(&[]);
+        assert_eq!((10..100).take_while(|&d| p.go_deeper(d)).count(), MAX_CHAIN);
+    }
+
+    #[test]
+    fn notes_of_another_visit() {
+        let seen: HashMap<u32, bool> = [(2, false), (3, true)].into();
+        let now = Instant::now();
+        assert!(!plan(&[]).stale(1, &seen) && !plan(&[]).stale(1, &HashMap::new()));
+        assert!(plan(&[]).stale(5, &seen), "another map");
+        assert!(!plan(&[2]).stale(1, &seen));
+        // the same map, its doors not seen yet: a new instance
+        assert!(plan(&[2]).stale(1, &HashMap::new()));
+        assert!(DoorPlan { map: 1, blocking: Some((4, now)), ..Default::default() }.stale(1, &seen));
+        assert!(DoorPlan { map: 1, unlock_failed: [(4, now)].into(), ..Default::default() }.stale(1, &seen));
+        assert!(!DoorPlan { map: 1, blocking: Some((3, now)), logged: Some(2), ..Default::default() }.stale(1, &seen));
+    }
+
+    #[test]
+    fn the_first_door_along_the_way() {
+        // two across a corridor along x, listed the wrong way round, and one round the corner
+        let door = |id, x: f32| DoorBox::upright(id, [x - 0.2, 0.0, 100.0], [x + 0.2, 3.0, 104.0]);
+        let doors = [door(9, 20.0), door(5, 10.0), DoorBox::upright(1, [28.0, 9.8, 100.0], [32.0, 10.2, 104.0])];
+        let first = |from: [f32; 3], corners: &[[f32; 3]]| first_crossed(&doors, from, corners, |_, _, _| Some(100.0));
+        let (west, bend, north) = ([0.0, 1.5, 100.0], [30.0, 1.5, 100.0], [30.0, 20.0, 100.0]);
+        // on one leg, on two, on a later one, and the way back
+        assert_eq!(first(west, &[bend, north]), Some(5));
+        assert_eq!(first(west, &[[15.0, 1.5, 100.0], bend]), Some(5));
+        assert_eq!(first([15.0, 1.5, 100.0], &[bend, north]), Some(9));
+        assert_eq!(first(bend, &[north]), Some(1));
+        assert_eq!(first(north, &[bend, west]), Some(1));
+        assert_eq!(first(bend, &[west]), Some(9));
+        assert_eq!(first(west, &[[5.0, 1.5, 100.0]]), None);
     }
 
     #[test]

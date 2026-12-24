@@ -23,6 +23,11 @@
 //! rifts take us) with no quest to advance there, Return or Escape is cast at once, as players
 //! do when their spying is done; the way off is for when both are on cooldown.
 //!
+//! In an instance none of that applies: `leave_instance_step`, once there has been nothing to do in
+//! it for a while, walks to an exit, or casts Return or Escape when it can't walk to any. The server
+//! lets us cast both in there (`Skill.canUseSkill`, `PlayerRestrictions`: nothing about instances;
+//! the maps' NO_RETURN_BATTLE flag is never read).
+//!
 //! The same for a bot alone that can't pay any way off its map (`Brain::fare_short`): Return is
 //! free. Bound on that very map it needs the kinah instead (`needs_fare`).
 
@@ -36,7 +41,8 @@ use aion_proto::game::types::{Position, Race};
 use tracing::{debug, info};
 
 use super::bags::KINAH;
-use super::{path_threat, Bot, State, BASE_FLY_TIME, FP_MARGIN, GLIDE_LIMITS};
+use super::{path_threat, Bot, Goal, State, BASE_FLY_TIME, FP_MARGIN, GLIDE_LIMITS};
+use crate::quests::Location;
 use crate::stats::Stats;
 
 pub(super) const RETURN_SKILL: u16 = 243;
@@ -186,8 +192,13 @@ impl Trap {
         now.duration_since(*self.adrift.get_or_insert(now)) >= ADRIFT_FOR
     }
 
+    /// Cast, or found we couldn't, less than `RETRY_AFTER` ago.
+    fn tried_lately(&self, now: Instant) -> bool {
+        self.tried_at.is_some_and(|t| now.duration_since(t) < RETRY_AFTER)
+    }
+
     fn due(&self, now: Instant) -> bool {
-        if self.tried_at.is_some_and(|t| now.duration_since(t) < RETRY_AFTER) {
+        if self.tried_lately(now) {
             return false;
         }
         let wait = if self.landed || self.dead_end { LANDED_TRAPPED_FOR } else { TRAPPED_FOR };
@@ -256,7 +267,7 @@ impl Bot<'_> {
         if !self.trap.adrift(Instant::now()) || self.world.flying || self.player_led() {
             return Ok(false);
         }
-        // instances: the stranded logic leaves them
+        // instances: `leave_instance_step`
         if self.travel.as_ref().is_some_and(|t| t.data.travel.is_instance(self.world.world_id)) {
             return Ok(false);
         }
@@ -299,6 +310,13 @@ impl Bot<'_> {
             return Ok(false);
         }
         let leads = !nav.confined(leap.to, CONFINED_REACH);
+        // in an instance only to somewhere: ledge after ledge leads past its shut doors to monsters
+        // meant for later, not out (2026-12-24: 556 glided from the temple of Kromede's Trial onto a
+        // ledge over Divine Hisen's vault, dropped down to it past the shut door, and died)
+        if !leads && self.travel.as_ref().is_some_and(|t| t.data.travel.is_instance(self.world.world_id)) {
+            self.trap.no_way_off_at = Some(now);
+            return Ok(false);
+        }
         info!(map = self.world.world_id, kind = ?leap.kind, from = ?leap.from, to = ?leap.to, leads, fp, why, "on a piece of navmesh that leads nowhere: leaping off");
         self.walk_then_leap(s, nav, at, path, leap, None)?;
         if leads {
@@ -316,7 +334,7 @@ impl Bot<'_> {
         if !self.trap.due(now) {
             return Ok(false);
         }
-        // instances: the stranded logic leaves them (CM_INSTANCE_LEAVE, then a relog)
+        // instances: `leave_instance_step`
         if self.travel.as_ref().is_some_and(|t| t.data.travel.is_instance(self.world.world_id)) {
             return Ok(false);
         }
@@ -337,6 +355,42 @@ impl Bot<'_> {
             _ => "no way out",
         };
         self.cast_way_out(s, skill, why)?;
+        self.trap.tried(now);
+        Ok(true)
+    }
+
+    /// Nothing to do in this instance and CM_INSTANCE_LEAVE did nothing (most handlers don't override
+    /// `leaveInstance`): to an exit we can walk to, else Return or Escape (2026-12-24: Kromede's
+    /// Trial puts its quest back on a death and revives us in its manor, with no walk to either
+    /// exit). True when it took the turn; with false all along the logout follows
+    /// (`STRANDED_RELOG`). Not for group instances (`leave_group_instance`), nor behind a player.
+    pub(super) fn leave_instance_step(&mut self, s: &Session) -> Result<bool, ClientError> {
+        if self.in_group_instance() || self.player_led() {
+            return Ok(false);
+        }
+        let map = self.world.world_id;
+        let Some(brain) = self.brain.take() else { return Ok(false) };
+        let exit = brain.exit_of(map).and_then(|(npc, hop)| self.way_in_reach(&brain, npc, hop));
+        let r = match exit {
+            Some((npc, hop)) => {
+                info!(map, npc, "nothing to do in this instance: walking to its exit");
+                self.go(s, &brain, 0, npc, Location::Travel { npc, hop }, |object_id| (Goal::Hop { object_id, hop, quest: 0 }, 1.5))
+            }
+            None => Ok(false),
+        };
+        self.brain = Some(brain);
+        if r? {
+            return Ok(true);
+        }
+        let now = Instant::now();
+        if self.trap.tried_lately(now) || self.skills.is_none() {
+            return Ok(false);
+        }
+        let Some(skill) = self.way_out_skill() else {
+            self.cant_escape(now, "Return and Escape not ready");
+            return Ok(false);
+        };
+        self.cast_way_out(s, skill, "stranded in an instance")?;
         self.trap.tried(now);
         Ok(true)
     }

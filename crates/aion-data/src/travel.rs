@@ -179,6 +179,20 @@ pub struct MapInfo {
     pub world_type: String,
 }
 
+/// Whether (x, y) is in the polygon.
+pub(crate) fn in_polygon(points: &[[f32; 2]], x: f32, y: f32) -> bool {
+    // even-odd ray cast (same as `Path2D.contains` for simple polygons)
+    let mut inside = false;
+    let n = points.len();
+    for i in 0..n {
+        let ([xi, yi], [xj, yj]) = (points[i], points[(i + n - 1) % n]);
+        if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
 /// A polygon zone: inside when `bottom <= z <= top` and (x, y) is in the polygon (`PolyArea`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prism {
@@ -192,16 +206,7 @@ impl Prism {
         if z < self.bottom || z > self.top {
             return false;
         }
-        // even-odd ray cast (same as `Path2D.contains` for simple polygons)
-        let mut inside = false;
-        let n = self.points.len();
-        for i in 0..n {
-            let ([xi, yi], [xj, yj]) = (self.points[i], self.points[(i + n - 1) % n]);
-            if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
-                inside = !inside;
-            }
-        }
-        inside
+        in_polygon(&self.points, x, y)
     }
 }
 

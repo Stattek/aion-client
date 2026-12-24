@@ -489,6 +489,9 @@ pub struct Brain {
     /// Quests held back until then (`hold`): unlike shelving, progress doesn't end it (2947's
     /// timer and deaths move its var while it is held).
     holds: HashMap<u32, Instant>,
+    /// Quests held until we level up, or until gear that was behind our level no longer is
+    /// (`hold_until_level`): our level then, and whether the gear was behind it.
+    level_holds: HashMap<u32, (u8, bool)>,
     /// When the server last refused a quest for a full log (1300622).
     log_full_at: Option<Instant>,
     failures: HashMap<u32, u32>,
@@ -640,6 +643,7 @@ impl Brain {
             reward_group: class_reward_group(class_id),
             shelved: HashMap::new(),
             holds: HashMap::new(),
+            level_holds: HashMap::new(),
             log_full_at: None,
             failures: HashMap::new(),
             attempts: HashMap::new(),
@@ -853,6 +857,25 @@ impl Brain {
         self.edges.get(&map).into_iter().flatten().find(|e| e.instance.is_none() && !self.hop_refused(e.npc, e.hop)).map(|e| (e.npc, e.hop))
     }
 
+    /// The hops from this map that do the same as `hop` from `npc`: open to us, to the same map,
+    /// no dearer; the nearest first, one for each NPC, that one among them. Routes know no
+    /// distances, so the bot picks the one it can walk to (`Bot::way_in_reach`). None into
+    /// instances: a party gathers at one door.
+    pub fn same_ways(&self, world: &World, npc: u32, hop: Hop) -> Vec<((u32, Hop), Position)> {
+        let edges = self.edges.get(&world.world_id).map(Vec::as_slice).unwrap_or_default();
+        let Some(way) = edges.iter().find(|e| e.npc == npc && e.hop == hop && e.instance.is_none()) else { return Vec::new() };
+        let level = world.stats.level.min(255) as u8;
+        let mut out: Vec<((u32, Hop), Position)> = edges
+            .iter()
+            .filter(|e| e.to_map == way.to_map && e.instance.is_none() && e.price <= way.price)
+            .filter(|e| level >= e.min_level && quest_open(world, &e.quest_reqs) && !self.hop_refused(e.npc, e.hop))
+            .filter_map(|e| Some(((e.npc, e.hop), self.locate(world, e.npc)?.position()?)))
+            .collect();
+        out.sort_by(|a, b| a.1.distance(&world.position).total_cmp(&b.1.distance(&world.position)).then((a.0 != (npc, hop)).cmp(&(b.0 != (npc, hop)))));
+        out.dedup_by_key(|w| w.0 .0);
+        out
+    }
+
     /// The map a hop from `npc` leads to.
     pub fn hop_map(&self, npc: u32, hop: Hop) -> Option<u32> {
         self.edges.values().flatten().find(|e| e.npc == npc && e.hop == hop).map(|e| e.to_map)
@@ -864,6 +887,67 @@ impl Brain {
         let until = Instant::now() + d;
         let e = self.holds.entry(quest).or_insert(until);
         *e = (*e).max(until);
+    }
+
+    /// Holds a quest back until we have levelled up since `level`, or, when our gear was behind it,
+    /// until it no longer is: too hard for us as we are. Ends no other way (progress, a retry of
+    /// given-up quests, the end of a stay). Returns whether our gear was behind it, for
+    /// `resume_level_hold`.
+    pub fn hold_until_level(&mut self, quest: u32, why: &str, level: u8) -> bool {
+        debug!(quest, name = self.name(quest), why, level, "holding quest until the next level");
+        self.level_holds.insert(quest, (level, self.under_geared));
+        self.failures.remove(&quest);
+        self.under_geared
+    }
+
+    /// The same hold in a new session. (Ends as before: with the next level, or at once when the
+    /// gear was `weak` and no longer is.)
+    pub fn resume_level_hold(&mut self, quest: u32, level: u8, weak: bool) {
+        self.level_holds.insert(quest, (level, weak));
+    }
+
+    /// Ends the `hold_until_level`s we have grown out of.
+    fn release_level_holds(&mut self, level: u8) {
+        let under_geared = self.under_geared;
+        let over: Vec<u32> = self.level_holds.iter().filter(|(_, (at, weak))| level > *at || (*weak && !under_geared)).map(|(q, _)| *q).collect();
+        for quest in over {
+            info!(quest, name = self.name(quest), level, "stronger than when the quest was held: trying it again");
+            self.level_holds.remove(&quest);
+        }
+    }
+
+    /// Held back for a time or until the next level (not just shelved: that is also what a shut
+    /// door in its instance does to a quest).
+    fn on_hold(&self, quest: u32) -> bool {
+        self.level_holds.contains_key(&quest) || self.holds.get(&quest).is_some_and(|until| Instant::now() < *until)
+    }
+
+    /// Our solo quests under way with an NPC on this map: what brings us into this solo instance.
+    pub fn solo_quests_here(&self, world: &World) -> Vec<u32> {
+        if !self.data.travel.solo_instance(world.world_id) {
+            return Vec::new();
+        }
+        let here = |n: &u32| self.data.quests.spots(*n, world.world_id).next().is_some();
+        let mut out: Vec<u32> = world
+            .quests
+            .values()
+            .filter(|q| q.status == quest_status::START && self.data.solo(q.quest_id))
+            .filter_map(|q| self.data.quests.get(q.quest_id))
+            .filter(|t| {
+                let s = &t.script;
+                s.talk_npcs.iter().chain(&s.kill_npcs).chain(&s.end_npcs).chain(t.kills.iter().flat_map(|k| &k.npc_ids)).any(here)
+            })
+            .map(|t| t.id)
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Every quest of ours that brings us into this solo instance is on hold: nothing in here (its
+    /// doors, its keys, its bosses) is worth going on with.
+    pub fn given_up_here(&self, world: &World) -> bool {
+        let quests = self.solo_quests_here(world);
+        !quests.is_empty() && quests.iter().all(|q| self.on_hold(*q))
     }
 
     /// Our quests in progress that happen in this instance.
@@ -1238,7 +1322,7 @@ impl Brain {
 
     fn shelved(&self, quest: u32) -> bool {
         let now = Instant::now();
-        self.shelved.get(&quest).is_some_and(|until| now < *until) || self.holds.get(&quest).is_some_and(|until| now < *until)
+        self.shelved.get(&quest).is_some_and(|until| now < *until) || self.on_hold(quest)
     }
 
     pub fn shelve(&mut self, quest: u32, why: &str) {
@@ -1274,7 +1358,10 @@ impl Brain {
             self.deaths.remove(&quest);
             info!(quest, name = self.name(quest), "keeps killing us: leaving the quest alone");
             self.shelve_for(quest, "keeps killing us", SHELVE_LONG, true);
-            self.holds.insert(quest, Instant::now() + SHELVE_LONG);
+            // (never shortening a longer hold)
+            let until = Instant::now() + SHELVE_LONG;
+            let e = self.holds.entry(quest).or_insert(until);
+            *e = (*e).max(until);
         }
     }
 
@@ -1826,6 +1913,7 @@ impl Brain {
         let now = Instant::now();
         self.shelved.retain(|_, until| *until > now);
         self.holds.retain(|_, until| *until > now);
+        self.release_level_holds(world.stats.level.min(255) as u8);
         self.gear_ready = false;
         // somebody is following us: anything else would lose them (2026-12-23: 505 led 24053's
         // survivor off on a flight transport every 80 s, for 49 min)
@@ -3076,6 +3164,11 @@ fn travel_edges(data: &GameData, race: QuestRace) -> HashMap<u32, Vec<Edge>> {
             }
         }
     }
+    // (out of hash maps, in another order each run: of two portals to the same place one run took
+    // the near one and the next only ever tried the far one, 2026-12-24)
+    for list in edges.values_mut() {
+        list.sort_by_key(|e| e.npc);
+    }
     edges
 }
 
@@ -4111,6 +4204,64 @@ mod tests {
         // a map of our level
         world.stats.level = 40;
         assert_eq!(brain.leave_task(&world), None);
+    }
+
+    /// Against the server data: Kromede's Trial has two exits to the same place, the near one first
+    /// from its entrance (2026-12-24: 556 only ever tried the one in the treasury). Its quest held
+    /// until the next level stays held through whatever ends a shelving, and meanwhile nothing in
+    /// there is worth going on with.
+    #[test]
+    fn kromedes_trial_exits_and_hold() {
+        const MAP: u32 = 300230000;
+        const QUEST: u32 = 18602;
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let mut brain = Brain::new(data, QuestFocus::Fastest, Race::Elyos, 11);
+        let mut world = World::new(1, MAP, Position { x: 248.0, y: 244.0, z: 189.0, heading: 0 });
+        world.stats.level = 40;
+        let exit = Hop::Portal { dialog: None };
+        let npcs = |ways: Vec<((u32, Hop), Position)>| ways.into_iter().map(|((n, _), _)| n).collect::<Vec<_>>();
+        for asked in [700928, 700949] {
+            assert_eq!(npcs(brain.same_ways(&world, asked, exit)), [700949, 700928]);
+        }
+        // the near one did nothing: only the other is left
+        brain.hop_failed(700949, exit);
+        assert_eq!(npcs(brain.same_ways(&world, 700928, exit)), [700928]);
+
+        let at = |status, vars| QuestEntry { quest_id: QUEST, status, vars };
+        world.quests.insert(QUEST, at(quest_status::START, 1));
+        assert_eq!(brain.solo_quests_here(&world), [QUEST]);
+        // (a shut door shelves it as well: no reason to give up)
+        brain.set_aside(QUEST, "nothing left to try");
+        assert!(!brain.given_up_here(&world));
+
+        brain.hold_until_level(QUEST, "too hard at our level", 40);
+        assert!(brain.given_up_here(&world));
+        brain.progressed(&at(quest_status::START, 2), Some(&at(quest_status::START, 1)));
+        brain.forget_unreachable();
+        brain.set_stay(Some(MAP));
+        brain.set_stay(None);
+        brain.release_level_holds(40);
+        assert!(brain.shelved(QUEST));
+        brain.release_level_holds(41);
+        assert!(!brain.shelved(QUEST) && !brain.given_up_here(&world));
+        // gear that was behind our level when it was held, and no longer is
+        brain.set_under_geared(true);
+        brain.hold_until_level(QUEST, "too hard at our level", 41);
+        brain.release_level_holds(41);
+        assert!(brain.shelved(QUEST));
+        brain.set_under_geared(false);
+        brain.release_level_holds(41);
+        assert!(!brain.shelved(QUEST));
+        // the hold of an earlier session
+        brain.resume_level_hold(QUEST, 41, false);
+        brain.release_level_holds(41);
+        assert!(brain.given_up_here(&world));
+        brain.release_level_holds(42);
+        assert!(!brain.given_up_here(&world));
+        // not in there
+        world.world_id = 210040000;
+        assert!(brain.solo_quests_here(&world).is_empty());
     }
 
     /// Against the server data: an NPC on another map costs the hops and the walk from where they

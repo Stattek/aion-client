@@ -333,6 +333,12 @@ impl Bot<'_> {
             }
             return Pull::Go;
         }
+        let toughs: Vec<u32> = pack.iter().copied().filter(|&m| self.toughness_of(m) != Toughness::Normal).collect();
+        if self.guide_wants(id, &toughs) {
+            info!(target = id, ?tough, pack = pack.len(), "pulling: a step of the guide");
+            self.pulls.waiting = None;
+            return Pull::Go;
+        }
         let now = Instant::now();
         let party = self.party_now();
         let first = self.pulls.waiting.is_none_or(|(k, _)| k != key);

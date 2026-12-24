@@ -1,13 +1,15 @@
 //! Reads the Beyond Aion server's static data (`game-server/data/static_data`) so a client can
 //! make the same timing decisions the server checks: skill properties from
 //! `skills/skill_templates.xml` and animation hit times from `skills/motion_times.xml`; and
-//! what quests ask for and where their NPCs are (`quests`).
+//! what quests ask for and where their NPCs are (`quests`). Hand-written: the way through
+//! instances whose data doesn't tell it (`guide`).
 //!
 //! The retail client gets the same numbers from its own data files (skill tables and the
 //! animation files' hit events); the server data mirrors them.
 
 pub mod decompose;
 pub mod doors;
+pub mod guide;
 pub mod items;
 pub mod motion;
 pub mod professions;

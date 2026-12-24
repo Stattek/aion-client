@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use aion_client::combat::{auto_attack_hit_ms, Context, Other, Refusal, SkillBook, SkillTarget};
@@ -50,6 +50,7 @@ mod gear;
 mod market;
 mod stigma;
 mod group;
+mod guide;
 mod instance;
 mod jobs;
 mod pace;
@@ -108,6 +109,39 @@ const SOLO_DEATHS_HOLD: Duration = Duration::from_secs(30 * 60);
 /// the Triniel arena every 30 min for 8.7 h, ~10 times each, none won).
 const SOLO_DEATHS_HOLD_MAX: Duration = Duration::from_secs(4 * 3600);
 
+/// Quests whose solo instance is a long fight all the way: every death in there counts, whatever we
+/// were at (a door's key, a boss) and however long ago the last was, and the `SOLO_DEATHS`th at one
+/// level holds the quest until we are stronger (`Brain::hold_until_level`). Kromede's Trial
+/// (2026-12-24: 8 deaths in 16 entries, all at level 40, 7 of them before any boss).
+const HOLD_UNTIL_LEVEL: [(u32, u32); 2] = [(18602, 300230000), (28602, 300230000)];
+
+/// What a character's sessions share about a `HOLD_UNTIL_LEVEL` quest: the bot and its brain are
+/// made anew at each login, and the way out of these instances may be a logout.
+#[derive(Debug, Default, Clone, Copy)]
+struct TooHard {
+    /// Deaths in its instance since the last hold, and our level then.
+    deaths: (usize, u8),
+    /// Held at this level, and whether our gear was behind it (`Brain::hold_until_level`).
+    held: Option<(u8, bool)>,
+}
+
+/// By character and quest.
+static TOO_HARD: LazyLock<Mutex<HashMap<(u32, u32), TooHard>>> = LazyLock::new(Mutex::default);
+
+/// One more death at `level` in the instance of a `HOLD_UNTIL_LEVEL` quest; `deaths`: how many and
+/// at which level so far. Whether the quest is held now (the count starts again).
+fn too_hard_for_now(deaths: &mut (usize, u8), level: u8) -> bool {
+    if level > deaths.1 {
+        *deaths = (0, level);
+    }
+    deaths.0 += 1;
+    if deaths.0 < SOLO_DEATHS {
+        return false;
+    }
+    deaths.0 = 0;
+    true
+}
+
 /// The next "keeps dying" hold for a quest held `held.0` times so far, the last time at level
 /// `held.1`: doubling from `SOLO_DEATHS_HOLD` up to `SOLO_DEATHS_HOLD_MAX`, from the start again
 /// once we levelled since. Counts this hold in.
@@ -119,6 +153,17 @@ fn solo_deaths_hold(held: &mut (u32, u8), level: u8) -> Duration {
     let hold = SOLO_DEATHS_HOLD.saturating_mul(1 << held.0.min(8)).min(SOLO_DEATHS_HOLD_MAX);
     held.0 += 1;
     hold
+}
+
+/// Being at this says there is something to do in the instance we are in: on the way somewhere (a
+/// goal that takes us elsewhere, `Goal::way_out`), not hunting, looting or wandering about.
+fn has_business(state: &State) -> bool {
+    matches!(state, State::Moving { goal, .. } | State::TakingOff { goal, .. } if goal.way_out())
+}
+
+/// Stranded since `since`: time to log out. Not in the middle of leaving another way.
+fn gives_up_on_instance(since: Instant, state: &State, now: Instant) -> bool {
+    now.duration_since(since) > STRANDED_RELOG && !matches!(state, State::Returning { .. } | State::Teleporting { .. } | State::Hopping { .. })
 }
 
 /// The quest we are on in a solo instance, and its vars as last seen in there. Once out, an
@@ -181,8 +226,9 @@ const FLIGHT_OVERHEAD: f32 = 60.0;
 const FLIGHT_GAIN: f32 = 0.7;
 /// In an instance with no quest to advance for this long: CM_INSTANCE_LEAVE …
 const STRANDED_LEAVE: Duration = Duration::from_secs(30);
-/// … and if still there after this long, log out until the server has destroyed the empty
-/// instance, then log in at its exit.
+/// … then out by an exit we can walk to, or by Return (`Bot::leave_instance_step`), and if still
+/// there after this long, log out until the server has destroyed the empty instance, then log in
+/// at its exit.
 const STRANDED_RELOG: Duration = Duration::from_secs(180);
 /// The server destroys an empty instance `gameserver.instance.destroy_delay_seconds` (600 s)
 /// after the last player left, checked once a minute (`EmptyInstanceCheckerTask`): gone 600-660 s
@@ -900,6 +946,8 @@ struct Bot<'a> {
     instance: InstancePlan,
     /// Doors asked to open, doors that wouldn't.
     doors: doors::DoorPlan,
+    /// The visit of an instance we have a guide for (`aion_data::guide`).
+    guided: guide::GuidePlan,
     /// In a group: the member we follow now (the quest driver, or a player leading); none when we
     /// drive or play alone.
     guide: Option<u32>,
@@ -1053,6 +1101,7 @@ async fn play(
         crafting,
         instance,
         doors: doors::DoorPlan::default(),
+        guided: Default::default(),
         guide: None,
         chat: args.chat.then(|| chat::ChatPlan::new(name.clone())),
         commands: std::collections::VecDeque::new(),
@@ -1060,6 +1109,11 @@ async fn play(
         pvp: pvp::PvpPlan::new(args.pvp),
         stats,
     };
+    for ((_, quest), known) in TOO_HARD.lock().unwrap().iter().filter(|((me, _), _)| *me == bot.world.me) {
+        if let (Some(b), Some((level, weak))) = (bot.brain.as_mut(), known.held) {
+            b.resume_level_hold(*quest, level, weak);
+        }
+    }
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     loop {
         tokio::select! {
@@ -1107,10 +1161,12 @@ async fn play(
                 // (nor once out of the instance: the brain block that also clears it may not run
                 // for minutes after the leave, a sale or a rest first, TODO 34.9)
                 let out = bot.travel.as_ref().is_some_and(|t| !t.data.travel.is_instance(bot.world.world_id));
-                if out || bot.with_guide_in_instance() {
-                    bot.stranded = None;
+                // (nor on the way somewhere: an errand or the group took the turn before the brain
+                // block was reached, 2026-12-24)
+                if out || bot.with_guide_in_instance() || has_business(&bot.state) {
+                    bot.not_stranded();
                 }
-                if bot.stranded.is_some_and(|(since, _)| since.elapsed() > STRANDED_RELOG) {
+                if bot.stranded.is_some_and(|(since, _)| gives_up_on_instance(since, &bot.state, Instant::now())) {
                     return Err(ClientError::Unexpected(STRANDED.into()));
                 }
                 if let Some(quest) = bot.brain.as_mut().and_then(|b| b.take_relog()) {
@@ -1123,6 +1179,13 @@ async fn play(
 }
 
 impl Bot<'_> {
+    /// Something to do in this instance got under way: the clock to the logout (`STRANDED_RELOG`)
+    /// is off until nothing is found again. For a step that takes the turn before the quests do
+    /// (2026-12-24: 7 of 8 logouts hit a bot on its way to a door's key, `unlock_step`).
+    pub(super) fn not_stranded(&mut self) {
+        self.stranded = None;
+    }
+
     fn my_level(&self) -> u8 {
         self.world.stats.level.clamp(1, 255) as u8
     }
@@ -1977,19 +2040,39 @@ impl Bot<'_> {
     /// Died in a solo instance on a quest: the `SOLO_DEATHS`th time within `SOLO_DEATHS_WITHIN`, the
     /// quest is held for `SOLO_DEATHS_HOLD` (2026-11-27: 24 of 34 tries at 2947's arena ended in
     /// death, bots going straight back in after each). Gear for under-geared bots: TODO 24.
+    /// On no quest just then (a door's key, hunting): the one quest that brings us in there.
+    /// `HOLD_UNTIL_LEVEL` quests have their own rule.
     fn died_in_solo_instance(&mut self) {
         let map = self.world.world_id;
-        let Some(quest) = self.quest_task.as_ref().map(|t| t.quest()).filter(|q| *q != 0) else { return };
         if !self.travel.as_ref().is_some_and(|t| t.data.travel.solo_instance(map)) {
             return;
         }
+        let level = self.my_level();
+        let under_way = |q: u32| self.world.quest(q).is_some_and(|q| q.status == quest_status::START);
+        if let Some(quest) = HOLD_UNTIL_LEVEL.iter().find(|(q, m)| *m == map && under_way(*q)).map(|(q, _)| *q) {
+            let mut known = TOO_HARD.lock().unwrap();
+            let known = known.entry((self.world.me, quest)).or_default();
+            if too_hard_for_now(&mut known.deaths, level) {
+                info!(quest, map, level, "died in its instance again: leaving the quest until the next level");
+                known.held = self.brain.as_mut().map(|b| (level, b.hold_until_level(quest, "too hard at our level", level)));
+            } else {
+                info!(quest, map, level, deaths = known.deaths.0, "died in its instance");
+            }
+            return;
+        }
+        let quest = self.quest_task.as_ref().map(|t| t.quest()).filter(|q| *q != 0).or_else(|| {
+            match self.brain.as_ref()?.solo_quests_here(&self.world)[..] {
+                [quest] => Some(quest),
+                _ => None,
+            }
+        });
+        let Some(quest) = quest else { return };
         let now = Instant::now();
         let deaths = self.solo_deaths.entry(quest).or_default();
         deaths.retain(|t| now.duration_since(*t) < SOLO_DEATHS_WITHIN);
         deaths.push(now);
         if deaths.len() >= SOLO_DEATHS {
             deaths.clear();
-            let level = self.my_level();
             let held = self.solo_death_holds.entry(quest).or_insert((0, level));
             let hold = solo_deaths_hold(held, level);
             info!(quest, map, hold_s = hold.as_secs(), holds = held.0, "keeps dying in its instance: leaving the quest a while");
@@ -2454,6 +2537,9 @@ impl Bot<'_> {
             WorldEvent::SummonGone(id) => self.on_summon_gone(id),
             WorldEvent::SummonOrder { skill, level, target, .. } => self.on_summon_order(skill, level, target),
             WorldEvent::NpcDied(id) => {
+                if let Some(n) = self.world.npcs.get(&id).filter(|n| !n.info.player) {
+                    self.guided.npc_died(n.info.template_id);
+                }
                 self.on_siege_npc_died(id);
                 self.seen_targets.remove(&id);
                 if matches!(self.state, State::Attacking { target, .. } if target == id)
@@ -2624,6 +2710,10 @@ impl Bot<'_> {
                 self.replanned_for.clear();
                 // (another instance next time, even of the same map)
                 self.seen_targets.clear();
+                // (not for a teleport or revive within it)
+                if self.world.respawned {
+                    self.guided = Default::default();
+                }
                 self.trap.arrived();
                 // (also how a Return / Escape teleport arrives: before the state is reset)
                 self.on_escape_teleport();
@@ -2963,16 +3053,46 @@ impl Bot<'_> {
                 self.move_to(s, position, short, goal)?;
             }
             Location::Spot(p) => self.move_to(s, p, 2.0, Goal::Reach { quest, npc: Some(npc) })?,
-            Location::Travel { npc: hop_npc, hop } => match brain.locate(&self.world, hop_npc) {
-                Some(Location::Visible { object_id, position }) => {
-                    debug!(quest, hop_npc, ?hop, "travelling");
-                    self.move_to(s, position, 1.5, Goal::Hop { object_id, hop, quest })?;
+            Location::Travel { npc, hop } => {
+                let (hop_npc, hop) = self.nearest_way(brain, npc, hop);
+                match brain.locate(&self.world, hop_npc) {
+                    Some(Location::Visible { object_id, position }) => {
+                        debug!(quest, hop_npc, ?hop, "travelling");
+                        self.move_to(s, position, 1.5, Goal::Hop { object_id, hop, quest })?;
+                    }
+                    Some(Location::Spot(p)) => self.move_to(s, p, 2.0, Goal::Reach { quest, npc: None })?,
+                    _ => return Ok(false),
                 }
-                Some(Location::Spot(p)) => self.move_to(s, p, 2.0, Goal::Reach { quest, npc: None })?,
-                _ => return Ok(false),
-            },
+            }
         }
         Ok(self.on_the_way())
+    }
+
+    /// Of the teleporters and portals that do the same as `hop` from `npc`, the nearest we can walk
+    /// to; that one when there is no other, or no walk to any (`move_to` knows more ways).
+    /// 2026-12-24: 556 stood 18 m from Kromede's Trial's exit and tried only the other one, in the
+    /// treasury, until it was logged out.
+    fn nearest_way(&mut self, brain: &Brain, npc: u32, hop: Hop) -> (u32, Hop) {
+        if self.world.flying || brain.same_ways(&self.world, npc, hop).len() < 2 {
+            return (npc, hop);
+        }
+        self.way_in_reach(brain, npc, hop).unwrap_or((npc, hop))
+    }
+
+    /// The nearest of those that we can walk to, if any.
+    fn way_in_reach(&mut self, brain: &Brain, npc: u32, hop: Hop) -> Option<(u32, Hop)> {
+        let nav = self.nav_map()?;
+        let from = self.world.position;
+        brain.same_ways(&self.world, npc, hop).into_iter().take(WAYS_TRIED).find(|(_, at)| self.walk_to_npc(&nav, from, *at)).map(|(way, _)| way)
+    }
+
+    /// Whether an NPC at `at` can be walked up to from `from`.
+    fn walk_to_npc(&mut self, nav: &NavMap, from: Position, at: Position) -> bool {
+        let direct = nav.find_path([from.x, from.y, from.z], [at.x, at.y, at.z]);
+        if direct.is_some_and(|path| !self.route_blocked(from, &path)) {
+            return true;
+        }
+        within_reach(nav, from, at, NPC_REACH).is_some_and(|path| !self.route_blocked(from, &path))
     }
 
     /// Starts on a quest task. Returns false if there was nothing to do for it right now.
@@ -4175,6 +4295,10 @@ impl Bot<'_> {
             if self.escape_step(s)? {
                 return Ok(());
             }
+            // an instance we have a guide for: its next step, before errands and other quests
+            if self.guide_step(s)? {
+                return Ok(());
+            }
             // errands, not while a player leads our party (we stay with them: a siege they go to
             // we follow them into, a full cube only stops looting)
             let errands = !self.player_led();
@@ -4251,9 +4375,12 @@ impl Bot<'_> {
             }
             if let Some(mut brain) = self.brain.take() {
                 // a shut door in the way of what we were after: its key, its lever, its guardian
-                match self.unlock_step(s, &mut brain) {
+                // (not for a quest we gave up in here: out, not on to the next death)
+                let unlocking = if brain.given_up_here(&self.world) { Ok(false) } else { self.unlock_step(s, &mut brain) };
+                match unlocking {
                     Ok(true) => {
                         self.brain = Some(brain);
+                        self.not_stranded();
                         return Ok(());
                     }
                     Ok(false) => {}
@@ -4288,7 +4415,7 @@ impl Bot<'_> {
                 self.brain = Some(brain);
                 // (`--instance-first` stays a while in an instance it has no quest in)
                 if started || !in_instance || self.staying_in_instance() {
-                    self.stranded = None;
+                    self.not_stranded();
                 }
                 if started {
                     return Ok(());
@@ -4311,6 +4438,8 @@ impl Bot<'_> {
                         info!(map = self.world.world_id, "no quest to advance in this instance: leaving");
                         s.send(cm::instance_leave())?;
                         *left = true;
+                    } else if *left && self.leave_instance_step(s)? {
+                        return Ok(());
                     }
                 }
             }
@@ -4425,6 +4554,9 @@ fn leap_key(leap: &Leap) -> [i32; 6] {
     let r = |v: f32| (v * 2.0).round() as i32;
     [r(leap.from[0]), r(leap.from[1]), r(leap.from[2]), r(leap.to[0]), r(leap.to[1]), r(leap.to[2])]
 }
+
+/// Of several portals to the same map, at most this many are looked at for a walk to them.
+const WAYS_TRIED: usize = 4;
 
 /// How near an NPC's spot is near enough to talk to it: the server allows the template's talk
 /// distance + 1 m (`PositionUtil.isInTalkRange`; 5 m and up, so 6 m), without a line of sight.
@@ -5062,6 +5194,69 @@ mod tests {
         assert_eq!(holds, [30, 60, 120, 240, 240]);
         assert_eq!(mins(solo_deaths_hold(&mut held, 27)), 30, "levelled since the last one");
         assert_eq!(mins(solo_deaths_hold(&mut held, 27)), 60);
+    }
+
+    /// Two deaths in Kromede's Trial at one level hold its quest, however far apart; a level
+    /// gained in between starts the count anew.
+    #[test]
+    fn two_deaths_at_a_level_are_too_hard() {
+        let mut deaths = (0, 40);
+        assert!(!too_hard_for_now(&mut deaths, 40));
+        assert!(!too_hard_for_now(&mut deaths, 41), "levelled since the first");
+        assert!(too_hard_for_now(&mut deaths, 41));
+        assert!(!too_hard_for_now(&mut deaths, 41), "held once, counting anew");
+    }
+
+    /// The logout from an instance: not on the way somewhere (a door's key, an exit), nor while
+    /// Return is being cast; hunting and wandering about don't put it off.
+    #[test]
+    fn stranded_only_with_nothing_to_do() {
+        let now = Instant::now();
+        let at = |x: f32| Position { x, y: 0.0, z: 0.0, heading: 0 };
+        let moving = |goal| State::Moving { mover: Mover::start(at(0.0), at(50.0), RUN_SPEED).0, goal };
+        assert!(has_business(&moving(Goal::Reach { quest: 0, npc: None })), "to a door's key");
+        assert!(has_business(&moving(Goal::Hop { object_id: 7, hop: Hop::Portal { dialog: None }, quest: 0 })));
+        assert!(has_business(&moving(Goal::Sell { object_id: 0 })));
+        for goal in [Goal::Wander, Goal::Attack(7), Goal::Loot(7)] {
+            assert!(!has_business(&moving(goal)));
+        }
+        assert!(!has_business(&State::Idle { until: now }));
+
+        let (soon, late) = (now + STRANDED_LEAVE, now + STRANDED_RELOG + Duration::from_secs(1));
+        let idle = State::Idle { until: now };
+        assert!(!gives_up_on_instance(now, &idle, soon) && gives_up_on_instance(now, &idle, late));
+        assert!(gives_up_on_instance(now, &moving(Goal::Wander), late));
+        assert!(!gives_up_on_instance(now, &State::Returning { skill: escape::RETURN_SKILL, until: late }, late));
+    }
+
+    /// Against the server data and `nav/300230000.nav`: from where Kromede's Trial puts us after a
+    /// death, its exit 700949 is a short walk from the entrance; from the manor there is no walk to
+    /// either exit, so only Return is left.
+    #[test]
+    fn kromedes_trial_ways_out() {
+        const MAP: u32 = 300230000;
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = aion_data::GameData::load(std::path::Path::new(&dir)).unwrap();
+        for (quest, map) in HOLD_UNTIL_LEVEL {
+            assert!(data.solo(quest) && data.travel.solo_instance(map), "{quest} in {map}");
+        }
+        let navdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav");
+        let Ok(file) = aion_nav::NavFile::read(&aion_nav::NavFile::path(&navdir, MAP)) else {
+            eprintln!("no nav/{MAP}.nav, skipping");
+            return;
+        };
+        let nav = NavMap::new(file);
+        nav.load_all();
+        let walk = |from: [f32; 3], npc: u32| {
+            let s = data.quests.spots(npc, MAP).next().unwrap();
+            let (from, at) = (Position { x: from[0], y: from[1], z: from[2], heading: 0 }, Position { x: s.x, y: s.y, z: s.z, heading: 0 });
+            let direct = nav.find_path([from.x, from.y, from.z], [at.x, at.y, at.z]);
+            direct.or_else(|| within_reach(&nav, from, at, NPC_REACH)).map(|p| path_len([from.x, from.y, from.z], &p))
+        };
+        let (entrance, manor) = ([248.0, 244.0, 189.0], [686.0, 676.0, 201.0]);
+        assert!(walk(entrance, 700949).is_some_and(|m| m < 30.0));
+        assert!(walk(entrance, 700928).is_none());
+        assert!(walk(manor, 700949).is_none() && walk(manor, 700928).is_none());
     }
 
     /// 2947's arena try in vars (var0 step, var4 kills, bits 24-29): a timeout or death sets

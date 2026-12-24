@@ -116,10 +116,15 @@ impl Bot<'_> {
         Ok(())
     }
 
+    /// Mana matters to this bot: it fights with spells.
+    pub(super) fn casts_from_afar(&self) -> bool {
+        self.skills.as_ref().is_some_and(|b| b.preferred_range().is_some()) && self.world.stats.max_mp > 0
+    }
+
     /// Whether to rest instead of going on (`rest_wanted`). Mana counts for classes that fight
     /// with spells, and only while no member is in a fight.
     pub(super) fn wants_rest(&self) -> bool {
-        let caster = self.skills.as_ref().is_some_and(|b| b.preferred_range().is_some()) && self.world.stats.max_mp > 0;
+        let caster = self.casts_from_afar();
         let mp = if self.world.stats.max_mp == 0 { 100 } else { self.world.stats.mp * 100 / self.world.stats.max_mp };
         rest_wanted(self.sitting(), self.world.hp_percent(), mp, caster && self.group_enemy().is_none())
     }

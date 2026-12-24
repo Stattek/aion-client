@@ -1183,8 +1183,25 @@ Bot behaviour still to build, in order.
        before this ignores the new file). Door 2 is a slab of 15.3 x 2.1 m that took 12.6 x 12.3 m, the key's carrier (216967) inside.
        Paths are followed along the ground at a door (`crossed_along`): on slopes the straight line between corners passed over it.
        Compared on 19,703 routes from 12-45 m around 417 doors: every crossing found before is still found, 497 more.
-    3. **The Relic Key** (185000109, from Divine Hisen 216968, for Maga's Potion 730308): the quest reader doesn't know it. Left so: he
-       stands 3.4 m from the potion and should be fought and looted on the way (read in the code, not seen), and hunting him while
-       door 2 is shut would give the instance up for 675 s. If a bot talks to 730308 without the key: hunt him only when in sight.
+    3. **The Relic Key** (185000109, from Divine Hisen 216968, for Maga's Potion 730308): left out here, wrongly. In the 20:37 run
+       Botvk got to the potion without it, Hisen at its back, and died. Done in 45.
     Live checks: 556 goes in a few times at most; `opening the door on the way` for door 2 of 300230000; 18602 at var0=2.
     Still open: doors hanging more than 0.4 m over the floor are never seen as crossed (300230000 door 360: 0.6 m), as before.
+45. **Kromede's Trial, step by step** (logs/aion-bots-20261223-203701.log, 5 bots): 16 entries, 8 deaths, 8 long logouts, nobody past the
+    first quest step inside. Built (NOT live-tested):
+    1. **The logout** (`bot.rs` `not_stranded`, `has_business`, `gives_up_on_instance`): 7 of 8 came exactly 180 s after "no quest to
+       advance", the bot on its way to door 2's key. Being on the way to a goal, a door or a guide's step now stops that clock.
+    2. **A guide** (`aion-data` `guide.rs`): the twelve steps with what shows each is done. Hamam, Angerr and Wyr must be dead before the
+       treasury is entered, else the Kaliga that comes (217006) doesn't count. Held against the server's files and the navmesh by tests.
+    3. **Following it** (`bot/guide.rs`): before errands, doors and quests. Rests to 95 % HP before a boss, fights its elites alone
+       (`pull_gate` otherwise skips them), takes the safe door 700924 within the map. A step that fails ends the visit. Keys of the map's
+       doors and the guide's are never sold or thrown away (`bags.rs` `keys_here`; worth 1 kinah, they were the first to go).
+    4. **Doors behind doors** (`doors.rs` `DoorPlan::chain`): the captain with 325's key stands behind 326.
+    5. **Getting out** (`escape.rs` `leave_instance_step`): an exit we can walk to, else Return or Escape. After a death once Hisen is dead we
+       revive in the manor, with no walk to either exit. 556 ignored the exit 18 m away because the route's edges came out of a hash map
+       in another order each run and only one of two equal portals was ever tried: sorted now, and the nearest we can walk to is taken.
+    6. **Too hard** (`HOLD_UNTIL_LEVEL`): two deaths in there at one level hold the quest until the next one (or until gear that was behind
+       our level no longer is). Kept over a relog (`TOO_HARD`), not over a restart of the program.
+    Live checks: count `guide: next step` by `step`; no logout on the way to a key; one bot at `all done`; two deaths, then no more entries.
+    Still open: a dialog page that comes after an object's use bar is dropped (`State::Using` takes no pages). Not in Kromede's Trial (the
+    corpse has no bar), but it may be why some object quests make no progress.

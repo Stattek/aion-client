@@ -446,7 +446,18 @@ impl Bot<'_> {
             })
             // (and what those items are crafted from)
             .chain(self.craft_materials())
+            .chain(self.keys_here())
             .collect()
+    }
+
+    /// Keys of this map's doors, and what its guide needs: worth 1 kinah, so the first to go when
+    /// room is made, and gone for good with their only carrier dead.
+    fn keys_here(&self) -> Vec<u32> {
+        let map = self.world.world_id;
+        let Some(brain) = self.brain.as_ref() else { return Vec::new() };
+        let doors = &brain.data().doors;
+        let keys = self.world.doors.keys().filter_map(|&d| doors.get(map, d)?.key_item());
+        keys.chain(aion_data::guide::on_map(map).into_iter().flat_map(|g| g.items())).collect()
     }
 
     /// The server said the cube is full lately (and no slot was freed since).
