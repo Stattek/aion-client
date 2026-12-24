@@ -499,7 +499,7 @@ Bot behaviour still to build, in order.
         Not cut off after all: they stand on stalls, and points 3 m away are reachable (about
         300 m from the city start). Fixed with 3 (`within_reach` for NPC goals).
     11. Quest 24014 still stuck past its last step, needs a GM (36 warnings).
-        A mission that can't be given up; 17 Asmodians were left at var 6 before ef652e8 fixed
+        A mission that can't be given up; 17 Asmodians were left at var 6 before 7005b3a fixed
         the button: Bottj, Bottl, Bottn, Bottp, Bottz, Botub, Botuf, Botuh, Botun, Botur, Botut,
         Botuz, Botvd, Botvh, Botvl, Botvr, Botvt. For each: `//quest <name> 24014 set START 5 0`.
     12. Level-40 followers lose experience to deaths: 506 died 5 times and ended further from its
@@ -509,7 +509,7 @@ Bot behaviour still to build, in order.
         10 %, then dead). Fixed: a monster that killed us isn't picked as an on-the-way fight for
         10 min (unless it is at us); any own HP loss in the last 3 s counts as being attacked for
         sitting and standing up.
-22. **Bugs from the run of 2026-11-27** (logs/aion-bots-20261127-173603.log: 87 bots, 36 min on b016fb5,
+22. **Bugs from the run of 2026-11-27** (logs/aion-bots-20261127-173603.log: 87 bots, 36 min on 7af628b,
     50 quests and 3 levels in all). Seen working live: Aethertech casts no longer cancelled, 548 enters the
     world, at most 4-5 bots per grind spot, no leave loop. Most costly first.
     1. Quest vars above 63 never match: 1929's handler uses 93-98 (`getQuestVars()`, the whole int), the bot
@@ -562,7 +562,7 @@ Bot behaviour still to build, in order.
        outleveled, then hopeless, then the lowest, never `cannot_giveup` (now parsed) or a hand-in;
        it's held 1 h. Test `quest_log_room`.
 23. **Bugs from the run of 2026-11-27 evening** (logs/aion-bots-20261127-192940.log: 87 bots, 30 min on
-    1f1f99f, 46 quests, 2 levels, ~10.5 M XP/h as before). Seen working live: 1929 done by 574 (2546 and
+    a166b15, 46 quests, 2 levels, ~10.5 M XP/h as before). Seen working live: 1929 done by 574 (2546 and
     2720 pressed), ledger only 3 "hopeless" quests, "no members in range" shares 1 493 -> 178 and
     successful ones 107 -> 239, 2947 bots go into the arena, 4 of the 5 bots landing off Pandaemonium's
     ground cast Return within ~1 min. 22.6 (instance wait) didn't come up.
@@ -852,7 +852,7 @@ Bot behaviour still to build, in order.
     AuditLogger "speed up summon auto-attack"), orders are carried out, Spiritmaster deaths per kill.
     Not done: Ranger traps (SUMMONTRAP), Gladiator banners; the spirit's own effects (not tracked).
 
-33. **Run review 2026-11-29** (logs/aion-bots-20261129-172841.log, 87 bots, 3 h 56 min, master 742a99d).
+33. **Run review 2026-11-29** (logs/aion-bots-20261129-172841.log, 87 bots, 3 h 56 min, master 7502e6c).
     Built on branch `run-fixes-1129` (unit/data-tested, NOT live-tested):
     1. Abyss entry ring quests 1044/2042 never handed in (41 Asmodians timed out of 2042 14-166 times;
        Elyos 1044 the same). After the timer talk the bot talked to the hinted NPC (page 3143) and
@@ -887,7 +887,7 @@ Bot behaviour still to build, in order.
     pairs (556, 576 + leader); no `selling stacks=0`.
 
 34. **Code review 2026-12-13** (six read-only review agents over the whole workspace on `run-fixes-1129`
-    dd984ad; the top findings re-checked by hand). Fixes on branch `review-fixes-1213`.
+    b82447c; the top findings re-checked by hand). Fixes on branch `review-fixes-1213`.
     Found clean: packet layouts vs the server's readImpl/writeImpl, crypto and framing, `Reader` bounds
     (server input can't panic), `.nav` v1/v2, tile maths and coordinate swaps, start-condition OR/AND,
     route visited-sets, float sorts (`total_cmp`), `Instant` maths, chat rate limits, driver choice.
@@ -903,7 +903,7 @@ Bot behaviour still to build, in order.
     3. **Sell job never ends after 2 failed sales.** `bot/bags.rs` `bag_step`: `failed_sales >= 2` with
        free > `DISCARD_AT` returns with `pending` still set → Sell stays running, every other job starves.
        Fixed: the plan is dropped there, and no new one is made while `failed_sales >= 2`.
-    4. **Potions sold below level 10** (dd984ad). `bags.rs` `potions_to_keep` keeps `item_level <= level`;
+    4. **Potions sold below level 10** (b82447c). `bags.rs` `potions_to_keep` keeps `item_level <= level`;
        every potion is level 10+, `restock` buys at `level.max(10)` → bought and sold every visit.
        Fixed: the same `level.max(10)`. Test `only_the_best_potions_are_kept` (level 5).
     5. **Kill objectives ignore `step`/`seq`.** aion-data `QuestKill` has only var/count; the server counts
@@ -947,7 +947,7 @@ Bot behaviour still to build, in order.
     17. **xp ledger "hopeless" is permanent** (give-ups unbounded, runs capped at 20); non-atomic save.
         Fixed: give-ups capped at `LEDGER_KEEP`, halved by every finished run; save via tmp + rename.
         Test `ledger_medians_and_file`.
-    18. **`stay` (dd984ad) shuts errand routes too** (merchant, master, broker, siege) and quests set aside
+    18. **`stay` (b82447c) shuts errand routes too** (merchant, master, broker, siege) and quests set aside
         during it stay shelved. Fixed: `Entry::Errand` / `Brain::route_errand` (master, broker, siege
         trips) ignore `stay`; quests set aside during a stay are unshelved when it ends.
     19. **Shield ↔ off-hand weapon swap loop; two-hander judged against the main hand only.** `gear.rs`.
@@ -986,7 +986,7 @@ Bot behaviour still to build, in order.
     (`FORGOTTEN_AFTER`); `leg()` cross-map `from`; timed ring quests with computed steps (1354); nav build
     instance box clamp; nav build validation loop's last pass.
 
-35. **Run review 2026-12-14** (logs/aion-bots-20261213-221412.log, 87 bots, 76 min, 250b68f: the first live
+35. **Run review 2026-12-14** (logs/aion-bots-20261213-221412.log, 87 bots, 76 min, a56ab6b: the first live
     run with TODO 33 and 34). Confirmed live: 1044 handed in (572, 576); no `selling stacks=0`; no
     disconnects or relogs. Not seen in this run: 2042's hand-in, the portal 730061.
     Fixed (unit/data-tested, NOT live-tested):
@@ -1009,7 +1009,7 @@ Bot behaviour still to build, in order.
     Live checks: no `travelling quest=N` followed by `travelling to the leader's map` within 30 s; no
     "stuck past its last step" for 2501.
 36. **Gear, errands, shelving** (2026-12-23, from the runs of 2026-12-13 and logs/aion-bots-20261222-191049.log,
-    87 bots, 11 min, aa7a6a9). TODO 35 live: ping-pong 2 round trips (156 before).
+    87 bots, 11 min, e6881b8). TODO 35 live: ping-pong 2 round trips (156 before).
     Built (unit/data-tested, quest audit unchanged, NOT live-tested):
     1. **Gear quests first for under-geared bots** (`Brain::gear_task`, `Bot::under_geared`,
        `sync_gear_quests` every 15 s). Campaign and dark blue quests (`IMPORTANT`, `SIGNIFICANT`) with gear
@@ -1039,7 +1039,7 @@ Bot behaviour still to build, in order.
     they must then count the warehouse too, by checking it or remembering its contents.
     Live checks: `under-geared: a gear quest first` and then `equipping`; 1400453 per `opening a stigma bundle`;
     one `going to sell` per trip; `keeps killing us`; deaths per hour against 2026-12-13.
-37. **Run review 2026-12-22** (logs/aion-bots-20261222-200650.log, 87 bots, 65 min, dcc221f: the first live run
+37. **Run review 2026-12-22** (logs/aion-bots-20261222-200650.log, 87 bots, 65 min, f64da4b: the first live run
     with TODO 36), against the first 65 min of 2026-12-13. Confirmed live: stigma bundles (1 of 74 openings
     canceled, 33 of 98 before), cube full (1 warning), brokers (0 out of reach, 348 listed against 115), 14024
     stays shelved. Not better: deaths 240 (209), level 40+ 136 (109); all 12 under-geared bots still were at the
@@ -1057,7 +1057,7 @@ Bot behaviour still to build, in order.
     quest tasks for 517, 549, 567; level 40+ deaths.
 38. **Level 40+ deaths, Eltnen's town, waiting jobs** (2026-12-23, from the same run as 37: 92 level 40+ deaths without
     517/549/567). 90 died in a group, but in 75 of the 92 no member's log names a monster the dead bot was fighting.
-    Built (unit/data-tested, quest audit identical to 98f66a8, NOT live-tested):
+    Built (unit/data-tested, quest audit identical to 70a88bc, NOT live-tested):
     1. **Potions**: no bot had ever bought one: the shops' `shop_remedy_*` / `shop_potion_*` weren't known as potions.
        Only what suits our level counts as stock (`potion_suits`); the strongest is bought and drunk first, below 40 / 55 /
        70 % HP with 1 / 2 / 3+ monsters on us (was 35 %; the numbers are a guess). Merchants up to Beluslan and Heiron sell
@@ -1086,7 +1086,7 @@ Bot behaviour still to build, in order.
 39. **Deadly errands, stranded bots, warehouse** (2026-12-23, still from the run of 2026-12-22, logs/aion-bots-20261222-200650.log).
     Found: 48 of the 92 level 40+ deaths counted in 38 happened on trips to a broker (510, 518, 530, 404: 1 to 2.6 km, all
     hour, one visit between them); 38 took them for hunting deaths.
-    Built (unit/data-tested, quest audit identical to 5821de5, NOT live-tested):
+    Built (unit/data-tested, quest audit identical to acf4dad, NOT live-tested):
     1. **Deadly errands**: 2 deaths within 30 min on a broker, coin shop, master or warehouse trip call that job off for an
        hour, unless its place is at hand (`JobQueue::died`). Merchants have it by map since 37.
     2. **Too poor to leave**: 541 (1154 kinah, Beluslan, 2500 needed) and 563 (129 in Pernon, 500 needed) stood still run
@@ -1108,13 +1108,13 @@ Bot behaviour still to build, in order.
     Live checks: `keeps killing us: no such trips`; `too poor for any way off this map`, then 541 and 563 with XP; `our quest gets
     nowhere: another member drives`; work orders per hour; warehouse visits that move something, once per trip.
 40. **Run review 2026-12-22 22:45, groups together, safer errands, broker gear** (logs/aion-bots-20261222-224458.log, 87 bots,
-    67 min, 9ecc0cf: the first live run of 37-39). `scripts/run_report.py` sums runs up the same way every time.
+    67 min, 48dd066: the first live run of 37-39). `scripts/run_report.py` sums runs up the same way every time.
     Against the first 66 min of the run before: deaths 238 -> 166 (level 40+ 136 -> 72), on errands 102 -> 35, quests handed in
     137 -> 172, XP 75 M -> 121 M, no bot without XP (541 and 563 are off again). One run each: part of it may be chance.
     Found: 72 deaths over 100 m from the nearest member, 46 without a group. 56 of 63 members that left a group had `Stalled`
     quests (30 min; turns at the wheel take longer), and most groupless deaths came within 10 min of that. 112 of 125 broker
     searches found nothing: only the 250 best upgrades were asked for, which nobody lists.
-    Built (418 tests, quest audit identical to 9ecc0cf and 98f66a8, NOT live-tested):
+    Built (418 tests, quest audit identical to 48dd066 and 70a88bc, NOT live-tested):
     1. **Groups** (`coord.rs`, `group.rs`): the driver calls a meeting when most are over 100 m away (4 min at most, 5 min apart);
        a follower that can't catch up (5 min, 60 s without getting nearer, 2 deaths) does its own quests for 5 min (`Chase`);
        flights to catch up; drivers in company first, one that waited 20 min for the wheel before all; stalled after 60 min.
