@@ -1417,6 +1417,11 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(650));
         show("world", 200, 56, &mut app, &snap);
         show("world-120", 120, 40, &mut app, &snap);
+        // (the selected one on foot; it flies in the others)
+        let on_foot = |snap: &mut Snapshot, foot: bool| snap.bots.iter_mut().filter(|b| b.index == 400).for_each(|b| b.flying = !foot);
+        on_foot(&mut snap, true);
+        show("world-on-foot", 200, 56, &mut app, &snap);
+        on_foot(&mut snap, false);
         show("world-80", 80, 24, &mut app, &snap);
         show("world-30", 30, 12, &mut app, &snap);
         app.world.navmesh = true;

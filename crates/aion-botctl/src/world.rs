@@ -691,7 +691,7 @@ struct Canvas {
 
 /// The ring around the selected bot, in dots: wide enough to share no character with the bot in its
 /// middle, wherever in its character that is.
-const HALO: f32 = 6.0;
+const HALO: f32 = 6.6;
 
 /// The game's map fades out over this part of its size.
 const EDGE: f32 = 0.035;
@@ -761,15 +761,15 @@ impl Canvas {
         }
     }
 
-    /// A round dot, four across, for the selected bot; `hollow` for a flying one.
-    fn big_dot(&mut self, at: [f32; 2], hollow: bool, color: Color) {
+    /// The selected bot: the shape of the others, twice the size. A square, or a diamond when flying.
+    fn big_bot(&mut self, at: [f32; 2], flying: bool, color: Color) {
         let (x, y) = self.dot(at);
         // (whole dots first: rounded one by one they can come out lopsided)
-        let (left, top) = ((x - 1.5).floor(), (y - 1.5).floor());
-        for (i, j) in (0..16).map(|i| (i % 4, i / 4)) {
-            let (side, end) = (i % 3 == 0, j % 3 == 0);
-            if !(side && end) && (side || end || !hollow) {
-                self.set(left + i as f32 + 0.5, top + j as f32 + 0.5, RING, color);
+        let from = if flying { 2.0 } else { 1.5 };
+        let (left, top) = ((x - from).floor() + 0.5, (y - from).floor() + 0.5);
+        for (i, j) in (0..25i32).map(|i| (i % 5, i / 5)) {
+            if if flying { (i - 2).abs() + (j - 2).abs() == 2 } else { i < 4 && j < 4 } {
+                self.set(left + i as f32, top + j as f32, RING, color);
             }
         }
     }
@@ -1314,7 +1314,7 @@ fn draw_map(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
         if Some(b.index) == chosen.map(|b| b.index) {
             // bigger and nearly white
             let color = rgb(if b.dead { [255, 120, 120] } else { mix(side_rgb(b), [255, 255, 255], 0.75) });
-            c.big_dot(place(b), b.flying, color);
+            c.big_bot(place(b), b.flying, color);
             continue;
         }
         let (x, y) = c.dot(place(b));
@@ -1430,8 +1430,8 @@ fn draw_map(f: &mut Frame, app: &mut App, snap: &Snapshot, rows: &[BotSummary], 
     }
     if let Some((b, at)) = chosen.and_then(|b| Some((b, c.cell(place(b))?))) {
         // (its name outside the ring, other names and those of places too)
-        labels.beside(buf, at, 4, &format!(" {} ", name(b)), Style::new().fg(rgb([16, 20, 32])).bg(rgb(side_rgb(b))).bold(), true);
-        labels.taken.push(Rect::new(at.0.saturating_sub(3), at.1.saturating_sub(2), 7, 5).intersection(inner));
+        labels.beside(buf, at, 5, &format!(" {} ", name(b)), Style::new().fg(rgb([16, 20, 32])).bg(rgb(side_rgb(b))).bold(), true);
+        labels.taken.push(Rect::new(at.0.saturating_sub(4), at.1.saturating_sub(2), 9, 5).intersection(inner));
     }
     for (d, _) in &fresh {
         if let Some(at) = c.cell([d.d.x, d.d.y]) {
@@ -2009,22 +2009,23 @@ mod tests {
         assert!(all.contains('X') && !all.contains("Malek Min"), "{all}");
     }
 
-    /// The selected bot is marked whole wherever in its character it stands: one dot shape in the
+    /// The selected bot is marked whole wherever in its character it stands: one shape in the
     /// middle of a ring, no block of one character.
     #[test]
     fn the_selected_bot_is_marked_whole() {
         let empty = |c: &Canvas| c.cells.iter().filter(|(_, bits, _)| *bits != 0).count();
         let area = Rect::new(0, 0, 20, 10);
-        for i in 0..32 {
+        for i in 0..64 {
+            let (flying, dots, i) = if i < 32 { (false, 16, i) } else { (true, 8, i - 32) };
             let (dx, dy) = ((i % 4) as f32 * 0.5, (i / 4) as f32 * 0.5);
             let mut c = Canvas::new(area, View { middle: [0.0, 0.0], scale: 1.0, map: 0 });
             c.ring([dy, dx], HALO, SPARK, Color::White);
             let ring = empty(&c);
             let before: Vec<_> = c.cells.iter().map(|c| c.1).collect();
-            c.big_dot([dy, dx], false, Color::Red);
+            c.big_bot([dy, dx], flying, Color::Red);
             let bot: Vec<_> = c.cells.iter().zip(&before).filter(|(c, _)| c.0 == RING).collect();
             assert!(ring > 0 && bot.iter().all(|(_, was)| **was == 0), "the ring stays whole at {dx} {dy}");
-            assert_eq!(bot.iter().map(|(c, _)| c.1.count_ones()).sum::<u32>(), 12, "all of it at {dx} {dy}");
+            assert_eq!(bot.iter().map(|(c, _)| c.1.count_ones()).sum::<u32>(), dots, "all of it at {dx} {dy}");
         }
     }
 
