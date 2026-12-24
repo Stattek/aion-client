@@ -239,13 +239,13 @@ impl Bot<'_> {
         self.broke_step();
     }
 
-    /// Nothing to do here, alone, and too poor for any way off this map: Return to the bound
+    /// Nothing to do here and too poor for any way off this map (not behind a player): Return to the bound
     /// obelisk when that is on another map; bound here, only kinah helps (2026-12-23: 563, with 129
     /// kinah in Pernon, and 541, with 1154 in Beluslan and bound there, gained nothing in any run
-    /// since 2026-11-29).
+    /// since 2026-11-29; 2026-12-24: 548 led a group from Reshanta's landing for five hours).
     fn broke_step(&mut self) {
-        let alone = self.world.group.is_none() && !self.player_led();
-        let fare = self.brain.as_ref().filter(|_| alone).and_then(|b| b.fare_short(&self.world));
+        let ours = !self.player_led();
+        let fare = self.brain.as_ref().filter(|_| ours).and_then(|b| b.fare_short(&self.world));
         // (never bound: Return leads to the race's first map)
         let broke = fare.is_some() && self.world.bind_point.is_none_or(|(map, _)| map != self.world.world_id);
         if fare.is_some() && self.trap.fare.is_none() {

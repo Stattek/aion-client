@@ -122,6 +122,20 @@ pub enum QuestRace {
     All,
 }
 
+/// Where a monster has to be led (`QuestScript::lure`), and how near (m).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Lure {
+    pub to: LureTo,
+    pub radius: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LureTo {
+    /// To where this NPC stands.
+    Npc(u32),
+    At([f32; 3]),
+}
+
 /// What the quest logic (XML script or Java handler) registers for a quest.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QuestScript {
@@ -162,6 +176,9 @@ pub struct QuestScript {
     /// NPCs the handler acts on once the quest is finished (its `QuestStatus.REWARD` branch):
     /// where to hand it in (Java handlers only).
     pub reward_npcs: Vec<u32>,
+    /// Attacks on `kill_npcs` count only this near a place (`onAttackEvent` checks where the monster is: 24043,
+    /// 1157, 1604, 3057, 4077): it has to be led there.
+    pub lure: Option<Lure>,
     /// Quest var 0 ranges `[from, to)` at which the handler counts kills of `kill_npcs`
     /// (`defaultOnKillEvent(env, npcs, from, to)`, `(env, npcs, var, reward)` = `[var, var + 1)`);
     /// empty = unknown (any var).
@@ -897,6 +914,22 @@ fn method_body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     Some(&rest[..end])
 }
 
+/// See `QuestScript::lure`.
+fn lure(text: &str) -> Option<Lure> {
+    static RE_AT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"getDistance\((?:env\.getVisibleObject\(\),\s*)?([\d.]+)f?,\s*([\d.]+)f?,\s*([\d.]+)f?[^<>\n]*\)\s*(?:<=?|>)\s*(\d+)").unwrap()
+    });
+    static RE_NPC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"getFirstSpawnByNpcId\([^\n]*,\s*(\d+)\)").unwrap());
+    static RE_RANGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"isInRange\([^\n]*,\s*(\d+)\)").unwrap());
+    let body = method_body(text, "onAttackEvent")?;
+    if let Some(c) = RE_AT.captures(body) {
+        let n = |i: usize| c[i].parse::<f32>().ok();
+        return Some(Lure { to: LureTo::At([n(1)?, n(2)?, n(3)?]), radius: n(4)? });
+    }
+    let npc = RE_NPC.captures(body)?[1].parse().ok()?;
+    Some(Lure { to: LureTo::Npc(npc), radius: RE_RANGE.captures(body)?[1].parse().ok()? })
+}
+
 static RE_KILL_STEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"changeQuestStep\(env,\s*(\d+),").unwrap());
 static RE_KILL_VARS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"defaultOnKillEvent\(env,\s*(?:new\s+int\[\]\s*)?(?:\{[^}]*\}|\w+),\s*(\d+),\s*(\d+|true|false)(?:,\s*(\d+))?\s*\)").unwrap()
@@ -1059,6 +1092,7 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
             s.kind = "java".into();
         }
         s.max_step = max_step(&text);
+        s.lure = lure(&text);
         for c in RE_NPC_EVENT.captures_iter(&text) {
             let npcs = resolve(&c[1], &consts, &arrays, &loops);
             match &c[2] {

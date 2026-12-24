@@ -459,7 +459,7 @@ impl Bot<'_> {
         if path.is_some_and(|p| !self.route_blocked(from, &p)) {
             return Some(None);
         }
-        self.flight_detour(&nav, from, to, None, true).map(|f| Some(flight_way(&from, &f.start, f.seconds, &f.end, &to)))
+        self.flight_detour(&nav, from, to, None, None, true).map(|f| Some(flight_way(&from, &f.start, f.seconds, &f.end, &to)))
     }
 
     /// The nearest broker on this map with a way to it (`nearest_reachable`); those without one are

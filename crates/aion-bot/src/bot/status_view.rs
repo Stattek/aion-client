@@ -185,6 +185,7 @@ impl Bot<'_> {
         let q = |quest: &u32| self.quest_label(*quest);
         match goal {
             Goal::Attack(t) => format!("to attack {}", self.object_label(*t)),
+            Goal::Lure(t) => format!("leading {} somewhere", self.object_label(*t)),
             Goal::Loot(c) => format!("to loot {}", self.object_label(*c)),
             Goal::Wander => "wandering".into(),
             Goal::Talk { npc, quest, .. } => format!("to talk to {} for {}", self.template_label(*npc), q(quest)),

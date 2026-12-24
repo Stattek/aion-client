@@ -76,6 +76,10 @@ const DARE_FOR: Duration = Duration::from_secs(3 * 60);
 const DARE_HP: u32 = 85;
 /// Between two points looked at along the way.
 const STEP: f32 = 5.0;
+/// Fighting at a spot brings what notices us this much farther than walking past it: we move about, and
+/// neighbours come along. (683 deaths and 2,662 other fights of 2026-12-24: at `LIMIT` this tells of 41% of the
+/// deaths and 9% of the fights.)
+const FIGHT_ROOM: f32 = 6.0;
 /// Added to the aggro range: monsters walk about their spawn spot.
 const MARGIN: f32 = 2.0;
 /// Aggro ranges count up to this (some templates say 50 m).
@@ -297,6 +301,40 @@ pub(super) fn way_danger(nav: &NavMap, foes: &[Foe], level: u8, from: [f32; 3], 
     Some(judge(&round, 0.0).map_or(0.0, |w| w.weight))
 }
 
+/// What a fight at `at` brings on someone of `level`, by where monsters stand (the one we fight included).
+pub(super) fn fight_weight(foes: &[Foe], level: u8, at: &Position) -> f32 {
+    foes.iter()
+        .filter(|f| f.fixed.is_some() || level.saturating_sub(f.level) < 10)
+        .filter(|f| (f.at[2] - at.z).abs() <= HEIGHT && (f.at[0] - at.x).hypot(f.at[1] - at.y) <= f.reach + MARGIN + FIGHT_ROOM)
+        .map(|f| f.fixed.unwrap_or_else(|| weight(f.level, f.elite, level)))
+        .sum()
+}
+
+/// Judges spots to fight at, for us as we are now (`Bot::fight_risk`).
+pub(super) struct FightRisk {
+    foes: Arc<Vec<Foe>>,
+    level: u8,
+    max_hp: u32,
+    companions: usize,
+}
+
+impl FightRisk {
+    /// Somewhere else, when there is a choice.
+    pub(super) fn too_much(&self, at: &Position) -> bool {
+        too_dangerous(self.weight(at), self.level, self.max_hp, self.companions)
+    }
+
+    /// Not to hunt at, whatever else there is. (Hunting spots are where monsters stand close: `LIMIT` leaves
+    /// none of the 8 for level 28 in Eltnen.)
+    pub(super) fn deadly(&self, at: &Position) -> bool {
+        self.weight(at) * frailty(self.level, self.max_hp) >= WALK_LIMIT + self.companions as f32
+    }
+
+    fn weight(&self, at: &Position) -> f32 {
+        fight_weight(&self.foes, self.level, at)
+    }
+}
+
 /// Whether a spot of this `weight` is too much for a bot of `level` with `max_hp` (0: unknown) and
 /// `companions` members coming along.
 pub(super) fn too_dangerous(weight: f32, level: u8, max_hp: u32, companions: usize) -> bool {
@@ -460,6 +498,21 @@ impl Bot<'_> {
             return Some(known);
         }
         Some(Arc::new(known.iter().copied().chain(places.into_iter().map(Foe::place)).chain(siege).collect()))
+    }
+
+    /// For choosing whom to fight. `None` where that isn't ours to choose: instances (their quests go through
+    /// the packs), sieges, behind a player.
+    pub(super) fn fight_risk(&self) -> Option<FightRisk> {
+        let instance = self.travel.as_ref().is_some_and(|t| t.data.travel.is_instance(self.world.world_id));
+        if instance || self.player_led() || self.siege.busy() {
+            return None;
+        }
+        Some(FightRisk {
+            foes: self.foes_here()?,
+            level: self.world.stats.level.clamp(1, 255) as u8,
+            max_hp: self.world.stats.max_hp,
+            companions: self.helpers_near(self.world.position),
+        })
     }
 
     /// `path` from `from`, led round its dangerous spots where that is possible.
@@ -633,6 +686,25 @@ mod tests {
         d.npcs.insert(1, t);
         d.spawns.insert(1, spots.iter().map(|&(x, y, z)| Spot { map_id: 7, x, y, z }).collect());
         d
+    }
+
+    fn known4() -> Vec<Foe> {
+        foes(&world(monster(30, "NORMAL", ""), &[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (2.0, 0.0, 0.0), (3.0, 0.0, 0.0)]), 7, QuestRace::Asmodians)
+    }
+
+    /// One monster is a fight, three together are too many alone, and a place we keep dying at too.
+    #[test]
+    fn where_to_fight() {
+        let at = |x: f32| Position { x, y: 0.0, z: 0.0, heading: 0 };
+        let known = foes(&world(monster(30, "NORMAL", ""), &[(0.0, 0.0, 0.0), (100.0, 0.0, 0.0), (106.0, 0.0, 0.0), (112.0, 0.0, 0.0)]), 7, QuestRace::Asmodians);
+        let risk = |foes: Vec<Foe>, companions| FightRisk { foes: Arc::new(foes), level: 30, max_hp: 2400, companions };
+        assert!(!risk(known.clone(), 0).too_much(&at(0.0)));
+        assert!(risk(known.clone(), 0).too_much(&at(106.0)) && !risk(known.clone(), 2).too_much(&at(106.0)));
+        let deadly = known.into_iter().chain([Foe::place([0.0, 0.0, 0.0])]).collect();
+        assert!(risk(deadly, 0).too_much(&at(5.0)));
+        // four at once: not even to hunt
+        let r = risk(known4(), 0);
+        assert!(r.too_much(&at(1.0)) && r.deadly(&at(1.0)) && !risk(known4(), 1).deadly(&at(1.0)));
     }
 
     fn worst(d: &QuestData, level: u8, route: &[[f32; 3]]) -> Option<Worst> {

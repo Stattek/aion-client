@@ -1283,3 +1283,21 @@ Bot behaviour still to build, in order.
     Live checks: `siege: the way our race takes` (`safe=true`), minutes from `joining the siege` to `siege: at the gate`, `helping a bot under attack`,
     deaths by killer (264740 above all), `force` at the gate; quest walks: count `a dangerous way` with `refused=true`.
     Still open: late bots come a few at a time; helpers may die one after another to a guard too strong for them.
+54. **Overnight run 2026-12-24** (logs/aion-bots-20261224-043058.log, 8 h 23 min, 87 bots, 789 deaths, 1,102 hand-ins). Built (NOT live-tested):
+    1. **Stranded without the fare**: 548 stood on Teminon Landing from 13:34 with 703 kinah (2118 for the cheapest way off). `broke_step` (Return to
+       the bound obelisk) now runs in bot groups too, and `search_but` takes no trip to a map whose cheapest way off costs more than what
+       is left, unless leaving where we are costs even more.
+    2. **Rides back and forth**: 553 took two Pandaemonium teleports 3,333 times, five more bots likewise (about half of 10,213 rides). Both ends had
+       a `last_stretch` to the NPC (204253; Eltnen's 203996, 203998), and a ride went before our own. Now it has to beat it (`ride_pays`);
+       and the same ride towards the same place at most twice in 20 min (`ridden_in_vain`).
+    3. **Monsters led somewhere** (`bot/lure.rs`, `QuestScript::lure`): 24043's count only within 15 m of Sinjah, the nearest spawns 85 m off. Make one
+       turn on us, walk there, hit it every 7 s, fight it there; alone (a solo goal for the group). Also 1157, 1604, 3057, 4077.
+    4. **Old missions**: five or more levels below us they no longer count double, and members whose quest suits the group's average level drive
+       first (`Want::outleveled`). A mission with a too dangerous way waits for more members near us, or 45 min (`hold_for_group`).
+    5. **Where to fight**, each bot for itself (the user: no sharing of deaths): `FightRisk` weighs what notices us within 6 m more. At 2 it tells of
+       41% of 683 deaths and 9% of 2,662 other fights, but also of all 8 hunting spots for level 28 in Eltnen. So 2 only chooses: quest
+       targets and spawn spots that are safer first, all of them where there are none (17 of Morheim's 63 kill quests). Hunting stops at 3.5 (10% and 1%).
+       A hunting spot with three deaths in 30 min is left alone for an hour.
+    Live checks: `keeps killing us: leaving the hunting spot alone`, `leading a monster to where it counts` and 24043 at var 3, rides per bot, kinah of
+    the poorest, minutes in Morheim of the level 40s, deaths per hour in Eltnen (290) and Morheim (193).
+    Still open: 24025 (204414 behind mist mane pawsoldiers, danger 14: too much for any group of ours), 1469, and deaths far from the group (54.5 helps little).

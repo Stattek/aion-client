@@ -307,7 +307,7 @@ impl Bot<'_> {
         let mut rides: Vec<(Flight, f32)> = Vec::new();
         let mut walks: HashMap<u32, Option<f32>> = HashMap::new();
         for f in travel.flights(&self.world) {
-            if self.bad_flights.get(&(f.npc, f.loc_id)).is_some_and(|t| now.duration_since(*t) < super::BAD_FLIGHT_FOR) {
+            if self.bad_flights.get(&(f.npc, f.loc_id)).is_some_and(|t| now.duration_since(*t) < super::BAD_FLIGHT_FOR) || self.ridden_in_vain(f, to) {
                 continue;
             }
             let key = (f.start.x as i32 as u32) ^ (f.start.y as i32 as u32).rotate_left(16) ^ f.npc;

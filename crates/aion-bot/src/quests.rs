@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use aion_client::world::Dialog;
 use aion_client::World;
+use aion_data::quests::LureTo;
 use aion_data::{EscortTo, GameData, QuestProgress, QuestRace, QuestReq, QuestScript, QuestTemplate};
 use aion_proto::game::cm::{self, dialog_action as act};
 use aion_proto::game::sm::{at_step, quest_status, QuestEntry};
@@ -114,6 +115,10 @@ const OTHER_MAP_WALK: f32 = 500.0;
 const GRIND_MIN: Duration = Duration::from_secs(300);
 /// A hunting spot we couldn't hunt at is left alone this long.
 const BAD_GRIND_FOR: Duration = Duration::from_secs(600);
+/// A death this near a hunting spot's middle is one at that spot.
+const GRIND_NEAR: f32 = 100.0;
+/// A monster is led to a place this far off at most: it goes home 200 m from its spawn (`AiInfo.chaseHome`).
+pub const LURE_FAR: f32 = 180.0;
 
 /// One thing to do next.
 #[derive(Debug, Clone, PartialEq)]
@@ -553,6 +558,11 @@ pub struct Brain {
     grind_spots: Option<((u32, u8, bool), Vec<GrindSpot>)>,
     /// Hunting spots that didn't work, and when.
     bad_grind: Vec<(Position, Instant)>,
+    /// Hunting spots that kept killing us, left alone for `SHELVE_LONG`, and the deaths at hunting spots.
+    deadly_grind: Vec<(Position, Instant)>,
+    grind_deaths: Vec<(Position, Instant)>,
+    /// `hold_for_group`: mission → members near us when its way was refused.
+    group_holds: HashMap<u32, usize>,
     /// The hunting task `fastest_task` last gave out.
     last_grind: Option<Task>,
     /// Our gear is behind our level (`set_under_geared`): gear quests go first (`gear_task`).
@@ -672,6 +682,9 @@ impl Brain {
             choice: None,
             grind_spots: None,
             bad_grind: Vec::new(),
+            deadly_grind: Vec::new(),
+            grind_deaths: Vec::new(),
+            group_holds: HashMap::new(),
             last_grind: None,
             under_geared: false,
             gear_upgrades: HashSet::new(),
@@ -1365,6 +1378,62 @@ impl Brain {
         }
     }
 
+    /// We died at `here`, on no quest: as `died_on` for the hunting spot we were at (2026-12-24: 77 deaths at
+    /// them, none ever given up).
+    pub fn died_hunting(&mut self, here: &Position) {
+        let Some(Task::Grind { at, .. }) = self.last_grind else { return };
+        if at.distance_2d(here) > GRIND_NEAR {
+            return;
+        }
+        self.grind_deaths.retain(|(_, t)| t.elapsed() < DEATH_WINDOW);
+        self.grind_deaths.push((at, Instant::now()));
+        let there = |p: &Position| p.distance_2d(&at) < 1.0;
+        if self.grind_deaths.iter().filter(|(p, _)| there(p)).count() >= MAX_DEATHS {
+            info!(?at, "keeps killing us: leaving the hunting spot alone");
+            self.grind_deaths.retain(|(p, _)| !there(p));
+            self.deadly_grind.push((at, Instant::now()));
+            self.last_grind = None;
+        }
+    }
+
+    /// Where monsters count for `quest` only when led there (`QuestScript::lure`), on this map, and how near.
+    pub fn lure_spot(&self, world: &World, quest: u32) -> Option<(Position, f32)> {
+        let lure = self.data.quests.get(quest)?.script.lure?;
+        let at = match lure.to {
+            LureTo::At([x, y, z]) => Position { x, y, z, heading: 0 },
+            LureTo::Npc(npc) => self.data.quests.spots(npc, world.world_id).next().map(|s| Position { x: s.x, y: s.y, z: s.z, heading: 0 })?,
+        };
+        let q = self.data.quests.get(quest)?;
+        let near = |s: &aion_data::quests::Spot| (s.x - at.x).hypot(s.y - at.y) <= LURE_FAR;
+        q.script.kill_npcs.iter().any(|n| self.data.quests.spots(*n, world.world_id).any(near)).then_some((at, lure.radius))
+    }
+
+    /// A mission whose way was refused as too dangerous, with `helpers` members near: not again before
+    /// there are more of them (`more_helpers`), or for `d`.
+    pub fn hold_for_group(&mut self, quest: u32, helpers: usize, d: Duration) {
+        self.hold(quest, "the way there is too dangerous", d);
+        self.group_holds.insert(quest, helpers);
+    }
+
+    pub fn more_helpers(&mut self, helpers: usize) {
+        let over: Vec<u32> = self.group_holds.iter().filter(|(_, n)| helpers > **n).map(|(q, _)| *q).collect();
+        for quest in over {
+            debug!(quest, name = self.name(quest), helpers, "more of us now: the dangerous way again");
+            self.group_holds.remove(&quest);
+            self.holds.remove(&quest);
+            self.shelved.remove(&quest);
+        }
+    }
+
+    /// Whether `quest` suits a group of `level` on average (not one it outleveled).
+    pub fn suits(&self, quest: u32, level: u8) -> bool {
+        self.data.quests.get(quest).is_none_or(|t| t.min_level.saturating_add(LEVEL_FIT) >= level)
+    }
+
+    pub fn is_campaign(&self, quest: u32) -> bool {
+        self.data.quests.get(quest).is_some_and(|t| t.is_campaign())
+    }
+
     /// Shelves `quest` for `d` (never shortening a longer shelving). `gave_up`: count it in the
     /// ledger (`Ledger::hopeless`), once per shelving: not again while it is shelved already.
     fn shelve_for(&mut self, quest: u32, why: &str, d: Duration, gave_up: bool) {
@@ -1686,6 +1755,13 @@ impl Brain {
                 && !self.hop_refused(e.npc, e.hop)
                 && !closed.contains(&(e.npc, e.hop))
         };
+        // not where we would be stuck without the fare back, unless leaving here costs even more
+        // (2026-12-24: 548 took a free portal to Reshanta with 703 kinah, 2118 short of any way off, and stood
+        // on the landing for five hours)
+        let here = self.fare_off(world, from).unwrap_or(0);
+        let strands = |map: u32, spent: u64| {
+            entry == Entry::Own && self.fare_off(world, map).is_some_and(|back| back > kinah.saturating_sub(spent) && back > here)
+        };
         // map → (first hop, hops, kinah spent, the first way shut by a quest)
         type Reached<'a> = ((u32, Hop), u32, u64, Option<&'a [QuestReq]>);
         let mut reached: HashMap<u32, Reached> = HashMap::new();
@@ -1704,6 +1780,9 @@ impl Brain {
                 let hop = first.unwrap_or((e.npc, e.hop));
                 let lock = lock.or_else(|| (!quest_open(world, &e.quest_reqs)).then_some(e.quest_reqs.as_slice()));
                 if maps.contains(&e.to_map) {
+                    if strands(e.to_map, cost) {
+                        continue;
+                    }
                     return Some(Way { hop, hops: hops + 1, lock: lock.map(<[QuestReq]>::to_vec) });
                 }
                 reached.insert(e.to_map, (hop, hops + 1, cost, lock));
@@ -1891,15 +1970,19 @@ impl Brain {
         if self.data.travel.is_instance(world.world_id) {
             return None;
         }
+        self.fare_off(world, world.world_id).filter(|fare| *fare > world.item_count(KINAH))
+    }
+
+    /// What the cheapest way off `map` open to us costs.
+    fn fare_off(&self, world: &World, map: u32) -> Option<u64> {
         let level = world.stats.level.min(255) as u8;
-        let fare = self
+        self
             .edges
-            .get(&world.world_id)?
+            .get(&map)?
             .iter()
-            .filter(|e| e.instance.is_none() && e.to_map != world.world_id && level >= e.min_level && quest_open(world, &e.quest_reqs) && !self.hop_refused(e.npc, e.hop))
+            .filter(|e| e.instance.is_none() && e.to_map != map && level >= e.min_level && quest_open(world, &e.quest_reqs) && !self.hop_refused(e.npc, e.hop))
             .map(|e| world.service_price(e.price as u64))
-            .min()?;
-        (fare > world.item_count(KINAH)).then_some(fare)
+            .min()
     }
 
     /// In an instance: what our quests in progress want in here, before anything outside (we may
@@ -2209,7 +2292,9 @@ impl Brain {
                 return Some(self.choose(world, task, None));
             }
             let e = self.estimate(world, &pace, &task, 0.0);
-            found.push((e.per_hour() * CAMPAIGN_WEIGHT, e, task));
+            // (nor counts it more: level 40s spent the night of 2026-12-24 on Morheim's, levels 27-35)
+            let weight = if behind > LEVEL_FIT { 1.0 } else { CAMPAIGN_WEIGHT };
+            found.push((e.per_hour() * weight, e, task));
         }
 
         // side quests: in progress, offered here, and the best one elsewhere
@@ -2329,12 +2414,13 @@ impl Brain {
         }
         let now = Instant::now();
         self.bad_grind.retain(|(_, t)| now.duration_since(*t) < BAD_GRIND_FOR);
+        self.deadly_grind.retain(|(_, t)| now.duration_since(*t) < SHELVE_LONG);
         let (_, spots) = self.grind_spots.as_ref()?;
         // a spot other bots hunt at gives each of us that much less
         let crowd = |s: &xp::GrindSpot| 1.0 + crate::coord::COORD.grind_users(world.world_id, s.at.x, s.at.y, world.me) as f64;
         spots
             .iter()
-            .filter(|s| !self.bad_grind.iter().any(|(at, _)| at.distance_2d(&s.at) < 1.0))
+            .filter(|s| !self.bad_grind.iter().chain(&self.deadly_grind).any(|(at, _)| at.distance_2d(&s.at) < 1.0))
             .filter_map(|s| s.estimate(pace, &world.position).map(|e| (Estimate { xp: e.xp / crowd(s), ..e }, s)))
             .max_by(|a, b| a.0.per_hour().total_cmp(&b.0.per_hour()))
             .map(|(e, s)| (e, Task::Grind { npcs: s.npcs.clone(), at: s.at }))
@@ -5338,6 +5424,75 @@ mod tests {
         world.stats.level = 10;
         world.exp = Some((400, 400));
         assert_eq!(brain.next_task(&world), talk(51, 510));
+    }
+
+    /// Three deaths at a hunting spot: another one, or a quest. Deaths elsewhere don't count.
+    #[test]
+    fn a_hunting_spot_that_keeps_killing_us() {
+        let (mut brain, mut world) = leveling();
+        world.stats.level = 10;
+        brain.set_pace(FAST);
+        let Some(Task::Grind { at, .. }) = brain.next_task(&world) else { panic!("not hunting") };
+        for _ in 0..MAX_DEATHS {
+            brain.died_hunting(&Position { x: at.x + 500.0, ..at });
+        }
+        brain.died_hunting(&at);
+        brain.died_hunting(&at);
+        assert!(matches!(brain.next_task(&world), Some(Task::Grind { .. })));
+        brain.died_hunting(&at);
+        assert!(!matches!(brain.next_task(&world), Some(Task::Grind { at: a, .. }) if a == at));
+    }
+
+    /// Against the server data: 548's free portal from Verteron to Reshanta, 2118 kinah from any way off it. From
+    /// there home it goes with what the way costs, though Verteron has a fare too.
+    #[test]
+    fn no_trip_without_the_fare_back() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let brain = Brain::new(data, QuestFocus::Fastest, Race::Elyos, 8);
+        let mut world = World::new(1, 210030000, Position { x: 1668.9, y: 1506.0, z: 157.2, heading: 0 });
+        world.stats.level = 29;
+        for q in brain.data.quests.quests.keys() {
+            world.completed.insert(*q, 1);
+        }
+        let off = brain.fare_off(&world, 400010000).unwrap();
+        world.inventory.insert(7, (KINAH, 703));
+        assert!(off > 703, "{off}");
+        assert_eq!(brain.route(&world, &[400010000]), None);
+        assert!(brain.route_following(&world, &[400010000]).is_some(), "after a player all the same");
+        world.inventory.insert(7, (KINAH, 50_000));
+        assert!(brain.route(&world, &[400010000]).is_some());
+        world.world_id = 400010000;
+        world.inventory.insert(7, (KINAH, off + 10));
+        assert!([210020000, 210030000, 110010000].iter().any(|m| brain.route(&world, &[*m]).is_some()));
+    }
+
+    /// Against the server data: the quests whose monsters count only near a place, and one near enough to lead.
+    #[test]
+    fn monsters_to_lead_somewhere() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let mut found: Vec<(u32, f32)> = data.quests.quests.values().filter_map(|t| Some((t.id, t.script.lure?.radius))).collect();
+        found.sort_by_key(|f| f.0);
+        eprintln!("{found:?}");
+        for (quest, race, map, radius) in [(24043, Race::Asmodian, 400010000, 15.0), (1157, Race::Elyos, 210030000, 13.0), (1604, Race::Elyos, 210040000, 30.0), (3057, Race::Elyos, 210060000, 30.0), (4077, Race::Asmodian, 220050000, 10.0)] {
+            assert!(found.contains(&(quest, radius)), "{quest}");
+            let brain = Brain::new(data.clone(), QuestFocus::Fastest, race, 1);
+            let spot = brain.lure_spot(&World::new(1, map, Position::default()), quest);
+            assert!(spot.is_some_and(|(_, r)| r == radius), "{quest}: {spot:?}");
+        }
+        assert!(data.quests.quests[&1006].script.lure.is_none());
+    }
+
+    /// A dangerous mission waits for more members, not for the clock.
+    #[test]
+    fn dangerous_missions_wait_for_the_group() {
+        let (mut brain, _) = leveling();
+        brain.hold_for_group(60, 1, SHELVE_LONG);
+        brain.more_helpers(1);
+        assert!(brain.shelved(60));
+        brain.more_helpers(2);
+        assert!(!brain.shelved(60));
     }
 
     #[test]

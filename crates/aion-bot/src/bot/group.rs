@@ -1044,6 +1044,7 @@ impl Bot<'_> {
                 inside,
                 leaves: false,
                 by_hop: false,
+                outleveled: false,
                 distance: 0.0,
             });
         }
@@ -1075,7 +1076,14 @@ impl Bot<'_> {
             // and 538, 572 followed theirs away with the order taken or even crafted, and handed it
             // in 25 to 46 min later)
             || (!self.player_led() && self.brain.as_ref().is_some_and(|b| b.work_order() == Some(quest)));
+        // (a monster led somewhere would be killed on the way by the group)
+        let solo = solo || (matches!(task, Task::Kill { .. }) && self.brain.as_ref().is_some_and(|b| b.lure_spot(&self.world, quest).is_some()));
         let need = self.brain.as_ref().and_then(|b| b.data().group_need(quest));
+        let outleveled = self.world.group.as_ref().is_some_and(|g| {
+            let levels: Vec<u32> = g.members.values().map(|m| m.info.level as u32).filter(|l| *l > 0).collect();
+            let level = levels.iter().sum::<u32>() / levels.len().max(1) as u32;
+            self.brain.as_ref().is_some_and(|b| !b.suits(quest, level.min(255) as u8))
+        });
         let distance = at.distance(&self.world.position);
         Some(Want {
             quest,
@@ -1090,6 +1098,7 @@ impl Bot<'_> {
             inside,
             leaves: inside && by_hop,
             by_hop,
+            outleveled,
             distance,
         })
     }
@@ -2846,7 +2855,7 @@ mod tests {
     #[test]
     fn teleporters_away_are_no_goal_nearby() {
         let at = Position { x: 10.0, ..Default::default() };
-        let want = Want { quest: 1465, map: 5, at, here: at, progress: 0, quests: vec![], solo: false, party: false, instance: None, inside: false, leaves: false, by_hop: false, distance: 10.0 };
+        let want = Want { quest: 1465, map: 5, at, here: at, progress: 0, quests: vec![], solo: false, party: false, instance: None, inside: false, leaves: false, by_hop: false, outleveled: false, distance: 10.0 };
         let here = Position::default();
         assert!(goal_nearby(&want, 5, &here));
         assert!(!goal_nearby(&want, 6, &here));

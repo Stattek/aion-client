@@ -55,6 +55,7 @@ mod guide;
 mod instance;
 mod jobs;
 mod kisk;
+mod lure;
 mod pace;
 mod pulls;
 mod pvp;
@@ -73,6 +74,7 @@ use crate::{Args, Behavior, ClassChoice, RaceChoice};
 const GEAR_SYNC: Duration = Duration::from_secs(15);
 /// A quest whose way is too dangerous is looked at again after this long.
 const WAY_HOLD: Duration = Duration::from_secs(5 * 60);
+const MISSION_HOLD: Duration = Duration::from_secs(45 * 60);
 const MAP_LOAD: Duration = Duration::from_secs(3);
 const HUNT_RADIUS: f32 = 30.0;
 /// Hunting for experience (`Task::Grind`): this far from the spot's middle we walk back to it.
@@ -303,6 +305,10 @@ const USELESS_KILLS: u32 = 8;
 /// Spawn spots of quest monsters already checked are skipped for this long.
 const SPOT_MEMORY: Duration = Duration::from_secs(300);
 /// A flight transport that did nothing isn't tried again for this long.
+/// The same ride towards about the same place (`RIDE_SAME` m) this often within `BAD_FLIGHT_FOR`: it got us
+/// nowhere, and is left alone as long.
+const RIDES_IN_VAIN: usize = 2;
+const RIDE_SAME: f32 = 60.0;
 const BAD_FLIGHT_FOR: Duration = Duration::from_secs(20 * 60);
 /// `STR_GATHER_INCORRECT_SKILL`, `STR_GATHER_LEARN_SKILL`, `STR_GATHER_OUT_OF_SKILL_POINT`.
 const GATHER_REFUSALS: [u32; 3] = [1330066, 1330054, 1330001];
@@ -572,6 +578,8 @@ impl Drop for InWorld<'_> {
 #[derive(Debug)]
 enum Goal {
     Attack(u32),
+    /// To where a monster has to be led, with it after us (`lure`).
+    Lure(u32),
     Loot(u32),
     Wander,
     /// Talk to an NPC about a quest.
@@ -663,7 +671,7 @@ impl Goal {
     /// Walking on the ground (not fighting, looting or flying), where monsters on the way matter.
     fn on_foot(&self) -> bool {
         // (running from a player: no stopping for monsters, no detours round packs)
-        !matches!(self, Goal::Attack(_) | Goal::Loot(_) | Goal::FlyTo { .. } | Goal::Rings { .. } | Goal::WindEntry { .. } | Goal::Flee { .. })
+        !matches!(self, Goal::Attack(_) | Goal::Lure(_) | Goal::Loot(_) | Goal::FlyTo { .. } | Goal::Rings { .. } | Goal::WindEntry { .. } | Goal::Flee { .. })
     }
 
     /// The quest a walk is for, when flying may replace it (also teleporters/portals out of reach).
@@ -850,6 +858,11 @@ struct Bot<'a> {
     /// Flight transports (NPC, location) that did nothing, and when (the server's price can be
     /// above the one in its data: `PricesService`).
     bad_flights: HashMap<(u32, u32), Instant>,
+    /// Where the ride we walk to should take us, and the rides taken: (NPC, location, towards, when).
+    ride_to: Option<Position>,
+    rides: Vec<(u32, u32, Position, Instant)>,
+    /// The monster we are leading somewhere (`lure`).
+    lure: Option<lure::Lured>,
     /// Leaps carried out (rounded ends, when): one needed again soon after didn't get us
     /// anywhere (`leap_refused`).
     leaps_done: Vec<([i32; 6], Instant)>,
@@ -1044,6 +1057,9 @@ async fn play(
         seen_targets: HashMap::new(),
         cant_gather: Default::default(),
         bad_flights: HashMap::new(),
+        ride_to: None,
+        rides: Vec::new(),
+        lure: None,
         leaps_done: Vec::new(),
         heal_watch: HashMap::new(),
         heal_skip: HashMap::new(),
@@ -1513,6 +1529,18 @@ impl Bot<'_> {
     fn reach(&self) -> f32 {
         let ranged = self.skills.as_ref().and_then(|b| b.preferred_range()).filter(|_| self.world.stats.mp >= 20).unwrap_or(0.0);
         ranged.max(self.attack_range())
+    }
+
+    /// Whether hunting `n` where it stands would be deadly (`danger::FightRisk`); not one at us already.
+    fn too_risky(&self, risk: &Option<danger::FightRisk>, n: &aion_client::world::Npc) -> bool {
+        risk.as_ref().is_some_and(|r| r.deadly(&n.position)) && !self.fighting_us(n.info.object_id)
+    }
+
+    /// `fight_risk` for a quest's monsters, when some of them spawn here where it isn't too much: we go for
+    /// those. Else there is no choice (17 of Morheim's 63 kill quests).
+    fn risk_to_avoid(&self, brain: &Brain, npcs: &[u32]) -> Option<danger::FightRisk> {
+        let map = self.world.world_id;
+        self.fight_risk().filter(|r| npcs.iter().flat_map(|n| brain.data().quests.spots(*n, map)).any(|s| !r.too_much(&Position { x: s.x, y: s.y, z: s.z, heading: 0 })))
     }
 
     /// Fights `target` from where we stand.
@@ -2296,7 +2324,8 @@ impl Bot<'_> {
                                     Some(airways::AirStep::Ride(flight)) => {
                                         info!(quest, npc = flight.npc, loc = flight.loc_id, ?to, "no path: a teleport or flight transport towards it first");
                                         let at = self.world.nearest_with_template(&[flight.npc], 150.0, &|_| true).map(|n| n.position).unwrap_or(flight.start);
-                                        return self.move_to_at(s, at, 1.5, Goal::Flight { quest, flight }, speed);
+                                        self.ride_to = Some(to);
+                            return self.move_to_at(s, at, 1.5, Goal::Flight { quest, flight }, speed);
                                     }
                                     None => {}
                                 }
@@ -2376,9 +2405,11 @@ impl Bot<'_> {
                 if let Some(quest) = detour.filter(|_| speed == RUN_SPEED) {
                     let walk = raw.as_ref().map(|c| path_len([from.x, from.y, from.z], c));
                     if walk.is_none_or(|w| w > FLIGHT_MIN_WALK) {
-                        if let Some(flight) = self.flight_detour(&nav, from, to, walk, goal.talks_to_npc()) {
+                        let straight = stretch.as_ref().map(|(r, _)| path_len([from.x, from.y, from.z], r));
+                        if let Some(flight) = self.flight_detour(&nav, from, to, walk, straight, goal.talks_to_npc()) {
                             info!(quest, npc = flight.npc, loc = flight.loc_id, dialog = ?flight.dialog, ?walk, "taking a flight transport");
                             let at = self.world.nearest_with_template(&[flight.npc], 150.0, &|_| true).map(|n| n.position).unwrap_or(flight.start);
+                            self.ride_to = Some(to);
                             return self.move_to_at(s, at, 1.5, Goal::Flight { quest, flight }, speed);
                         }
                     }
@@ -2413,6 +2444,8 @@ impl Bot<'_> {
                         self.trap.blocked(Instant::now());
                     }
                     match goal {
+                        // (`lure_tick` gives it up)
+                        Goal::Lure(_) => {}
                         // one hitting us within our reach: fight it from here. Given up, it kept
                         // hitting us while we walked off into the next pack (2026-11-28, 155 of
                         // the 452 deaths in the Triniel arena came after such a "no path")
@@ -2509,17 +2542,17 @@ impl Bot<'_> {
     /// None), or much faster: its NPC reachable on foot from here, `to` reachable from its landing.
     /// `near`: ending in reach of `to` will do (an NPC off the navmesh; 2026-12-22: 204004 of quest
     /// 1498, out of Eltnen's town).
-    fn flight_detour(&self, nav: &NavMap, from: Position, to: Position, walk: Option<f32>, near: bool) -> Option<Flight> {
+    fn flight_detour(&self, nav: &NavMap, from: Position, to: Position, walk: Option<f32>, stretch: Option<f32>, near: bool) -> Option<Flight> {
         let travel = self.travel.as_ref()?;
         let p = |q: Position| [q.x, q.y, q.z];
         let walk_len = |a: Position, b: Position| nav.find_path(p(a), p(b)).map(|c| path_len(p(a), &c));
         let cost = |a: f32, f: &Flight, b: f32| a + f.seconds * RUN_SPEED + FLIGHT_OVERHEAD + b;
-        let good = |c: f32| walk.is_none_or(|w| c < w * FLIGHT_GAIN);
+        let good = |c: f32| ride_pays(walk, stretch, c, false);
         // straight lines first: a lower bound of the cost, so the search can stop early
         let now = Instant::now();
         let refused = |f: &&Flight| self.bad_flights.get(&(f.npc, f.loc_id)).is_some_and(|t| now.duration_since(*t) < BAD_FLIGHT_FOR);
         let mut flights: Vec<(f32, Flight)> =
-            travel.flights(&self.world).filter(|f| !refused(f)).map(|f| (cost(f.start.distance(&from), f, f.end.distance(&to)), *f)).collect();
+            travel.flights(&self.world).filter(|f| !refused(f) && !self.ridden_in_vain(f, to)).map(|f| (cost(f.start.distance(&from), f, f.end.distance(&to)), *f)).collect();
         flights.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (bound, f) in flights.into_iter().take(8) {
             if !good(bound) {
@@ -2528,15 +2561,20 @@ impl Bot<'_> {
             let Some(a) = walk_len(from, f.start).filter(|a| good(cost(*a, &f, f.end.distance(&to)))) else { continue };
             // (nor on a piece cut off from the rest, which the walk from there crosses straight:
             // 2026-12-23, 14022's Kimeia 203996, given up from Eltnen's town by five bots)
-            let end = walk_len(f.end, to)
-                .or_else(|| near.then(|| within_reach(nav, f.end, to, NPC_REACH)).flatten().map(|c| path_len(p(f.end), &c)))
-                .or_else(|| (near && walk.is_none()).then(|| last_stretch(nav, f.end, to)).flatten().map(|c| path_len(p(f.end), &c)));
-            let Some(b) = end else { continue };
-            if good(cost(a, &f, b)) {
+            let end = walk_len(f.end, to).or_else(|| near.then(|| within_reach(nav, f.end, to, NPC_REACH)).flatten().map(|c| path_len(p(f.end), &c))).map(|b| (b, false));
+            let end = end.or_else(|| (near && walk.is_none()).then(|| last_stretch(nav, f.end, to)).flatten().map(|c| (path_len(p(f.end), &c), true)));
+            let Some((b, straight)) = end else { continue };
+            if ride_pays(walk, stretch, cost(a, &f, b), straight) {
                 return Some(f);
             }
         }
         None
+    }
+
+    /// Taken `RIDES_IN_VAIN` times lately towards `to`, and we are still not there.
+    pub(super) fn ridden_in_vain(&self, f: &Flight, to: Position) -> bool {
+        let same = |r: &&(u32, u32, Position, Instant)| r.0 == f.npc && r.1 == f.loc_id && r.2.distance(&to) <= RIDE_SAME && r.3.elapsed() < BAD_FLIGHT_FOR;
+        self.rides.iter().filter(same).count() >= RIDES_IN_VAIN
     }
 
     fn stop_moving(&mut self, s: &Session) -> Result<(), ClientError> {
@@ -2591,6 +2629,9 @@ impl Bot<'_> {
                 self.ways.clear();
                 if let Some(brain) = self.brain.as_mut() {
                     brain.died_on(self.working_on);
+                    if self.working_on == 0 {
+                        brain.died_hunting(&self.world.position);
+                    }
                 }
                 self.died_on_job();
                 self.died_on_sale_trip();
@@ -3224,7 +3265,11 @@ impl Bot<'_> {
                 }
             }
             Task::Kill { quest, npcs } => {
+                if let Some((to, _)) = brain.lure_spot(&self.world, quest) {
+                    return self.lure_task(s, brain, quest, &npcs, to);
+                }
                 let max_level = self.my_level().saturating_add(2);
+                let risk = self.risk_to_avoid(brain, &npcs);
                 // a solo instance is small and what is in it is all ours: every target in it, not
                 // just those near (2026-11-28: the Triniel arena's three spirits behind door 1, 80 m
                 // off, never tried again, and the instance was called cleared with them in it)
@@ -3236,7 +3281,7 @@ impl Bot<'_> {
                 let target = self
                     .world
                     .best_target(&npcs, radius, &|n| {
-                        n.info.is_attackable() && !n.dead && n.hp_percent > 0 && n.info.level <= max_level && !self.blacklisted(n.info.object_id) && !self.too_many_at(n.info.object_id)
+                        n.info.is_attackable() && !n.dead && n.hp_percent > 0 && n.info.level <= max_level && !self.blacklisted(n.info.object_id) && !self.too_many_at(n.info.object_id) && !risk.as_ref().is_some_and(|r| r.too_much(&n.position) && !self.fighting_us(n.info.object_id))
                     })
                     .map(|n| (n.info.object_id, n.position));
                 if let Some((id, pos)) = target {
@@ -3275,11 +3320,20 @@ impl Bot<'_> {
             Task::Grind { npcs, at } => {
                 // one level above us at most: hunting should be safe
                 let max_level = self.my_level().saturating_add(1);
+                let risk = self.fight_risk();
+                // (not a failure at the spot itself: `Brain::failed` leaves it alone for a while)
+                if risk.as_ref().is_some_and(|r| r.deadly(&at)) {
+                    debug!(?at, "too dangerous a spot to hunt at");
+                    return Ok(false);
+                }
+                let fair = |n: &aion_client::world::Npc| {
+                    n.info.is_attackable() && !n.dead && n.hp_percent > 0 && n.info.level <= max_level && !self.blacklisted(n.info.object_id) && !self.too_many_at(n.info.object_id) && !self.too_risky(&risk, n)
+                };
+                // (those that stand apart first)
                 let target = self
                     .world
-                    .best_target(&npcs, 60.0, &|n| {
-                        n.info.is_attackable() && !n.dead && n.hp_percent > 0 && n.info.level <= max_level && !self.blacklisted(n.info.object_id) && !self.too_many_at(n.info.object_id)
-                    })
+                    .best_target(&npcs, 60.0, &|n| fair(n) && !risk.as_ref().is_some_and(|r| r.too_much(&n.position)))
+                    .or_else(|| self.world.best_target(&npcs, 60.0, &fair))
                     .map(|n| (n.info.object_id, n.position));
                 if let Some((id, pos)) = target {
                     self.engage(s, id, pos)?;
@@ -3529,15 +3583,19 @@ impl Bot<'_> {
         Some((id, at))
     }
 
-    /// Nearest spawn spot of any of `npcs` not checked recently.
+    /// Nearest spawn spot of any of `npcs` not checked recently, those too dangerous to fight at last.
     fn unvisited_spot(&mut self, brain: &Brain, npcs: &[u32]) -> Option<Position> {
         self.visited_spots.retain(|(_, t)| t.elapsed() < SPOT_MEMORY);
         let me = self.world.position;
+        let risk = self.fight_risk();
+        let much = |p: &Position| risk.as_ref().is_some_and(|r| r.too_much(p));
         npcs.iter()
             .flat_map(|&n| brain.data().quests.spots(n, self.world.world_id))
             .map(|s| Position { x: s.x, y: s.y, z: s.z, heading: 0 })
             .filter(|p| p.distance_2d(&me) > 10.0 && !self.visited_spots.iter().any(|(v, _)| v.distance_2d(p) < 15.0))
-            .min_by(|a, b| a.distance(&me).total_cmp(&b.distance(&me)))
+            .map(|p| (much(&p), p))
+            .min_by(|a, b| a.0.cmp(&b.0).then(a.1.distance(&me).total_cmp(&b.1.distance(&me))))
+            .map(|(_, p)| p)
     }
 
     /// SM_WINDSTREAM answers (see [`WindstreamRun`]).
@@ -3671,6 +3729,10 @@ impl Bot<'_> {
         }
         // a closed door on our way: open it, or stop in front of it
         self.door_step(s)?;
+        // a monster to be led somewhere: not killed before it is there
+        if self.lure_tick(s)? {
+            return Ok(());
+        }
         // our spirit: after us, at our target, its orders
         self.summon_tick(s)?;
         // heal out: back to the enemy before the next attack or offensive skill
@@ -3847,6 +3909,8 @@ impl Bot<'_> {
                     };
                     self.state = match goal {
                         Goal::Attack(target) => return self.start_attacking(s, target),
+                        // (`lure_tick` goes on from here)
+                        Goal::Lure(_) => State::Idle { until: now + Duration::from_secs(1) },
                         Goal::Loot(corpse) => {
                             s.send(cm::start_loot(corpse, false))?;
                             self.loot_open = Some(corpse);
@@ -3898,6 +3962,8 @@ impl Bot<'_> {
                             Some(n) => {
                                 let object_id = n.info.object_id;
                                 s.send(cm::show_dialog(object_id))?;
+                                self.rides.retain(|r| r.3.elapsed() < BAD_FLIGHT_FOR);
+                                self.rides.extend(self.ride_to.take().map(|to| (flight.npc, flight.loc_id, to, now)));
                                 State::Hopping { object_id, hop: flight.hop(), quest, since: now, asked: false }
                             }
                             None => {
@@ -4489,6 +4555,7 @@ impl Bot<'_> {
                     }
                 }
                 // quests first; grind when none can be advanced right now
+                brain.more_helpers(self.helpers_near(self.world.position));
                 let mut started = false;
                 let mut tasks = 0;
                 for _ in 0..3 {
@@ -4502,6 +4569,8 @@ impl Bot<'_> {
                             break;
                         }
                         // (no failure: again later, or when somebody comes along)
+                        // (a mission: when more of the group are with us)
+                        Ok(false) if self.dares.refused && brain.is_campaign(quest) => brain.hold_for_group(quest, self.helpers_near(self.world.position), MISSION_HOLD),
                         Ok(false) if self.dares.refused && quest != 0 => brain.hold(quest, "the way there is too dangerous", WAY_HOLD),
                         Ok(false) => brain.failed(quest, "no target"),
                         Err(e) => {
@@ -4543,7 +4612,8 @@ impl Bot<'_> {
                 }
             }
             let max_level = self.my_level().saturating_add(2);
-            let skip = |id: u32| self.blacklisted(id) || self.too_many_at(id);
+            let risk = self.fight_risk();
+            let skip = |id: u32| self.blacklisted(id) || self.too_many_at(id) || self.world.npcs.get(&id).is_some_and(|n| self.too_risky(&risk, n));
             let target = self.world.nearest_attackable(HUNT_RADIUS, max_level, &skip).map(|n| (n.info.object_id, n.position));
             if let Some((id, pos)) = target {
                 return self.engage(s, id, pos);
@@ -4656,6 +4726,14 @@ fn leap_key(leap: &Leap) -> [i32; 6] {
 
 /// Of several portals to the same map, at most this many are looked at for a walk to them.
 const WAYS_TRIED: usize = 4;
+
+/// Whether a ride that gets us to the goal at `cost` (m) beats going there from here: a `walk`, or none but a
+/// `stretch` of it straight. From the ride's end it may go `straight` too: then it has to beat ours, or we ride
+/// back and forth between two such ends.
+fn ride_pays(walk: Option<f32>, stretch: Option<f32>, cost: f32, straight: bool) -> bool {
+    let ours = walk.or(stretch.filter(|_| straight));
+    ours.is_none_or(|w| cost < w * FLIGHT_GAIN)
+}
 
 /// How near an NPC's spot is near enough to talk to it: the server allows the template's talk
 /// distance + 1 m (`PositionUtil.isInTalkRange`; 5 m and up, so 6 m), without a line of sight.
@@ -4984,6 +5062,38 @@ mod tests {
         let t = Instant::now();
         assert!(both_stretches(&nav, from, nowhere).is_none() && last_stretch(&nav, from, nowhere).is_none());
         eprintln!("nowhere in {:?}", t.elapsed());
+    }
+
+    /// Rides against walks (`ride_pays`), as 553 stood in Pandaemonium: 3,333 teleports between two statues,
+    /// a last stretch to the NPC from the end of each.
+    #[test]
+    fn rides_that_get_us_nearer() {
+        // no walk at all from here: any ride that leads there
+        assert!(ride_pays(None, None, 400.0, false) && ride_pays(None, None, 400.0, true));
+        // a last stretch from here too: only a ride that saves much of it, or leads there by a real path
+        assert!(!ride_pays(None, Some(197.0), 400.0, true) && ride_pays(None, Some(1935.0), 900.0, true));
+        assert!(ride_pays(None, Some(197.0), 400.0, false));
+        assert!(ride_pays(Some(1000.0), None, 600.0, false) && !ride_pays(Some(1000.0), None, 800.0, false));
+    }
+
+    /// Against the navmesh: both ends of the rides that 553 and 574 took back and forth have a last stretch to
+    /// the NPC, so one of them walks.
+    #[test]
+    fn a_last_stretch_from_both_ends_of_the_rides() {
+        let navdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav");
+        let at = |x, y, z| Position { x, y, z, heading: 0 };
+        for (map, npc, ends) in [
+            (120010000, at(1112.78, 1291.11, 231.783), [at(1178.5159, 1170.1064, 207.97896), at(1034.8004, 1473.1919, 213.4775)]),
+            (210020000, at(178.628, 1218.71, 290.2959), [at(1779.84, 883.6, 422.03), at(688.5, 432.85, 332.02)]),
+        ] {
+            let Ok(file) = aion_nav::NavFile::read(&aion_nav::NavFile::path(&navdir, map)) else { return };
+            let nav = NavMap::new(file);
+            nav.load_all();
+            let stretch = |f: Position| path_len([f.x, f.y, f.z], &last_stretch(&nav, f, npc).unwrap());
+            let [a, b] = ends.map(stretch);
+            let ride = 5.0 * RUN_SPEED + FLIGHT_OVERHEAD;
+            assert!(!(ride_pays(None, Some(a), ride + b, true) && ride_pays(None, Some(b), ride + a, true)), "{map}: {a} {b}");
+        }
     }
 
     #[test]

@@ -108,6 +108,9 @@ pub struct Want {
     pub leaves: bool,
     /// `at` is a teleporter or portal on the way to another map.
     pub by_hop: bool,
+    /// The group has outleveled the quest: those whose quest suits it drive first (2026-12-24: level 40s
+    /// followed each other's level 27-35 missions through Morheim for hours).
+    pub outleveled: bool,
     /// How far the bot is from `at` (`f32::MAX` on another map).
     pub distance: f32,
 }
@@ -722,7 +725,7 @@ fn pick_driver(wants: &HashMap<u32, (Option<Want>, Instant)>, last_turn: &HashMa
         .into_iter()
         .min_by_key(|(m, w)| {
             let waited = last_turn.get(m).map_or(u64::MAX, |t| t.elapsed().as_secs());
-            (stalled(w), !w.party, rank(*m, w), Reverse(sharing(*m, w)), (distance(w) / 100.0) as u64, Reverse(waited), *m)
+            (stalled(w), !w.party, w.outleveled, rank(*m, w), Reverse(sharing(*m, w)), (distance(w) / 100.0) as u64, Reverse(waited), *m)
         })
         .map(|(m, _)| *m)
 }
@@ -757,7 +760,7 @@ mod tests {
     }
 
     fn want(quest: u32, map: u32, x: f32) -> Option<Want> {
-        Some(Want { quest, map, at: Position { x, y: 0.0, z: 0.0, heading: 0 }, here: Position { x: 0.0, y: 0.0, z: 0.0, heading: 0 }, progress: 0, quests: vec![quest], solo: false, party: false, instance: None, inside: false, leaves: false, by_hop: false, distance: x })
+        Some(Want { quest, map, at: Position { x, y: 0.0, z: 0.0, heading: 0 }, here: Position { x: 0.0, y: 0.0, z: 0.0, heading: 0 }, progress: 0, quests: vec![quest], solo: false, party: false, instance: None, inside: false, leaves: false, by_hop: false, outleveled: false, distance: x })
     }
 
     fn solo(quest: u32) -> Option<Want> {
@@ -816,6 +819,17 @@ mod tests {
         assert!(!c.rallying(9) && c.run_ended(9).is_none());
         c.end_run(9, 300);
         assert_eq!(c.run_ended(9), Some(300));
+    }
+
+    #[test]
+    fn quests_of_the_groups_level_first() {
+        let c = Coordinator::default();
+        c.post(9, 1, want(24024, 5, 10.0).map(|w| Want { outleveled: true, ..w }));
+        c.post(9, 2, want(2628, 5, 900.0));
+        assert_eq!(c.driver(9, &[1, 2]), Some(2));
+        // nobody else has a goal: it does
+        c.post(8, 1, want(24024, 5, 10.0).map(|w| Want { outleveled: true, ..w }));
+        assert_eq!(c.driver(8, &[1]), Some(1));
     }
 
     #[test]
