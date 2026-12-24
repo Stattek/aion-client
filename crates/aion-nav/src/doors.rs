@@ -1,7 +1,7 @@
 //! Doors: the turned boxes of the door meshes in the server's geodata, by map and door id.
 //!
 //! The navmesh is built without anything that can despawn, doors included, so paths run through
-//! doorways whether the door is open or not. `aion-nav-build --doors` writes the box around every
+//! doorways whether the door is open or not. `aion-nav-build` writes the box around every
 //! door's mesh (its closed state, `DespawnableType.DOOR_STATE1`; the open state's when the data has
 //! no other) to `<dir>/doors.txt`, one `map id x y z hx hy hz dx dy` per line: its center, half its
 //! size along its own sides, and the direction of the first of them on the ground. Files from before
@@ -195,7 +195,7 @@ fn hull(points: &[[f32; 3]]) -> Vec<[f64; 2]> {
     out
 }
 
-/// Where `aion-nav-build --doors` writes the boxes.
+/// Where `aion-nav-build` writes the boxes.
 pub fn doors_path(dir: &Path) -> PathBuf {
     dir.join("doors.txt")
 }
@@ -219,7 +219,7 @@ pub fn write_doors(dir: &Path, maps: &[(u32, Vec<DoorBox>)]) -> std::io::Result<
     std::fs::create_dir_all(dir)?;
     let path = doors_path(dir);
     let mut w = std::io::BufWriter::new(std::fs::File::create(&path)?);
-    writeln!(w, "# map door x y z hx hy hz dx dy (aion-nav-build --doors)")?;
+    writeln!(w, "# map door x y z hx hy hz dx dy (aion-nav-build)")?;
     for (map, doors) in maps {
         for d in doors {
             let ([x, y, z], [hx, hy, hz], [dx, dy]) = (d.center, d.half, d.dir);
@@ -355,7 +355,7 @@ mod tests {
         write_doors(&dir, &[(300, boxes.clone())]).unwrap();
         assert_eq!(read_doors(&dir).get(&300), Some(&boxes));
         // from before the boxes were turned
-        let old = "# map door minx miny minz maxx maxy maxz (aion-nav-build --doors)\n300 1 10 0 100 10.4 4 104\n300 2 1 2 3\n";
+        let old = "# map door minx miny minz maxx maxy maxz (aion-nav-build)\n300 1 10 0 100 10.4 4 104\n300 2 1 2 3\n";
         std::fs::write(doors_path(&dir), old).unwrap();
         assert_eq!(read_doors(&dir).get(&300), Some(&boxes[..1].to_vec()));
         std::fs::remove_dir_all(&dir).ok();
@@ -376,7 +376,7 @@ mod tests {
             return;
         };
         if door.dir == [1.0, 0.0] {
-            eprintln!("doors.txt is from before 2026-12-24 (make doors), skipping");
+            eprintln!("doors.txt is from before 2026-12-24 (make nav), skipping");
             return;
         }
         let nav = crate::NavMap::new(crate::NavFile::read(&path).unwrap());

@@ -21,7 +21,7 @@
 //! Door states come with SM_GATHERABLE_INFO as doors come into sight (`World::doors`); a door
 //! not seen yet has no say, the bot walks up and looks. What we noted about an instance's doors
 //! goes when we come into it anew (`DoorPlan::stale`). The boxes of the doors' meshes are in
-//! `nav/doors.txt` (`aion-nav-build --doors`); without that file doors are ignored.
+//! `nav/doors.txt` (`aion-nav-build`); without that file doors are ignored.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -367,7 +367,7 @@ mod tests {
         let nav = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav");
         let boxes = aion_nav::doors::read_doors(&nav);
         if boxes.is_empty() {
-            eprintln!("no nav/doors.txt (aion-nav-build --doors), skipping");
+            eprintln!("no nav/doors.txt (aion-nav-build), skipping");
             return;
         }
         let data = aion_data::DoorData::load(&std::path::Path::new(&dir).join("staticdoors/staticdoor_templates.xml")).unwrap();

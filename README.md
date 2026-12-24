@@ -13,7 +13,7 @@ Ghidra project `ghidra_project/aion_4_8.rep` (its own git repo, ignored here; sk
 |---|---|
 | `aion-proto` | Sans-IO: packet reader/writer, login Blowfish/RSA crypto, game XOR stream, opcode encoding, packet builders (`game::cm`) and decoders (`game::sm`, `login`). `game/opcodes.rs` is generated from the server source by `gen_opcodes.py`. |
 | `aion-data` | Loads the server's `static_data`: `skills/skill_templates.xml` (cost, cooldown, cast time, range, chain, weapon, motion) and `skills/motion_times.xml`, and computes skill hit times exactly like the server's `Skill.updateHitTime`. Quests (`quests`): templates (`quest_data.xml`), the NPCs/monsters/items/zones each quest's logic registers (`quest_script_data/*.xml` and the Java handlers in `data/handlers/quest`, plus which NPC a handler checks at which step), NPC spawn spots, NPC templates (with tribe, for which race an NPC serves), zone centers, gatherable materials, kinah shops and crafted items; which SETPRO button a handler takes at which quest var. Travel (`travel`): teleporters, portals, flight paths and windstreams, flying rings, the map list. |
-| `aion-nav` | Navmeshes from the server's geodata (`data/geo`: `models.mesh`, `<map>.geo`, heightmap PNGs) built with rerecast (Recast port) into 60 m tiles, and path/height queries with landmass. Binary `aion-nav-build` writes `<mapId>.nav`. |
+| `aion-nav` | Navmeshes from the server's geodata (`data/geo`: `models.mesh`, `<map>.geo`, heightmap PNGs) built with rerecast (Recast port) into 60 m tiles, and path/height queries with landmass. Binary `aion-nav-build` (`make nav`) writes `<mapId>.nav`, `doors.txt` and `shields.txt`. |
 | `aion-client` | tokio client: `login()` (login server), `Session` (game server: connect, character list/create, enter world, quit), `GameConn` (reader/writer tasks, retail timers), `World` (state from server packets), `movement::Mover` (CM_MOVE along a path of corners, z following the ground), `combat::SkillBook` (skill choice, cooldowns, chains, hit times, server refusals). |
 | `aion-bot` | Runs N bots: auto-created accounts, a character per account, then hunt/wander/idle. |
 | `aion-botview` | The status API's JSON types (`aion-bot --api`), shared by `aion-bot` and `aion-botctl`. |
@@ -30,13 +30,12 @@ doesn't have to be built. The data should match the server the bots play on, so 
 ## Building navmeshes
 
 ```sh
-# the start zones (Poeta, Ishalgen): ~20 s each, ~25-30 MB each
-cargo run --release -p aion-nav --bin aion-nav-build -- \
-  --geo aion-server/game-server/data/geo \
-  --out nav --map 210010000 --map 220010000
-# every map with geodata (155 maps, ~20 min on 4 cores, 1.3 GB): --all (add --skip-existing to resume);
-# --obj <dir> also writes OBJ files to look at
+make nav                    # every missing navmesh (155 maps, ~20 min on 4 cores, 1.3 GB), doors.txt, shields.txt
+make nav MAP=210010000      # one map again (~20 s, 25-30 MB for a start zone)
+make nav REBUILD=1          # all of them again
 ```
+
+This runs `aion-nav-build`, which has the same defaults; `--obj <dir>` also writes OBJ files to look at.
 
 Tiles are built independently, then stitched: each tile's border edges get the neighbour's split points
 and both take the same heights, because landmass only links tiles whose edges match in 3D. Doors and other

@@ -86,7 +86,7 @@ Bot behaviour still to build, in order.
      transports: the Abyss landings' teleporters to the Shards of Latesran; those into a
      fortress only for the race that holds it). Data test: from Teminon and Primum to all three
      lower fortresses in 2-5 flights, 6-14 min.
-   - Fortress shields (`make shields` writes `nav/shields.txt`: the meshes with material 11 in
+   - Fortress shields (`make nav` writes `nav/shields.txt`: the meshes with material 11 in
      the geodata, as the server's `SiegeShield`): flights and walks never go through the
      shield of a fortress our race doesn't hold. The shield is the dome over the walls, not
      the FORT zone (that takes in the whole island).
@@ -99,7 +99,7 @@ Bot behaviour still to build, in order.
    - They leave when the siege is over or the fortress is theirs, after 5 deaths, or after 20 min
      at the fortress with nothing to attack, and don't join that fortress again for 70 min (5 min when
      they found no way to the Abyss).
-   - `--siege-first` (`make run-siege`): the first bot joins any siege going on (upper fortresses
+   - `--siege-first` (`make run FIRST=siege`): the first bot joins any siege going on (upper fortresses
      too, any level), its group with it. Gates (5.6 M HP) aren't scaled by the siege HP settings
      (`gameserver.siege.health.multiplier.fortress` scales only LEGENDARY bosses): `//damage` a
      gate to test.
@@ -136,7 +136,7 @@ Bot behaviour still to build, in order.
      instance with any group size, fight and heal there, revive at the start, and leave when
      the player does (exit portal, else the leave button). A refusal at the door: they wait
      outside and whisper, trying again when the player changes map or after 5 minutes.
-   - `--instance-first` (`make run-instance`): the first bot gets a party for the nearest group
+   - `--instance-first` (`make run FIRST=instance`): the first bot gets a party for the nearest group
      instance of its level and leads it in without a quest, hunts there up to 10 minutes.
    - Entries: the server tells each player how many entries of every instance are used and
      when the count resets (SM_INSTANCE_INFO: all at login, a member's when they go in, the whole
@@ -202,7 +202,7 @@ Bot behaviour still to build, in order.
     - Masters: at 99/199/299 the next grade is bought (17 000 / 115 000 / 460 000 kinah, with
       twice the price on hand) from the master in Sanctum or Pandaemonium: when the bot is on that
       map anyway, else one trip per 2 hours. The same errand learns aethertapping and the bot's
-      craft (3 500 each, Daevas from level 10). `--train-first` (`make run-train`) sends the first
+      craft (3 500 each, Daevas from level 10). `--train-first` (`make run FIRST=train`) sends the first
       bot at once.
     - Aethertapping (`--aethertap`): aether hangs in the air. For the skill and for [Gather]
       quests the bot takes off inside a fly area when its flight time covers the flight, the
@@ -216,7 +216,7 @@ Bot behaviour still to build, in order.
       that failed crafts left without materials is given up and taken again after 10 minutes.
       Handing an order in takes it again in the same talk; untouched, it is given back when a
       higher order is due or the visit's 5 are done.
-      `--craft-first` (`make run-craft`) sends the first bot to its master's map at once.
+      `--craft-first` (`make run FIRST=craft`) sends the first bot to its master's map at once.
     - Fixed 2026-11-15: an order whose master or tool is out of reach is shelved like any quest
       and then left for 10 minutes (it used to come back on every step: 115 tries in one run),
       and Ascension, the Abyss entry quests and a player's unlock chain go before work orders
@@ -229,7 +229,7 @@ Bot behaviour still to build, in order.
     level 30 up are on the bots' way, Nochsana and Fire Temple have none)
     - Why: the navmesh is built without door meshes (they can despawn), and the server lets a
       character walk through a closed door, so bots walked through doors no player could pass.
-    - `make doors` (part of `make nav`) writes `nav/doors.txt`: the box of every door mesh in the
+    - `make nav` writes `nav/doors.txt`: the box of every door mesh in the
       geodata, 858 of the 889 doors in `staticdoor_templates.xml` (63 maps, all but one
       instances). Without the file the bots ignore doors and say so once.
     - Door states come as the doors come into sight (SM_GATHERABLE_INFO: 9 open, 10 closed) and
@@ -264,7 +264,7 @@ Bot behaviour still to build, in order.
       something else gives 25 % more; a hunting spot at least 5 minutes or until the level-up.
     - Bots know their experience now (SM_STATUPDATE_EXP): every 5 minutes each logs its level,
       experience per hour (run and last 10 minutes), damage per second and what it is doing; the
-      status line has `xp=`. `make audit-xp LEVEL=20` prints the estimates without a run.
+      status line has `xp=`. `make audit LEVEL=20` prints the estimates without a run.
     - Not done: repeatable quests; hunting in instances; spots on other maps than the bot's;
       bots sharing a spot (nothing spreads them out); the experience split in groups (the
       driver's choice leads, as for all quests); repose energy; real respawn times (90 s guessed).
@@ -337,7 +337,7 @@ Bot behaviour still to build, in order.
       tougher: 62 quests that aren't group quests otherwise) wait for a group of two or more
       and are recruited for like `[Group]` quests, while the bot is less than 6 levels above
       the elites; with `--no-instances` they are played as before.
-    - `--elite-first` (`make run-elite`): the first bot recruits a group at once and takes it
+    - `--elite-first` (`make run FIRST=elite`): the first bot recruits a group at once and takes it
       to the nearest ELITE of its level (3 below to 1 above) on the map.
     - Not done: ground effects and frontal attacks; a healer that gets the monster's attention
       doesn't run to the tank; the puller doesn't use a ranged pull or a taunt first; packs
@@ -429,7 +429,7 @@ Bot behaviour still to build, in order.
       spawns unreachable from the city: the arena (now by teleport), a district at z 209.8
       (x 1296-1383), the museum (z 206), the Abyss gate guards (z 231.8). Not looked at yet;
       the bot's straight-stretch fallback stays for them.
-    - Not done: `make nav-pieces` over all maps; the other capitals' unreachable spawns.
+    - Not done: navmesh pieces over all maps; the other capitals' unreachable spawns.
 21. **Bugs from the run of 2026-11-22** (logs/aion-bots-20261122-193811.log: 87 bots, 2 h 33 min,
     219 quests and 16 levels in all; most bots ended at the level they started). Most costly first.
     1. Aethertechs (class 13, RIDER) never ride their mech. Most of their skills have
@@ -1180,7 +1180,7 @@ Bot behaviour still to build, in order.
     1. **A step back is no progress** (`quests.rs` `progressed`, `stepped_back`): the shelving and failures stay. `QuestChanged` carries
        the state before. Not for Ascension. A few handlers go forward to a lower step (1929: 97 -> 8, 2900, 1002, 2002): shelved just
        then, they stay so until it runs out.
-    2. **Doors' boxes are turned with them** (`aion-nav` `doors.rs`; `make doors`, new format, the old one still loads, but a bot built
+    2. **Doors' boxes are turned with them** (`aion-nav` `doors.rs`; `make nav`, new format, the old one still loads, but a bot built
        before this ignores the new file). Door 2 is a slab of 15.3 x 2.1 m that took 12.6 x 12.3 m, the key's carrier (216967) inside.
        Paths are followed along the ground at a door (`crossed_along`): on slopes the straight line between corners passed over it.
        Compared on 19,703 routes from 12-45 m around 417 doors: every crossing found before is still found, 497 more.

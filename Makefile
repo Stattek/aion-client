@@ -1,5 +1,6 @@
 # Build, test and run the bots against the Beyond Aion server.
-# Override any variable on the command line, e.g. `make run BOTS=400-402 DURATION=600`.
+# `make help` lists the recipes. The defaults below are meant to be right as they are; override any of
+# them on the command line, e.g. `make run BOTS=400-402 DURATION=600`.
 
 CARGO       ?= $(HOME)/.cargo/bin/cargo
 # the deployed server's data if it is on this machine (it matches what the bots play on), else the
@@ -58,7 +59,17 @@ WATCH_EVERY_MS ?= 1000
 MAPS        ?= maps
 # 0: `make maps` only uses the pictures already there
 DOWNLOAD    ?= 1
+# testing: what the first bot does at once, one or more of recruit, bind, sell, broker, escape, siege,
+# train, craft, instance, elite (`make run FIRST=siege`; `aion-bot --help` on --<name>-first)
+FIRST       ?=
+# any other aion-bot flags
 EXTRA       ?=
+# `make nav`: only the navmeshes of these maps, built again (MAP=210010000 or MAP="210010000 220010000")
+MAP         ?=
+# `make nav REBUILD=1`: every navmesh again, not only the missing ones
+REBUILD     ?= 0
+# `make audit LEVEL=20`: experience estimates at this level, not quest coverage
+LEVEL       ?=
 RUST_LOG    ?= info,aion_bot=debug
 # memory guards: the bot's own watchdog, and a hard address-space cap from the kernel
 MAX_RSS_MB  ?= 3000
@@ -72,105 +83,52 @@ CHAT_FLAG := $(if $(filter 1,$(CHAT)),--chat,)
 PROFESSION_FLAGS := $(if $(filter 1,$(GATHER)),--gather,) $(if $(filter 1,$(AETHERTAP)),--aethertap,) $(if $(filter 1,$(CRAFT)),--craft,)
 INSTANCE_FLAG := $(if $(filter 1,$(INSTANCES)),--instances,--no-instances)
 PVP_FLAG := --pvp $(if $(filter 1,$(PVP)),defend,$(if $(filter-out 0,$(PVP)),$(PVP),off))
+FIRST_FLAGS := $(patsubst %,--%-first,$(FIRST))
 API_FLAG := $(if $(API),--api $(API),)
 BOT = ./target/release/aion-bot
 BOTCTL = ./target/release/aion-botctl
 export AION_STATIC_DATA = $(STATIC_DATA)
 export AION_GEO = $(SERVER_DATA)/geo
 
-.PHONY: maps doors shields help build test watch run run-group run-broker run-escape run-siege run-train run-craft run-instance run-elite audit audit-xp nav
+.PHONY: help build test run watch nav maps audit clean-logs
 
-help:
-	@echo "make build      release build of the bot"
-	@echo "make test       unit tests + server-data tests (AION_STATIC_DATA=$(STATIC_DATA))"
-	@echo "make run        run BOTS=$(BOTS) for DURATION=$(DURATION) s, log to aion-bots-<time>.log (CHAT=0: no small talk)"
-	@echo "make run-group  same, with --recruit-first (the first bot recruits a group at once)"
-	@echo "make run-broker same, with --broker-first (the first bot goes to a broker at once, travelling to a map with one)"
-	@echo "make run-escape same, with --escape-first (the first bot casts Return, or Escape, to its obelisk at once)"
-	@echo "make run-siege  same, with --siege-first (the first bot and its group join any siege going on: //siege start <id>)"
-	@echo "make run-train  same, with --train-first (the first bot goes to a master for a gathering skill or its craft at once)"
-	@echo "make run-craft  same, with --craft-first (the first bot goes to its craft's master for work orders at once)"
-	@echo "make run-elite    same, with --elite-first (the first bot recruits a group and takes it to the nearest ELITE of its level; the party's tank pulls)"
-	@echo "make run-instance same, with --instance-first (the first bot gets a party for the nearest group instance of its level and leads it in)"
-	@echo "make watch      live view of a running \`make run\` (aion-botctl on API=$(API)): bots, their stats, buffs, tasks, time spent; see crates/aion-botctl/README.md"
-	@echo "make maps       the maps behind the bots in its World tab, from the images in $(MAPS)/images; downloads the missing ones (DOWNLOAD=0: doesn't)"
-	@echo "make audit      per-race quest coverage report"
-	@echo "make nav        build missing navmeshes into $(NAV)/ (all maps: ~20 min, 1.3 GB), and doors.txt"
-	@echo "make doors      only $(NAV)/doors.txt: the boxes of every door in the geodata (a second; bots ignore doors without it)"
-	@echo "make shields    only $(NAV)/shields.txt: the fortress shield meshes in the geodata (bots fly through shields without it)"
-	@echo "Test flags for the first bot via EXTRA, e.g. EXTRA=--sell-first (sell now), --bind-first, --recruit-first, --broker-first, --escape-first, --siege-first, --train-first, --craft-first, --instance-first, --elite-first."
-	@echo "Group instances and [Group] quests: INSTANCES=$(INSTANCES) (parties of 3+ bots; 0 turns it off, bots still follow a player who leads them into an instance)."
-	@echo "Loot rolls in a player's party: PLAYER_LOOT=$(PLAYER_LOOT) (pass, wanted or roll)."
-	@echo "PvP: PVP=$(PVP) (0 or off: never fight players, run from them; 1 or defend: fight attacking players of the other race when the odds are good; pvp: attack the ones in sight too; mixed: each bot defend or pvp, a party as its leader)."
-	@echo "Gathering and crafting: GATHER=$(GATHER) (essencetapping along the way), AETHERTAP=$(AETHERTAP) (aether in the air), CRAFT=$(CRAFT) (a craft, its quests, work orders); 0 turns one off."
-	@echo "Logins are STAGGER_MS=$(STAGGER_MS) ms apart; broker listings nobody undercuts: merchant price x BROKER_PRICE_FACTOR=$(BROKER_PRICE_FACTOR)."
-	@echo "Runtime worker threads: THREADS=$(THREADS) (default: CPU cores)."
+help: ## this list
+	@awk -F ':[^#]*## ' '/^[a-z-]+:.*## / { printf "make %-11s %s\n", $$1, $$2 }' Makefile
+	@echo
+	@echo "Most used options (all of them, with their defaults: top of the Makefile):"
+	@echo "  BOTS=$(BOTS)  DURATION=$(DURATION) (seconds, 0: until Ctrl-C)"
+	@echo "  FIRST=<what>  the first bot does it at once: recruit bind sell broker escape siege train craft instance elite"
+	@echo "  PVP=$(PVP)  (0 off, 1 defend, pvp, mixed)   PLAYER_LOOT=$(PLAYER_LOOT)  (pass, wanted, roll)"
+	@echo "  CHAT=$(CHAT) GATHER=$(GATHER) AETHERTAP=$(AETHERTAP) CRAFT=$(CRAFT) INSTANCES=$(INSTANCES)  (1 on, 0 off)"
+	@echo "  EXTRA=<flags>  any other aion-bot flags"
+	@echo "Server data: $(SERVER_DATA)"
 	@echo "Run one bot process at a time; RUST_LOG=info,aion_client=trace logs every packet."
 
-build:
+build: ## release build of the bot and the viewer
 	$(CARGO) build --release -p aion-bot -p aion-botctl
 
-test:
+test: ## unit tests and the checks against the server data
 	$(CARGO) test --release --workspace
 
-$(LOG_DIR):
-	mkdir -p "$(LOG_DIR)"
-
-clean-logs:
-	rm -rf "$(LOG_DIR)"
-
-run: build $(LOG_DIR)
+run: build ## run the bots, log to logs/ (FIRST=siege etc.: a test for the first bot)
+	@mkdir -p $(LOG_DIR)
 	RUST_LOG=$(RUST_LOG) TOKIO_WORKER_THREADS=$(THREADS) prlimit --as=$(AS_LIMIT) $(BOT) --login $(LOGIN) --bots $(BOTS) \
 		--behavior $(BEHAVIOR) --quests $(QUESTS) --nav $(NAV) --data $(STATIC_DATA) \
 		--duration $(DURATION) --max-rss-mb $(MAX_RSS_MB) --stagger-ms $(STAGGER_MS) \
-		--broker-price-factor $(BROKER_PRICE_FACTOR) --broker-relist-hours $(BROKER_RELIST_HOURS) --broker-relist-percent $(BROKER_RELIST_PERCENT) $(CHAT_FLAG) $(PROFESSION_FLAGS) $(INSTANCE_FLAG) $(PVP_FLAG) $(API_FLAG) --player-loot $(PLAYER_LOOT) $(EXTRA) 2>&1 | tee "$(LOG_DIR)/$(LOG)"
+		--broker-price-factor $(BROKER_PRICE_FACTOR) --broker-relist-hours $(BROKER_RELIST_HOURS) --broker-relist-percent $(BROKER_RELIST_PERCENT) $(CHAT_FLAG) $(PROFESSION_FLAGS) $(INSTANCE_FLAG) $(PVP_FLAG) $(API_FLAG) --player-loot $(PLAYER_LOOT) $(FIRST_FLAGS) $(EXTRA) 2>&1 | tee "$(LOG_DIR)/$(LOG)"
 
-# the World tab's map pictures, from the images in $(MAPS)/images, the missing ones downloaded (crates/aion-botctl/README.md)
-maps:
-	$(CARGO) run --release -p aion-botctl --bin aion-map-images -- --images $(MAPS)/images --out $(MAPS) $(if $(filter 0,$(DOWNLOAD)),--no-download)
-
-# in a second terminal while `make run` is going
-watch:
+watch: ## live view of a running `make run`, in a second terminal (crates/aion-botctl/README.md)
 	$(CARGO) build --release -p aion-botctl
 	$(BOTCTL) --api $(API) --every-ms $(WATCH_EVERY_MS) --maps $(MAPS)
 
-run-group:
-	$(MAKE) run EXTRA="--recruit-first $(EXTRA)"
+nav: ## what the bots need to find their way: missing navmeshes (all: ~20 min, 1.3 GB), doors, fortress shields
+	$(CARGO) run --release -p aion-nav --bin aion-nav-build -- --geo $(SERVER_DATA)/geo --out $(NAV) $(addprefix --map ,$(MAP)) $(if $(filter 1,$(REBUILD)),--rebuild)
 
-run-broker:
-	$(MAKE) run EXTRA="--broker-first $(EXTRA)"
+maps: ## map pictures for the viewer's World tab, missing images downloaded (DOWNLOAD=0: not)
+	$(CARGO) run --release -p aion-botctl --bin aion-map-images -- --images $(MAPS)/images --out $(MAPS) $(if $(filter 0,$(DOWNLOAD)),--no-download)
 
-run-escape:
-	$(MAKE) run EXTRA="--escape-first $(EXTRA)"
+audit: build ## quest coverage per race; LEVEL=20: what quests and hunting spots give per hour at that level
+	$(BOT) $(if $(LEVEL),--audit-xp --level $(LEVEL),--audit-quests --nav $(NAV)) --data $(STATIC_DATA)
 
-run-siege:
-	$(MAKE) run EXTRA="--siege-first $(EXTRA)"
-
-run-train:
-	$(MAKE) run EXTRA="--train-first $(EXTRA)"
-
-run-craft:
-	$(MAKE) run EXTRA="--craft-first $(EXTRA)"
-
-run-instance:
-	$(MAKE) run EXTRA="--instance-first $(EXTRA)"
-
-run-elite:
-	$(MAKE) run EXTRA="--elite-first $(EXTRA)"
-
-audit: build
-	$(BOT) --audit-quests --nav $(NAV) --data $(STATIC_DATA)
-
-# what `QUESTS=fastest` thinks quests and hunting spots give per hour: `make audit-xp LEVEL=20`
-LEVEL ?= 10
-audit-xp: build
-	$(BOT) --audit-xp --level $(LEVEL) --data $(STATIC_DATA)
-
-nav: doors shields
-	$(CARGO) run --release -p aion-nav --bin aion-nav-build -- --geo $(SERVER_DATA)/geo --out $(NAV) --all --skip-existing
-
-doors:
-	$(CARGO) run --release -p aion-nav --bin aion-nav-build -- --geo $(SERVER_DATA)/geo --out $(NAV) --doors
-
-shields:
-	$(CARGO) run --release -p aion-nav --bin aion-nav-build -- --geo $(SERVER_DATA)/geo --out $(NAV) --shields
+clean-logs: ## delete logs/
+	rm -rf "$(LOG_DIR)"

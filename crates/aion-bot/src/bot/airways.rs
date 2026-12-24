@@ -483,7 +483,7 @@ mod tests {
             return;
         };
         let Some(shields) = shields.get(&map) else {
-            eprintln!("no nav/shields.txt (aion-nav-build --shields), skipping");
+            eprintln!("no nav/shields.txt (aion-nav-build), skipping");
             return;
         };
         let data = aion_data::GameData::load(std::path::Path::new(&dir)).unwrap();

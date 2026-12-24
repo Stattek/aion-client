@@ -257,12 +257,12 @@ impl NavRegistry {
         Self { dir, maps: Mutex::new(HashMap::new()), doors: std::sync::OnceLock::new(), shields: std::sync::OnceLock::new() }
     }
 
-    /// The boxes of a map's doors (`aion-nav-build --doors`); none when that file is missing.
+    /// The boxes of a map's doors (`aion-nav-build`); none when that file is missing.
     pub fn doors(&self, map_id: u32) -> &[crate::doors::DoorBox] {
         let all = self.doors.get_or_init(|| {
             let doors = crate::doors::read_doors(&self.dir);
             if doors.is_empty() {
-                warn!(dir = %self.dir.display(), "no doors.txt (aion-nav-build --doors): doors are ignored");
+                warn!(dir = %self.dir.display(), "no doors.txt (aion-nav-build): doors are ignored");
             } else {
                 info!(maps = doors.len(), doors = doors.values().map(Vec::len).sum::<usize>(), "door boxes loaded");
             }
@@ -271,12 +271,12 @@ impl NavRegistry {
         all.get(&map_id).map_or(&[], Vec::as_slice)
     }
 
-    /// A map's fortress shields (`aion-nav-build --shields`); none when that file is missing.
+    /// A map's fortress shields (`aion-nav-build`); none when that file is missing.
     pub fn shields(&self, map_id: u32) -> &[crate::shields::Shield] {
         let all = self.shields.get_or_init(|| {
             let shields = crate::shields::read_shields(&self.dir);
             if shields.is_empty() {
-                warn!(dir = %self.dir.display(), "no shields.txt (aion-nav-build --shields): fortress shields are unknown");
+                warn!(dir = %self.dir.display(), "no shields.txt (aion-nav-build): fortress shields are unknown");
             } else {
                 info!(maps = shields.len(), shields = shields.values().map(Vec::len).sum::<usize>(), "fortress shields loaded");
             }

@@ -2,7 +2,7 @@
 //!
 //! While a fortress is under its shield, a player of another race whose movement crosses one
 //! of these meshes dies (`CollisionDieActor`). The navmesh knows nothing of them, so
-//! `aion-nav-build --shields` writes their triangles to `<dir>/shields.txt`, one
+//! `aion-nav-build` writes their triangles to `<dir>/shields.txt`, one
 //! `map shield x0 y0 z0 x1 y1 z1 x2 y2 z2` per line (`shield`: a running number per map), and
 //! the bots test their flights and walks against them.
 
@@ -103,7 +103,7 @@ fn segment_hits(a: [f32; 3], b: [f32; 3], t: &[[f32; 3]; 3]) -> bool {
     (0.0..=1.0).contains(&k)
 }
 
-/// Where `aion-nav-build --shields` writes the triangles.
+/// Where `aion-nav-build` writes the triangles.
 pub fn shields_path(dir: &Path) -> PathBuf {
     dir.join("shields.txt")
 }
@@ -112,7 +112,7 @@ pub fn write_shields(dir: &Path, maps: &[(u32, Vec<Shield>)]) -> std::io::Result
     std::fs::create_dir_all(dir)?;
     let path = shields_path(dir);
     let mut w = std::io::BufWriter::new(std::fs::File::create(&path)?);
-    writeln!(w, "# map shield x0 y0 z0 x1 y1 z1 x2 y2 z2 (aion-nav-build --shields)")?;
+    writeln!(w, "# map shield x0 y0 z0 x1 y1 z1 x2 y2 z2 (aion-nav-build)")?;
     for (map, shields) in maps {
         for (i, s) in shields.iter().enumerate() {
             for t in &s.triangles {
