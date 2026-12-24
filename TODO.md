@@ -1143,7 +1143,11 @@ Bot behaviour still to build, in order.
     server's north/south and east/west zone names). Tested with made-up bots and a fake API, NOT yet with real ones.
     Since then (the user, 2026-12-23): the game's own maps in faint ASCII behind the bots, `b` for the navmesh as before. Pictures
     from aion.fandom.com, placed by `map-images.json` (checked against navmeshes and zone names), made by `make maps` into `maps/`
-    (not in git; it downloads the pictures that aren't in `maps/images`). Missing: Cloister of Kaisinel, Convent of Marchutan. Pandaemonium is a drawn map: a zone map would be better.
+    (not in git; it downloads the pictures that aren't in `maps/images`). 56 instance maps have pictures since 2026-12-24 (placed by their navmeshes and
+    the server's spawns). Missing, nothing on the wiki: Cloister of Kaisinel, Convent of Marchutan, both Underground Arenas, Space of
+    Destiny, Sliver of Darkness, Adma, Indratu, Esoterrace, Shadow Court, Padmarashka's Cave, the crucibles and arenas. Raksang's picture there
+    is of the old instance, not Raksang Ruins. Pandaemonium is a drawn map: a zone map would be better. (aiondb.wiki has zone maps, but its
+    terms forbid scripts and copying.)
     Then (the user, 2026-12-23): the maps in their own colors, and Reshanta a layer at a time (lower, core, upper; `z`, `Layer::of` in
     `world.rs` by height, checked against the server's spawns). The core's picture is a drawn one of 2010: later ones only show its ice.
     `make maps` has to run again after this: the viewer ignores the older grids without color.

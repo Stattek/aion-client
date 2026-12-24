@@ -190,7 +190,8 @@ in `maps/images` and add an entry:
 - `north_west` and `size`: the game coordinates (x, y) of the crop's north-west corner, and its meters
   south and east. The game's full zone maps are `[0, 0]` and the map's size.
 - `layer`: `lower`, `core` or `upper`, for Reshanta only.
-- `hide` (icons, like `crop`), `outline` (corners of a map drawn on paper), `turned` (south is up) and
+- `hide` (icons, like `crop`), `outline` (corners of a map drawn on paper), `turned` (degrees to turn it
+  clockwise to have north up: 90, 180 or 270; `size` is of the turned picture) and
   `blue_sky` (Reshanta) are optional.
 
 ## Filter line

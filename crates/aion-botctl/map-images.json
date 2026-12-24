@@ -1,5 +1,5 @@
 [
-  {"maps": [110010000], "name": "Sanctum", "north_west": [1176, 1158], "size": [1122, 1135], "turned": true, "image":
+  {"maps": [110010000], "name": "Sanctum", "north_west": [1176, 1158], "size": [1122, 1135], "turned": 180, "image":
       {"file": "Sanctum.png", "source": "https://static.wikia.nocookie.net/aion/images/c/c7/Sanctum.png/revision/latest?format=original", "crop": [3, 3, 623, 616], "hide": []}},
   {"maps": [110070000], "name": "Kaisinel Academy", "north_west": [425, 193], "size": [189, 163], "image":
       {"file": "Kaisinel_Academy.png", "source": "https://static.wikia.nocookie.net/aion/images/9/99/Map_of_Kaisenel_Academy.png/revision/latest?format=original", "crop": [0, 0, 498, 577], "hide": [[57, 180, 91, 214], [57, 234, 91, 268], [121, 418, 155, 452], [211, 420, 245, 454], [121, 506, 155, 540], [159, 517, 201, 559], [211, 515, 245, 549], [187, 46, 207, 66], [170, 162, 187, 179], [172, 189, 189, 206], [187, 301, 205, 318]]}},
@@ -52,5 +52,87 @@
   {"maps": [700010000], "name": "Oriel", "north_west": [0, 0], "size": [3072, 3072], "image":
       {"file": "Oriel.jpg", "source": "https://static.wikia.nocookie.net/aion/images/3/30/OrielMap.jpg/revision/latest?format=original", "crop": [2, 2, 598, 597], "hide": []}},
   {"maps": [710010000], "name": "Pernon", "north_west": [0, 0], "size": [3072, 3072], "image":
-      {"file": "Pernon.jpg", "source": "https://static.wikia.nocookie.net/aion/images/2/23/PernonMap.jpg/revision/latest?format=original", "crop": [2, 2, 598, 598], "hide": []}}
+      {"file": "Pernon.jpg", "source": "https://static.wikia.nocookie.net/aion/images/2/23/PernonMap.jpg/revision/latest?format=original", "crop": [2, 2, 598, 598], "hide": []}},
+  {"maps": [300030000], "name": "Nochsana Training Camp", "north_west": [106, 107], "size": [508, 676], "image":
+      {"file": "Noch_map.png", "source": "https://static.wikia.nocookie.net/aion/images/3/37/Noch_map.png/revision/latest?format=original", "crop": [3, 0, 625, 467], "hide": []}},
+  {"maps": [300040000], "name": "Dark Poeta", "north_west": [0, 0], "size": [1536, 1536], "image":
+      {"file": "DP_Map.png", "source": "https://static.wikia.nocookie.net/aion/images/a/a1/DP_Map.png/revision/latest?format=original", "crop": [3, 3, 621, 620], "hide": []}},
+  {"maps": [300050000], "name": "Asteria Chamber", "north_west": [402, 421], "size": [297, 294], "image":
+      {"file": "Asteria_Chamber_map.png", "source": "https://static.wikia.nocookie.net/aion/images/1/15/Asteria_Chamber_map.png/revision/latest?format=original", "crop": [6, 7, 467, 473], "hide": []}},
+  {"maps": [300060000], "name": "Sulfur Tree Nest", "north_west": [367, 328], "size": [188, 270], "turned": 90, "image":
+      {"file": "Sulfur_Tree_Nest_radar_map.png", "source": "https://static.wikia.nocookie.net/aion/images/4/43/Sulfur_Tree_Nest_radar_map.png/revision/latest?format=original", "crop": [0, 0, 196, 281], "hide": []}},
+  {"maps": [300070000], "name": "Chamber of Roah", "north_west": [296, 327], "size": [426, 422], "image":
+      {"file": "CoR_map.png", "source": "https://static.wikia.nocookie.net/aion/images/5/5e/CoR_map.png/revision/latest?format=original", "crop": [6, 8, 468, 474], "hide": []}},
+  {"maps": [300080000, 300700000], "name": "Left Wing Chamber", "north_west": [169, 397], "size": [629, 379], "image":
+      {"file": "Left_Wing_Chamber_radar_map.png", "source": "https://static.wikia.nocookie.net/aion/images/f/f6/Left_Wing_Chamber_radar_map.png/revision/latest?format=original", "crop": [0, 0, 391, 649], "hide": [[6, 51, 24, 69], [28, 42, 48, 62], [41, 61, 59, 79], [95, 21, 113, 39], [231, 12, 249, 30], [340, 42, 358, 60]]}},
+  {"maps": [300090000], "name": "Right Wing Chamber", "north_west": [145, 102], "size": [238, 300], "turned": 270, "image":
+      {"file": "Right_Wing_Chamber_radar_map.png", "source": "https://static.wikia.nocookie.net/aion/images/e/e4/Right_Wing_Chamber_radar_map.png/revision/latest?format=original", "crop": [0, 0, 247, 312], "hide": []}},
+  {"maps": [300100000], "name": "Steel Rake", "north_west": [212, 326], "size": [646, 380], "image":
+      {"file": "Steel_Rake_Instance_Map.png", "source": "https://static.wikia.nocookie.net/aion/images/5/57/Steel_Rake_Instance_Map.png/revision/latest?format=original", "crop": [0, 0, 334, 567], "hide": [[112, 109, 136, 132]]}},
+  {"maps": [300110000, 300210000, 300440000], "name": "Dredgion", "north_west": [0, 0], "size": [1024, 1024], "image":
+      {"file": "Dredgion_map_0.png", "source": "https://static.wikia.nocookie.net/aion/images/9/9c/Dredgion_map-0.png/revision/latest?format=original", "crop": [6, 8, 470, 474], "hide": []}},
+  {"maps": [300120000, 301240000, 301280000], "name": "Kysis Barracks", "north_west": [282, 85], "size": [447, 862], "image":
+      {"file": "Kysis_Barracks_map.png", "source": "https://static.wikia.nocookie.net/aion/images/1/10/Kysis_Barracks_map.png/revision/latest?format=original", "crop": [0, 0, 1342, 695], "hide": []}},
+  {"maps": [300130000, 301250000, 301290000], "name": "Miren Barracks", "north_west": [377, 94], "size": [295, 822], "image":
+      {"file": "Miren_Barracks_map.png", "source": "https://static.wikia.nocookie.net/aion/images/3/37/Miren_Barracks_map.png/revision/latest?format=original", "crop": [0, 0, 1278, 459], "hide": []}},
+  {"maps": [300140000, 301260000, 301300000], "name": "Krotan Barracks", "north_west": [306, 73], "size": [410, 854], "image":
+      {"file": "Krotan_Barracks_map.png", "source": "https://static.wikia.nocookie.net/aion/images/1/18/Krotan_Barracks_map.png/revision/latest?format=original", "crop": [0, 0, 1334, 640], "hide": []}},
+  {"maps": [300150000], "name": "Udas Temple", "north_west": [316, 186], "size": [639, 639], "image":
+      {"file": "Upper_Udas_radar_map.png", "source": "https://static.wikia.nocookie.net/aion/images/2/28/Upper_Udas_radar_map.png/revision/latest?format=original", "crop": [0, 0, 640, 640], "hide": []}},
+  {"maps": [300160000], "name": "Lower Udas Temple", "north_west": [315, 217], "size": [1658, 1658], "image":
+      {"file": "Lower_Udas_radar_map.png", "source": "https://static.wikia.nocookie.net/aion/images/c/ca/Lower_Udas_radar_map.png/revision/latest?format=original", "crop": [0, 0, 1664, 1664], "hide": []}},
+  {"maps": [300170000], "name": "Beshmundir Temple", "north_west": [0, 0], "size": [2048, 2048], "image":
+      {"file": "BT_map.png", "source": "https://static.wikia.nocookie.net/aion/images/3/3c/BT_map.png/revision/latest?format=original", "crop": [7, 10, 471, 476], "hide": []}},
+  {"maps": [300190000], "name": "Taloc's Hollow", "north_west": [16, 188], "size": [724, 971], "image":
+      {"file": "Taloc_s_Hallow_Map.png", "source": "https://static.wikia.nocookie.net/aion/images/c/c6/Taloc%27s_Hallow_Map.png/revision/latest?format=original", "crop": [0, 0, 549, 409], "hide": [[194, 76, 218, 98]]}},
+  {"maps": [300200000], "name": "Haramel", "north_west": [0, 0], "size": [512, 512], "image":
+      {"file": "Haramel.png", "source": "https://static.wikia.nocookie.net/aion/images/2/22/Haramel.png/revision/latest?format=original", "crop": [0, 0, 483, 438], "hide": []}},
+  {"maps": [300220000, 300600000], "name": "Abyssal Splinter", "north_west": [0, 0], "size": [1024, 1024], "image":
+      {"file": "AS_map.png", "source": "https://static.wikia.nocookie.net/aion/images/1/1e/AS_map.png/revision/latest?format=original", "crop": [6, 9, 469, 477], "hide": []}},
+  {"maps": [300230000], "name": "Kromede's Trial", "north_west": [158, 91], "size": [642, 849], "image":
+      {"file": "KT.png", "source": "https://static.wikia.nocookie.net/aion/images/0/07/KT.png/revision/latest?format=original", "crop": [0, 0, 728, 551], "hide": []}},
+  {"maps": [300240000], "name": "Aturam Sky Fortress", "north_west": [92, 24], "size": [854, 965], "image":
+      {"file": "Aturam_map.png", "source": "https://static.wikia.nocookie.net/aion/images/d/db/Aturam_map.png/revision/latest?format=original", "crop": [2, 0, 613, 541], "hide": []}},
+  {"maps": [300280000, 300620000], "name": "Rentus Base", "north_west": [43, 103], "size": [676, 669], "image":
+      {"file": "RBPU.png", "source": "https://static.wikia.nocookie.net/aion/images/4/45/RBPU.png/revision/latest?format=original", "crop": [6, 8, 468, 475], "hide": []}},
+  {"maps": [300460000], "name": "Steel Rake Cabin", "north_west": [168, 275], "size": [638, 448], "image":
+      {"file": "Steel_Rake_Cabin.png", "source": "https://static.wikia.nocookie.net/aion/images/b/b5/Steel_Rake_Cabin.png/revision/latest?format=original", "crop": [0, 0, 433, 617], "hide": [[212, 54, 237, 80]]}},
+  {"maps": [300480000], "name": "Sealed Danuar Mysticarium", "north_west": [0, 0], "size": [768, 768], "image":
+      {"file": "DM_map.png", "source": "https://static.wikia.nocookie.net/aion/images/2/2e/DM_map.png/revision/latest?format=original", "crop": [3, 3, 471, 470], "hide": []}},
+  {"maps": [300510000], "name": "Tiamat Stronghold", "north_west": [455, 176], "size": [1349, 1338], "image":
+      {"file": "TSm.png", "source": "https://static.wikia.nocookie.net/aion/images/5/56/TSm.png/revision/latest?format=original", "crop": [0, 4, 464, 472], "hide": []}},
+  {"maps": [300520000, 300630000], "name": "Dragon Lord's Refuge", "north_west": [329, 334], "size": [377, 375], "image":
+      {"file": "DLR_Waiting_Room.png", "source": "https://static.wikia.nocookie.net/aion/images/c/c9/DLR_Waiting_Room.png/revision/latest?format=original", "crop": [2, 4, 467, 471], "hide": []}},
+  {"maps": [300540000], "name": "The Eternal Bastion", "north_west": [0, 0], "size": [1024, 1024], "image":
+      {"file": "Eternal_Bastion_map.png", "source": "https://static.wikia.nocookie.net/aion/images/c/c7/Eternal_Bastion_map.png/revision/latest?format=original", "crop": [6, 7, 469, 474], "hide": []}},
+  {"maps": [300590000, 301320000], "name": "Ophidan Bridge", "north_west": [185, 184], "size": [671, 664], "image":
+      {"file": "OBm.png", "source": "https://static.wikia.nocookie.net/aion/images/1/12/OBm.png/revision/latest?format=original", "crop": [4, 6, 466, 472], "hide": []}},
+  {"maps": [300800000], "name": "Infinity Shard", "north_west": [65, 81], "size": [124, 123], "image":
+      {"file": "IS_map.png", "source": "https://static.wikia.nocookie.net/aion/images/f/f3/IS_map.png/revision/latest?format=original", "crop": [7, 9, 471, 476], "hide": []}},
+  {"maps": [301120000], "name": "Kamar Battlefield", "north_west": [900, 1079], "size": [923, 917], "image":
+      {"file": "KBF_map.png", "source": "https://static.wikia.nocookie.net/aion/images/0/05/KBF_map.png/revision/latest?format=original", "crop": [7, 9, 471, 476], "hide": []}},
+  {"maps": [301130000], "name": "Sauro Supply Base", "north_west": [46, 67], "size": [744, 751], "image":
+      {"file": "Sauro_Supply_Base_map.png", "source": "https://static.wikia.nocookie.net/aion/images/c/c1/Sauro_Supply_Base_map.png/revision/latest?format=original", "crop": [4, 2, 471, 464], "hide": []}},
+  {"maps": [301230000, 301370000], "name": "Illuminary Obelisk", "north_west": [0, 0], "size": [512, 512], "image":
+      {"file": "IO_map.png", "source": "https://static.wikia.nocookie.net/aion/images/3/35/IO_map.png/revision/latest?format=original", "crop": [7, 9, 470, 476], "hide": []}},
+  {"maps": [301310000], "name": "Idgel Dome", "north_west": [161, 129], "size": [195, 253], "image":
+      {"file": "IdgelDome.png", "source": "https://static.wikia.nocookie.net/aion/images/8/8b/IdgelDome.png/revision/latest?format=original", "crop": [0, 0, 544, 419], "hide": [[295, 224, 318, 246]]}},
+  {"maps": [301380000, 301140000], "name": "Danuar Sanctuary", "north_west": [117, 186], "size": [1274, 1265], "image":
+      {"file": "DSm.png", "source": "https://static.wikia.nocookie.net/aion/images/1/1d/DSm.png/revision/latest?format=original", "crop": [2, 7, 468, 476], "hide": []}},
+  {"maps": [301390000], "name": "Drakenspire Depths", "north_west": [0, 0], "size": [1024, 1024], "image":
+      {"file": "Drakenspire_Depths_map.png", "source": "https://static.wikia.nocookie.net/aion/images/9/9b/Drakenspire_Depths_map.png/revision/latest?format=original", "crop": [5, 8, 470, 475], "hide": []}},
+  {"maps": [301500000], "name": "Stonespear Reach", "north_west": [12, 88], "size": [343, 340], "image":
+      {"file": "Stonespear_map.PNG", "source": "https://static.wikia.nocookie.net/aion/images/a/ad/Stonespear_map.PNG/revision/latest?format=original", "crop": [3, 4, 465, 471], "hide": []}},
+  {"maps": [310050000], "name": "Aetherogenetics Lab", "north_west": [175, 153], "size": [220, 217], "image":
+      {"file": "AOGL_map.png", "source": "https://static.wikia.nocookie.net/aion/images/d/db/AOGL_map.png/revision/latest?format=original", "crop": [6, 8, 468, 476], "hide": []}},
+  {"maps": [310100000], "name": "Azoturan Fortress", "north_west": [0, 0], "size": [1024, 1024], "image":
+      {"file": "Azo_map.png", "source": "https://static.wikia.nocookie.net/aion/images/e/ea/Azo_map.png/revision/latest?format=original", "crop": [6, 7, 470, 474], "hide": []}},
+  {"maps": [310110000], "name": "Theobomos Lab", "north_west": [167, 62], "size": [642, 804], "image":
+      {"file": "TL_Map.png", "source": "https://static.wikia.nocookie.net/aion/images/d/d2/TL_Map.png/revision/latest?format=original", "crop": [0, 7, 562, 456], "hide": []}},
+  {"maps": [320080000], "name": "Draupnir Cave", "north_west": [0, 0], "size": [1024, 1024], "image":
+      {"file": "DC_map.png", "source": "https://static.wikia.nocookie.net/aion/images/9/90/DC_map.png/revision/latest?format=original", "crop": [7, 7, 470, 474], "hide": []}},
+  {"maps": [320100000], "name": "Fire Temple", "north_west": [13, -26], "size": [501, 627], "image":
+      {"file": "Fire_Temple_radar_map.png", "source": "https://static.wikia.nocookie.net/aion/images/8/81/Fire_Temple_radar_map.png/revision/latest?format=original", "crop": [0, 0, 639, 511], "hide": []}},
+  {"maps": [320110000], "name": "Alquimia Research Center", "north_west": [237, 377], "size": [406, 285], "image":
+      {"file": "Map_of_Alquimia_Research_Center.png", "source": "https://static.wikia.nocookie.net/aion/images/6/62/Map_of_Alquimia_Research_Center.png/revision/latest?format=original", "crop": [0, 0, 409, 581], "hide": [[202, 509, 224, 535]]}}
 ]

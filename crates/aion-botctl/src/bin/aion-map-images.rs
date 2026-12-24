@@ -46,9 +46,9 @@ struct Entry {
     /// Game coordinates of the crop's north-west corner (x, y), and its meters south and east.
     north_west: [f32; 2],
     size: [f32; 2],
-    /// South is up in the picture.
+    /// Degrees to turn the picture clockwise to have north up: 0, 90, 180 or 270. `size` is of the turned one.
     #[serde(default)]
-    turned: bool,
+    turned: u32,
     /// Islands in a blue sky: only the red counts for the brightness, which the sky has next to none of.
     #[serde(default)]
     blue_sky: bool,
@@ -120,7 +120,7 @@ fn keep(picture: &[u8], to: &Path) -> anyhow::Result<()> {
 /// by row: the brightness, evened out, and the picture's own red, green and blue.
 fn convert(e: &Entry, images: &Path) -> anyhow::Result<Vec<u8>> {
     let p = &e.image;
-    let mut img = image::open(images.join(&p.file))?.to_rgb8();
+    let mut img = on_black(&image::open(images.join(&p.file))?);
     let [l, t, r, b] = p.crop;
     ensure!(l < r && t < b && r <= img.width() && b <= img.height(), "{}: the crop is outside the picture", p.file);
     clean(&mut img, &p.hide);
@@ -132,9 +132,13 @@ fn convert(e: &Entry, images: &Path) -> anyhow::Result<Vec<u8>> {
         }
     }
     let mut img = image::imageops::crop_imm(&img, l, t, r - l, b - t).to_image();
-    if e.turned {
-        img = image::imageops::rotate180(&img);
-    }
+    img = match e.turned {
+        0 => img,
+        90 => image::imageops::rotate90(&img),
+        180 => image::imageops::rotate180(&img),
+        270 => image::imageops::rotate270(&img),
+        other => anyhow::bail!("turned: {other} is not a quarter turn"),
+    };
     let cell = (e.size[1] / img.width() as f32).max(e.size[0].max(e.size[1]) / CELLS);
     let (rows, cols) = ((e.size[0] / cell).round() as u32, (e.size[1] / cell).round() as u32);
     let small = image::imageops::resize(&img, cols, rows, image::imageops::FilterType::Triangle);
@@ -152,6 +156,15 @@ fn convert(e: &Entry, images: &Path) -> anyhow::Result<Vec<u8>> {
         out.extend(p.0);
     }
     Ok(out)
+}
+
+/// The picture with black, which is no ground, wherever one sees through it.
+fn on_black(img: &image::DynamicImage) -> RgbImage {
+    let img = img.to_rgba8();
+    RgbImage::from_fn(img.width(), img.height(), |x, y| {
+        let [r, g, b, a] = img.get_pixel(x, y).0;
+        image::Rgb([r, g, b].map(|v| (v as u32 * a as u32 / 255) as u8))
+    })
 }
 
 /// The brightness without anything narrower than `2 * r` cells: the least around each cell, then
@@ -284,6 +297,14 @@ mod tests {
         assert_eq!(glow(&light, 40, 4), (0..1600).map(sky).collect::<Vec<_>>());
     }
 
+    /// What one sees through counts as cut away, whatever color it has.
+    #[test]
+    fn see_through_is_black() {
+        let img = image::RgbaImage::from_fn(2, 1, |x, _| image::Rgba([255, 200, 100, if x == 0 { 0 } else { 255 }]));
+        let img = on_black(&img.into());
+        assert_eq!((img.get_pixel(0, 0).0, img.get_pixel(1, 0).0), ([0; 3], [255, 200, 100]));
+    }
+
     #[test]
     fn inside_an_outline() {
         let l = [[0.0, 0.0], [10.0, 0.0], [10.0, 5.0], [5.0, 5.0], [5.0, 10.0], [0.0, 10.0]];
@@ -314,7 +335,7 @@ mod tests {
         let n = maps.len();
         maps.sort_unstable();
         maps.dedup();
-        assert_eq!((maps.len(), n), (28, 28));
+        assert_eq!((maps.len(), n), (84, 84));
         assert!(list.iter().all(|e| e.image.source.starts_with("https://") && e.size[0] > 0.0 && e.size[1] > 0.0));
     }
 }
