@@ -53,6 +53,7 @@ use aion_proto::game::types::{Position, Race};
 use rand::Rng;
 use tracing::{debug, info, warn};
 
+use super::ways::Trip;
 use super::{AirRoute, Bot, Goal, State};
 use crate::coord::{Aside, BotName, QuestView, Want, COORD, MEET_MOST};
 use crate::quests::{Brain, Location, Task};
@@ -79,6 +80,8 @@ const APPLY_FOR: Duration = Duration::from_secs(3 * 60);
 const RETRY_RECRUITMENT_AFTER: Duration = Duration::from_secs(10 * 60);
 /// A member keeps within this distance of the leader.
 const FOLLOW_DIST: f32 = 6.0;
+/// A player this far from where a flight to them was planned went elsewhere.
+const LEADER_MOVED: f32 = 150.0;
 /// In the air: fly to a leader farther off than this (3D), hover or land within it.
 const AIR_FOLLOW_DIST: f32 = 8.0;
 /// How close a flying follower gets to the leader.
@@ -302,6 +305,13 @@ enum Follow {
     LeaveInstance,
     /// The leader is in a solo instance: entering would give us our own copy.
     Wait,
+}
+
+/// Whether bots a player leads go on a siege themselves, as they do on their own, rather than stay
+/// with the player: when they are on its map (`leader`, none when offline). In the siege of
+/// 2026-12-24 21 bots in a player's alliance only followed, and none of them fought.
+fn with_leader(leader: Option<u32>, siege: Option<u32>) -> bool {
+    leader.is_some() && leader == siege
 }
 
 fn follow_action(
@@ -540,6 +550,9 @@ fn hits_text(damage: &[(Instant, u32)], now: Instant) -> String {
 
 #[derive(Debug)]
 pub(super) struct GroupPlan {
+    /// Walking to a take-off point after the player leading us: where the flight goes, and where
+    /// they were then.
+    take_off_for: Option<(Position, Position)>,
     /// This turn: our own quests stay on this map (the leader's, out of reach).
     stay: Option<u32>,
     deaths: Vec<Instant>,
@@ -674,6 +687,7 @@ impl GroupPlan {
             rand::thread_rng().gen_range(5..30)
         };
         Self {
+            take_off_for: None,
             stay: None,
             // as if it had died enough already
             deaths: if recruit_now {
@@ -1555,6 +1569,7 @@ impl Bot<'_> {
         if let Some(gid) = self.world.group.as_ref().map(|g| g.id) {
             self.share_quests(s, now)?;
             self.chase_tick(s, gid, now)?;
+            self.take_off_check(s)?;
             // our quest goal stays posted while we are busy (it is recomputed between tasks)
             if now >= self.group_plan.next_touch {
                 COORD.touch(gid, me);
@@ -1992,6 +2007,43 @@ impl Bot<'_> {
             State::Selling { .. } | State::Brokering { .. } | State::Storing { .. } | State::Training { .. } | State::Binding { .. } | State::SoulHealing { .. } => true,
             _ => false,
         }
+    }
+
+    /// On the walk to a take-off point after the player leading us (it can be a long one): they
+    /// left the map or went far off, so where they are now instead.
+    fn take_off_check(&mut self, s: &Session) -> Result<(), ClientError> {
+        let Some((to, then)) = self.group_plan.take_off_for else { return Ok(()) };
+        // (not a siege's walk, or a quest's)
+        if !matches!(&self.state, State::Moving { goal: Goal::TakeOff { to: goal, .. }, .. } if *goal == to) {
+            return Ok(());
+        }
+        if self.leader_at().is_some_and(|(map, at)| map == self.world.world_id && at.distance(&then) <= LEADER_MOVED) {
+            return Ok(());
+        }
+        debug!("the leader went elsewhere: not to that take-off point");
+        self.group_plan.take_off_for = None;
+        self.stop_moving(s)?;
+        self.state = State::Idle { until: Instant::now() };
+        Ok(())
+    }
+
+    /// Where the leader of our party is, when online.
+    fn leader_at(&self) -> Option<(u32, Position)> {
+        let g = self.world.group.as_ref()?;
+        g.members.get(&g.leader).filter(|m| m.online).map(|m| (m.info.map_id, m.info.position))
+    }
+
+    /// With a player leading us: whether a siege goes before following them (`with_leader`). Off
+    /// it, free to join it again, when they are elsewhere.
+    pub(super) fn siege_with_leader(&mut self) -> bool {
+        if !self.player_led() {
+            return false;
+        }
+        let with = with_leader(self.leader_at().map(|(map, _)| map), self.siege_map());
+        if !with {
+            self.drop_siege("the player leading us is elsewhere");
+        }
+        with
     }
 
     /// Whatever we do: tells the others when we can't come along (`Aside`), keeps a meeting we
@@ -2458,40 +2510,21 @@ impl Bot<'_> {
             let Some(brain) = self.brain.take() else {
                 return Ok(FollowerTurn::LeaderOutOfReach);
             };
-            let way = if player {
-                brain.route_following(&self.world, &[leader.map_id])
-            } else {
-                brain.route(&self.world, &[leader.map_id])
-            };
-            // (no way, but there would be one with a quest done)
-            if way.is_none() && player {
-                self.group_plan.leader_lock = brain.locked_by(&self.world, &[leader.map_id]);
-            }
-            let r = match way {
-                Some((npc, hop)) => {
-                    debug!(map = leader.map_id, npc, "travelling to the leader's map");
-                    self.go(
-                        s,
-                        &brain,
-                        0,
-                        npc,
-                        Location::Travel { npc, hop },
-                        |object_id| {
-                            (
-                                Goal::Hop {
-                                    object_id,
-                                    hop,
-                                    quest: 0,
-                                },
-                                1.5,
-                            )
-                        },
-                    )
+            // (one out of reach left out, the next one taken: `ways`)
+            let map = leader.map_id;
+            let trip = self.travel_towards(s, &brain, map, |w, closed| {
+                if player {
+                    brain.route_following_but(w, &[map], closed)
+                } else {
+                    brain.route_but(w, &[map], closed)
                 }
-                None => Ok(false),
-            };
+            });
+            // (no way, but there would be one with a quest done)
+            if player && matches!(trip, Ok(Trip::NoWay { closed: false })) {
+                self.group_plan.leader_lock = brain.locked_by(&self.world, &[map]);
+            }
             self.brain = Some(brain);
-            return Ok(if r? {
+            return Ok(if trip? == Trip::Going {
                 FollowerTurn::Busy
             } else {
                 FollowerTurn::LeaderOutOfReach
@@ -2522,6 +2555,11 @@ impl Bot<'_> {
             );
             self.move_to(s, to, FOLLOW_DIST / 2.0, Goal::Follow)?;
             self.own_quests_if_refused();
+            // (a walk to where a flight to them can start)
+            self.group_plan.take_off_for = match &self.state {
+                State::Moving { goal: Goal::TakeOff { to: goal, .. }, .. } => Some((*goal, leader.position)),
+                _ => None,
+            };
             if self.on_the_way() {
                 return Ok(FollowerTurn::Busy);
             }
@@ -2571,6 +2609,16 @@ fn member_may_take(t: &QuestTemplate, level: u8, view: Option<&QuestView>) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn on_the_siege_with_the_player() {
+        const RESHANTA: u32 = 400010000;
+        assert!(with_leader(Some(RESHANTA), Some(RESHANTA)));
+        assert!(!with_leader(Some(220020000), Some(RESHANTA)), "they are elsewhere: after them");
+        assert!(!with_leader(Some(RESHANTA), None), "no siege we can join, or it is over");
+        assert!(!with_leader(None, Some(RESHANTA)), "offline");
+        assert!(!with_leader(None, None));
+    }
 
     /// A member's published quests decide: one with the quest already, or done with it, or without
     /// its prerequisite, isn't offered it; without a view only its level counts.

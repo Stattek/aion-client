@@ -161,6 +161,11 @@ pub(super) fn foes(data: &QuestData, map: u32, race: QuestRace) -> Vec<Foe> {
     out
 }
 
+/// Where `foes` stand and how near they notice us.
+pub(super) fn notice_ranges(foes: &[Foe]) -> Vec<([f32; 3], f32)> {
+    foes.iter().map(|f| (f.at, f.reach)).collect()
+}
+
 type FoesByMap = HashMap<(u32, bool), Arc<Vec<Foe>>>;
 /// `foes` of the maps walked on so far (map, Asmodian), for all bots.
 static FOES: LazyLock<Mutex<FoesByMap>> = LazyLock::new(Mutex::default);
@@ -425,7 +430,7 @@ impl Bot<'_> {
     }
 
     /// What makes ways dangerous on this map: its aggressive monsters, and where we keep dying.
-    fn foes_here(&self) -> Option<Arc<Vec<Foe>>> {
+    pub(super) fn foes_here(&self) -> Option<Arc<Vec<Foe>>> {
         let map = self.world.world_id;
         let asmodian = self.race == Race::Asmodian;
         let data = &self.travel.as_ref()?.data;
@@ -464,9 +469,10 @@ impl Bot<'_> {
     pub(super) fn safe_way(&mut self, nav: &NavMap, from: Position, path: Vec<[f32; 3]>, goal: &Goal) -> Option<Vec<[f32; 3]>> {
         let start = [from.x, from.y, from.z];
         let long = path_len(start, &path) >= LONG_WALK && goal.on_foot() && !matches!(goal, Goal::Wander | Goal::Leap { .. } | Goal::Siege { .. }) && !matches!(goal, Goal::Attack(t) if self.siege_target(*t));
-        // (instances are full of packs, and their quests go through them; a player leads where they like)
+        // (instances are full of packs, and their quests go through them; a player leads where they like,
+        // but to a siege we find the way ourselves)
         let instance = self.travel.as_ref().is_some_and(|t| t.data.travel.is_instance(self.world.world_id));
-        if !long || instance || self.player_led() {
+        if !long || instance || (self.player_led() && !self.siege.busy()) {
             return Some(path);
         }
         let Some(foes) = self.foes_here() else { return Some(path) };

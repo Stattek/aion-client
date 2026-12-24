@@ -58,6 +58,18 @@ impl AirGraph {
         ((x / GRID).floor() as i32, (y / GRID).floor() as i32)
     }
 
+    /// The spot nearest to `p` (3D) that is `ok`.
+    fn nearest(&self, p: [f32; 3], ok: impl Fn(&[f32; 3]) -> bool) -> Option<[f32; 3]> {
+        let d = |n: &[f32; 3]| (n[0] - p[0]).powi(2) + (n[1] - p[1]).powi(2) + (n[2] - p[2]).powi(2);
+        let mut best: Option<[f32; 3]> = None;
+        for n in &self.nodes {
+            if best.is_none_or(|b| d(n) < d(&b)) && ok(n) {
+                best = Some(*n);
+            }
+        }
+        best
+    }
+
     /// The spots within `reach` of `p` (3D).
     fn near(&self, p: [f32; 3], reach: f32) -> Vec<u32> {
         let (x0, y0) = Self::cell(p[0] - reach, p[1] - reach);
@@ -232,6 +244,13 @@ pub(super) struct AirPlan {
     landing: Option<Position>,
 }
 
+/// Someone this far from where a trip to them goes is still there.
+const STILL_THERE: f32 = 40.0;
+
+fn steady(planned: Option<Position>, to: Position) -> Position {
+    planned.filter(|p| p.distance(&to) <= STILL_THERE).unwrap_or(to)
+}
+
 fn at(p: [f32; 3]) -> Position {
     Position { x: p[0], y: p[1], z: p[2], heading: 0 }
 }
@@ -241,6 +260,23 @@ fn xyz(p: Position) -> [f32; 3] {
 }
 
 impl Bot<'_> {
+    /// The ground nearest to a player in the air at `p`: below them, or the nearest landing spot
+    /// that isn't behind a fortress shield.
+    pub(super) fn ground_near(&self, nav: &NavMap, p: Position) -> Option<Position> {
+        let shields = self.enemy_shields();
+        // (landing spots all over the map only where one may fly everywhere, as in `air_hop`)
+        let hops = self.travel.as_ref().and_then(|t| t.data.travel.maps.get(&self.world.world_id)).is_some_and(|m| m.fly);
+        let spot = hops.then(|| graph_of(nav).nearest(xyz(p), |n| super::siege::open_sky(&shields, n))).flatten().map(at);
+        let below = self.ground_below(p).filter(|g| super::siege::open_sky(&shields, &xyz(*g)));
+        [spot, below].into_iter().flatten().min_by(|a, b| a.distance(&p).total_cmp(&b.distance(&p)))
+    }
+
+    /// Where a trip through the air to somebody at `to` goes: on to where the one under way does,
+    /// while they are still about there (a new plan for every step they take is no use).
+    pub(super) fn steady_goal(&self, to: Position) -> Position {
+        steady(self.air_plan.to, to)
+    }
+
     /// No flight reaches `to` and no walk gets closer (islands in the air, as in Reshanta): the
     /// first step of the quickest chain of flights there, by a teleport or flight transport
     /// from this island when that is quicker. The rest of the chain is kept for the next call.
@@ -392,12 +428,52 @@ mod tests {
         assert!(g.near([5000.0, 5000.0, 0.0], 100.0).is_empty());
     }
 
+    #[test]
+    fn a_trip_to_someone_walking_about() {
+        let p = |x: f32| at([x, 0.0, 0.0]);
+        assert_eq!(steady(None, p(5.0)).x, 5.0);
+        assert_eq!(steady(Some(p(0.0)), p(30.0)).x, 0.0, "on to where they were");
+        assert_eq!(steady(Some(p(0.0)), p(90.0)).x, 90.0);
+    }
+
+    /// A bot in a player's alliance in the siege of 2026-12-24 (401): it stood where the Abyss gate
+    /// put it, 1.4 km from the player, with "no path" until it was thrown out. There is a way by air,
+    /// and one to the ground near them when they hover over nothing.
+    #[test]
+    fn to_a_player_across_the_abyss() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let navdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav");
+        let map = 400010000u32;
+        let (Ok(file), shields) = (aion_nav::NavFile::read(&aion_nav::NavFile::path(&navdir, map)), aion_nav::shields::read_shields(&navdir)) else {
+            eprintln!("no nav/{map}.nav, skipping");
+            return;
+        };
+        let Some(shields) = shields.get(&map) else {
+            eprintln!("no nav/shields.txt, skipping");
+            return;
+        };
+        let shields: Vec<&aion_nav::Shield> = shields.iter().collect();
+        let data = aion_data::GameData::load(std::path::Path::new(&dir)).unwrap();
+        let nav = NavMap::new(file);
+        nav.load_all();
+        let graph = AirGraph::new(nav.landing_spots(SPOT_CELL, SPOT_CELL_Z));
+        let from = [1078.0, 2839.0, 1636.0];
+        for player in [[2490.858, 2752.3533, 1563.5763], [2499.0176, 2746.2039, 1567.3938]] {
+            assert!(nav.find_path(from, player).is_none());
+            let ground = graph.nearest(player, |n| super::super::siege::open_sky(&shields, n)).unwrap();
+            let trip = plan_flights(&data.travel, map, &graph, &shields, &[(from, 0.0)], ground, BASE_FLY_TIME, RUN_SPEED).unwrap_or_else(|| panic!("no way to {player:?}"));
+            eprintln!("to {player:?}: {} flights, {:.0} min, the last to {ground:?}, {:.0} m from them", trip.stops.len(), trip.secs / 60.0, at(ground).distance(&at(player)));
+            assert!(trip.stops.len() >= 2);
+            assert!(at(ground).distance(&at(player)) < 150.0);
+        }
+    }
+
     /// Against the server data and the Reshanta navmesh (`AION_STATIC_DATA`, `nav/400010000.nav`,
     /// `nav/shields.txt`): from each race's landing to the gate of every lower fortress, as the
     /// siege code goes there.
     #[test]
     fn abyss_landings_to_the_lower_fortresses() {
-        use super::super::siege::{open_sky, staging_spot};
+        use super::super::siege::{gather_spot, open_sky, siege_foes};
         use aion_data::{QuestRace, SiegeRace};
         let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
         let navdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav");
@@ -435,9 +511,13 @@ mod tests {
             for fort in [1131u32, 1132, 1141] {
                 let f = &data.siege.fortresses[&fort];
                 let set = &f.sets[&SiegeRace::Balaur];
-                let spot = staging_spot(set, at(here), |p| nav.nearest_ground(p).filter(|g| open_sky(&shields, g))).unwrap_or_else(|| panic!("{name} -> {fort}: no staging spot"));
-                let gate = set.gates.iter().map(|g| at([g.x, g.y, g.z])).min_by(|a, b| a.distance(&spot).total_cmp(&b.distance(&spot))).unwrap();
-                assert!(spot.distance(&gate) < 100.0, "{name} -> {fort}: {spot:?}");
+                // (as `siege::muster_spot`: at the gate nearest to where they come from)
+                let gate = set.gates.iter().map(|g| at([g.x, g.y, g.z])).min_by(|a, b| a.distance(&at(here)).total_cmp(&b.distance(&at(here)))).unwrap();
+                let mut foes = siege_foes(&data.quests, set);
+                foes.extend(super::super::danger::notice_ranges(&super::super::danger::foes(&data.quests, map, race)));
+                let b = &set.bosses[0];
+                let clear_walk = |a: [f32; 3], w: &[[f32; 3]]| shields.iter().all(|s| !s.crossed_by_path(a, w));
+                let spot = gather_spot(&nav, xyz(gate), [b.x, b.y, b.z], &foes, |g| open_sky(&shields, g), clear_walk).unwrap_or_else(|| panic!("{name} -> {fort}: nowhere to gather"));
                 for speed in [RUN_SPEED, 9.0] {
                     let mut starts = vec![(here, 0.0)];
                     starts.extend(rides.iter().map(|r| (xyz(r.end), 60.0 + r.seconds + TELEPORT_SECS)));

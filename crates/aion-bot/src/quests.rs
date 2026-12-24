@@ -1639,6 +1639,16 @@ impl Brain {
         self.bad_hops.iter().any(|(n, h, t)| *n == npc && *h == hop && t.elapsed() < BAD_HOP_FOR)
     }
 
+    /// `route` by another way than `closed`.
+    pub fn route_but(&self, world: &World, maps: &[u32], closed: &[(u32, Hop)]) -> Option<(u32, Hop)> {
+        self.search_but(world, maps, Entry::Own, false, closed).map(|w| w.hop)
+    }
+
+    /// `route_following` by another way than `closed`.
+    pub fn route_following_but(&self, world: &World, maps: &[u32], closed: &[(u32, Hop)]) -> Option<(u32, Hop)> {
+        self.search_but(world, maps, Entry::Following, false, closed).map(|w| w.hop)
+    }
+
     /// Breadth first search: the first hop towards any of `maps`, and how many hops it takes. A
     /// teleport counts only if the kinah we have covers it along with the teleports before it.
     /// `past_quests`: ways a quest of ours doesn't open yet count as open, and the first one on
@@ -3513,6 +3523,51 @@ mod tests {
     use super::*;
     use aion_proto::codec::Reader;
 
+    /// The siege of 2026-12-24: bots after a player in Reshanta asked for the Abyss portal in the
+    /// air on their map up to 119 times each, with the way by the capital still open.
+    #[test]
+    fn after_a_player_by_the_next_way() {
+        use aion_data::{MapInfo, Point, PortalPath, Spot, TeleLocation, TeleportKind};
+        let mut data = GameData {
+            skills: Default::default(),
+            motions: Default::default(),
+            quests: Default::default(),
+            travel: Default::default(),
+            items: Default::default(),
+            decomposables: Default::default(),
+            doors: Default::default(),
+            solo_quests: Default::default(),
+            group_quests: Default::default(),
+            siege: Default::default(),
+            recipes: Default::default(),
+            xp: Default::default(),
+        };
+        // map 1 (theirs): a portal to the Abyss (3) and a teleporter to the capital (2), which has
+        // a portal to the Abyss too
+        for m in [1, 2, 3] {
+            data.travel.maps.insert(m, MapInfo::default());
+        }
+        let point = |map_id| Point { map_id, x: 0.0, y: 0.0, z: 0.0 };
+        for (npc, on, loc) in [(900, 1, 30), (901, 2, 31)] {
+            data.quests.spawns.insert(npc, vec![Spot { map_id: on, x: 0.0, y: 0.0, z: 0.0 }]);
+            data.travel.portals.insert(npc, vec![PortalPath { loc_id: loc, race: None, dialog: None, min_level: 0, price: 0, quest_reqs: Vec::new() }]);
+            data.travel.portal_locations.insert(loc, point(3));
+        }
+        data.quests.spawns.insert(903, vec![Spot { map_id: 1, x: 0.0, y: 0.0, z: 0.0 }]);
+        data.travel.teleporters.insert(903, vec![TeleLocation { loc_id: 4, kind: TeleportKind::Regular, teleport_id: 0, price: 0, required_quest: None }]);
+        data.travel.teleport_locations.insert(4, point(2));
+        let brain = Brain::new(Arc::new(data), QuestFocus::CampaignFirst, Race::Asmodian, 11);
+        let mut world = World::new(1, 1, Position::default());
+        let (portal, capital) = ((900, Hop::Portal { dialog: None }), (903, Hop::Teleporter { loc_id: 4 }));
+        assert_eq!(brain.route_following_but(&world, &[3], &[]), Some(portal));
+        assert_eq!(brain.route_following_but(&world, &[3], &[portal]), Some(capital));
+        assert_eq!(brain.route_but(&world, &[3], &[portal]), Some(capital), "after a bot too");
+        assert_eq!(brain.route_following_but(&world, &[3], &[portal, capital]), None);
+        // in the capital, on to the Abyss and not back
+        world.world_id = 2;
+        assert_eq!(brain.route_following_but(&world, &[3], &[portal]), Some((901, Hop::Portal { dialog: None })));
+    }
+
     #[test]
     fn instances_are_destinations_not_ways_through() {
         use aion_data::{MapInfo, Point, PortalPath, Spot, TeleLocation, TeleportKind};
@@ -3607,6 +3662,11 @@ mod tests {
         assert_eq!(brain.fare_short(&world), Some(500), "too poor for the only way out but instances");
         world.inventory.insert(7, (KINAH, 1000));
         assert_eq!(brain.fare_short(&world), None);
+        // out of reach for a follower: by another way
+        assert_eq!(brain.route_but(&world, &[3], &[]), Some(teleporter));
+        assert_eq!(brain.route_but(&world, &[3], &[teleporter]), None);
+        assert_eq!(brain.route_following_but(&world, &[3], &[]), Some(teleporter));
+        assert_eq!(brain.route_following_but(&world, &[3], &[teleporter]), None);
         // out of reach for an errand: by another way, for that errand only
         assert_eq!(brain.route_errand_but(&world, &[3], &[]), Some(teleporter));
         assert_eq!(brain.route_errand_but(&world, &[3], &[teleporter]), None);

@@ -62,6 +62,7 @@ mod rolls;
 mod status_view;
 mod summon;
 mod warehouse;
+mod ways;
 use aion_data::FlyPath;
 use crate::stats::Stats;
 use crate::status::STATUS;
@@ -251,6 +252,9 @@ const CRUISE_HEIGHTS: [f32; 4] = [25.0, 15.0, 8.0, 4.0];
 /// Falls shorter than 10 m do no damage (`PlayerMoveController.MIN_FALL_DAMAGE_HEIGHT`): the
 /// landing may be this far above the ground when the fly area ends higher up.
 const SAFE_DROP: f32 = 8.0;
+/// This near the ground below a player leading us up in the air we wait for them.
+const UNDER_LEADER: f32 = 10.0;
+const UNDER_LEADER_WAIT: Duration = Duration::from_secs(2);
 /// Flight time kept in reserve (seconds).
 const FP_MARGIN: f32 = 8.0;
 /// Without SM_FLY_TIME yet: the server's base flight time (`gameserver.base.flytime`).
@@ -675,7 +679,7 @@ impl Goal {
     /// Walks that are given up when the way is too dangerous (`danger`): the quests', to the group.
     /// Errands ask beforehand.
     fn waits_for_safety(&self) -> bool {
-        self.detour_quest().is_some() || matches!(self, Goal::Follow | Goal::Rally | Goal::Hop { .. } | Goal::Flight { .. } | Goal::Buy { .. })
+        self.detour_quest().is_some() || matches!(self, Goal::Follow | Goal::Rally | Goal::Hop { .. } | Goal::Flight { .. } | Goal::Buy { .. } | Goal::TakeOff { .. })
     }
 
     /// Goals that take us somewhere else: when none finds a path for long, we are trapped
@@ -978,6 +982,8 @@ struct Bot<'a> {
     trap: escape::Trap,
     /// The fortress siege we take part in (`siege`).
     siege: siege::SiegePlan,
+    /// Teleporters and portals out of reach, on the way to another map.
+    ways: ways::Ways,
     /// Where the last walk to a quest goal led (logged once per target).
     quest_walk: Option<Position>,
     /// Small talk (`--chat`).
@@ -1071,6 +1077,7 @@ async fn play(
         next_log_drop: Instant::now(),
         trap: escape::Trap::new(escape_now),
         siege: siege::SiegePlan::new(siege_now),
+        ways: ways::Ways::default(),
         quest_walk: None,
         fly_ready_at: Instant::now(),
         fly_wait_until: None,
@@ -2220,10 +2227,25 @@ impl Bot<'_> {
                         }
                     }
                     // the player leading us is up in the air: after them
-                    if matches!(goal, Goal::Follow) && self.fly_up_to_leader(s, from, to)? {
-                        return Ok(());
+                    let led = matches!(goal, Goal::Follow) && self.player_led();
+                    if led && self.in_the_air(to) {
+                        if self.fly_up_to_leader(s, from, to)? {
+                            return Ok(());
+                        }
+                        // too far, or no flying: to the ground nearest to them
+                        if let Some(ground) = self.ground_near(&nav, to) {
+                            if ground.distance(&from) > UNDER_LEADER {
+                                debug!(?to, ?ground, "the leader is up in the air: to the ground nearest to them");
+                                return self.move_to_at(s, ground, stop_short, goal, speed);
+                            }
+                            debug!(?to, "the leader is up in the air: waiting below");
+                            self.state = State::Idle { until: Instant::now() + UNDER_LEADER_WAIT };
+                            self.fly_wait_until = Some(Instant::now() + UNDER_LEADER_WAIT);
+                            return Ok(());
+                        }
                     }
-                    if let Some(quest) = goal.fly_quest().filter(|_| speed == RUN_SPEED) {
+                    // (to the player leading us as to a quest goal, island by island)
+                    if let Some(quest) = goal.fly_quest().or(led.then_some(0)).filter(|_| speed == RUN_SPEED) {
                         match self.air_route(from, to) {
                             Some(AirRoute::Go(corners)) => {
                                 info!(quest, ?to, "no path: flying");
@@ -2251,6 +2273,9 @@ impl Bot<'_> {
                             None if self.is_daeva() && !self.world.flying && !matches!(goal, Goal::TakeOff { .. }) => {
                                 // farther than one flight, over open air (Reshanta): island by island,
                                 // or by a teleport or flight transport from this island first
+                                // (a player walks about: where they were when we planned the trip is
+                                // near enough)
+                                let to = if led { self.steady_goal(to) } else { to };
                                 match self.air_hop(&nav, from, to) {
                                     Some(airways::AirStep::Fly(stop, AirRoute::Go(corners))) => {
                                         info!(quest, ?stop, ?to, "no path: flying to an island on the way");
@@ -2271,7 +2296,19 @@ impl Bot<'_> {
                                 }
                                 if !self.can_take_off() {
                                     // (just landed: the next call looks again)
+                                    if led {
+                                        // (still on the way to them, not "can't get to you")
+                                        self.state = State::Idle { until: self.fly_ready_at };
+                                        self.fly_wait_until = Some(self.fly_ready_at);
+                                        return Ok(());
+                                    }
                                 } else if let Some((p, path)) = self.take_off_point(&nav, from, to) {
+                                    // (round the dangerous spots too: 16 of the 22 deaths on the way to the
+                                    // siege of 2026-12-24 were on such walks, 8 of them two bots')
+                                    let Some(path) = self.safe_way(&nav, from, path, &Goal::TakeOff { quest, to }) else {
+                                        self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
+                                        return Ok(());
+                                    };
                                     info!(quest, at = ?p, ?to, walk_m = path_len([from.x, from.y, from.z], &path) as i32, "no path: walking to a take-off point");
                                     let corners: Vec<Position> = path.into_iter().map(|[x, y, z]| Position { x, y, z, heading: 0 }).collect();
                                     let (mover, packet) = Mover::start_path(from, &corners, RUN_SPEED, |x, y, z| nav.ground_z(x, y, z));
@@ -2544,6 +2581,7 @@ impl Bot<'_> {
                 self.died_in_solo_instance();
                 self.group_plan.died();
                 self.siege.died();
+                self.ways.clear();
                 if let Some(brain) = self.brain.as_mut() {
                     brain.died_on(self.working_on);
                 }
@@ -3575,7 +3613,7 @@ impl Bot<'_> {
         let range = self.attack_range();
         let engage = self.engage_range();
         self.sync_party();
-        self.siege_tick();
+        self.siege_tick(s)?;
         self.rest_tick(s)?;
         self.instance_tick(s)?;
         // running from a player, or the odds against one we fight turned
@@ -4330,8 +4368,13 @@ impl Bot<'_> {
             let errands = !self.player_led();
             self.working_on = 0;
             self.sync_gear_quests();
-            // a fortress siege to join or go on with (before errands and quests)
-            if errands && self.siege_step(s)? {
+            // a fortress siege to join or go on with (before errands and quests; also with a player
+            // leading us, when they are there)
+            if (errands || self.siege_with_leader()) && self.siege_step(s)? {
+                if !errands {
+                    // (no follower now: we pull and fight as on our own)
+                    self.guide = None;
+                }
                 return Ok(());
             }
             // a full cube: the merchant first, wherever the broker is (bots crossed the map to a

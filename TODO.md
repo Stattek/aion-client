@@ -1220,7 +1220,25 @@ Bot behaviour still to build, in order.
     Live checks: `siege: going on together` with `force` and `waited_s`; `siege: attacking` with `role=Boss`; count `leaving the siege` by `why`.
     Still open: bots arrive one at a time at a gathering spot among level 40 guards and die there before the others come; kisks (group
     kisks per party) and artifacts before the siege are planned next.
-47. **Alliances** (not built): bot parties on the same siege join in one alliance; alliance kisks (24 members) need it.
+47. **Sieges, second run** (logs/aion-bots-20261224-011826.log, 1131, 84 joins, 65 at the gate; the Asmodians took it after 20 min): bots came
+    one at a time and died by the gate, then at a boss that stands next to the generator; 21 in the user's alliance never got there while in it.
+    Built (NOT live-tested):
+    1. **With a player leading** (`group.rs` `siege_with_leader`): when they are in Reshanta and a siege we can join is on, the bots join it
+       as on their own. Else they follow, now by the next way when a portal is out of reach (`ways.rs`, shared with the siege; 661 vain
+       tries at such portals), island by island, and to the ground nearest to a player in the air.
+    2. **Gathering** (`siege.rs` `muster_spot`, `sets_out`): one place per race, out of all guards' notice, 50 to 250 m on foot from the gate.
+       On when two thirds of those who can come are there, or 12 after 5 min, or anyone after 10 min; later ones in waves of 6 or after 60 s.
+       The two races' bots take different gates where there are two.
+    3. **The boss** (`aims`, `boss_call`): before the generator where that stands in its notice (1131 held by the Balaur). Once it fights one
+       of ours, all within 50 m on foot go for it. Fewer than 12 wait at the last stop up to 90 s for more within 800 m.
+    4. **Guards**: `DEFENDER` counts too (gallowglasses, snipers); those outside the gate first.
+    5. **Walks to a take-off point** go round dangerous spots, or are put off (16 of the 22 deaths on the road were on such walks).
+    Live checks: `siege: where our race gathers` (`safe=true`), `siege: to the gate together` (`here`, `coming`, `waited_s`), few deaths before it.
+    Still open: 14 min of flight from Reshanta's Abyss portal to Siel's; walks to a leap aren't checked for danger (4 deaths); a way
+    refused as dangerous holds a bot up to 5 min; kisks next, then artifacts.
+48. **PvP modes** (not built, soon; the user): instead of the one `--pvp` flag: `pvp`, attack enemy players on sight; `defend`, what `--pvp`
+    does today; and a mixed mode, each bot with its own behavior, but in a party all follow the leader's.
+49. **Alliances** (not built): bot parties on the same siege join in one alliance; alliance kisks (24 members) need it.
 48. **Three quest blockers; deaths far from the group** (the same two logs, and 20261223-141002). Built (NOT live-tested):
     1. **Kromede's gatekeeper** (`bot/guide.rs` `walk_up_first`): seen through the wall and attacked from there, a walk of over twice the
        straight line, which `walk_worth_it` refuses for a fight: given up after 7 tries. A boss with more than 40 m to walk is now walked up
