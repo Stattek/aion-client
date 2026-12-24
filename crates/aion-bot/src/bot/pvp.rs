@@ -164,6 +164,10 @@ impl PvpPlan {
     pub(super) fn new(enabled: bool) -> Self {
         Self { enabled, last: None, run: None, cornered_logged: None }
     }
+
+    pub(super) fn enabled(&self) -> bool {
+        self.enabled
+    }
 }
 
 /// An enemy player, alive.
@@ -172,6 +176,11 @@ fn alive_enemy(n: &Npc) -> bool {
 }
 
 impl Bot<'_> {
+    /// The odds are good enough to start a fight.
+    pub(super) fn pvp_favours_us(&self) -> bool {
+        self.pvp_odds() > FIGHT_ABOVE
+    }
+
     fn is_player(&self, id: u32) -> bool {
         self.world.npcs.get(&id).is_some_and(|n| n.info.is_enemy_player())
     }
@@ -195,6 +204,8 @@ impl Bot<'_> {
                     .map(|m| power(m.info.level, me, m.hp_percent())),
             );
         }
+        // (and the other bots on our siege: they join in, `siege`)
+        ours.extend(self.siege_strength(ODDS_RADIUS).into_iter().map(|(level, hp)| power(level, me, hp)));
         let tribe = guard_tribe(self.race);
         let data = self.travel.as_ref().map(|t| &t.data);
         ours.extend(

@@ -90,14 +90,15 @@ Bot behaviour still to build, in order.
      the geodata, as the server's `SiegeShield`): flights and walks never go through the
      shield of a fortress our race doesn't hold. The shield is the dome over the walls, not
      the FORT zone (that takes in the whole island).
-   - In order: the gate, the shield's field generator, the boss, guards; attackers are fought
-     first. They walk in through the broken gate.
+   - In order: the gate in the way, guards along the way, the shield's field generator, the boss, as
+     one force (TODO 46); attackers are fought first.
    - Fixed 2026-11-14 (found by simulating on the Reshanta navmesh, not live): the gathering
      spot was looked for outside the FORT zone, where there is no ground (every bot left with
      "no staging spot"); island hops only looked along the straight line to the goal (Elyos
      never got off Teminon); a death now leads back to the gate.
    - They leave when the siege is over or the fortress is theirs, after 5 deaths, or after 20 min
-     with nothing to attack, and don't join that fortress again for 70 min.
+     at the fortress with nothing to attack, and don't join that fortress again for 70 min (5 min when
+     they found no way to the Abyss).
    - `--siege-first` (`make run-siege`): the first bot joins any siege going on (upper fortresses
      too, any level), its group with it. Gates (5.6 M HP) aren't scaled by the siege HP settings
      (`gameserver.siege.health.multiplier.fortress` scales only LEGENDARY bosses): `//damage` a
@@ -1205,3 +1206,19 @@ Bot behaviour still to build, in order.
     Live checks: count `guide: next step` by `step`; no logout on the way to a key; one bot at `all done`; two deaths, then no more entries.
     Still open: a dialog page that comes after an object's use bar is dropped (`State::Using` takes no pages). Not in Kromede's Trial (the
     corpse has no bar), but it may be why some object quests make no progress.
+46. **Sieges: from the gate to the boss together** (logs/aion-bots-20261223-234037.log, 1132, 87 joins): the gate and the generator fell,
+    then 37 bots stood in the courtyard until the end, without one hit on the boss. Built (NOT live-tested):
+    1. **The boss is worth the walk** (`bot.rs` `walk_worth_it`): it is 39 m from the courtyard in a straight line and 231 m on foot, and
+       fights more than twice the straight line + 10 m away were refused. Not in a siege any more. A target without a way is left out
+       for 2 min and the next one taken, where it was asked for again for ever.
+    2. **As one force** (`bot/siege.rs` `march`): stops every 60 m before the target until half of the force (12 at most) is there or 20 s
+       are over, across parties. Guards within 15 m of the next stretch first. The bots tell each other where they are (`SIEGERS`).
+    3. **The way in**: at 1141 no walk leads to the boss, the ramp starts under a hole in the courtyard, 6.8 m down (`drop_in`). At 1131 held
+       by a player race the generator is behind a shield: straight to the boss. Tested from every gate of 1131, 1132 and 1141.
+    4. **Players** (`--pvp` only): the other bots on the siege within 30 m count in the odds, and one under attack is helped when they are good.
+    5. **Getting there**: a teleporter or portal out of reach, or tried 8 times in a minute or more without leaving, is left out and the
+       next way taken (25 bots gave up at the first). The 20 min without a target start at the gate (18 left on the way, or after dying).
+    Live checks: `siege: going on together` with `force` and `waited_s`; `siege: attacking` with `role=Boss`; count `leaving the siege` by `why`.
+    Still open: bots arrive one at a time at a gathering spot among level 40 guards and die there before the others come; kisks (group
+    kisks per party) and artifacts before the siege are planned next.
+47. **Alliances** (not built): bot parties on the same siege join in one alliance; alliance kisks (24 members) need it.

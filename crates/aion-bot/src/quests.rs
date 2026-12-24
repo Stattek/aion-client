@@ -1559,7 +1559,12 @@ impl Brain {
 
     /// `route` for an errand (merchant, master, broker, siege): not kept on this map by `stay`.
     pub fn route_errand(&self, world: &World, maps: &[u32]) -> Option<(u32, Hop)> {
-        self.search(world, maps, Entry::Errand, false).map(|w| w.hop)
+        self.route_errand_but(world, maps, &[])
+    }
+
+    /// `route_errand` by another way than `closed` (teleporters and portals out of reach).
+    pub fn route_errand_but(&self, world: &World, maps: &[u32], closed: &[(u32, Hop)]) -> Option<(u32, Hop)> {
+        self.search_but(world, maps, Entry::Errand, false, closed).map(|w| w.hop)
     }
 
     /// `route` to the map of a player who leads our party: any group gets us into the group
@@ -1639,6 +1644,11 @@ impl Brain {
     /// `past_quests`: ways a quest of ours doesn't open yet count as open, and the first one on
     /// the route found is its `lock`.
     fn search(&self, world: &World, maps: &[u32], entry: Entry, past_quests: bool) -> Option<Way> {
+        self.search_but(world, maps, entry, past_quests, &[])
+    }
+
+    /// `search` without the ways in `closed`.
+    fn search_but(&self, world: &World, maps: &[u32], entry: Entry, past_quests: bool, closed: &[(u32, Hop)]) -> Option<Way> {
         let from = world.world_id;
         if maps.contains(&from) {
             return None;
@@ -1664,6 +1674,7 @@ impl Brain {
                 && enterable(e.instance, maps.contains(&e.to_map), party)
                 && open(e)
                 && !self.hop_refused(e.npc, e.hop)
+                && !closed.contains(&(e.npc, e.hop))
         };
         // map → (first hop, hops, kinah spent, the first way shut by a quest)
         type Reached<'a> = ((u32, Hop), u32, u64, Option<&'a [QuestReq]>);
@@ -3596,6 +3607,10 @@ mod tests {
         assert_eq!(brain.fare_short(&world), Some(500), "too poor for the only way out but instances");
         world.inventory.insert(7, (KINAH, 1000));
         assert_eq!(brain.fare_short(&world), None);
+        // out of reach for an errand: by another way, for that errand only
+        assert_eq!(brain.route_errand_but(&world, &[3], &[]), Some(teleporter));
+        assert_eq!(brain.route_errand_but(&world, &[3], &[teleporter]), None);
+        assert_eq!(brain.route_errand(&world, &[3]), Some(teleporter));
         brain.hop_failed(teleporter.0, teleporter.1);
         assert_eq!(brain.route(&world, &[3]), None);
     }

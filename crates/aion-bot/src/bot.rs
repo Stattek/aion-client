@@ -2186,7 +2186,7 @@ impl Bot<'_> {
                 // a straight walk onto (or off) a cut-off piece: only when no flight gets there
                 let mut stretch = None;
                 // around packs of aggressive monsters rather than through them
-                if goal.on_foot() {
+                if goal.on_foot() && !matches!(goal, Goal::Siege { on_foot: true, .. }) {
                     if let Some(direct) = raw.as_ref() {
                         let reach = |n: &aion_client::world::Npc| (self.reach_of(n) + REACH_MARGIN).max(THREAT_RADIUS);
                         if let Some(detour) = pack_detour(&self.world, &nav, from, to, direct, &reach) {
@@ -2354,7 +2354,10 @@ impl Bot<'_> {
                 }
                 let corners = raw
                     .map(|c| trim_path(from, c.into_iter().map(|[x, y, z]| Position { x, y, z, heading: 0 }).collect(), stop_short))
-                    .filter(|c| !matches!(goal, Goal::Attack(_)) || path_len([from.x, from.y, from.z], &to_points(c)) <= 2.0 * from.distance(&to) + 10.0);
+                    .filter(|c| match goal {
+                        Goal::Attack(t) => walk_worth_it(path_len([from.x, from.y, from.z], &to_points(c)), from.distance(&to), self.siege_target(t)),
+                        _ => true,
+                    });
                 let Some(corners) = corners else {
                     debug!(?goal, from = ?from, to = ?to, "no path");
                     Stats::inc(&self.stats.no_path);
@@ -2414,7 +2417,7 @@ impl Bot<'_> {
                         Goal::Broker { .. } => self.broker_failed(),
                         Goal::Warehouse { .. } => self.warehouse_failed(),
                         Goal::Train { .. } => self.train_failed(),
-                        Goal::Siege { loc, .. } => self.siege_unreachable(loc),
+                        Goal::Siege { loc, on_foot } => self.siege_unreachable(loc, on_foot),
                         Goal::Leap { quest, .. } => {
                             if let (Some(b), Some(q)) = (self.brain.as_mut(), quest) {
                                 b.failed(q, "leap out of reach");
@@ -3018,7 +3021,8 @@ impl Bot<'_> {
         let moving = pos.distance_2d(&self.world.position) > engage + 0.1;
         // one of a pack: from where the others' aggro ranges don't reach, so it comes alone (not
         // one already at us: its pack is coming anyway)
-        let pull = if self.fighting_us(id) { None } else { self.pull_point(id, engage) };
+        // (nor in a siege: there we come as a force, and the point may be a floor above)
+        let pull = if self.fighting_us(id) || self.siege_target(id) { None } else { self.pull_point(id, engage) };
         match pull {
             Some(at) => {
                 debug!(target = id, ?at, "pulling it out of its pack from here");
@@ -3552,6 +3556,7 @@ impl Bot<'_> {
         let range = self.attack_range();
         let engage = self.engage_range();
         self.sync_party();
+        self.siege_tick();
         self.rest_tick(s)?;
         self.instance_tick(s)?;
         // running from a player, or the odds against one we fight turned
@@ -3669,11 +3674,13 @@ impl Bot<'_> {
                     let follower = self.guide.is_some() && self.world.group.is_some();
                     let ahead: Vec<Position> =
                         if follower { Vec::new() } else { THREAT_LOOKAHEAD.iter().map(|&d| mover.ahead(d)).collect() };
-                    let max_level = self.world.stats.level.clamp(1, 255) as u8;
+                    // (with the force inside a fortress: guards of any level, and those that killed us)
+                    let storming = matches!(goal, Goal::Siege { on_foot: true, .. });
+                    let max_level = if storming { u8::MAX } else { self.world.stats.level.clamp(1, 255) as u8 };
                     // (not one that killed us lately, unless it is at us now)
                     let attacker = self.world.attacked_by.filter(|(_, t)| t.elapsed() < ATTACKED_FRESH).map(|(id, _)| id);
                     let mut avoid = self.blacklist.clone();
-                    avoid.extend(self.killers.iter().filter(|(id, t)| t.elapsed() < KILLER_AVOID && Some(**id) != attacker).map(|(id, _)| (*id, now)));
+                    avoid.extend(self.killers.iter().filter(|(id, t)| !storming && t.elapsed() < KILLER_AVOID && Some(**id) != attacker).map(|(id, _)| (*id, now)));
                     let held = self.skills.as_ref().map(|b| b.held()).unwrap_or_default();
                     if let Some((id, pos)) = next_threat(&self.world, &held, &avoid, max_level.saturating_add(2), &ahead) {
                         debug!(target = id, ?goal, "monster on the way: fighting it first");
@@ -4784,6 +4791,12 @@ fn plan_air_route_with(t: &aion_data::TravelData, map: u32, from: Position, to: 
         }
     }
     wait.map(|secs| AirRoute::Wait(Duration::from_secs_f32((secs - fp as f32) * 2.0 + 2.0)))
+}
+
+/// Whether a monster `straight` m away is worth a walk of `walk` m: not one far round (behind a wall,
+/// on another floor), unless it is what we go for in a siege (`siege`).
+fn walk_worth_it(walk: f32, straight: f32, siege: bool) -> bool {
+    siege || walk <= 2.0 * straight + 10.0
 }
 
 fn to_points(path: &[Position]) -> Vec<[f32; 3]> {
