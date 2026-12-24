@@ -7,3 +7,8 @@
 /maps/
 /xp-ledger.txt
 /ghidra_project/
+# local to one machine
+/local.mk
+/CLAUDE.local.md
+/my-todo.md
+/.claude/skills/aion-client-re

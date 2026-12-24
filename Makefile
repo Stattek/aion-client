@@ -3,11 +3,14 @@
 # them on the command line, e.g. `make run BOTS=400-402 DURATION=600`.
 # Run one bot process at a time. RUST_LOG=info,aion_client=trace logs every packet.
 
+-include local.mk
+
 CARGO       ?= $(HOME)/.cargo/bin/cargo
 # the deployed server's data if it is on this machine (it matches what the bots play on), else the
 # aion-server submodule's
 SERVER_DATA ?= $(firstword $(wildcard $(HOME)/aion_servers/game-server/data) $(CURDIR)/aion-server/game-server/data)
 STATIC_DATA ?= $(SERVER_DATA)/static_data
+# the login server; your own goes in local.mk (not in git): LOGIN = <address>:2106
 LOGIN       ?= 127.0.0.1:2106
 NAV         ?= nav
 

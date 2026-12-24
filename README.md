@@ -3,9 +3,11 @@
 A headless Aion 4.8 client in Rust and a bot that plays on a Beyond Aion server, for functional and load
 testing of the server.
 
-The protocol behavior (packet order, field values, timers) follows the retail client as mapped in the
-Ghidra project `ghidra_project/aion_4_8.rep` (its own git repo, ignored here; skill `aion-client-re`, references `minimal-client.md`, `chat-server.md`,
-`server-differences.md`); byte layouts follow the server's `readImpl`/`writeImpl`.
+Only run the bots on a server you run yourself, or whose owner has agreed to it: they log in as many clients and
+play without anyone at the keyboard.
+
+The protocol behavior (packet order, field values, timers) follows the retail client; byte layouts follow the
+server's `readImpl`/`writeImpl`.
 
 ## Crates
 
@@ -216,3 +218,10 @@ What is planned next is in [TODO.md](TODO.md).
 - Chat server, groups and trading are not implemented yet.
 - After a login whose game connection never happened, the login server answers ALREADY_LOGIN (7) for a
   while; the bot waits 60 s and retries.
+
+## License
+
+GPL-3.0, see [LICENSE](LICENSE). Parts come from the [Beyond Aion server](https://github.com/beyond-aion/aion-server)
+(GPL-3.0): the opcode table, the map outlines and names in `crates/aion-botctl/map-names.json`, and formulas and checks
+ported from its code. `vendor/landmass` is a patched copy of [landmass](https://github.com/andriyDev/landmass) under its
+own license (MIT or Apache-2.0, see its folder).

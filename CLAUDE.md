@@ -33,17 +33,6 @@
   queue right before the step sets out (a plan already started goes on), `done` when it ends or
   fails, `drop` when it isn't wanted any more.
 
-## Retail client reference (Ghidra project)
-
-- `ghidra_project/aion_4_8.rep/` is the Ghidra project of the retail 4.8 client. It is a separate git repo,
-  ignored by this one: commit changes there from inside it.
-- For how the retail client behaves (packet fields, order, timers, checks), use the `aion-client-re` skill
-  (`.claude/skills/aion-client-re`, a symlink into the project). Read its `references/address-map.md`,
-  `minimal-client.md` and `server-differences.md` before digging in the binaries, and record new findings there.
-- Client binaries are in `ghidra_project/aion_4_8.rep/aion_bin64/` (mostly `game.dll`). The skill's scripts and
-  objdump read them directly; the Ghidra MCP tools are only there when Ghidra is running and connected.
-- Don't edit Ghidra's own database (`idata/`, `user/`, `versioned/`, `project.prp`, `projectState`) by hand.
-
 ## Server reference (aion-server)
 
 - `aion-server/` is a submodule: the Beyond Aion server the bots play on. The bots read
