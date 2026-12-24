@@ -114,7 +114,7 @@ bots; `z` picks one. Bots on the other layers are small grey dots, and the title
 shows all layers at once, as it only knows the highest ground.
 
 On it:
-- **Places** have their names as on the game's own maps, quietly in the land's color. Smaller ones show from
+- **Places** have their names as on the game's own maps, instances too, quietly in the land's color. Smaller ones show from
   zoom 2.2 on. A name makes way for a bot's name or an X; `p` hides them all. The card of a bot or X says
   where it is ("Beluslan, Malek Mine"). They come from `map-names.json`: the spelling of the game's maps, the
   outlines of the server's zones.

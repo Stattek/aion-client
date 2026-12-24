@@ -53,7 +53,7 @@ mod tests {
     #[test]
     fn places_of_the_game() {
         let all: HashMap<u32, Vec<Place>> = serde_json::from_str(include_str!("../map-names.json")).unwrap();
-        assert_eq!(all.len(), 28);
+        assert_eq!(all.len(), 104);
         for (map, places) in &all {
             assert!(places.iter().any(|p| p.rank == 1), "{map}");
             for p in places {
@@ -69,6 +69,9 @@ mod tests {
         assert_eq!(around(400010000, [2136.0, 1931.0, 2323.0]), Some("Divine Fortress"));
         assert_eq!(around(400010000, [2136.0, 1931.0, 100.0]), None);
         assert_eq!(around(210020000, [-5.0, 0.0, 0.0]), None);
-        assert_eq!(around(300100000, [500.0, 500.0, 100.0]), None);
+        // (instances: the treasury's middle and Nochsana's fortress; Fire Temple has no named places)
+        assert_eq!(around(300230000, [640.0, 775.0, 220.0]), Some("Kaliga Treasury"));
+        assert!(on(300030000).iter().any(|p| p.name == "Nochsana Training Fortress" && p.rank == 1));
+        assert!(on(320100000).is_empty());
     }
 }

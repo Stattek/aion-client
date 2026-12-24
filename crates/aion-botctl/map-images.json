@@ -54,9 +54,9 @@
   {"maps": [710010000], "name": "Pernon", "north_west": [0, 0], "size": [3072, 3072], "image":
       {"file": "Pernon.jpg", "source": "https://static.wikia.nocookie.net/aion/images/2/23/PernonMap.jpg/revision/latest?format=original", "crop": [2, 2, 598, 598], "hide": []}},
   {"maps": [300030000], "name": "Nochsana Training Camp", "north_west": [106, 107], "size": [508, 676], "image":
-      {"file": "Noch_map.png", "source": "https://static.wikia.nocookie.net/aion/images/3/37/Noch_map.png/revision/latest?format=original", "crop": [3, 0, 625, 467], "hide": []}},
+      {"file": "Noch_map.png", "source": "https://static.wikia.nocookie.net/aion/images/3/37/Noch_map.png/revision/latest?format=original", "crop": [3, 0, 625, 467], "hide": [[97, 201, 265, 216], [297, 242, 447, 259]]}},
   {"maps": [300040000], "name": "Dark Poeta", "north_west": [0, 0], "size": [1536, 1536], "image":
-      {"file": "DP_Map.png", "source": "https://static.wikia.nocookie.net/aion/images/a/a1/DP_Map.png/revision/latest?format=original", "crop": [3, 3, 621, 620], "hide": []}},
+      {"file": "DP_Map.png", "source": "https://static.wikia.nocookie.net/aion/images/a/a1/DP_Map.png/revision/latest?format=original", "crop": [3, 3, 621, 620], "hide": [[154, 77, 318, 103], [448, 124, 554, 141], [387, 206, 502, 223], [271, 223, 371, 240], [97, 255, 190, 272], [172, 328, 258, 345], [114, 425, 215, 443], [435, 474, 573, 491]]}},
   {"maps": [300050000], "name": "Asteria Chamber", "north_west": [402, 421], "size": [297, 294], "image":
       {"file": "Asteria_Chamber_map.png", "source": "https://static.wikia.nocookie.net/aion/images/1/15/Asteria_Chamber_map.png/revision/latest?format=original", "crop": [6, 7, 467, 473], "hide": []}},
   {"maps": [300060000], "name": "Sulfur Tree Nest", "north_west": [367, 328], "size": [188, 270], "turned": 90, "image":
@@ -86,13 +86,13 @@
   {"maps": [300190000], "name": "Taloc's Hollow", "north_west": [16, 188], "size": [724, 971], "image":
       {"file": "Taloc_s_Hallow_Map.png", "source": "https://static.wikia.nocookie.net/aion/images/c/c6/Taloc%27s_Hallow_Map.png/revision/latest?format=original", "crop": [0, 0, 549, 409], "hide": [[194, 76, 218, 98]]}},
   {"maps": [300200000], "name": "Haramel", "north_west": [0, 0], "size": [512, 512], "image":
-      {"file": "Haramel.png", "source": "https://static.wikia.nocookie.net/aion/images/2/22/Haramel.png/revision/latest?format=original", "crop": [0, 0, 483, 438], "hide": []}},
+      {"file": "Haramel.png", "source": "https://static.wikia.nocookie.net/aion/images/2/22/Haramel.png/revision/latest?format=original", "crop": [0, 0, 483, 438], "hide": [[52, 119, 149, 136], [163, 173, 261, 188], [223, 185, 333, 201], [337, 217, 433, 232], [188, 245, 334, 261]]}},
   {"maps": [300220000, 300600000], "name": "Abyssal Splinter", "north_west": [0, 0], "size": [1024, 1024], "image":
       {"file": "AS_map.png", "source": "https://static.wikia.nocookie.net/aion/images/1/1e/AS_map.png/revision/latest?format=original", "crop": [6, 9, 469, 477], "hide": []}},
   {"maps": [300230000], "name": "Kromede's Trial", "north_west": [158, 91], "size": [642, 849], "image":
-      {"file": "KT.png", "source": "https://static.wikia.nocookie.net/aion/images/0/07/KT.png/revision/latest?format=original", "crop": [0, 0, 728, 551], "hide": []}},
+      {"file": "KT.png", "source": "https://static.wikia.nocookie.net/aion/images/0/07/KT.png/revision/latest?format=original", "crop": [0, 0, 728, 551], "hide": [[39, 173, 124, 191], [542, 416, 642, 435], [406, 452, 514, 470]]}},
   {"maps": [300240000], "name": "Aturam Sky Fortress", "north_west": [92, 24], "size": [854, 965], "image":
-      {"file": "Aturam_map.png", "source": "https://static.wikia.nocookie.net/aion/images/d/db/Aturam_map.png/revision/latest?format=original", "crop": [2, 0, 613, 541], "hide": []}},
+      {"file": "Aturam_map.png", "source": "https://static.wikia.nocookie.net/aion/images/d/db/Aturam_map.png/revision/latest?format=original", "crop": [2, 0, 613, 541], "hide": [[460, 126, 612, 144], [199, 197, 313, 214], [175, 273, 343, 291], [55, 303, 247, 320], [265, 342, 337, 359], [102, 451, 209, 469]]}},
   {"maps": [300280000, 300620000], "name": "Rentus Base", "north_west": [43, 103], "size": [676, 669], "image":
       {"file": "RBPU.png", "source": "https://static.wikia.nocookie.net/aion/images/4/45/RBPU.png/revision/latest?format=original", "crop": [6, 8, 468, 475], "hide": []}},
   {"maps": [300460000], "name": "Steel Rake Cabin", "north_west": [168, 275], "size": [638, 448], "image":

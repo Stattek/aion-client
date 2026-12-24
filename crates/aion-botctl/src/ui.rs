@@ -1403,12 +1403,12 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(550)); // (it sweeps in)
         show("world-navmesh", 200, 56, &mut app, &snap);
         app.world.navmesh = false;
-        for (id, what) in [(220040000, "beluslan"), (110010000, "sanctum"), (210010000, "poeta"), (120010000, "pandaemonium"), (600090000, "kaldor"), (110020000, "cloister"), (220020000, "morheim"), (210030000, "verteron")] {
+        app.animate = false; // (no sweeping in, no gliding from one to the next)
+        for (id, what) in [(220040000, "beluslan"), (110010000, "sanctum"), (210010000, "poeta"), (120010000, "pandaemonium"), (600090000, "kaldor"), (110020000, "cloister"), (220020000, "morheim"), (210030000, "verteron"), (300030000, "nochsana"), (300230000, "kromede"), (300100000, "steel-rake"), (310110000, "theobomos-lab"), (300110000, "dredgion")] {
             app.world.map = Some(id);
             show(&format!("world-{what}"), 200, 56, &mut app, &snap);
         }
         app.world.map = Some(400010000);
-        app.animate = false; // (no gliding from one to the next)
         for layer in ["auto", "lower", "core", "upper"] {
             show(&format!("world-abyss-{layer}"), 200, 56, &mut app, &snap);
             app.world_key('z', &snap.bots.clone(), &snap);
