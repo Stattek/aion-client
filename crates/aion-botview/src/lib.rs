@@ -343,6 +343,10 @@ pub struct BotDetail {
     /// A Spiritmaster's spirit: which, its HP, what it does (TODO 32).
     #[serde(default)]
     pub spirit: Option<String>,
+    /// How it treats players of the other race now: `off`, `defend` or `pvp` (empty from an
+    /// aion-bot older than 2026-12-24).
+    #[serde(default)]
+    pub pvp: String,
     pub kinah: u64,
     pub free_slots: u32,
     pub quests_active: u32,

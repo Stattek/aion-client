@@ -792,6 +792,9 @@ fn overview_lines(d: &BotDetail) -> Vec<Line<'static>> {
     if let Some(b) = &d.bind_point {
         l.push(kv("bound at", b.clone()));
     }
+    if !d.pvp.is_empty() {
+        l.push(kv("pvp", d.pvp.clone()));
+    }
     l
 }
 
@@ -1211,6 +1214,22 @@ mod tests {
         assert_eq!(name.style.fg, Some(LEADER), "the name in its group color");
         let kinah = lines.iter().flat_map(|l| &l.spans).find(|s| s.content == "123456").unwrap();
         assert_eq!(kinah.style.fg, Some(KINAH));
+    }
+
+    /// The PvP mode is a plain line of the details pane, and only there.
+    #[test]
+    fn pvp_mode_is_a_line_in_the_details() {
+        let mut snap = snapshot();
+        let mut d = snap.detail.take().unwrap();
+        let text = |d: &BotDetail| overview_lines(d).iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>();
+        assert!(!text(&d).iter().any(|l| l.starts_with("pvp")), "nothing from an older aion-bot");
+        d.pvp = "defend".into();
+        assert!(text(&d).contains(&"pvp      defend".to_string()));
+        assert!(!summary_lines(&d.summary).iter().any(|l| l.spans.iter().any(|s| s.content.contains("pvp"))));
+        // a status without the field still reads
+        let mut json = serde_json::to_value(&d).unwrap();
+        json.as_object_mut().unwrap().remove("pvp");
+        assert_eq!(serde_json::from_value::<BotDetail>(json).unwrap().pvp, "");
     }
 
     fn screen(term: &Terminal<TestBackend>) -> String {

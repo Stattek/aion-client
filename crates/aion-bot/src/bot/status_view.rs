@@ -425,6 +425,7 @@ impl Bot<'_> {
             on_transport: w.on_transport,
             bind_point: w.bind_point.map(|(map, p)| format!("{} ({map}) {}", self.map_label(map), at(&p))),
             spirit: self.spirit_view(),
+            pvp: self.pvp.mode().name().to_string(),
             kinah: w.item_count(KINAH),
             free_slots: self.free_slots() as u32,
             quests_active: w.quests.len() as u32,

@@ -170,6 +170,15 @@ pub struct World {
     pub targeted_by: HashMap<u32, Instant>,
     /// Obelisk bind point `(map, position)`: where CM_REVIVE BIND_POINT brings us.
     pub bind_point: Option<(u32, Position)>,
+    /// Kisks of our race seen (and the one we are bound to), by object id (SM_KISK_UPDATE).
+    pub kisks: HashMap<u32, KiskInfo>,
+    /// The kisk we are bound to, until it is destroyed, used up or its time is over.
+    pub kisk: Option<BoundKisk>,
+    /// SM_DIE: seconds left of the kisk we may revive at (0: none).
+    pub kisk_revive: u32,
+    /// When the fortresses take on their `next_state` (SM_FORTRESS_STATUS); `None` until the first one
+    /// after login.
+    pub next_siege_state_at: Option<Instant>,
     /// Fortresses, artifacts and outposts by location id: owner, under siege (SM_SIEGE_LOCATION_INFO
     /// at login and after captures, SM_SIEGE_LOCATION_STATE when sieges start or end).
     pub sieges: HashMap<u32, SiegeLoc>,
@@ -193,6 +202,41 @@ pub struct World {
     pub abnormals: u64,
     /// Our summon (a Spiritmaster's spirit), from SM_SUMMON_PANEL until SM_SUMMON_OWNER_REMOVE.
     pub summon: Option<OwnSummon>,
+}
+
+/// STR_BINDSTONE_IS_DESTROYED / _IS_REMOVED: the kisk we are bound to was destroyed, or is used up or
+/// its time over.
+const KISK_DESTROYED: u32 = 1300802;
+const KISK_REMOVED: u32 = 1300803;
+
+/// A kisk as the last SM_KISK_UPDATE had it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KiskInfo {
+    pub creator: u32,
+    /// `KiskUpdate::use_mask`.
+    pub use_mask: u32,
+    pub members: u32,
+    pub max_members: u32,
+    pub revives: u32,
+    pub expires: Instant,
+}
+
+impl KiskInfo {
+    fn new(k: &aion_proto::game::sm::KiskUpdate, now: Instant) -> Self {
+        Self { creator: k.creator, use_mask: k.use_mask, members: k.members, max_members: k.max_members, revives: k.revives, expires: now + Duration::from_secs(k.seconds as u64) }
+    }
+
+    pub fn stands(&self, now: Instant) -> bool {
+        self.revives > 0 && now < self.expires
+    }
+}
+
+/// The kisk we are bound to (SM_BIND_POINT_INFO kind 4).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoundKisk {
+    pub object_id: u32,
+    pub map: u32,
+    pub position: Position,
 }
 
 /// Our summon. It is also in `npcs` (SM_NPC_INFO with us as the creator) while in sight.
@@ -336,6 +380,12 @@ pub enum WorldEvent {
     Question { code: u32, sender_id: u32 },
     /// The obelisk bind point changed.
     BindPointChanged,
+    /// We are bound to this kisk now.
+    KiskBound(u32),
+    /// SM_KISK_UPDATE of a kisk that stands.
+    KiskUpdated(u32),
+    /// A kisk is gone (destroyed, used up, its time over).
+    KiskGone(u32),
     /// A siege location's owner or siege state changed (after the full list at login).
     SiegeChanged(u32),
     /// Someone invites us to a group (answer with CM_QUESTION_RESPONSE `code`, `sender_id`).
@@ -392,6 +442,23 @@ impl World {
     pub fn service_price(&self, base: u64) -> u64 {
         let (p, m, t) = self.prices.map_or((100, 100, 100), |(p, m, t)| (p as u64, m as u64, t as u64));
         base * p / 100 * m / 100 * t / 100
+    }
+
+    /// The kisk we are bound to is gone, or `id`.
+    fn kisk_gone(&mut self, id: Option<u32>) -> Option<WorldEvent> {
+        let id = id.or(self.kisk.map(|k| k.object_id))?;
+        self.kisks.remove(&id);
+        if self.kisk.is_some_and(|k| k.object_id == id) {
+            self.kisk = None;
+        }
+        Some(WorldEvent::KiskGone(id))
+    }
+
+    /// The kisk we are bound to, when it still stands with revives left, as far as we know.
+    pub fn bound_kisk(&self) -> Option<(BoundKisk, KiskInfo)> {
+        let k = self.kisk?;
+        let info = self.kisks.get(&k.object_id).copied()?;
+        info.stands(Instant::now()).then_some((k, info))
     }
 
     pub fn item_count(&self, item_id: u32) -> u64 {
@@ -507,7 +574,24 @@ impl World {
                 sender_id: *sender_id,
             }),
             ServerPacket::QuestionWindow { code, sender_id, .. } => Some(WorldEvent::Question { code: *code, sender_id: *sender_id }),
-            ServerPacket::BindPoint { kind: 0, map_id, position } => {
+            ServerPacket::BindPoint { kind: 4, map_id, position, kisk } => {
+                if *kisk == 0 {
+                    return self.kisk_gone(None);
+                }
+                let new = BoundKisk { object_id: *kisk, map: *map_id, position: *position };
+                // (sent again when one goes whose time is over: `KiskService.removeKisk`)
+                (self.kisk.replace(new) != Some(new)).then_some(WorldEvent::KiskBound(*kisk))
+            }
+            ServerPacket::KiskUpdate(k) => {
+                if k.revives == 0 || k.seconds == 0 {
+                    return self.kisk_gone(Some(k.object_id));
+                }
+                self.kisks.insert(k.object_id, KiskInfo::new(k, Instant::now()));
+                Some(WorldEvent::KiskUpdated(k.object_id))
+            }
+            // (to those bound to it)
+            ServerPacket::SystemMessage { msg_id: KISK_DESTROYED | KISK_REMOVED, .. } => self.kisk_gone(None),
+            ServerPacket::BindPoint { kind: 0, map_id, position, .. } => {
                 let new = Some((*map_id, *position));
                 let changed = self.bind_point.is_some() && self.bind_point != new;
                 self.bind_point = new;
@@ -750,6 +834,17 @@ impl World {
                 loc.vulnerable = *vulnerable;
                 return Some(WorldEvent::SiegeChanged(*id));
             }
+            ServerPacket::FortressStatus { seconds, next_states } => {
+                self.next_siege_state_at = Some(Instant::now() + Duration::from_secs(*seconds as u64));
+                let mut changed = None;
+                for (id, state) in next_states {
+                    if let Some(l) = self.sieges.get_mut(id).filter(|l| l.next_state != *state) {
+                        l.next_state = *state;
+                        changed = Some(*id);
+                    }
+                }
+                return changed.map(WorldEvent::SiegeChanged);
+            }
             ServerPacket::FlyTime { current, max } => {
                 self.fp = *current;
                 self.max_fp = *max;
@@ -905,7 +1000,8 @@ impl World {
                     return Some(WorldEvent::NpcDied(*sender));
                 }
             }
-            ServerPacket::Die { .. } => {
+            ServerPacket::Die { kisk_seconds, .. } => {
+                self.kisk_revive = *kisk_seconds;
                 self.dead = true;
                 self.resting = false;
                 return Some(WorldEvent::IDied);
@@ -1089,6 +1185,56 @@ mod tests {
         w.apply(&look(1));
         w.npcs.get_mut(&70).unwrap().dead = true;
         assert_eq!(w.targeting_me(Duration::from_secs(20)).count(), 0, "dead");
+    }
+
+    /// The kisk we are bound to: known until the server says it is gone, whichever way.
+    #[test]
+    fn bound_kisks() {
+        use aion_proto::game::sm::KiskUpdate;
+        let update = |object_id, revives, seconds| ServerPacket::KiskUpdate(KiskUpdate { object_id, creator: 5, use_mask: 4, members: 2, max_members: 6, revives, max_revives: 18, seconds });
+        let bind = |kisk| ServerPacket::BindPoint { kind: 4, map_id: 400010000, position: Position::default(), kisk };
+        let gone = |msg_id| ServerPacket::SystemMessage { chat_type: 0, sender: 0, msg_id };
+        let mut w = World::new(1, 400010000, Position::default());
+        w.bind_point = Some((110010000, Position::default()));
+        assert!(matches!(w.apply(&update(9, 18, 7200)), Some(WorldEvent::KiskUpdated(9))));
+        assert!(w.bound_kisk().is_none(), "seen, not bound");
+        assert!(matches!(w.apply(&bind(9)), Some(WorldEvent::KiskBound(9))));
+        assert_eq!(w.bound_kisk().map(|(k, i)| (k.object_id, k.map, i.revives)), Some((9, 400010000, 18)));
+        assert_eq!(w.bind_point.map(|(m, _)| m), Some(110010000), "the obelisk stays");
+        w.apply(&update(9, 17, 7100));
+        assert_eq!(w.bound_kisk().map(|(_, i)| i.revives), Some(17));
+        // its time is over: the bind point once more, as if it stood, then the message
+        assert!(w.apply(&bind(9)).is_none());
+        assert!(matches!(w.apply(&gone(1300803)), Some(WorldEvent::KiskGone(9))));
+        assert!(w.kisk.is_none() && w.kisks.is_empty() && w.apply(&gone(1300803)).is_none());
+        // destroyed: bind point 0; used up: no revives left
+        w.apply(&update(10, 18, 7200));
+        w.apply(&bind(10));
+        assert!(matches!(w.apply(&bind(0)), Some(WorldEvent::KiskGone(10))));
+        w.apply(&update(11, 1, 7200));
+        w.apply(&bind(11));
+        assert!(matches!(w.apply(&update(11, 0, 5000)), Some(WorldEvent::KiskGone(11))) && w.kisk.is_none());
+        // someone else's goes: ours stays
+        w.apply(&update(12, 3, 7200));
+        w.apply(&bind(12));
+        w.apply(&update(13, 3, 7200));
+        w.apply(&update(13, 3, 0));
+        assert_eq!(w.bound_kisk().map(|(k, _)| k.object_id), Some(12));
+        // what SM_DIE says is what we can revive at
+        w.apply(&ServerPacket::Die { revive_by_skill: false, revive_by_item: false, kisk_seconds: 900 });
+        assert!(w.dead && w.kisk_revive == 900);
+    }
+
+    /// The hourly status says which fortresses come under siege, and when.
+    #[test]
+    fn announced_sieges() {
+        let mut w = World::new(1, 400010000, Position::default());
+        let loc = |id| SiegeLoc { id, legion_id: 0, race: 2, vulnerable: false, can_teleport: false, next_state: 0 };
+        w.apply(&ServerPacket::SiegeLocations { update: false, locs: vec![loc(1131), loc(1141)] });
+        assert!(w.next_siege_state_at.is_none());
+        assert!(matches!(w.apply(&ServerPacket::FortressStatus { seconds: 3600, next_states: vec![(1131, 1), (1141, 0)] }), Some(WorldEvent::SiegeChanged(1131))));
+        assert_eq!((w.sieges[&1131].next_state, w.sieges[&1141].next_state), (1, 0));
+        assert!(w.next_siege_state_at.unwrap() > Instant::now() + Duration::from_secs(3500));
     }
 
     /// A quest update comes with what we had of the quest before it.

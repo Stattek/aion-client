@@ -50,6 +50,20 @@ pub enum ClassChoice {
     Mixed,
 }
 
+/// How bots treat players of the other race (`--pvp`; the rules are in `bot::pvp`).
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq, Default)]
+pub enum PvpFlag {
+    /// Never fight players: run from one who attacks.
+    #[default]
+    Off,
+    /// Fight back when the odds are good, run when not.
+    Defend,
+    /// Attack the ones in sight too, unless the odds are clearly bad.
+    Pvp,
+    /// Each bot `defend` or `pvp`, about half and half, by its name.
+    Mixed,
+}
+
 /// What bots do with loot rolls in a party a player leads (`--player-loot`).
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq, Default)]
 pub enum PlayerLoot {
@@ -211,11 +225,14 @@ pub struct Args {
     /// answer what bots and players of their race say nearby.
     #[arg(long)]
     pub chat: bool,
-    /// PvP: fight players of the other race who attack a bot (or its group) when the odds are
-    /// good, run from them when not. Off by default: bots never fight players, they run from
-    /// one who attacks them (to guards, the group, or away) and cast Return once clear.
-    #[arg(long)]
-    pub pvp: bool,
+    /// PvP against players of the other race. `off` (the default): bots never fight players,
+    /// they run from one who attacks them (to guards, the group, or away) and cast Return once
+    /// clear. `defend` (also a bare `--pvp`): they fight players who attack them or their group
+    /// when the odds are good and run when not. `pvp`: they also attack players they see, outside
+    /// towns. `mixed`: each bot is one of the last two, by its name. In a party the leader's
+    /// way goes for all; with a player leading, bots defend and help against whoever the player attacks.
+    #[arg(long, value_enum, num_args = 0..=1, default_value_t = PvpFlag::Off, default_missing_value = "defend")]
+    pub pvp: PvpFlag,
     /// Stop the whole run when the process uses more memory than this (MB), instead of letting a
     /// runaway allocation freeze the machine.
     #[arg(long, default_value_t = 4096)]
@@ -428,5 +445,18 @@ mod tests {
         assert!(parse_indices("").is_err() && parse_indices("4x").is_err());
         let args = Args::try_parse_from(["aion-bot", "--bots", "1-2,7"]).unwrap();
         assert_eq!(args.bots.unwrap().0, vec![1, 2, 7]);
+    }
+
+    #[test]
+    fn pvp_flag_values() {
+        let pvp = |args: &[&str]| Args::try_parse_from(["aion-bot"].iter().chain(args)).map(|a| a.pvp);
+        assert_eq!(pvp(&[]).unwrap(), PvpFlag::Off);
+        // (as before there were values)
+        assert_eq!(pvp(&["--pvp"]).unwrap(), PvpFlag::Defend);
+        assert_eq!(pvp(&["--pvp", "--chat"]).unwrap(), PvpFlag::Defend);
+        for (name, want) in [("off", PvpFlag::Off), ("defend", PvpFlag::Defend), ("pvp", PvpFlag::Pvp), ("mixed", PvpFlag::Mixed)] {
+            assert_eq!(pvp(&["--pvp", name]).unwrap(), want);
+        }
+        assert!(pvp(&["--pvp", "maybe"]).is_err());
     }
 }

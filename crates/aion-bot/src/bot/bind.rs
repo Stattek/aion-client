@@ -61,6 +61,11 @@ impl BindPlan {
     pub(super) fn died(&mut self, map: u32, at: Position) {
         self.death_spot = Some((map, at));
     }
+
+    /// Back at a kisk: that death says nothing about our obelisk.
+    pub(super) fn forget_death(&mut self) {
+        self.death_spot = None;
+    }
 }
 
 /// The obelisk nearest to `spot` within `OBELISK_RANGE`, clearly closer to it than the current
@@ -220,8 +225,10 @@ impl Bot<'_> {
     /// Binding timeout (no question, refused, not enough kinah after all).
     pub(super) fn binding_tick(&mut self, since: Instant) {
         if since.elapsed() > ANSWER_TIMEOUT {
-            warn!("obelisk didn't bind us");
-            self.bind_failed();
+            if !self.kisk_bind_failed() {
+                warn!("obelisk didn't bind us");
+                self.bind_failed();
+            }
             self.state = State::Idle { until: Instant::now() };
         }
     }

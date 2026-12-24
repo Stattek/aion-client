@@ -529,6 +529,9 @@ impl Bot<'_> {
                 } else if t.is_some_and(|t| self.stigma_of_our_class(t) && !worn(t, &worn_groups)) {
                     let spare = stored.contains(&item_id) && !to_wear.contains(&object_id);
                     (!spare && stigmas_seen.insert(item_id)).then_some("stigma")
+                } else if aion_data::kisks::by_item(item_id).is_some() {
+                    // (bought for a siege: `kisk`)
+                    Some("kisk")
                 } else if t.is_none() {
                     (!tight).then_some("unknown")
                 } else {

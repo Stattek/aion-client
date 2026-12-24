@@ -31,6 +31,24 @@ pub struct SiegeLoc {
     pub next_state: u8,
 }
 
+/// SM_KISK_UPDATE (`SM_KISK_UPDATE.writeImpl`, 8 x u32).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KiskUpdate {
+    pub object_id: u32,
+    /// Who placed it.
+    pub creator: u32,
+    /// Who may bind: 0 anyone, 1 the race, 2 the legion, 3 the owner, 4 the owner's group, 5 the
+    /// owner's group or alliance (`Kisk.isUseAllowed`).
+    pub use_mask: u32,
+    pub members: u32,
+    pub max_members: u32,
+    /// Revives left; it goes with the last one.
+    pub revives: u32,
+    pub max_revives: u32,
+    /// Seconds it still lives (0: it is gone).
+    pub seconds: u32,
+}
+
 /// SM_NPC_INFO leading fields (`SM_NPC_INFO.writeImpl`, client `NpcInfo_Parse` 0x1035fbb0).
 #[derive(Debug, Clone)]
 pub struct NpcInfo {
@@ -342,8 +360,15 @@ pub enum ServerPacket {
     /// sent by the server on every target change (`NpcController.onTargetChanged`): how a client
     /// sees a monster turn on it before the first hit.
     LookAt { object_id: u32, target: u32, heading: u8 },
-    /// Own death: revive options.
-    Die { revive_by_skill: bool, revive_by_item: bool },
+    /// Own death: revive options (`SM_DIE.writeImpl`: u8 skill, u8 item, u32 seconds the kisk we are
+    /// bound to still lives, 0 without one we may revive at, u8 instance revive, u8 invasion). Sent
+    /// again when that kisk goes while we lie dead.
+    Die { revive_by_skill: bool, revive_by_item: bool, kisk_seconds: u32 },
+    /// SM_KISK_UPDATE: a kisk of our race in sight, or the one we are bound to.
+    KiskUpdate(KiskUpdate),
+    /// SM_FORTRESS_STATUS, every hour on the hour: `next_state` of each fortress (id, 1 = vulnerable),
+    /// which it takes on in `seconds`.
+    FortressStatus { seconds: u32, next_states: Vec<(u32, u8)> },
     /// `target`: the target object for DIE/START_LOOT/END_LOOT, the flight path id for START_FLYTELEPORT.
     /// `speed`: the sender's movement speed after the emotion (the fly speed after FLY).
     Emotion { sender: u32, emotion: u8, speed: f32, target: Option<u32> },
@@ -360,8 +385,9 @@ pub enum ServerPacket {
     LeftGroup,
     Recruitments(Vec<Recruitment>),
     Applications(Vec<Application>),
-    /// SM_BIND_POINT_INFO: where we revive (`kind` 0 obelisk, 4 kisk).
-    BindPoint { kind: u8, map_id: u32, position: Position },
+    /// SM_BIND_POINT_INFO: where we revive (`kind` 0 obelisk, 4 kisk; `kisk`: its object id, 0 when
+    /// the one we were bound to is gone).
+    BindPoint { kind: u8, map_id: u32, position: Position, kisk: u32 },
     /// SM_SIEGE_LOCATION_INFO: every siege location at login (`update` false), changed ones
     /// after a capture (`update` true).
     SiegeLocations { update: bool, locs: Vec<SiegeLoc> },
@@ -703,12 +729,33 @@ impl ServerPacket {
                 ServerPacket::SiegeLocations { update, locs }
             }
             sm::SIEGE_LOCATION_STATE => ServerPacket::SiegeState { id: r.u32()?, vulnerable: r.u8()? == 1 },
+            sm::KISK_UPDATE => ServerPacket::KiskUpdate(KiskUpdate {
+                object_id: r.u32()?,
+                creator: r.u32()?,
+                use_mask: r.u32()?,
+                members: r.u32()?,
+                max_members: r.u32()?,
+                revives: r.i32()?.max(0) as u32,
+                max_revives: r.u32()?,
+                seconds: r.i32()?.max(0) as u32,
+            }),
+            // SM_FORTRESS_STATUS.writeImpl: u8 1, seconds, influence (3 x f32), per map u32 + 3 x f32
+            sm::FORTRESS_STATUS => {
+                r.skip(1)?;
+                let seconds = r.i32()?.max(0) as u32;
+                r.skip(3 * 4)?;
+                let maps = r.u16()?;
+                r.skip(maps as usize * 16)?;
+                let n = r.u16()?;
+                let next_states = (0..n).map(|_| Ok((r.u32()?, r.u8()?))).collect::<Result<Vec<_>>>()?;
+                ServerPacket::FortressStatus { seconds, next_states }
+            }
             sm::BIND_POINT_INFO => {
                 let kind = r.u8()?;
                 r.skip(1)?;
                 let map_id = r.u32()?;
                 let (x, y, z) = (r.f32()?, r.f32()?, r.f32()?);
-                ServerPacket::BindPoint { kind, map_id, position: Position { x, y, z, heading: 0 } }
+                ServerPacket::BindPoint { kind, map_id, position: Position { x, y, z, heading: 0 }, kisk: r.u32().unwrap_or(0) }
             }
             sm::QUESTION_WINDOW => {
                 let code = r.u32()?;
@@ -810,7 +857,7 @@ impl ServerPacket {
                 max_hp: r.u32()?,
                 hp: r.u32()?,
             },
-            sm::DIE => ServerPacket::Die { revive_by_skill: r.u8()? != 0, revive_by_item: r.u8()? != 0 },
+            sm::DIE => ServerPacket::Die { revive_by_skill: r.u8()? != 0, revive_by_item: r.u8()? != 0, kisk_seconds: r.u32().unwrap_or(0) },
             sm::EMOTION => {
                 let sender = r.u32()?;
                 let emotion = r.u8()?;
@@ -1810,6 +1857,34 @@ mod tests {
         w.u32(1131).u8(1);
         let p = ServerPacket::decode(sm::SIEGE_LOCATION_STATE, &w.into_inner()).unwrap();
         assert!(matches!(p, ServerPacket::SiegeState { id: 1131, vulnerable: true }), "{p:?}");
+    }
+
+    #[test]
+    fn kisk_packets() {
+        let mut w = Writer::new();
+        w.u32(9001).u32(501).u32(4).u32(3).u32(6).u32(17).u32(18).u32(7100);
+        let ServerPacket::KiskUpdate(k) = ServerPacket::decode(sm::KISK_UPDATE, &w.into_inner()).unwrap() else { panic!() };
+        assert_eq!(k, KiskUpdate { object_id: 9001, creator: 501, use_mask: 4, members: 3, max_members: 6, revives: 17, max_revives: 18, seconds: 7100 });
+        let mut w = Writer::new();
+        w.u8(0).u8(1).u32(6500).u8(0).u8(0);
+        let p = ServerPacket::decode(sm::DIE, &w.into_inner()).unwrap();
+        assert!(matches!(p, ServerPacket::Die { revive_by_skill: false, revive_by_item: true, kisk_seconds: 6500 }), "{p:?}");
+        let mut w = Writer::new();
+        w.u8(4).u8(1).u32(400010000).f32(1.0).f32(2.0).f32(3.0).u32(9001);
+        let p = ServerPacket::decode(sm::BIND_POINT_INFO, &w.into_inner()).unwrap();
+        assert!(matches!(p, ServerPacket::BindPoint { kind: 4, map_id: 400010000, kisk: 9001, .. }), "{p:?}");
+    }
+
+    #[test]
+    fn fortress_status() {
+        let mut w = Writer::new();
+        w.u8(1).u32(3600).f32(0.3).f32(0.3).f32(0.4).u16(2);
+        for map in [400010000u32, 210050000] {
+            w.u32(map).f32(0.1).f32(0.2).f32(0.7);
+        }
+        w.u16(2).u32(1131).u8(1).u32(1011).u8(0);
+        let ServerPacket::FortressStatus { seconds, next_states } = ServerPacket::decode(sm::FORTRESS_STATUS, &w.into_inner()).unwrap() else { panic!() };
+        assert_eq!((seconds, next_states), (3600, vec![(1131, 1), (1011, 0)]));
     }
 
     #[test]

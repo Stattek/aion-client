@@ -13,11 +13,16 @@
 //! so we must not walk past a living one). The race that did the most damage to the boss
 //! takes the fortress; rewards (mail) rank players by abyss points earned inside the FORT zone.
 //! Only the lower fortresses (boss level ≤ `LOWER_BOSS_LEVEL`: 1131, 1132, 1141) are joined.
-//! No defending and no alliances yet.
+//! No defending yet.
 //!
 //! Outside (`muster_spot`, `sets_out`): all bots of a race gather at one place out of the guards'
 //! notice and go to the gate together; on 2026-12-24 they came one at a time to a spot among level 40
 //! guards and died there. Who comes later goes in waves too.
+//!
+//! Before (`early_step`): the server announces every hour which fortresses come under siege at the next
+//! (SM_FORTRESS_STATUS). Bots set out `EARLY` before that and wait outside the FORT zones, where their
+//! kisks survive the start (`kisk`), then gather like the others. Not with a player leading them.
+//! Bots that die come back at the kisk they are bound to, and go in the next wave.
 //!
 //! Inside (`march`): all bots of our race on the siege go as one force, whatever their parties. They
 //! stop every `LEG` m before the target until enough are together (`hold`), and kill the guards along
@@ -41,6 +46,7 @@ use tracing::{debug, info, warn};
 use super::aggro::aggro_reach;
 use super::danger::notice_ranges;
 use super::jobs::{Ask, JobKind};
+use super::kisk::{self, Carry};
 use super::ways::Trip;
 use super::{Bot, Goal};
 use crate::stats::Stats;
@@ -79,6 +85,15 @@ const STAGED: f32 = 25.0;
 const GAVE_UP_FOR: Duration = Duration::from_secs(70 * 60);
 /// … after no way to the Abyss from where we stood: we may stand elsewhere soon.
 const NO_WAY_FOR: Duration = Duration::from_secs(5 * 60);
+/// An announced siege: we set out this long before it starts (at once where we don't know when: we
+/// logged in after the announcement) …
+const EARLY: Duration = Duration::from_secs(30 * 60);
+/// … and leave when it hasn't started this long after it should have, or after it was called off, or
+/// after this long in all (announced at most an hour before).
+const EARLY_GRACE: Duration = Duration::from_secs(5 * 60);
+const EARLY_MOST: Duration = Duration::from_secs(70 * 60);
+/// The waiting place moves on for monsters found there, this often.
+const EARLY_MOVES: usize = 3;
 /// Inside the fortress: stops every this many meters of way before the target.
 const LEG: f32 = 60.0;
 /// Near enough to a stop to be at it.
@@ -134,6 +149,8 @@ struct Sieger {
     waiting: Option<Instant>,
     /// … and gone on to the gate.
     off: bool,
+    /// What it can do about a kisk for its team.
+    kisk: Carry,
     seen: Instant,
 }
 
@@ -151,6 +168,19 @@ struct Muster {
 /// (fortress, its owner, our race) → gathering place.
 type Musters = HashMap<(u32, SiegeRace, SiegeRace), Muster>;
 static MUSTERS: LazyLock<Mutex<Musters>> = LazyLock::new(Default::default);
+
+/// Where the bots wait for a siege to start.
+#[derive(Debug, Clone)]
+struct Waiting {
+    spot: Option<Position>,
+    /// Monsters found there that the data doesn't have there.
+    avoid: Vec<([f32; 3], f32)>,
+}
+/// (fortress, gate, our race) → waiting place, looked for once.
+static WAITING: LazyLock<Mutex<HashMap<(u32, usize, SiegeRace), Waiting>>> = LazyLock::new(Default::default);
+/// When the fortresses take on their announced state: what one bot was told holds for all (the server
+/// says it on the hour only).
+static NEXT_STATE_AT: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(Default::default);
 
 /// Our bots on a siege, by object id (one process): group members join theirs.
 static SIEGERS: LazyLock<Mutex<HashMap<u32, Sieger>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -183,6 +213,17 @@ struct Joined {
     /// The stop we wait at, since.
     waiting: Option<(u32, Instant)>,
     left: Option<(Role, f32)>,
+    /// The siege hasn't started yet.
+    early: Option<Early>,
+}
+
+/// Waiting for a siege to start.
+#[derive(Debug, Clone, Copy, Default)]
+struct Early {
+    /// Since when it isn't announced any more.
+    off: Option<Instant>,
+    /// At the waiting place.
+    there: bool,
 }
 
 #[derive(Debug, Default)]
@@ -192,6 +233,8 @@ pub(super) struct SiegePlan {
     joined: Option<Joined>,
     /// Fortress → not joined again until then.
     gave_up: HashMap<u32, Instant>,
+    /// Fortress → not waited for before its siege until then.
+    no_early: HashMap<u32, Instant>,
     reported: Option<Instant>,
 }
 
@@ -217,6 +260,9 @@ impl SiegePlan {
             j.staged = None;
             j.off = false;
             j.since = Instant::now();
+            if let Some(e) = j.early.as_mut() {
+                e.there = false;
+            }
         }
     }
 }
@@ -262,6 +308,7 @@ fn race_id(r: SiegeRace) -> u8 {
 
 /// The fortress to join: under siege, held by someone else, one we can take on (`test`: any),
 /// not given up lately; one a group member is on first, else the nearest (same map first).
+/// `soon`: not one under siege, but one that comes under siege within the hour.
 #[allow(clippy::too_many_arguments)]
 fn pick_fortress(
     sieges: &HashMap<u32, SiegeLoc>,
@@ -274,10 +321,11 @@ fn pick_fortress(
     map: u32,
     at: Position,
     now: Instant,
+    soon: bool,
 ) -> Option<u32> {
     let open = |id: u32| {
         let (Some(s), Some(f)) = (sieges.get(&id), forts.get(&id)) else { return false };
-        s.vulnerable
+        (if soon { !s.vulnerable && s.next_state == 1 } else { s.vulnerable })
             && s.race != race_id(race)
             && f.sets.contains_key(&SiegeRace::from_id(s.race).unwrap_or(SiegeRace::Balaur))
             && gave_up.get(&id).is_none_or(|until| now >= *until)
@@ -317,6 +365,16 @@ fn staging_spot(set: &SiegeSet, from: Position, ground: impl Fn([f32; 3]) -> Opt
         off += 10.0;
     }
     None
+}
+
+/// Whether to set out for an announced siege that starts at `starts` (`None`: we don't know when).
+fn sets_out_early(starts: Option<Instant>, now: Instant) -> bool {
+    starts.is_none_or(|t| now + EARLY >= t && now < t + EARLY_GRACE)
+}
+
+/// Whether to give up waiting for a siege: joined for `joined`, `past` its start, called off for `off`.
+fn waited_in_vain(joined: Duration, past: Option<Duration>, off: Option<Duration>) -> bool {
+    joined > EARLY_MOST || past.is_some_and(|d| d > EARLY_GRACE) || off.is_some_and(|d| d > EARLY_GRACE)
 }
 
 fn is_guard(abyss_type: &str) -> bool {
@@ -586,14 +644,16 @@ impl Bot<'_> {
     fn leave_siege(&mut self, why: &str) {
         if let Some(j) = self.siege.joined.take() {
             info!(loc = j.loc, why, deaths = j.deaths, minutes = j.joined.elapsed().as_secs() / 60, "leaving the siege");
-            self.siege.gave_up.insert(j.loc, Instant::now() + GAVE_UP_FOR);
+            // (one not started yet: we may still join it once it has)
+            let left = if j.early.is_some() { &mut self.siege.no_early } else { &mut self.siege.gave_up };
+            left.insert(j.loc, Instant::now() + GAVE_UP_FOR);
             SIEGERS.lock().unwrap().remove(&self.world.me);
         }
     }
 
     /// No way to the Abyss from here: another try before long.
     fn no_way_to_siege(&mut self, why: &str) {
-        let loc = self.joined_siege();
+        let loc = self.siege.joined.as_ref().filter(|j| j.early.is_none()).map(|j| j.loc);
         self.leave_siege(why);
         if let Some(loc) = loc {
             self.siege.gave_up.insert(loc, Instant::now() + NO_WAY_FOR);
@@ -621,6 +681,7 @@ impl Bot<'_> {
             since: j.map_or_else(Instant::now, |j| j.since),
             waiting: j.filter(|j| !j.off).and_then(|j| j.staged),
             off: j.is_some_and(|j| j.off),
+            kisk: self.kisk_carry(),
             attacker: super::player_attacker(&self.world, &self.blacklist).map(|(id, _)| id),
             seen: Instant::now(),
         }
@@ -760,6 +821,124 @@ impl Bot<'_> {
         true
     }
 
+    /// The other members of our party on this siege: who, and what they can do about a kisk.
+    pub(super) fn siege_team(&self, loc: u32) -> Vec<(u32, Carry)> {
+        let Some(g) = self.world.group.as_ref() else { return Vec::new() };
+        let siegers = SIEGERS.lock().unwrap();
+        siegers.iter().filter(|(id, b)| g.members.contains_key(id) && b.loc == loc && b.seen.elapsed() < REPORT_FRESH).map(|(id, b)| (*id, b.kisk)).collect()
+    }
+
+    /// The map of our siege while it goes on (or is about to start), and the fortress isn't ours.
+    pub(super) fn siege_goes_on(&self) -> Option<u32> {
+        let j = self.siege.joined.as_ref()?;
+        let st = self.world.sieges.get(&j.loc).filter(|st| (st.vulnerable || j.early.is_some()) && st.race != race_id(our_siege_race(self.race)))?;
+        self.travel.as_ref()?.data.siege.fortresses.get(&st.id).map(|f| f.world)
+    }
+
+    /// When the announced sieges start, as far as any of our bots was told.
+    fn sieges_start(&self) -> Option<Instant> {
+        let mut known = NEXT_STATE_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = self.world.next_siege_state_at {
+            *known = Some(known.map_or(t, |k| k.max(t)));
+        }
+        // (a newer one comes every hour; none did: we know nothing any more)
+        known.filter(|t| t.elapsed() < Duration::from_secs(3600))
+    }
+
+    /// Where we wait for the siege of `loc` to start: off the gate our race gathers at.
+    fn waiting_spot(&self, loc: u32, set: &SiegeSet) -> Option<Position> {
+        self.muster_spot(loc, set)?;
+        let owner = self.world.sieges.get(&loc).and_then(|s| SiegeRace::from_id(s.race)).unwrap_or(SiegeRace::Balaur);
+        let ours = our_siege_race(self.race);
+        let gate = {
+            let mut musters = MUSTERS.lock().unwrap_or_else(|e| e.into_inner());
+            let m = musters.get_mut(&(loc, owner, ours))?;
+            // (still the same place when the siege has started)
+            m.made = Instant::now();
+            m.gate
+        };
+        let key = (loc, gate, ours);
+        let mut places = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut avoid = Vec::new();
+        if let Some(w) = places.get(&key) {
+            let near = w.spot.filter(|p| p.distance(&self.world.position) <= STAGED * 2.0);
+            let Some(found) = near.and_then(|p| self.watching(p)).filter(|_| w.avoid.len() < EARLY_MOVES) else { return w.spot };
+            avoid = w.avoid.clone();
+            avoid.push(found);
+        }
+        let nav = self.nav_map()?;
+        let shields = self.enemy_shields();
+        let data = &self.travel.as_ref()?.data;
+        let mut foes = siege_foes(&data.quests, set);
+        foes.extend(self.foes_here().map(|f| notice_ranges(&f)).unwrap_or_default());
+        foes.extend(avoid.iter().copied());
+        let map = self.world.world_id;
+        let forts: Vec<_> = data.siege.fortresses.values().filter(|f| f.world == map).filter_map(|f| f.zone.as_ref()).collect();
+        let g = set.gates.get(gate)?;
+        let started = Instant::now();
+        let spot = kisk::early_spot(
+            &nav,
+            [g.x, g.y, g.z],
+            &foes,
+            &forts,
+            |p| !data.siege.kisk_forbidden(map, p[0], p[1], p[2]),
+            |g| open_sky(&shields, g),
+            |from, way| shields.iter().all(|s| !s.crossed_by_path(from, way)),
+        );
+        info!(loc, gate, ?spot, moved = avoid.len(), ms = started.elapsed().as_millis() as u64, "siege: where our race waits for it to start");
+        places.insert(key, Waiting { spot, avoid });
+        spot
+    }
+
+    /// The siege hasn't started: to a place outside the FORT zones, a kisk there, and wait.
+    fn early_step(&mut self, s: &Session, loc: u32, set: &SiegeSet, world: u32) -> Result<bool, ClientError> {
+        let now = Instant::now();
+        let announced = self.world.sieges.get(&loc).is_some_and(|st| st.next_state == 1);
+        let past = self.sieges_start().map(|t| now.saturating_duration_since(t));
+        let Some(j) = self.siege.joined.as_mut() else { return Ok(false) };
+        let Some(e) = j.early.as_mut() else { return Ok(false) };
+        e.off = if announced { None } else { Some(e.off.unwrap_or(now)) };
+        if waited_in_vain(now.duration_since(j.joined), past, e.off.map(|t| now.duration_since(t))) {
+            self.leave_siege("the siege didn't start");
+            return Ok(false);
+        }
+        if self.player_led() {
+            self.leave_siege("with a player before the siege");
+            return Ok(false);
+        }
+        if self.world.world_id != world {
+            return self.travel_to_siege(s, world);
+        }
+        let Some(spot) = self.waiting_spot(loc, set) else {
+            self.leave_siege("nowhere to wait for the siege");
+            return Ok(false);
+        };
+        let was_there = self.siege.joined.as_ref().and_then(|j| j.early).is_some_and(|e| e.there);
+        let there = self.world.position.distance(&spot) <= if was_there { STAGED } else { GATHER_NEAR };
+        if self.kisk_step(s, loc, true, spot, there)? {
+            return Ok(true);
+        }
+        if !there {
+            debug!(loc, ?spot, "siege: going to wait for it to start");
+            self.move_to(s, spot, 0.0, Goal::Siege { loc, on_foot: false })?;
+            if self.on_the_way() {
+                return Ok(true);
+            }
+            if !self.dares.refused {
+                self.leave_siege("the waiting place is out of reach");
+            }
+            return Ok(false);
+        }
+        if !was_there {
+            info!(loc, ?spot, starts_in_s = self.sieges_start().map(|t| t.saturating_duration_since(now).as_secs()), "siege: waiting for it to start");
+        }
+        if let Some(e) = self.siege.joined.as_mut().and_then(|j| j.early.as_mut()) {
+            e.there = true;
+        }
+        self.state = super::State::Idle { until: now + Duration::from_secs(2) };
+        Ok(true)
+    }
+
     /// The other bots of our race on our siege, alive and within `radius` of us, by object id.
     fn siege_allies(&self, radius: f32) -> Vec<(u32, Sieger)> {
         let Some(loc) = self.joined_siege() else { return Vec::new() };
@@ -810,7 +989,9 @@ impl Bot<'_> {
         };
         let state = self.world.sieges.get(&loc).copied();
         let race = our_siege_race(self.race);
-        if state.is_none_or(|st| !st.vulnerable) {
+        let vulnerable = state.is_some_and(|st| st.vulnerable);
+        let early = self.siege.joined.as_ref().is_some_and(|j| j.early.is_some());
+        if !vulnerable && !early {
             self.leave_siege("the siege is over");
             return Ok(false);
         }
@@ -818,8 +999,14 @@ impl Bot<'_> {
             self.leave_siege("the fortress is ours");
             return Ok(false);
         }
+        if let (true, true, Some(j)) = (vulnerable, early, self.siege.joined.as_mut()) {
+            info!(loc, waited_min = j.joined.elapsed().as_secs() / 60, "siege: it has started");
+            (j.early, j.since) = (None, now);
+        }
+        // (back at a kisk we are in the fight again within a minute)
+        let holds = self.kisk_holds();
         let j = self.siege.joined.as_ref().unwrap();
-        if j.deaths >= MAX_DEATHS {
+        if j.deaths >= MAX_DEATHS && !holds {
             self.leave_siege("too many deaths");
             return Ok(false);
         }
@@ -829,6 +1016,9 @@ impl Bot<'_> {
         }
         if self.travel.as_ref().is_some_and(|t| t.data.travel.is_instance(self.world.world_id)) {
             return Ok(false);
+        }
+        if !vulnerable {
+            return self.early_step(s, loc, &set, fort.world);
         }
         // to Reshanta first, one teleport or portal per map
         if self.world.world_id != fort.world {
@@ -844,7 +1034,12 @@ impl Bot<'_> {
                 self.leave_siege("no staging spot");
                 return Ok(false);
             };
-            if me.distance(&spot) > if staged.is_some() { STAGED } else { GATHER_NEAR } {
+            let away = me.distance(&spot) > if staged.is_some() { STAGED } else { GATHER_NEAR };
+            // a kisk of ours to bind to, to buy or (once here) to place, while the others gather
+            if self.kisk_step(s, loc, false, spot, !away)? {
+                return Ok(true);
+            }
+            if away {
                 debug!(loc, ?spot, "siege: going to the gathering place");
                 self.move_to(s, spot, 0.0, Goal::Siege { loc, on_foot: false })?;
                 if self.on_the_way() {
@@ -1047,7 +1242,12 @@ impl Bot<'_> {
             let siegers = SIEGERS.lock().unwrap();
             self.world.group.as_ref().map(|g| g.members.values().filter(|m| m.online).filter_map(|m| siegers.get(&m.info.object_id).map(|b| b.loc)).collect()).unwrap_or_default()
         };
-        let loc = pick_fortress(&self.world.sieges, forts, our_siege_race(self.race), self.my_level(), self.siege.test, &self.siege.gave_up, &members_on, self.world.world_id, self.world.position, now)?;
+        let pick = |not: &HashMap<u32, Instant>, soon| {
+            pick_fortress(&self.world.sieges, forts, our_siege_race(self.race), self.my_level(), self.siege.test, not, &members_on, self.world.world_id, self.world.position, now, soon)
+        };
+        // one that is about to start, when no other goes on (a player leading us decides themselves)
+        let soon = || (!self.player_led() && sets_out_early(self.sieges_start(), now)).then(|| pick(&self.siege.no_early, true)).flatten();
+        let loc = pick(&self.siege.gave_up, false).or_else(soon)?;
         Some((loc, members_on.contains(&loc)))
     }
 
@@ -1076,9 +1276,11 @@ impl Bot<'_> {
         if !self.jobs.ask(JobKind::Siege, now, ask) {
             return false;
         }
-        info!(loc, level, test = self.siege.test, with_group, "joining the siege");
+        let early = self.world.sieges.get(&loc).is_some_and(|st| !st.vulnerable);
+        info!(loc, level, test = self.siege.test, with_group, early, "joining the siege");
+        self.kisk.new_siege();
         Stats::inc(&self.stats.siege_joins);
-        self.siege.joined = Some(Joined { loc, joined: now, deaths: 0, last_target: None, staged: None, off: false, since: now, fighting: None, passed: None, waiting: None, left: None });
+        self.siege.joined = Some(Joined { loc, joined: now, deaths: 0, last_target: None, staged: None, off: false, since: now, fighting: None, passed: None, waiting: None, left: None, early: early.then(Early::default) });
         SIEGERS.lock().unwrap().insert(self.world.me, self.report(loc));
         true
     }
@@ -1156,7 +1358,7 @@ mod tests {
         let forts = HashMap::from([(1131, fort(1131, 40)), (1211, fort(1211, 50))]);
         let sieges = HashMap::from([(1131, loc(1131, 2, true)), (1211, loc(1211, 2, true))]);
         let none = HashMap::new();
-        let pick = |level, test, gave: &HashMap<u32, Instant>, members: &[u32]| pick_fortress(&sieges, &forts, SiegeRace::Elyos, level, test, gave, members, 400010000, p(0.0, 0.0, 0.0), now);
+        let pick = |level, test, gave: &HashMap<u32, Instant>, members: &[u32]| pick_fortress(&sieges, &forts, SiegeRace::Elyos, level, test, gave, members, 400010000, p(0.0, 0.0, 0.0), now, false);
         assert_eq!(pick(30, false, &none, &[]), Some(1131));
         assert_eq!(pick(29, false, &none, &[]), None, "too low");
         // the test flag takes any, the upper one too
@@ -1167,9 +1369,28 @@ mod tests {
         assert_eq!(pick(26, false, &none, &[1211]), Some(1211));
         // not under siege, or ours already
         let closed = HashMap::from([(1131, loc(1131, 2, false))]);
-        assert_eq!(pick_fortress(&closed, &forts, SiegeRace::Elyos, 40, false, &none, &[], 0, p(0.0, 0.0, 0.0), now), None);
+        assert_eq!(pick_fortress(&closed, &forts, SiegeRace::Elyos, 40, false, &none, &[], 0, p(0.0, 0.0, 0.0), now, false), None);
         let ours = HashMap::from([(1131, loc(1131, 0, true))]);
-        assert_eq!(pick_fortress(&ours, &forts, SiegeRace::Elyos, 40, false, &none, &[], 0, p(0.0, 0.0, 0.0), now), None);
+        assert_eq!(pick_fortress(&ours, &forts, SiegeRace::Elyos, 40, false, &none, &[], 0, p(0.0, 0.0, 0.0), now, false), None);
+    }
+
+    /// Announced sieges: only those, half an hour before (or at once, not knowing when), and not for ever.
+    #[test]
+    fn announced_sieges() {
+        let now = Instant::now();
+        let min = |m: u64| Duration::from_secs(m * 60);
+        let forts: HashMap<u32, Fortress> = [(1131, fort(1131, 40)), (1132, fort(1132, 40)), (1141, fort(1141, 40))].into();
+        let soon = |id, race| SiegeLoc { next_state: 1, ..loc(id, race, false) };
+        let sieges: HashMap<u32, SiegeLoc> = [(1131, loc(1131, 2, false)), (1132, soon(1132, 0)), (1141, soon(1141, 2))].into();
+        let none = HashMap::new();
+        let pick = |not: &HashMap<u32, Instant>, soon| pick_fortress(&sieges, &forts, SiegeRace::Elyos, 40, false, not, &[], 400010000, p(0.0, 0.0, 0.0), now, soon);
+        assert_eq!(pick(&none, false), None, "none under siege");
+        assert_eq!(pick(&none, true), Some(1141), "1132 is ours, 1131 not announced");
+        assert_eq!(pick(&[(1141, now + min(5))].into(), true), None);
+        assert!(!sets_out_early(Some(now + min(31)), now) && sets_out_early(Some(now + min(30)), now) && sets_out_early(None, now));
+        assert!(sets_out_early(Some(now), now + min(1)) && !sets_out_early(Some(now), now + min(5)), "it should have started");
+        assert!(!waited_in_vain(min(32), Some(min(0)), Some(min(1))));
+        assert!(waited_in_vain(min(36), Some(min(6)), None) && waited_in_vain(min(20), None, Some(min(6))) && waited_in_vain(min(71), None, None));
     }
 
     #[test]

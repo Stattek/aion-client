@@ -58,6 +58,9 @@ active can move; campaign-first: a campaign quest whenever one can move, includi
 available one ahead of open side quests, and side quests only while the campaign is blocked by level
 or a prerequisite, those a campaign quest requires first), `--race elyos|asmodian|mixed`,
 `--class warrior|scout|mage|priest|engineer|artist|mixed` (new characters only),
+`--pvp off|defend|pvp|mixed` (players of the other race; default off: run from them; defend, also a
+bare `--pvp`: fight those who attack when the odds are good; pvp: attack the ones in sight too;
+mixed: each bot one of the last two by its name; a party goes by its leader, `make run PVP=…`),
 `--advanced-class mixed|first|second|<names>` (the class picked at Ascension, quest 1006 / 2008, the
 same for an account every run: mixed alternates the two options between bots; names like
 `templar,ranger,sorcerer,cleric,gunner,bard` give one per starting class; the quest's own

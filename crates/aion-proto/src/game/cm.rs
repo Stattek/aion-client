@@ -725,6 +725,9 @@ pub mod revive_type {
     /// the bind point when the instance has no start position).
     pub const INSTANCE: u8 = 6;
     pub const OBELISK: u8 = 8;
+    /// At the kisk we are bound to: the client allows it 10 s after the death window opens, the
+    /// server lets a request sent earlier wait until then (at the bind point when the kisk is gone).
+    pub const KISK: u8 = 4;
 }
 
 /// CM_REVIVE: u8 revive type.

@@ -2395,8 +2395,10 @@ impl Bot<'_> {
         candidates.extend(fresh(&self.world.attacked_by));
         candidates.into_iter().find_map(|id| {
             let n = self.world.npcs.get(&id)?;
-            // (a player of the other race who attacks one of us is fought by all of us, with `--pvp`)
+            // (a player of the other race who attacks one of us, or whom one of us attacks, is
+            // fought by all of us, unless `--pvp off`)
             (super::pvp::group_may_fight(&n.info, self.pvp.enabled)
+                && !self.pvp_given_up(id)
                 && !n.dead
                 && n.hp_percent > 0
                 && !self.blacklisted(id)

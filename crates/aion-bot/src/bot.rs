@@ -54,6 +54,7 @@ mod group;
 mod guide;
 mod instance;
 mod jobs;
+mod kisk;
 mod pace;
 mod pulls;
 mod pvp;
@@ -982,6 +983,7 @@ struct Bot<'a> {
     trap: escape::Trap,
     /// The fortress siege we take part in (`siege`).
     siege: siege::SiegePlan,
+    kisk: kisk::KiskPlan,
     /// Teleporters and portals out of reach, on the way to another map.
     ways: ways::Ways,
     /// Where the last walk to a quest goal led (logged once per target).
@@ -1077,6 +1079,7 @@ async fn play(
         next_log_drop: Instant::now(),
         trap: escape::Trap::new(escape_now),
         siege: siege::SiegePlan::new(siege_now),
+        kisk: Default::default(),
         ways: ways::Ways::default(),
         quest_walk: None,
         fly_ready_at: Instant::now(),
@@ -1114,7 +1117,7 @@ async fn play(
         chat: args.chat.then(|| chat::ChatPlan::new(name.clone())),
         commands: std::collections::VecDeque::new(),
         command_answered: None,
-        pvp: pvp::PvpPlan::new(args.pvp),
+        pvp: pvp::PvpPlan::new(args.pvp, &name),
         stats,
     };
     for ((_, quest), known) in TOO_HARD.lock().unwrap().iter().filter(|((me, _), _)| *me == bot.world.me) {
@@ -1146,6 +1149,7 @@ async fn play(
                             bot.on_door_message(*msg_id);
                             bot.on_gear_message(*msg_id);
                             bot.on_shop_message(s, *msg_id)?;
+                            bot.on_kisk_message(*msg_id);
                         }
                         bot.on_instance_info(&packet);
                         if let Some(ev) = bot.world.apply(&packet) {
@@ -1269,8 +1273,10 @@ impl Bot<'_> {
             _ => return Ok(()),
         };
         warn!(quest, item, kinah = self.world.item_count(bags::KINAH), why, "merchant refused the purchase");
-        if let Some(b) = self.brain.as_mut() {
-            b.shelve(quest, why);
+        if !self.kisk_bought(item, false) {
+            if let Some(b) = self.brain.as_mut() {
+                b.shelve(quest, why);
+            }
         }
         s.send(cm::close_dialog(object_id))?;
         self.state = State::Idle { until: Instant::now() + Duration::from_millis(700) };
@@ -2581,6 +2587,7 @@ impl Bot<'_> {
                 self.died_in_solo_instance();
                 self.group_plan.died();
                 self.siege.died();
+                self.kisk.died();
                 self.ways.clear();
                 if let Some(brain) = self.brain.as_mut() {
                     brain.died_on(self.working_on);
@@ -2601,6 +2608,7 @@ impl Bot<'_> {
                     self.guided.npc_died(n.info.template_id);
                 }
                 self.on_siege_npc_died(id);
+                self.pvp_player_died(id);
                 self.seen_targets.remove(&id);
                 if matches!(self.state, State::Attacking { target, .. } if target == id)
                     || matches!(self.state, State::Moving { goal: Goal::Attack(t), .. } if t == id)
@@ -2609,7 +2617,7 @@ impl Bot<'_> {
                     STATUS.note_kill(self.index);
                     if self.world.npcs.get(&id).is_some_and(|n| n.info.player) {
                         Stats::inc(&self.stats.pvp_kills);
-                        info!(player = id, "killed the player who attacked us");
+                        info!(player = id, "killed the player we fought");
                     }
                     self.pace_kill(id);
                     self.watch_kill();
@@ -2704,6 +2712,7 @@ impl Bot<'_> {
                 s.send(cm::question_response(TELEPORT_CONFIRM_QUESTION, yes, sender_id))?;
             }
             WorldEvent::Question { code: soul_heal::HEAL_QUESTION, sender_id } => self.on_soul_heal_question(s, sender_id)?,
+            ev @ (WorldEvent::Question { code: kisk::KISK_QUESTION, .. } | WorldEvent::KiskBound(_) | WorldEvent::KiskUpdated(_) | WorldEvent::KiskGone(_)) => self.on_kisk_event(s, &ev)?,
             ev @ (WorldEvent::Question { .. } | WorldEvent::BindPointChanged) => self.on_bind_event(s, &ev)?,
             WorldEvent::TookOff => {
                 // the flying speed without the slows on us now, for planning later flights (only
@@ -2775,6 +2784,11 @@ impl Bot<'_> {
                     self.guided = Default::default();
                 }
                 self.trap.arrived();
+                self.kisk.arrived();
+                if self.kisk.revived_there() && self.world.kisk.is_some_and(|k| k.map == self.world.world_id && k.position.distance(&self.world.position) < 30.0) {
+                    info!(revives = self.world.bound_kisk().map(|(_, k)| k.revives), "back to life at our kisk");
+                    self.bind.forget_death();
+                }
                 // (also how a Return / Escape teleport arrives: before the state is reset)
                 self.on_escape_teleport();
                 self.after_revive();
@@ -3043,7 +3057,7 @@ impl Bot<'_> {
     }
 
     fn engage(&mut self, s: &Session, id: u32, pos: Position) -> Result<(), ClientError> {
-        // a player: fight only with `--pvp` and good odds, else run
+        // a player: fight only when `--pvp` allows it and the odds do, else run
         if !self.pvp_gate(s, id)? {
             return Ok(());
         }
@@ -3066,7 +3080,7 @@ impl Bot<'_> {
         debug!(target = id, "hunting");
         self.holding_ground = None;
         if self.world.npcs.get(&id).is_some_and(|n| n.info.player) {
-            info!(player = id, hp = self.world.hp_percent(), "attacked by a player: fighting back");
+            info!(player = id, hp = self.world.hp_percent(), attacked = self.fighting_us(id), "fighting a player");
             Stats::inc(&self.stats.pvp_fights);
         }
         self.stand_up(s)?;
@@ -3644,6 +3658,10 @@ impl Bot<'_> {
         if self.bundle_opening() && !matches!(self.state, State::Dead { .. }) {
             return Ok(());
         }
+        // a kisk being placed: a move or a cast would break it off
+        if self.kisk_casting() && !matches!(self.state, State::Dead { .. }) {
+            return Ok(());
+        }
         if matches!(self.state, State::Idle { .. } | State::Moving { .. } | State::Attacking { .. } | State::Looting { .. }) && self.try_heal_group(s)? {
             return Ok(());
         }
@@ -3674,6 +3692,7 @@ impl Bot<'_> {
         }
         let ground_factor = self.speed_factor();
         let in_group_instance = self.in_group_instance();
+        let at_kisk = matches!(self.state, State::Dead { .. }) && self.revives_at_kisk();
         let flying = self.world.flying;
         let fly_speed = self.world.fly_speed.filter(|v| (1.0..=30.0).contains(v));
         // (healers keep their distance from elites and bosses)
@@ -3685,9 +3704,20 @@ impl Bot<'_> {
             State::Dead { since, revive_sent, res_taken } => {
                 // give a cleric time to resurrect us first (and a resurrection we took time to land)
                 let res_pending = res_taken.is_some_and(|t| t.elapsed() < RES_ANSWER_WAIT);
-                if since.elapsed() > RES_WAIT && !res_pending && revive_sent.is_none_or(|t| t.elapsed() > REVIVE_RETRY) {
+                // at our kisk in a siege, as soon as the client offers it (once: when that doesn't
+                // work, at the bind point)
+                let at_kisk = at_kisk && revive_sent.is_none();
+                let wait = if at_kisk { kisk::REVIVE_WAIT } else { RES_WAIT };
+                if since.elapsed() > wait && !res_pending && revive_sent.is_none_or(|t| t.elapsed() > REVIVE_RETRY) {
                     // in a group's instance: back at its start, where the party gathers again
-                    s.send(cm::revive(if in_group_instance { cm::revive_type::INSTANCE } else { cm::revive_type::BIND_POINT }))?;
+                    s.send(cm::revive(match (in_group_instance, at_kisk) {
+                        (true, _) => cm::revive_type::INSTANCE,
+                        (_, true) => cm::revive_type::KISK,
+                        _ => cm::revive_type::BIND_POINT,
+                    }))?;
+                    if at_kisk && !in_group_instance {
+                        self.kisk.revives_there();
+                    }
                     *revive_sent = Some(now);
                 }
             }
@@ -4163,10 +4193,10 @@ impl Bot<'_> {
                         if let Some(b) = self.brain.as_mut().filter(|_| quest != 0) {
                             b.failed(quest, "purchase failed");
                         }
-                    } else if quest == 0 {
+                    } else if quest == 0 && aion_data::kisks::by_item(item).is_none() {
                         info!(item, "bought with coins");
                     }
-                    if quest == 0 {
+                    if quest == 0 && !self.kisk_bought(item, got) {
                         self.coins.done(item, got);
                     }
                     s.send(cm::close_dialog(object_id))?;
@@ -4536,9 +4566,9 @@ impl Bot<'_> {
     }
 }
 
-/// PvP, as far as it goes: a player of the other race who hit us in the last `FIGHT_FRESH`
+/// A player of the other race who hit us in the last `FIGHT_FRESH`
 /// (longer than for monsters: players cast, kite and come back), alive and not given up as out
-/// of reach. Enemy players are never picked as targets otherwise.
+/// of reach. (`pvp::pvp_look` picks the ones to attack unasked.)
 fn player_attacker(world: &World, blacklist: &HashMap<u32, Instant>) -> Option<(u32, Position)> {
     let (id, at) = world.attacked_by?;
     let n = world.npcs.get(&id)?;

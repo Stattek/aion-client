@@ -1236,8 +1236,14 @@ Bot behaviour still to build, in order.
     Live checks: `siege: where our race gathers` (`safe=true`), `siege: to the gate together` (`here`, `coming`, `waited_s`), few deaths before it.
     Still open: 14 min of flight from Reshanta's Abyss portal to Siel's; walks to a leap aren't checked for danger (4 deaths); a way
     refused as dangerous holds a bot up to 5 min; kisks next, then artifacts.
-48. **PvP modes** (not built, soon; the user): instead of the one `--pvp` flag: `pvp`, attack enemy players on sight; `defend`, what `--pvp`
-    does today; and a mixed mode, each bot with its own behavior, but in a party all follow the leader's.
+48. **PvP modes** (the user). Built (NOT live-tested): `--pvp off|defend|pvp|mixed` (`bot/pvp.rs`; Makefile `PVP`, 0 = off, 1 = defend, the default).
+    1. `defend` is what `--pvp` did. `pvp` also attacks enemy players within 40 m on foot, at odds it wouldn't run from; `mixed` makes each bot
+       one of these two by its name. A party goes by its leader; with a player leading, bots defend and attack whoever that player attacks.
+    2. Not in or next to towns, in instances, on escorts, soul sick or for 3 min after dying; not players over 8 levels below. A chase ends
+       after 60 m or 15 s out of reach. A player who died near one of our bots is left alone by all for 5 min.
+    3. In a siege: sight 25 m, chase 35 m, and a bot at the boss or a guard finishes that first.
+    Live checks: `an enemy player in sight: attacking`, `leaving the player alone` by `why`; `pvp_kills` against deaths; quests still get done.
+    Still open: a player who keeps hitting a bot can pull it past the chase limit; log lines have only the enemy player's object id.
 49. **Alliances** (not built): bot parties on the same siege join in one alliance; alliance kisks (24 members) need it.
 48. **Three quest blockers; deaths far from the group** (the same two logs, and 20261223-141002). Built (NOT live-tested):
     1. **Kromede's gatekeeper** (`bot/guide.rs` `walk_up_first`): seen through the wall and attacked from there, a walk of over twice the
@@ -1253,3 +1259,15 @@ Bot behaviour still to build, in order.
     Still open: healers go on casting heals that the server refuses in an abnormal state (1300066: 493 and 190 times), several a second; the
     mine around (1470, 1050), 23 and 12 deaths, always the same eight or so level 39-43 bots, for 24051, 2643, 28601 and 28602.
     Live checks: `guide: next step` with `step` over 1; 24022 at var0=4; `a page after the use bar`, then a quest update.
+50. **Kisks for sieges** (`bot/kisk.rs`, `siege.rs` `early_step`; rules read from the server's code). Built (NOT live-tested):
+    1. **Who**: two bots of a group bring a Group Kisk, two of an alliance an Alliance Kisk, a bot alone a Group Kisk (Personal ones aren't sold in
+       Reshanta). Bought where they arrive, with 50,000 kinah left after it. Without one a bot goes to the siege all the same.
+    2. **Early**: SM_FORTRESS_STATUS announces sieges on the hour before. Bots set out 30 min before the start and wait outside every FORT zone
+       (enemy kisks inside are destroyed at the start), 100 to 740 m on foot from the gate; then they gather as before.
+    3. **Late** (also `//siege start`): placed at the gathering place, or at most 80 m from it where that is in a no-bind zone.
+    4. **Deaths**: back at the kisk 17 s after dying, then the next wave. `MAX_DEATHS` doesn't count while it has revives left.
+    Live checks: `siege: bought a kisk`, `siege: our kisk stands`, `bound to a kisk`, `back to life at our kisk`; `the kisk wasn't placed` by `why`;
+    `siege: waiting for it to start` before a scheduled one.
+    Still open: bots a player leads don't go early; with both kisks of a team gone new ones are bought only by who comes past a merchant.
+51. **Artifacts before a siege** (not built, next; the user): take those around the fortress first, the other race's too, and put the kisks there.
+52. **Attacking enemy kisks** (not built): in a siege, destroy the other race's kisks near the fortress.

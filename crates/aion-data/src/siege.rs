@@ -119,6 +119,14 @@ pub fn teleport_fortress(loc_id: u32) -> Option<u32> {
 #[derive(Debug, Clone, Default)]
 pub struct SiegeData {
     pub fortresses: HashMap<u32, Fortress>,
+    /// Map → the zones no kisk may be placed in (`no_bind`).
+    pub no_bind: HashMap<u32, Vec<Prism>>,
+}
+
+/// A zone with `flags` that forbid placing a kisk in it (`ToyPetSpawnAction.isPutKiskZone`: flags
+/// above 0 without `ZoneAttributes.BIND`, bit 0; most zones have none).
+fn no_bind(flags: i32) -> bool {
+    flags > 0 && flags & 1 == 0
 }
 
 impl SiegeData {
@@ -161,16 +169,23 @@ impl SiegeData {
                 _ => {}
             })?;
         }
-        // FORT zones: <zone siege_id zone_type="FORT"><points bottom top><point x y/>
+        // FORT zones: <zone siege_id zone_type="FORT"><points bottom top><point x y/>, and those where no
+        // kisk may stand: <zone mapid flags>
+        let mut no_bind_zones: HashMap<u32, Vec<Prism>> = HashMap::new();
         for path in xml_files(&static_data.join("zones")) {
-            let mut cur: Option<(u32, Prism)> = None;
-            let mut done: Vec<(u32, Prism)> = Vec::new();
+            let mut cur: Option<(ZoneFor, Prism)> = None;
+            let mut done: Vec<(ZoneFor, Prism)> = Vec::new();
             each_element(&path, |tag, e, _| match tag {
                 b"zone" => {
                     done.extend(cur.take());
-                    if attr(e, b"zone_type").as_deref() == Some("FORT") {
-                        cur = parse(e, b"siege_id").map(|id| (id, Prism { points: Vec::new(), bottom: 0.0, top: 0.0 }));
-                    }
+                    let zone = if attr(e, b"zone_type").as_deref() == Some("FORT") {
+                        parse(e, b"siege_id").map(ZoneFor::Fort)
+                    } else if parse(e, b"flags").is_some_and(no_bind) {
+                        parse(e, b"mapid").map(ZoneFor::NoBind)
+                    } else {
+                        None
+                    };
+                    cur = zone.map(|z| (z, Prism { points: Vec::new(), bottom: 0.0, top: 0.0 }));
                 }
                 b"points" => {
                     if let Some((_, p)) = cur.as_mut() {
@@ -186,9 +201,14 @@ impl SiegeData {
                 _ => {}
             })?;
             done.extend(cur.take());
-            for (id, prism) in done {
-                if let Some(f) = fortresses.get_mut(&id) {
-                    f.zone.get_or_insert(prism);
+            for (zone, prism) in done {
+                match zone {
+                    ZoneFor::Fort(id) => {
+                        if let Some(f) = fortresses.get_mut(&id) {
+                            f.zone.get_or_insert(prism);
+                        }
+                    }
+                    ZoneFor::NoBind(map) => no_bind_zones.entry(map).or_default().push(prism),
                 }
             }
         }
@@ -196,8 +216,19 @@ impl SiegeData {
             let boss = f.sets.get(&SiegeRace::Balaur).and_then(|s| s.bosses.first()).or_else(|| f.sets.values().find_map(|s| s.bosses.first()));
             f.boss_level = boss.and_then(|b| npcs.get(&b.npc)).map_or(0, |t| t.level);
         }
-        Ok(Self { fortresses })
+        Ok(Self { fortresses, no_bind: no_bind_zones })
     }
+
+    /// Whether a zone there forbids placing a kisk.
+    pub fn kisk_forbidden(&self, map: u32, x: f32, y: f32, z: f32) -> bool {
+        self.no_bind.get(&map).is_some_and(|zones| zones.iter().any(|p| p.contains(x, y, z)))
+    }
+}
+
+/// What a zone is loaded for: a fortress's FORT zone (siege id), or one without kisks (map).
+enum ZoneFor {
+    Fort(u32),
+    NoBind(u32),
 }
 
 fn xml_files(dir: &Path) -> Vec<std::path::PathBuf> {

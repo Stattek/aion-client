@@ -682,3 +682,48 @@ fn spirit_skills_and_buff_times() {
     assert_eq!((get(598).buff_ms, get(4580).buff_ms), (30_000, 15_000));
     assert!(!get(598).is_long_buff());
 }
+
+/// The kisk table against the item and NPC templates, where they are sold in Reshanta, and the zones
+/// that forbid placing them.
+#[test]
+fn kisks_as_the_server_has_them() {
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        return;
+    };
+    use aion_data::kisks::{for_race, KiskKind, KISKS};
+    use aion_data::QuestRace;
+    let items = std::fs::read_to_string(dir.join("items/item_templates.xml")).unwrap();
+    let npcs = std::fs::read_to_string(dir.join("npcs/npc_templates.xml")).unwrap();
+    for k in KISKS {
+        let block = |text: &str, start: String, end: &str| {
+            let from = text.find(&start).unwrap_or_else(|| panic!("{start}"));
+            text[from..from + text[from..].find(end).unwrap()].to_string()
+        };
+        let item = block(&items, format!("<item_template id=\"{}\"", k.item), "</item_template>");
+        assert!(item.contains(&format!("race=\"{}\"", if k.asmodian { "ASMODIANS" } else { "ELYOS" })), "{item}");
+        assert!(item.contains(&format!("<toypetspawn npcid=\"{}\"", k.npc)) && item.contains("casting_delay=\"10000\"") && item.contains("usedelay=\"1800000\""), "{item}");
+        let npc = block(&npcs, format!("<npc_template npc_id=\"{}\"", k.npc), "</npc_template>");
+        assert!(npc.contains(&format!("<kisk_stats resurrects=\"{}\" members=\"{}\" usemask=\"{}\"", k.revives, k.members, k.use_mask)), "{npc}");
+    }
+    let data = GameData::load(&dir).unwrap();
+    let map = 400010000;
+    let sold = |item: u32, race| {
+        let sellers = data.quests.sold_by.get(&item).into_iter().flatten();
+        let mut sellers: Vec<u32> = sellers.filter(|n| data.quests.npc(**n).is_some_and(|t| t.serves(race)) && data.quests.spots(**n, map).next().is_some()).copied().collect();
+        sellers.sort();
+        sellers
+    };
+    for (race, want) in [(QuestRace::Asmodians, vec![278007, 278054, 279026]), (QuestRace::Elyos, vec![278507, 278554, 279020, 279025])] {
+        for kind in [KiskKind::Group, KiskKind::Alliance] {
+            assert_eq!(sold(for_race(kind, race).item, race), want, "{race:?} {kind:?}");
+        }
+        assert!(sold(for_race(KiskKind::Personal, race).item, race).is_empty());
+    }
+    // at the bosses of the lower fortresses and at both landings, but not off the fortress on its island
+    for f in [1131, 1132, 1141] {
+        let b = data.siege.fortresses[&f].sets[&aion_data::SiegeRace::Balaur].bosses[0];
+        assert!(data.siege.kisk_forbidden(map, b.x, b.y, b.z), "{f}");
+    }
+    assert!(data.siege.kisk_forbidden(map, 2846.0, 931.0, 1534.0) && data.siege.kisk_forbidden(map, 1078.0, 2839.0, 1636.0));
+    assert!(!data.siege.kisk_forbidden(map, 3317.0, 2692.5, 1490.6));
+}

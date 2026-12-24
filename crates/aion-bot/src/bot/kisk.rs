@@ -1,0 +1,818 @@
+//! Kisks for sieges: a portable bind stone near the fortress, so that a death costs a walk of a few
+//! hundred metres and not the flight from the obelisk (`siege` calls `kisk_step` while its bot is on the
+//! fortress's map and not yet on its way to the gate).
+//!
+//! Server (`ToyPetSpawnAction`, `KiskAI`, `KiskService`, `Kisk`): CM_USE_ITEM on the kisk, standing on the
+//! ground, starts a 10 s cast that a move or a hit cancels; then the item is gone, the kisk stands at our
+//! feet for 2 h and asks us to bind (SM_QUESTION_WINDOW 160018, the kisk as sender). The others talk to
+//! it (CM_SHOW_DIALOG) and get the same question. Everyone may have one kisk standing, all kisks share a
+//! cooldown of 30 min, and zones without the BIND flag refuse them (`SiegeData::kisk_forbidden`). When a
+//! siege starts, enemy kisks inside the FORT zone are destroyed: one placed before stands outside it.
+//! After a death CM_REVIVE `KISK` brings us back at it with 30 % HP and MP and takes one of its revives.
+//!
+//! Who brings one (`carriers`): two bots of a group a Group Kisk, two of an alliance an Alliance Kisk, the
+//! second for when the first is gone; a bot alone a Group Kisk of its own (the Personal one costs the
+//! same, has 3 revives instead of 18 and isn't sold in Reshanta). They buy it in Reshanta where they
+//! arrive, when a merchant is a short walk away; without one the bot goes to the siege all the same.
+//!
+//! What stands where is shared between our bots (`STANDING`): members come to bind from out of sight.
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use aion_client::{ClientError, Session, WorldEvent};
+use aion_data::kisks::{self, KiskKind};
+use aion_data::{Prism, QuestRace};
+use aion_nav::query::path_len;
+use aion_nav::NavMap;
+use aion_proto::game::cm;
+use aion_proto::game::types::Position;
+use tracing::{debug, info, warn};
+
+use super::bags::KINAH;
+use super::{Bot, Goal, State};
+use crate::coord::BotName;
+
+/// STR_ASK_REGISTER_BINDSTONE.
+pub(super) const KISK_QUESTION: u32 = 160018;
+/// How many of a group or alliance bring a kisk (a bot alone: one).
+const CARRIERS: usize = 2;
+/// Kinah left after buying one: teleports to and from the Abyss.
+const KINAH_LEFT: u64 = 50_000;
+/// A merchant is worth it within this walk, and given up after this long.
+const BUY_WALK: f32 = 400.0;
+const BUY_FOR: Duration = Duration::from_secs(3 * 60);
+/// Purchases, casts and binds that failed this often aren't tried again in this siege; casts broken off
+/// by a hit or a move count by themselves.
+const TRIES: u32 = 2;
+const CANCELS: u32 = 4;
+/// The cast is 10 s; no answer after this long: refused.
+const CAST_WAIT: Duration = Duration::from_secs(13);
+const COOLDOWN: Duration = Duration::from_secs(30 * 60);
+/// The question of a kisk just placed comes within this.
+const JUST_PLACED: Duration = Duration::from_secs(10);
+/// One of a team places at a time: the others wait this long for their kisk to appear.
+const CLAIM_FOR: Duration = Duration::from_secs(20);
+/// A kisk this far from where we gather (or nearer) is one for this siege.
+const KISK_NEAR: f32 = 700.0;
+/// Not worth binding to with less time left.
+const TIME_LEFT: Duration = Duration::from_secs(5 * 60);
+/// Within sight of where it should stand.
+const IN_SIGHT: f32 = 25.0;
+/// The client offers the kisk 10 s after the death window, which opens when the death animation ends
+/// (6.4 s at most, `PlayerReviveService.getDeathWindowDelayMillis`).
+pub(super) const REVIVE_WAIT: Duration = Duration::from_secs(17);
+
+/// Before the siege: this much farther from guards and monsters than they notice us, and this far
+/// outside every FORT zone (bots stop up to 10 m from the spot); at most this walk to the gate.
+const CLEAR: f32 = 20.0;
+const FORT_MARGIN: f32 = 15.0;
+const EARLY_WALK: f32 = 900.0;
+/// During it: where kisks aren't allowed at the gathering place, the nearest ground within this.
+const LATE_REACH: f32 = 80.0;
+const AT_PLACE: f32 = 3.0;
+
+/// Messages (`SM_SYSTEM_MESSAGE`): the cast was broken off (STR_ITEM_CANCELED).
+const MSG_CANCELED: u32 = 1300427;
+/// STR_BINDSTONE_ALREADY_INSTALLED: we have one standing.
+const MSG_HAVE_ONE: u32 = 1390160;
+/// STR_CANNOT_USE_ITEM_INVALID_LOCATION, STR_CANNOT_REGISTER_BINDSTONE_FAR_FROM_NPC,
+/// STR_CANNOT_USE_BINDSTONE_ITEM_NOT_PROPER_AREA / _TIME / _WHILE_FLYING.
+const MSG_REFUSED: [u32; 5] = [1300426, 1300800, 1300804, 1300805, 1300806];
+/// STR_BINDSTONE_ALREADY_REGISTERED: bound to this one.
+const MSG_BOUND_ALREADY: u32 = 1390161;
+/// STR_CANNOT_REGISTER_BINDSTONE_HAVE_NO_AUTHORITY, _FULL.
+const MSG_NOT_FOR_US: [u32; 2] = [1300799, 1400247];
+
+/// A kisk of our race one of our bots has seen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Standing {
+    creator: u32,
+    use_mask: u32,
+    members: u32,
+    max_members: u32,
+    revives: u32,
+    expires: Instant,
+    map: u32,
+    at: Position,
+}
+static STANDING: LazyLock<Mutex<HashMap<u32, Standing>>> = LazyLock::new(Default::default);
+/// Team → who is placing its kisk, since.
+static PLACING: LazyLock<Mutex<HashMap<u32, (u32, Instant)>>> = LazyLock::new(Default::default);
+
+/// What a bot on a siege tells its team about kisks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Carry {
+    /// Has one to place, is buying one, or its own stands.
+    pub has: bool,
+    /// Could buy one.
+    pub can: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Shop {
+    npc: u32,
+    spot: Position,
+    item: u32,
+    since: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Cast {
+    item: u32,
+    /// How many we had.
+    count: u64,
+    since: Instant,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct KiskPlan {
+    buying: Option<Shop>,
+    /// No merchant near where we arrived.
+    no_shop: bool,
+    failed_buys: u32,
+    /// Kisks aren't allowed where we gather: going here with ours.
+    place_at: Option<Position>,
+    casting: Option<Cast>,
+    refused: u32,
+    cancelled: u32,
+    /// The next one may be placed then.
+    ready_at: Option<Instant>,
+    /// The kisk we talk to, and those that didn't take us.
+    binding: Option<u32>,
+    failed_binds: HashMap<u32, u32>,
+    /// CM_REVIVE `KISK` sent.
+    reviving: bool,
+}
+
+impl KiskPlan {
+    /// A new siege: what failed in the last one may work now.
+    pub(super) fn new_siege(&mut self) {
+        *self = Self { ready_at: self.ready_at, reviving: self.reviving, ..Self::default() };
+    }
+
+    pub(super) fn died(&mut self) {
+        self.buying = None;
+        self.place_at = None;
+        self.casting = None;
+        self.binding = None;
+    }
+
+    /// Somewhere else: there may be a merchant here.
+    pub(super) fn arrived(&mut self) {
+        self.no_shop = false;
+        self.buying = None;
+    }
+
+    pub(super) fn revives_there(&mut self) {
+        self.reviving = true;
+    }
+
+    /// Whether we came back to life at the kisk just now.
+    pub(super) fn revived_there(&mut self) -> bool {
+        std::mem::take(&mut self.reviving)
+    }
+
+    fn just_placed(&self, now: Instant) -> bool {
+        self.ready_at.is_some_and(|t| t.saturating_duration_since(now) + JUST_PLACED > COOLDOWN)
+    }
+
+    fn may_place(&self, now: Instant) -> bool {
+        self.refused < TRIES && self.cancelled < CANCELS && self.ready_at.is_none_or(|t| now >= t)
+    }
+}
+
+/// Who of a team brings a kisk, `want` of them: who has one already first, then by object id, so the
+/// choice stays when members come and go.
+fn carriers(team: &[(u32, Carry)], want: usize) -> Vec<u32> {
+    let mut able: Vec<(bool, u32)> = team.iter().filter(|(_, c)| c.has || c.can).map(|(id, c)| (!c.has, *id)).collect();
+    able.sort_unstable();
+    able.iter().take(want).map(|(_, id)| *id).collect()
+}
+
+/// Whether we (`me`, in a team with `members`) may bind to it, and it is worth it.
+fn usable(k: &Standing, me: u32, members: &[u32], alliance: bool, now: Instant) -> bool {
+    let allowed = k.creator == me || (members.contains(&k.creator) && (k.use_mask == 5 || (k.use_mask == 4 && !alliance)));
+    allowed && k.members < k.max_members && k.revives > 0 && k.expires > now + TIME_LEFT
+}
+
+/// The kinds that serve our team, the one to buy first.
+fn kinds(grouped: bool, alliance: bool) -> &'static [KiskKind] {
+    match (grouped, alliance) {
+        (true, true) => &[KiskKind::Alliance],
+        (true, false) => &[KiskKind::Group, KiskKind::Alliance],
+        _ => &[KiskKind::Group, KiskKind::Personal, KiskKind::Alliance],
+    }
+}
+
+fn affordable(kinah: u64, price: u64) -> bool {
+    kinah >= price + KINAH_LEFT
+}
+
+/// Whether to revive at the kisk: SM_DIE offers one (`seconds`), it stands on the map of the siege we are
+/// on, and that still goes on (`siege_map`).
+fn revives_at_kisk(seconds: u32, kisk_map: Option<u32>, siege_map: Option<u32>) -> bool {
+    seconds > 0 && siege_map.is_some() && kisk_map == siege_map
+}
+
+/// Outside every zone of `forts`, `FORT_MARGIN` m to spare.
+fn outside_forts(forts: &[&Prism], p: [f32; 3]) -> bool {
+    let near = (0..8).map(|i| i as f32 * std::f32::consts::FRAC_PI_4).map(|a| (FORT_MARGIN * a.cos(), FORT_MARGIN * a.sin()));
+    near.chain([(0.0, 0.0)]).all(|(dx, dy)| !forts.iter().any(|f| f.contains(p[0] + dx, p[1] + dy, p[2])))
+}
+
+/// Where to wait for a siege, with a kisk: the shortest walk from `gate` to ground outside all FORT zones
+/// where a kisk is `allowed`, out of notice of `foes`, under the open sky (`open`), that `clear` lets
+/// through (no shield on it).
+pub(super) fn early_spot(
+    nav: &NavMap,
+    gate: [f32; 3],
+    foes: &[([f32; 3], f32)],
+    forts: &[&Prism],
+    allowed: impl Fn([f32; 3]) -> bool,
+    open: impl Fn(&[f32; 3]) -> bool,
+    clear: impl Fn([f32; 3], &[[f32; 3]]) -> bool,
+) -> Option<Position> {
+    let mut best: Option<(f32, [f32; 3])> = None;
+    for r in (4..=45).map(|i| i as f32 * 20.0) {
+        // (no shorter walk farther out)
+        if best.is_some_and(|(len, _)| r >= len) {
+            break;
+        }
+        for i in 0..36 {
+            let a = i as f32 * std::f32::consts::TAU / 36.0;
+            for dz in [0.0, -50.0, 50.0] {
+                let at = [gate[0] + r * a.cos(), gate[1] + r * a.sin(), gate[2] + dz];
+                // (the cheap looks first: the zones are hundreds of metres high)
+                if forts.iter().any(|f| f.contains(at[0], at[1], at[2])) {
+                    continue;
+                }
+                let Some(q) = nav.nearest_ground(at) else { continue };
+                if best.is_some_and(|(len, _)| path_len(q, &[gate]) >= len) {
+                    continue;
+                }
+                if !outside_forts(forts, q) || !allowed(q) || !open(&q) || foes.iter().any(|(at, reach)| path_len(*at, &[q]) <= reach + CLEAR) {
+                    continue;
+                }
+                let Some(way) = nav.find_path(q, gate) else { continue };
+                let len = path_len(q, &way);
+                if len <= EARLY_WALK && best.is_none_or(|(b, _)| len < b) && clear(q, &way) {
+                    best = Some((len, q));
+                }
+            }
+        }
+    }
+    best.map(|(_, [x, y, z])| Position { x, y, z, heading: 0 })
+}
+
+/// The ground nearest to `from` on foot where a kisk is `allowed`, out of notice of `foes`.
+pub(super) fn late_spot(nav: &NavMap, from: [f32; 3], foes: &[([f32; 3], f32)], allowed: impl Fn([f32; 3]) -> bool) -> Option<Position> {
+    let ok = |q: [f32; 3]| allowed(q) && foes.iter().all(|(at, reach)| path_len(*at, &[q]) > *reach);
+    let ring = (1..=16).flat_map(|r| (0..16).map(move |i| (r as f32 * 5.0, i as f32 * std::f32::consts::TAU / 16.0)));
+    let near = ring.filter_map(|(r, a)| nav.nearest_ground([from[0] + r * a.cos(), from[1] + r * a.sin(), from[2]]));
+    let walk = |q: [f32; 3]| nav.find_path(from, q).map(|w| path_len(from, &w)).filter(|len| *len <= LATE_REACH);
+    std::iter::once(from)
+        .chain(near)
+        .filter(|q| ok(*q))
+        .filter_map(|q| Some((walk(q)?, q)))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, [x, y, z])| Position { x, y, z, heading: 0 })
+}
+
+impl Bot<'_> {
+    /// The other members of our party.
+    fn team_members(&self) -> Vec<u32> {
+        self.world.group.as_ref().map(|g| g.members.keys().copied().collect()).unwrap_or_default()
+    }
+
+    fn team_kinds(&self) -> &'static [KiskKind] {
+        let g = self.world.group.as_ref();
+        kinds(g.is_some_and(|g| !g.members.is_empty()), g.is_some_and(|g| g.alliance))
+    }
+
+    /// The kisk in our cube that serves our team: object id, item, how many.
+    fn kisk_in_cube(&self) -> Option<(u32, u32, u64)> {
+        let race = self.quest_race();
+        self.team_kinds().iter().find_map(|kind| {
+            let item = kisks::for_race(*kind, race).item;
+            self.world.inventory.iter().find(|(_, (id, n))| *id == item && *n > 0).map(|(obj, (id, n))| (*obj, *id, *n))
+        })
+    }
+
+    /// The kisk to buy and its price.
+    fn kisk_to_buy(&self) -> Option<(u32, u64)> {
+        let item = kisks::for_race(*self.team_kinds().first()?, self.quest_race()).item;
+        let price = self.travel.as_ref()?.data.items.get(item)?.price;
+        Some((item, self.world.service_price(price)))
+    }
+
+    /// What we tell our team (`siege` reports it every second).
+    pub(super) fn kisk_carry(&self) -> Carry {
+        let now = Instant::now();
+        let p = &self.kisk;
+        let own = self.world.kisks.values().any(|k| k.creator == self.world.me && k.stands(now));
+        let has = own || p.casting.is_some() || (p.may_place(now) && (p.buying.is_some() || self.kisk_in_cube().is_some()));
+        let can = p.may_place(now)
+            && !p.no_shop
+            && p.failed_buys < TRIES
+            && self.free_slots() > 0
+            && !self.server_full()
+            && self.kisk_to_buy().is_some_and(|(_, price)| affordable(self.world.item_count(KINAH), price));
+        Carry { has, can }
+    }
+
+    /// Whether we would revive at our kisk now.
+    pub(super) fn revives_at_kisk(&self) -> bool {
+        revives_at_kisk(self.world.kisk_revive, self.world.kisk.map(|k| k.map), self.siege_goes_on())
+    }
+
+    /// Bound to a kisk on this map with revives left.
+    pub(super) fn kisk_holds(&self) -> bool {
+        self.world.bound_kisk().is_some_and(|(k, _)| k.map == self.world.world_id)
+    }
+
+    /// On a siege, on its map, before going for the gate: binds to our team's kisk, buys or places one.
+    /// `spot`: where we gather (or wait for the siege, `early`), `there`: we are at it. True when it gave
+    /// us something to do.
+    pub(super) fn kisk_step(&mut self, s: &Session, loc: u32, early: bool, spot: Position, there: bool) -> Result<bool, ClientError> {
+        let now = Instant::now();
+        let map = self.world.world_id;
+        if self.world.flying || self.kisk.casting.is_some() {
+            return Ok(false);
+        }
+        if self.world.bound_kisk().is_some_and(|(k, _)| k.map == map && k.position.distance(&spot) <= KISK_NEAR) {
+            return Ok(false);
+        }
+        if let Some((id, at)) = self.kisk_to_bind(spot, now) {
+            if self.go_to_kisk(s, loc, id, at)? {
+                return Ok(true);
+            }
+        }
+        if self.kisk_shopping(s, loc, now)? {
+            return Ok(true);
+        }
+        // (that place may be farther off than those who gather may stand)
+        if there || self.kisk.place_at.is_some_and(|p| p.distance(&self.world.position) <= AT_PLACE) {
+            return self.place_kisk(s, loc, early, now);
+        }
+        Ok(false)
+    }
+
+    /// The nearest kisk of our team that takes us, near where we gather and near us (from farther off we
+    /// come by air, and look for it when we have landed).
+    fn kisk_to_bind(&self, spot: Position, now: Instant) -> Option<(u32, Position)> {
+        let (me, map, here) = (self.world.me, self.world.world_id, self.world.position);
+        let members = self.team_members();
+        let alliance = self.world.group.as_ref().is_some_and(|g| g.alliance);
+        let mut standing = STANDING.lock().unwrap_or_else(|e| e.into_inner());
+        standing.retain(|_, k| k.expires > now);
+        standing
+            .iter()
+            .filter(|(id, k)| k.map == map && k.at.distance(&spot) <= KISK_NEAR && k.at.distance(&here) <= KISK_NEAR && usable(k, me, &members, alliance, now) && self.kisk.failed_binds.get(id).is_none_or(|n| *n < TRIES))
+            .min_by(|a, b| a.1.at.distance(&here).total_cmp(&b.1.at.distance(&here)))
+            .map(|(id, k)| (*id, k.at))
+    }
+
+    fn go_to_kisk(&mut self, s: &Session, loc: u32, id: u32, at: Position) -> Result<bool, ClientError> {
+        let seen = self.world.npcs.get(&id).filter(|n| !n.dead).map(|n| n.position);
+        if seen.is_none() && self.world.position.distance(&at) <= IN_SIGHT {
+            debug!(kisk = id, "our kisk isn't there any more");
+            forget(id);
+            return Ok(false);
+        }
+        if self.kisk.binding != Some(id) {
+            debug!(kisk = id, distance = self.world.position.distance(&at), "to our kisk");
+            self.kisk.binding = Some(id);
+        }
+        // (in sight like an obelisk: talk to it there, `arrive_at_obelisk`)
+        let goal = if seen.is_some() { Goal::Bind { object_id: id } } else { Goal::Siege { loc, on_foot: true } };
+        self.move_to(s, seen.unwrap_or(at), 2.0, goal)?;
+        if !self.on_the_way() {
+            self.kisk_bind_failed();
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// The kisk we went to didn't take us. False when it was none (an obelisk, `bind`).
+    pub(super) fn kisk_bind_failed(&mut self) -> bool {
+        let Some(id) = self.kisk.binding.take() else { return false };
+        let n = self.kisk.failed_binds.entry(id).or_insert(0);
+        *n += 1;
+        debug!(kisk = id, tries = *n, "the kisk didn't bind us");
+        true
+    }
+
+    /// Buying a kisk where we arrived, when it is on us to bring one.
+    fn kisk_shopping(&mut self, s: &Session, loc: u32, now: Instant) -> Result<bool, ClientError> {
+        if self.kisk.buying.is_none() {
+            let (carry, in_cube) = (self.kisk_carry(), self.kisk_in_cube().is_some());
+            if in_cube || carry.has || !carry.can {
+                return Ok(false);
+            }
+            let want = if self.team_members().is_empty() { 1 } else { CARRIERS };
+            let mut team = self.siege_team(loc);
+            team.push((self.world.me, carry));
+            if !carriers(&team, want).contains(&self.world.me) {
+                return Ok(false);
+            }
+            let Some((item, price)) = self.kisk_to_buy() else { return Ok(false) };
+            let Some((npc, spot, walk)) = self.kisk_seller(item) else {
+                debug!(loc, item, "no kisk merchant near here");
+                self.kisk.no_shop = true;
+                return Ok(false);
+            };
+            info!(loc, item, price, npc, walk, kinah = self.world.item_count(KINAH), "siege: buying a kisk on the way");
+            self.kisk.buying = Some(Shop { npc, spot, item, since: now });
+        }
+        let Some(shop) = self.kisk.buying else { return Ok(false) };
+        let visible = self.world.nearest_with_template(&[shop.npc], 150.0, &|_| true).map(|n| (n.info.object_id, n.position));
+        let missing = visible.is_none() && self.world.position.distance(&shop.spot) <= 8.0;
+        if missing || now.duration_since(shop.since) > BUY_FOR {
+            self.kisk_bought(shop.item, false);
+            return Ok(false);
+        }
+        match visible {
+            Some((object_id, at)) => self.move_to(s, at, 1.5, Goal::Buy { object_id, quest: 0, item: shop.item, count: 1 })?,
+            None => self.move_to(s, shop.spot, 3.0, Goal::Reach { quest: 0, npc: Some(shop.npc) })?,
+        }
+        if !self.on_the_way() {
+            self.kisk_bought(shop.item, false);
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// The nearest merchant with `item` on foot, how far.
+    fn kisk_seller(&self, item: u32) -> Option<(u32, Position, f32)> {
+        let nav = self.nav_map()?;
+        let quests = &self.travel.as_ref()?.data.quests;
+        let here = self.world.position;
+        let start = [here.x, here.y, here.z];
+        sellers(quests, item, self.quest_race(), self.world.world_id)
+            .into_iter()
+            .filter(|(_, p)| p.distance(&here) <= BUY_WALK)
+            .filter_map(|(npc, p)| Some((npc, p, path_len(start, &nav.find_path(start, [p.x, p.y, p.z])?))))
+            .filter(|(.., walk)| *walk <= BUY_WALK)
+            .min_by(|a, b| a.2.total_cmp(&b.2))
+    }
+
+    /// A kisk purchase is over. False when `item` is no kisk (a coin purchase).
+    pub(super) fn kisk_bought(&mut self, item: u32, got: bool) -> bool {
+        if kisks::by_item(item).is_none() {
+            return false;
+        }
+        self.kisk.buying = None;
+        if got {
+            info!(item, kinah = self.world.item_count(KINAH), "siege: bought a kisk");
+        } else {
+            self.kisk.failed_buys += 1;
+            warn!(item, tries = self.kisk.failed_buys, "siege: no kisk bought");
+        }
+        true
+    }
+
+    /// Whether a kisk may be placed at `p` on this map (`early`: outside the fortresses).
+    fn kisk_allowed(&self, p: [f32; 3], early: bool) -> bool {
+        let Some(t) = self.travel.as_ref() else { return false };
+        let siege = &t.data.siege;
+        let map = self.world.world_id;
+        !siege.kisk_forbidden(map, p[0], p[1], p[2]) && !(early && siege.fortresses.values().any(|f| f.world == map && f.inside(p[0], p[1], p[2])))
+    }
+
+    /// At the place: our kisk, unless another of the team is at it.
+    fn place_kisk(&mut self, s: &Session, loc: u32, early: bool, now: Instant) -> Result<bool, ClientError> {
+        let Some((object_id, item, count)) = self.kisk_in_cube() else { return Ok(false) };
+        if !self.kisk.may_place(now) || !self.calm() {
+            return Ok(false);
+        }
+        let team = self.world.group.as_ref().map_or(self.world.me, |g| g.id);
+        if !claim(team, self.world.me, now) {
+            return Ok(false);
+        }
+        let here = self.world.position;
+        if !self.kisk_allowed([here.x, here.y, here.z], early) {
+            let foes = self.foes_here().map(|f| super::danger::notice_ranges(&f)).unwrap_or_default();
+            let spot = self.nav_map().and_then(|nav| late_spot(&nav, [here.x, here.y, here.z], &foes, |p| self.kisk_allowed(p, early)));
+            if let Some(spot) = spot {
+                debug!(loc, ?spot, "siege: no kisk allowed here, to where it is");
+                self.kisk.place_at = Some(spot);
+                self.move_to(s, spot, 0.0, Goal::Siege { loc, on_foot: true })?;
+                if self.on_the_way() {
+                    return Ok(true);
+                }
+            }
+            debug!(loc, me = ?here, "siege: nowhere to place a kisk near here");
+            self.kisk.place_at = None;
+            self.kisk.refused = TRIES;
+            release(team, self.world.me);
+            return Ok(false);
+        }
+        info!(loc, item, early, at = ?here, "siege: placing a kisk");
+        // (as for a stigma bundle: the weapon away first, the emotion would cancel the cast)
+        self.stand_up(s)?;
+        self.sheathe(s, false)?;
+        s.send(cm::use_item(object_id))?;
+        self.kisk.place_at = None;
+        self.kisk.casting = Some(Cast { item, count, since: now });
+        self.state = State::Idle { until: now + CAST_WAIT };
+        Ok(true)
+    }
+
+    /// A kisk is being placed: nothing else meanwhile (`step` returns early).
+    pub(super) fn kisk_casting(&mut self) -> bool {
+        let Some(c) = self.kisk.casting else { return false };
+        let used = self.world.item_count(c.item) < c.count;
+        let hit = self.world.attacked_by.is_some_and(|(_, t)| t > c.since);
+        if !used && !hit && !self.world.dead && c.since.elapsed() < CAST_WAIT {
+            return true;
+        }
+        if used {
+            self.kisk_placed();
+        } else {
+            self.kisk_not_placed(if hit { "hit" } else { "no answer" }, hit);
+        }
+        false
+    }
+
+    /// Our kisk stands.
+    fn kisk_placed(&mut self) {
+        if let Some(c) = self.kisk.casting.take() {
+            info!(item = c.item, at = ?self.world.position, "siege: our kisk stands");
+            self.kisk.ready_at = Some(Instant::now() + COOLDOWN);
+            // (its question to bind comes with it)
+            self.state = State::Idle { until: Instant::now() + Duration::from_millis(1500) };
+        }
+    }
+
+    fn kisk_not_placed(&mut self, why: &str, cancelled: bool) {
+        self.kisk.casting = None;
+        if cancelled {
+            self.kisk.cancelled += 1;
+        } else {
+            self.kisk.refused += 1;
+        }
+        warn!(why, refused = self.kisk.refused, cancelled = self.kisk.cancelled, "siege: the kisk wasn't placed");
+        release(self.world.group.as_ref().map_or(self.world.me, |g| g.id), self.world.me);
+        if matches!(self.state, State::Idle { .. }) {
+            self.state = State::Idle { until: Instant::now() + Duration::from_secs(1) };
+        }
+    }
+
+    pub(super) fn on_kisk_message(&mut self, msg_id: u32) {
+        if self.kisk.casting.is_some() {
+            match msg_id {
+                MSG_CANCELED => self.kisk_not_placed("cancelled", true),
+                // (ours of before a relog: no use trying again)
+                MSG_HAVE_ONE => {
+                    self.kisk.refused = TRIES;
+                    self.kisk_not_placed("we have one standing", false);
+                }
+                m if MSG_REFUSED.contains(&m) => self.kisk_not_placed("refused here", false),
+                _ => {}
+            }
+        } else if self.kisk.binding.is_some() {
+            match msg_id {
+                // (bound before a relog)
+                MSG_BOUND_ALREADY => {
+                    let id = self.kisk.binding.take().unwrap_or_default();
+                    if let Some(k) = STANDING.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
+                        self.world.kisk = Some(aion_client::world::BoundKisk { object_id: id, map: k.map, position: k.at });
+                    }
+                    // (should we not know enough of it to count it as ours: not again)
+                    self.kisk.failed_binds.insert(id, TRIES);
+                    self.end_binding();
+                }
+                m if MSG_NOT_FOR_US.contains(&m) => {
+                    self.kisk_bind_failed();
+                    self.end_binding();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn end_binding(&mut self) {
+        if matches!(self.state, State::Binding { .. }) {
+            self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
+        }
+    }
+
+    pub(super) fn on_kisk_event(&mut self, s: &Session, ev: &WorldEvent) -> Result<(), ClientError> {
+        match *ev {
+            WorldEvent::Question { sender_id, .. } => {
+                // our own, just placed, or the one we went to
+                // (the question may come before we are told whose it is)
+                let creator = self.world.kisks.get(&sender_id).map(|k| k.creator).or(self.world.npcs.get(&sender_id).map(|n| n.info.creator));
+                let own = self.kisk.casting.is_some() || self.kisk.just_placed(Instant::now()) || creator == Some(self.world.me);
+                self.kisk_placed();
+                let yes = own || self.kisk.binding == Some(sender_id);
+                debug!(kisk = sender_id, own, yes, "asked to bind to a kisk");
+                s.send(cm::question_response(KISK_QUESTION, yes, sender_id))?;
+            }
+            WorldEvent::KiskBound(id) => {
+                self.kisk_placed();
+                self.kisk.binding = None;
+                self.publish_kisk(id);
+                let info = self.world.kisks.get(&id);
+                let owner = info.map(|k| self.team_name(k.creator)).unwrap_or_default();
+                info!(kisk = id, owner = %BotName(&owner), revives = info.map(|k| k.revives), members = info.map(|k| k.members), "bound to a kisk");
+                self.end_binding();
+            }
+            WorldEvent::KiskUpdated(id) => self.publish_kisk(id),
+            WorldEvent::KiskGone(id) => {
+                forget(id);
+                debug!(kisk = id, bound = self.world.kisk.is_some(), "a kisk is gone");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Our own name or a member's.
+    fn team_name(&self, id: u32) -> String {
+        if id == self.world.me {
+            return self.name.clone();
+        }
+        let member = self.world.group.as_ref().and_then(|g| g.members.get(&id));
+        member.and_then(|m| m.info.name.clone()).unwrap_or_else(|| id.to_string())
+    }
+
+    /// Tells our other bots of a kisk, once we know where it stands.
+    fn publish_kisk(&self, id: u32) {
+        let Some(k) = self.world.kisks.get(&id) else { return };
+        let mut standing = STANDING.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = self.world.npcs.get(&id).map(|n| (self.world.world_id, n.position));
+        let bound = self.world.kisk.filter(|b| b.object_id == id).map(|b| (b.map, b.position));
+        let known = standing.get(&id).map(|k| (k.map, k.at));
+        let Some((map, at)) = seen.or(bound).or(known) else { return };
+        standing.insert(id, Standing { creator: k.creator, use_mask: k.use_mask, members: k.members, max_members: k.max_members, revives: k.revives, expires: k.expires, map, at });
+    }
+}
+
+/// The merchants of `race` on `map` that sell `item`, and where they stand.
+fn sellers(quests: &aion_data::QuestData, item: u32, race: QuestRace, map: u32) -> Vec<(u32, Position)> {
+    let npcs = quests.sold_by.get(&item).into_iter().flatten().filter(|n| quests.npc(**n).is_some_and(|t| t.serves(race)));
+    npcs.flat_map(|&n| quests.spots(n, map).map(move |p| (n, Position { x: p.x, y: p.y, z: p.z, heading: 0 }))).collect()
+}
+
+fn forget(kisk: u32) {
+    STANDING.lock().unwrap_or_else(|e| e.into_inner()).remove(&kisk);
+}
+
+/// Whether `who` may place its team's kisk now: nobody else is at it.
+fn claim(team: u32, who: u32, now: Instant) -> bool {
+    let mut placing = PLACING.lock().unwrap_or_else(|e| e.into_inner());
+    placing.retain(|_, (_, t)| now.saturating_duration_since(*t) < CLAIM_FOR);
+    if placing.get(&team).is_some_and(|(other, _)| *other != who) {
+        return false;
+    }
+    placing.insert(team, (who, now));
+    true
+}
+
+fn release(team: u32, who: u32) {
+    let mut placing = PLACING.lock().unwrap_or_else(|e| e.into_inner());
+    if placing.get(&team).is_some_and(|(w, _)| *w == who) {
+        placing.remove(&team);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bot::siege;
+
+    const HAS: Carry = Carry { has: true, can: false };
+    const CAN: Carry = Carry { has: false, can: true };
+    const NOT: Carry = Carry { has: false, can: false };
+
+    /// Two of a group, those who have one first: who comes later doesn't take their place.
+    #[test]
+    fn who_brings_a_kisk() {
+        assert_eq!(carriers(&[(9, CAN)], 1), [9]);
+        assert_eq!(carriers(&[(9, CAN), (7, CAN), (8, CAN)], CARRIERS), [7, 8]);
+        // 7 and 8 bought theirs; 3 joins, then 8 leaves
+        assert_eq!(carriers(&[(7, HAS), (8, HAS), (3, CAN), (9, CAN)], CARRIERS), [7, 8]);
+        assert_eq!(carriers(&[(7, HAS), (3, CAN), (9, CAN)], CARRIERS), [7, 3]);
+        // who can't afford one (or was refused) is passed over
+        assert_eq!(carriers(&[(1, NOT), (2, CAN), (3, NOT)], CARRIERS), [2]);
+        assert!(affordable(80_000, 30_000) && !affordable(79_999, 30_000) && !affordable(100_000, 90_000));
+        assert_eq!((kinds(false, false)[0], kinds(true, false)[0], kinds(true, true)[0]), (KiskKind::Group, KiskKind::Group, KiskKind::Alliance));
+        assert!(!kinds(true, false).contains(&KiskKind::Personal) && !kinds(true, true).contains(&KiskKind::Group));
+    }
+
+    #[test]
+    fn whose_kisk_we_bind_to() {
+        let now = Instant::now();
+        let k = Standing { creator: 5, use_mask: 4, members: 2, max_members: 6, revives: 9, expires: now + Duration::from_secs(3600), map: 1, at: Position::default() };
+        assert!(usable(&k, 1, &[5, 6], false, now), "our group's");
+        assert!(usable(&k, 5, &[], false, now), "our own, alone");
+        assert!(!usable(&k, 1, &[6], false, now), "someone else's");
+        assert!(!usable(&k, 1, &[5, 6], true, now), "a group's, of maybe another group of the alliance");
+        assert!(usable(&Standing { use_mask: 5, ..k }, 1, &[5, 6], true, now));
+        assert!(!usable(&Standing { use_mask: 3, ..k }, 1, &[5, 6], false, now), "personal");
+        assert!(!usable(&Standing { members: 6, ..k }, 1, &[5], false, now), "full");
+        assert!(!usable(&Standing { revives: 0, ..k }, 1, &[5], false, now));
+        assert!(!usable(&Standing { expires: now + Duration::from_secs(60), ..k }, 1, &[5], false, now), "about to go");
+    }
+
+    #[test]
+    fn where_we_revive() {
+        let abyss = Some(400010000);
+        assert!(revives_at_kisk(5000, abyss, abyss));
+        assert!(!revives_at_kisk(0, abyss, abyss), "used up or destroyed, or no abyss points");
+        assert!(!revives_at_kisk(5000, abyss, None), "no siege, or it is over");
+        assert!(!revives_at_kisk(5000, Some(210050000), abyss) && !revives_at_kisk(5000, None, abyss));
+    }
+
+    #[test]
+    fn one_places_at_a_time() {
+        let now = Instant::now();
+        let team = 4_000_000_001;
+        assert!(claim(team, 1, now) && !claim(team, 2, now) && claim(team, 1, now));
+        release(team, 2);
+        assert!(!claim(team, 2, now));
+        release(team, 1);
+        assert!(claim(team, 2, now) && claim(team, 1, now + CLAIM_FOR));
+    }
+
+    /// Refusals and broken-off casts end by themselves, a placed kisk brings the cooldown.
+    #[test]
+    fn no_endless_tries() {
+        let now = Instant::now();
+        assert!(KiskPlan::default().may_place(now));
+        assert!(!KiskPlan { refused: TRIES, ..Default::default() }.may_place(now));
+        assert!(!KiskPlan { cancelled: CANCELS, ..Default::default() }.may_place(now));
+        let mut p = KiskPlan { refused: TRIES, ready_at: Some(now + COOLDOWN), ..Default::default() };
+        p.new_siege();
+        assert!(!p.may_place(now) && p.may_place(now + COOLDOWN), "the cooldown outlasts the siege");
+        assert!(p.just_placed(now) && !p.just_placed(now + Duration::from_secs(11)) && !KiskPlan::default().just_placed(now));
+    }
+
+    /// Against the server data and the Reshanta navmesh: for every gate of the lower fortresses, whoever
+    /// holds them, a place to wait with a kisk before the siege (outside all FORT zones) and one for a
+    /// kisk at the gathering place during it, where kisks are allowed, clear of what attacks us, with a
+    /// walk to the gate; and a merchant with kisks near where each race arrives.
+    #[test]
+    fn kisk_places_of_the_lower_fortresses() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = aion_data::GameData::load(std::path::Path::new(&dir)).unwrap();
+        let navdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav");
+        let map = 400010000u32;
+        let (Ok(file), shields) = (aion_nav::NavFile::read(&aion_nav::NavFile::path(&navdir, map)), aion_nav::shields::read_shields(&navdir)) else { return };
+        let Some(shields) = shields.get(&map) else { return };
+        let shields: Vec<&aion_nav::Shield> = shields.iter().collect();
+        let nav = NavMap::new(file);
+        nav.load_all();
+        let allowed = |p: [f32; 3]| !data.siege.kisk_forbidden(map, p[0], p[1], p[2]);
+        let clear = |a: [f32; 3], w: &[[f32; 3]]| shields.iter().all(|s| !s.crossed_by_path(a, w));
+        let forts: Vec<&aion_data::Fortress> = data.siege.fortresses.values().filter(|f| f.world == map).collect();
+        let zones: Vec<&Prism> = forts.iter().filter_map(|f| f.zone.as_ref()).collect();
+        assert!(zones.len() >= 3);
+        for fort in [1131u32, 1132, 1141] {
+            for (owner, set) in &data.siege.fortresses[&fort].sets {
+                for race in [QuestRace::Elyos, QuestRace::Asmodians] {
+                    // (nobody attacks a fortress of their own)
+                    if matches!((owner, race), (aion_data::SiegeRace::Elyos, QuestRace::Elyos) | (aion_data::SiegeRace::Asmodians, QuestRace::Asmodians)) {
+                        continue;
+                    }
+                    let mut foes = siege::siege_foes(&data.quests, set);
+                    foes.extend(super::super::danger::notice_ranges(&super::super::danger::foes(&data.quests, map, race)));
+                    let boss = set.bosses[0];
+                    for (i, gate) in set.gates.iter().enumerate() {
+                        let g = [gate.x, gate.y, gate.z];
+                        let started = Instant::now();
+                        let early = early_spot(&nav, g, &foes, &zones, allowed, |p| siege::open_sky(&shields, p), clear).unwrap_or_else(|| panic!("{fort} {owner:?}, {race:?}: nowhere to wait off gate {i}"));
+                        let ms = started.elapsed().as_millis();
+                        let q = [early.x, early.y, early.z];
+                        let walk = path_len(q, &nav.find_path(q, g).unwrap());
+                        eprintln!("{fort} {owner:?}, {race:?}, gate {i}: early {early:?}, {walk:.0} m to the gate ({ms} ms)");
+                        assert!(allowed(q) && walk <= EARLY_WALK && !forts.iter().any(|f| f.inside(q[0], q[1], q[2])));
+                        assert!(foes.iter().all(|(f, reach)| path_len(*f, &[q]) > reach + CLEAR), "{fort} gate {i}: noticed");
+
+                        let muster = siege::gather_spot(&nav, g, [boss.x, boss.y, boss.z], &foes, |p| siege::open_sky(&shields, p), clear).unwrap();
+                        let m = [muster.x, muster.y, muster.z];
+                        let late = late_spot(&nav, m, &foes, allowed).unwrap_or_else(|| panic!("{fort} {owner:?}, {race:?}: no kisk near the gathering place of gate {i}"));
+                        eprintln!("    late {late:?}, {:.0} m from the gathering place", late.distance(&muster));
+                        let q = [late.x, late.y, late.z];
+                        assert!(allowed(q) && nav.find_path(q, g).is_some());
+                        assert!(foes.iter().all(|(f, reach)| path_len(*f, &[q]) > *reach), "{fort} gate {i}: noticed");
+                        assert!(early.distance(&muster) <= KISK_NEAR, "{fort} gate {i}: {:.0} m between them", early.distance(&muster));
+                    }
+                }
+            }
+        }
+        // the Abyss landings: a walk to a merchant with the kisks we buy
+        for (race, at) in [(QuestRace::Asmodians, [1078.71f32, 2838.54, 1636.58]), (QuestRace::Elyos, [2865.86, 1036.57, 1528.12])] {
+            let start = nav.nearest_ground(at).unwrap();
+            for kind in [KiskKind::Group, KiskKind::Alliance] {
+                let item = kisks::for_race(kind, race).item;
+                let walk = sellers(&data.quests, item, race, map).iter().filter_map(|(_, p)| Some(path_len(start, &nav.find_path(start, [p.x, p.y, p.z])?))).fold(f32::MAX, f32::min);
+                eprintln!("{race:?} {kind:?}: {walk:.0} m to a merchant");
+                assert!(walk <= BUY_WALK, "{race:?} {kind:?}: {walk}");
+            }
+        }
+    }
+}

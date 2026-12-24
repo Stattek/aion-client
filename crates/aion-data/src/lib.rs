@@ -11,6 +11,7 @@ pub mod decompose;
 pub mod doors;
 pub mod guide;
 pub mod items;
+pub mod kisks;
 pub mod motion;
 pub mod professions;
 pub mod quests;

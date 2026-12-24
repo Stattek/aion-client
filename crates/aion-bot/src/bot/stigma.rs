@@ -330,7 +330,7 @@ impl Bot<'_> {
 
     /// Nothing going on that would cancel an opening bundle, or that it would keep us from: no fight
     /// (ours or the group's), no cast, not sitting, flying or on the way anywhere.
-    fn calm(&self) -> bool {
+    pub(super) fn calm(&self) -> bool {
         matches!(self.state, State::Idle { .. })
             && !self.on_the_way()
             && !self.world.flying
