@@ -1,5 +1,13 @@
 # Notes for working on this repo
 
+## Makefile
+
+- Keep it as simple as possible: few recipes, plain commands, nothing clever (no awk or sed to generate `help`, for
+  example). `help` is plain `echo` lines, one per recipe.
+- A recipe without any variables does the sensible thing. A variant is a variable (`make run FIRST=siege`), not
+  another recipe.
+- Variables are explained in the comments at the top of the Makefile, not in `help`.
+
 ## Logging
 
 - Every log line about a bot names both the bot's index (`--bots`, internal) and its character

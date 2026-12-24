@@ -1,6 +1,7 @@
 # Build, test and run the bots against the Beyond Aion server.
 # `make help` lists the recipes. The defaults below are meant to be right as they are; override any of
 # them on the command line, e.g. `make run BOTS=400-402 DURATION=600`.
+# Run one bot process at a time. RUST_LOG=info,aion_client=trace logs every packet.
 
 CARGO       ?= $(HOME)/.cargo/bin/cargo
 # the deployed server's data if it is on this machine (it matches what the bots play on), else the
@@ -92,43 +93,41 @@ export AION_GEO = $(SERVER_DATA)/geo
 
 .PHONY: help build test run watch nav maps audit clean-logs
 
-help: ## this list
-	@awk -F ':[^#]*## ' '/^[a-z-]+:.*## / { printf "make %-11s %s\n", $$1, $$2 }' Makefile
-	@echo
-	@echo "Most used options (all of them, with their defaults: top of the Makefile):"
-	@echo "  BOTS=$(BOTS)  DURATION=$(DURATION) (seconds, 0: until Ctrl-C)"
-	@echo "  FIRST=<what>  the first bot does it at once: recruit bind sell broker escape siege train craft instance elite"
-	@echo "  PVP=$(PVP)  (0 off, 1 defend, pvp, mixed)   PLAYER_LOOT=$(PLAYER_LOOT)  (pass, wanted, roll)"
-	@echo "  CHAT=$(CHAT) GATHER=$(GATHER) AETHERTAP=$(AETHERTAP) CRAFT=$(CRAFT) INSTANCES=$(INSTANCES)  (1 on, 0 off)"
-	@echo "  EXTRA=<flags>  any other aion-bot flags"
-	@echo "Server data: $(SERVER_DATA)"
-	@echo "Run one bot process at a time; RUST_LOG=info,aion_client=trace logs every packet."
+help:
+	@echo "make build       release build of the bot and the viewer"
+	@echo "make test        unit tests and the checks against the server data"
+	@echo "make run         run the bots, log to logs/ (FIRST=siege etc.: a test for the first bot)"
+	@echo "make watch       live view of a running 'make run', in a second terminal (crates/aion-botctl/README.md)"
+	@echo "make nav         what the bots need to find their way: missing navmeshes (all: ~20 min, 1.3 GB), doors, fortress shields"
+	@echo "make maps        map pictures for the viewer's World tab, missing images downloaded (DOWNLOAD=0: not)"
+	@echo "make audit       quest coverage per race; LEVEL=20: what quests and hunting spots give per hour at that level"
+	@echo "make clean-logs  delete logs/"
 
-build: ## release build of the bot and the viewer
+build:
 	$(CARGO) build --release -p aion-bot -p aion-botctl
 
-test: ## unit tests and the checks against the server data
+test:
 	$(CARGO) test --release --workspace
 
-run: build ## run the bots, log to logs/ (FIRST=siege etc.: a test for the first bot)
+run: build
 	@mkdir -p $(LOG_DIR)
 	RUST_LOG=$(RUST_LOG) TOKIO_WORKER_THREADS=$(THREADS) prlimit --as=$(AS_LIMIT) $(BOT) --login $(LOGIN) --bots $(BOTS) \
 		--behavior $(BEHAVIOR) --quests $(QUESTS) --nav $(NAV) --data $(STATIC_DATA) \
 		--duration $(DURATION) --max-rss-mb $(MAX_RSS_MB) --stagger-ms $(STAGGER_MS) \
 		--broker-price-factor $(BROKER_PRICE_FACTOR) --broker-relist-hours $(BROKER_RELIST_HOURS) --broker-relist-percent $(BROKER_RELIST_PERCENT) $(CHAT_FLAG) $(PROFESSION_FLAGS) $(INSTANCE_FLAG) $(PVP_FLAG) $(API_FLAG) --player-loot $(PLAYER_LOOT) $(FIRST_FLAGS) $(EXTRA) 2>&1 | tee "$(LOG_DIR)/$(LOG)"
 
-watch: ## live view of a running `make run`, in a second terminal (crates/aion-botctl/README.md)
+watch:
 	$(CARGO) build --release -p aion-botctl
 	$(BOTCTL) --api $(API) --every-ms $(WATCH_EVERY_MS) --maps $(MAPS)
 
-nav: ## what the bots need to find their way: missing navmeshes (all: ~20 min, 1.3 GB), doors, fortress shields
+nav:
 	$(CARGO) run --release -p aion-nav --bin aion-nav-build -- --geo $(SERVER_DATA)/geo --out $(NAV) $(addprefix --map ,$(MAP)) $(if $(filter 1,$(REBUILD)),--rebuild)
 
-maps: ## map pictures for the viewer's World tab, missing images downloaded (DOWNLOAD=0: not)
+maps:
 	$(CARGO) run --release -p aion-botctl --bin aion-map-images -- --images $(MAPS)/images --out $(MAPS) $(if $(filter 0,$(DOWNLOAD)),--no-download)
 
-audit: build ## quest coverage per race; LEVEL=20: what quests and hunting spots give per hour at that level
+audit: build
 	$(BOT) $(if $(LEVEL),--audit-xp --level $(LEVEL),--audit-quests --nav $(NAV)) --data $(STATIC_DATA)
 
-clean-logs: ## delete logs/
+clean-logs:
 	rm -rf "$(LOG_DIR)"
