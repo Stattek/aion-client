@@ -225,6 +225,11 @@ impl Instance {
             m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2] + self.t[2],
         ]
     }
+
+    /// The vertices of all its meshes in the world.
+    pub fn points(&self) -> Vec<[f32; 3]> {
+        self.model.meshes.iter().flat_map(|m| &m.vertices).map(|&v| self.apply(v)).collect()
+    }
 }
 
 /// Bit 0 of a height marks its cell (the one towards +x/+y) as a hole; the height is the rest
@@ -410,7 +415,7 @@ impl GeoMap {
                 if kind > 0 {
                     self.despawnable += 1;
                     if let (6 | 7, Some(inst)) = (kind, &inst) {
-                        self.doors.push(crate::doors::GeoDoor { id: id as u32, open_state: kind == 7, bounds: inst.bounds });
+                        self.doors.push(crate::doors::GeoDoor { id: id as u32, open_state: kind == 7, points: inst.points() });
                     }
                     continue;
                 }
@@ -621,7 +626,8 @@ mod tests {
 
     #[test]
     fn parses_placements_grouped_by_model() {
-        let model = Arc::new(Model { meshes: vec![], bounds: Aabb { min: [0.0; 3], max: [1.0; 3] } });
+        let mesh = ModelMesh { vertices: vec![[0.0; 3], [1.0; 3]], triangles: vec![], material: 0, intentions: intention::DOOR };
+        let model = Arc::new(Model { meshes: vec![mesh], bounds: Aabb { min: [0.0; 3], max: [1.0; 3] } });
         let models = Models { by_name: HashMap::from([("a.cgf".to_string(), model)]) };
         let mut d = Vec::new();
         let floats = |d: &mut Vec<u8>, v: &[f32]| v.iter().for_each(|f| d.extend(f.to_be_bytes()));
@@ -643,7 +649,7 @@ mod tests {
         assert_eq!(map.instances.len(), 1);
         assert_eq!(map.instances[0].bounds.max, [11.0, 21.0, 31.0]);
         assert_eq!((map.doors.len(), map.doors[0].id, map.doors[0].open_state), (1, 9, true));
-        assert_eq!(map.doors[0].bounds.max, [3.0, 4.0, 5.0]);
+        assert_eq!(map.doors[0].points, [[1.0, 2.0, 3.0], [3.0, 4.0, 5.0]]);
         // a cut-off file is an error, not a map with less on it
         assert!(GeoMap::default().parse_instances(&d[..d.len() - 1], Path::new("test"), &models).is_err());
     }

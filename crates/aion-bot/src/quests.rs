@@ -412,6 +412,13 @@ fn attempts_key(q: &QuestEntry) -> u64 {
     (q.status as u64) << 32 | q.vars as u64
 }
 
+/// Whether the server put a started quest back to an earlier step: var 0 is lower, and so are the
+/// vars as a whole (steps past 63 and kill counts past 63 spill into the next vars: from step 2 to
+/// 64 var 0 drops to 0, but that is forward). Var 0 as before with a counter at 0 again is none.
+fn stepped_back(before: &QuestEntry, now: &QuestEntry) -> bool {
+    before.status == quest_status::START && now.status == quest_status::START && now.var(0) < before.var(0) && now.vars < before.vars
+}
+
 /// Per-quest memory of what didn't work in the current quest state.
 #[derive(Debug, Default)]
 struct Attempts {
@@ -1364,7 +1371,18 @@ impl Brain {
             .map(|t| t.id)
     }
 
-    pub fn progressed(&mut self, q: &QuestEntry) {
+    /// A quest update, `before` being what we had of the quest until then: progress ends its
+    /// shelving and forgets its failures. A step back does neither (2026-12-23: 18602 was shelved in
+    /// Kromede's Trial, left, and put back to step 0 by the server for leaving; that counted as
+    /// progress, and 556 went in 144 times in 2 h). Not Ascension, as in `died_on`; its handlers
+    /// also go on from step 54 to 4 or 5.
+    pub fn progressed(&mut self, q: &QuestEntry, before: Option<&QuestEntry>) {
+        if before.is_some_and(|b| stepped_back(b, q)) && !ASCENSION.contains(&q.quest_id) {
+            if self.shelved(q.quest_id) {
+                debug!(quest = q.quest_id, name = self.name(q.quest_id), var0 = q.var(0), "put back to an earlier step: stays shelved");
+            }
+            return;
+        }
         self.failures.remove(&q.quest_id);
         self.shelved.remove(&q.quest_id);
     }
@@ -3489,6 +3507,56 @@ mod tests {
         assert_eq!(brain.route(&world, &[3]), None);
     }
 
+    /// 18602 (2026-12-23): shelved inside its instance at step 1, put back to 0 on the way out.
+    /// The shelving outlasts that; only progress ends it.
+    #[test]
+    fn a_step_back_is_no_progress() {
+        let at = |status, vars| QuestEntry { quest_id: 60, status, vars };
+        let start = |vars| at(quest_status::START, vars);
+        assert!(stepped_back(&start(1), &start(0)));
+        assert!(stepped_back(&start(93), &start(2)), "a step past 63 (1929's instance left)");
+        assert!(stepped_back(&start(5 | 3 << 24), &start(2)), "the kills gone too");
+        assert!(!stepped_back(&start(0), &start(1)));
+        assert!(!stepped_back(&start(2), &start(64)), "var 0 spilled over");
+        assert!(!stepped_back(&start(63), &start(64)));
+        assert!(!stepped_back(&start(5 | 3 << 24), &start(5 | 4 << 24)), "a kill counted");
+        assert!(!stepped_back(&start(5 | 3 << 24), &start(6)), "on, with the counter cleared");
+        assert!(!stepped_back(&start(3), &at(quest_status::REWARD, 0)));
+        assert!(!stepped_back(&start(3), &at(quest_status::COMPLETE, 0)));
+
+        let mut brain = Brain::new(Arc::new(GameData::default()), QuestFocus::All, Race::Elyos, 0);
+        brain.set_aside(60, "nothing left to try");
+        brain.failures.insert(60, 2);
+        let until = brain.shelved[&60];
+        brain.progressed(&start(0), Some(&start(1)));
+        assert!(brain.shelved(60));
+        assert_eq!((brain.shelved[&60], brain.failures[&60]), (until, 2));
+        // forward, handed in, or taken anew (nothing known before): over
+        for (now, before) in [(start(2), Some(start(1))), (at(quest_status::REWARD, 0), Some(start(3))), (start(0), None)] {
+            brain.set_aside(60, "nothing left to try");
+            brain.failures.insert(60, 2);
+            brain.progressed(&now, before.as_ref());
+            assert!(!brain.shelved(60) && !brain.failures.contains_key(&60), "{now:?}");
+        }
+        // a hold outlasts progress as well
+        brain.hold(60, "instance used up", SHELVE_FOR);
+        brain.progressed(&start(2), Some(&start(1)));
+        assert!(brain.shelved(60));
+        // the stay near the leader over: what was shelved only for it is back, step back or not
+        brain.holds.clear();
+        brain.set_stay(Some(1));
+        brain.set_aside(60, "nothing left to try");
+        brain.progressed(&start(0), Some(&start(1)));
+        assert!(brain.shelved(60));
+        brain.set_stay(None);
+        assert!(!brain.shelved(60));
+        // Ascension goes on from 54 to 4
+        let ascension = |vars| QuestEntry { quest_id: ASCENSION[0], ..start(vars) };
+        brain.set_aside(ASCENSION[0], "nothing left to try");
+        brain.progressed(&ascension(4), Some(&ascension(54)));
+        assert!(!brain.shelved(ASCENSION[0]));
+    }
+
     #[test]
     fn quests_we_cant_do_are_left_alone() {
         use aion_data::Spot;
@@ -3749,7 +3817,7 @@ mod tests {
         brain.hold(90, "keeps dying in its instance", Duration::from_secs(60));
         brain.shelve(91, "no target");
         for quest_id in [90, 91] {
-            brain.progressed(&QuestEntry { quest_id, status: quest_status::START, vars: 6 });
+            brain.progressed(&QuestEntry { quest_id, status: quest_status::START, vars: 6 }, Some(&QuestEntry { quest_id, status: quest_status::START, vars: 5 }));
         }
         assert!(brain.shelved(90) && !brain.shelved(91));
     }
@@ -4849,7 +4917,7 @@ mod tests {
         assert!(!brain.shelved(81));
         brain.died_on(81);
         // a kill that counts for it doesn't end that
-        brain.progressed(&started(81));
+        brain.progressed(&started(81), Some(&started(81)));
         assert!(brain.shelved(81));
         assert_eq!(brain.gear_task(&world), None);
         // Ascension is never given up for it

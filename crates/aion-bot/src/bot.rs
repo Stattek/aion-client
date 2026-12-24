@@ -2754,7 +2754,7 @@ impl Bot<'_> {
                     self.talk_step(s, step)?;
                 }
             }
-            WorldEvent::QuestChanged(q) => {
+            WorldEvent::QuestChanged(q, before) => {
                 let name = self.brain.as_ref().map(|b| b.name(q.quest_id).to_string()).unwrap_or_default();
                 info!(quest = q.quest_id, name, status = q.status, var0 = q.var(0), vars = q.vars, "quest update");
                 // getting something done: not trapped (a quest dropped or given up is no way out:
@@ -2771,7 +2771,7 @@ impl Bot<'_> {
                     self.bags.quest_done_at = Some(Instant::now());
                 }
                 if let Some(b) = self.brain.as_mut() {
-                    b.progressed(&q);
+                    b.progressed(&q, before.as_ref());
                     // a talk's own advance is counted when the talk is over (`talk_step`)
                     let talking = matches!(&self.state, State::Talking(run) if run.quest == q.quest_id);
                     if !talking || q.status != quest_status::START {

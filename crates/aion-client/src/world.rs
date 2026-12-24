@@ -312,7 +312,8 @@ pub enum WorldEvent {
     AttackRejected(u8),
     HpChanged,
     /// A quest was added, advanced, completed or abandoned.
-    QuestChanged(QuestEntry),
+    /// With what we had of it before, if anything (`World::quests` holds the new entry by then).
+    QuestChanged(QuestEntry, Option<QuestEntry>),
     /// A group member offers us a quest (SM_QUEST_ACTION type 5).
     QuestShareOffer { quest: u32, sharer: u32 },
     /// SM_DIALOG_WINDOW (page 0 = closed).
@@ -546,18 +547,18 @@ impl World {
                 }
             }
             ServerPacket::QuestAction { kind: 1 | 2, quest } => {
-                if quest.status == quest_status::COMPLETE {
-                    self.quests.remove(&quest.quest_id);
+                let before = if quest.status == quest_status::COMPLETE {
                     *self.completed.entry(quest.quest_id).or_insert(0) += 1;
+                    self.quests.remove(&quest.quest_id)
                 } else {
-                    self.quests.insert(quest.quest_id, *quest);
-                }
-                return Some(WorldEvent::QuestChanged(*quest));
+                    self.quests.insert(quest.quest_id, *quest)
+                };
+                return Some(WorldEvent::QuestChanged(*quest, before));
             }
             ServerPacket::QuestShareOffer { quest_id, sharer, .. } => return Some(WorldEvent::QuestShareOffer { quest: *quest_id, sharer: *sharer }),
             ServerPacket::QuestAction { kind: 3, quest } => {
-                self.quests.remove(&quest.quest_id);
-                return Some(WorldEvent::QuestChanged(*quest));
+                let before = self.quests.remove(&quest.quest_id);
+                return Some(WorldEvent::QuestChanged(*quest, before));
             }
             ServerPacket::NearbyQuests { quests } => {
                 self.nearby_quests = quests.clone();
@@ -1088,6 +1089,25 @@ mod tests {
         w.apply(&look(1));
         w.npcs.get_mut(&70).unwrap().dead = true;
         assert_eq!(w.targeting_me(Duration::from_secs(20)).count(), 0, "dead");
+    }
+
+    /// A quest update comes with what we had of the quest before it.
+    #[test]
+    fn quest_updates_carry_the_state_before() {
+        let mut w = World::new(1, 1, Position::default());
+        let at = |status, vars| QuestEntry { quest_id: 60, status, vars };
+        let mut update = |kind, quest| match w.apply(&ServerPacket::QuestAction { kind, quest }) {
+            Some(WorldEvent::QuestChanged(now, before)) => (now, before),
+            e => panic!("{e:?}"),
+        };
+        let (taken, on) = (at(quest_status::START, 0), at(quest_status::START, 1));
+        assert_eq!(update(1, taken), (taken, None));
+        assert_eq!(update(2, on), (on, Some(taken)));
+        assert_eq!(update(2, taken), (taken, Some(on)));
+        let done = at(quest_status::COMPLETE, 0);
+        assert_eq!(update(2, done), (done, Some(taken)));
+        assert_eq!(update(1, taken), (taken, None));
+        assert_eq!(update(3, at(quest_status::NONE, 0)).1, Some(taken));
     }
 
     /// The SM_PLAYER_INFO about us that answers CM_LEVEL_READY is no second respawn; a later

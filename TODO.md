@@ -1173,3 +1173,18 @@ Bot behaviour still to build, in order.
     `soul sick:`, `over the soul sickness`, `healed by the soul healer`; `going round a dangerous spot`; `a dangerous way refused=true`,
     not all the time.
     Still open: the mine around (1470, 1050), 21 deaths; 547's gear (2900 HP at level 39).
+44. **Kromede's Trial, in and out** (logs/aion-bots-20261223-181040.log). Botvk (n=556) went in 144 times in 2 h, every 35 s, for 18602;
+    about 225 times in the 14:10 run. Door 2 was shut and its key out of reach: quest shelved, out for the next one, the server puts
+    18602 back to step 0 for leaving, that counted as progress and ended the shelving. Built (NOT live-tested):
+    1. **A step back is no progress** (`quests.rs` `progressed`, `stepped_back`): the shelving and failures stay. `QuestChanged` carries
+       the state before. Not for Ascension. A few handlers go forward to a lower step (1929: 97 -> 8, 2900, 1002, 2002): shelved just
+       then, they stay so until it runs out.
+    2. **Doors' boxes are turned with them** (`aion-nav` `doors.rs`; `make doors`, new format, the old one still loads, but a bot built
+       before this ignores the new file). Door 2 is a slab of 15.3 x 2.1 m that took 12.6 x 12.3 m, the key's carrier (216967) inside.
+       Paths are followed along the ground at a door (`crossed_along`): on slopes the straight line between corners passed over it.
+       Compared on 19,703 routes from 12-45 m around 417 doors: every crossing found before is still found, 497 more.
+    3. **The Relic Key** (185000109, from Divine Hisen 216968, for Maga's Potion 730308): the quest reader doesn't know it. Left so: he
+       stands 3.4 m from the potion and should be fought and looted on the way (read in the code, not seen), and hunting him while
+       door 2 is shut would give the instance up for 675 s. If a bot talks to 730308 without the key: hunt him only when in sight.
+    Live checks: 556 goes in a few times at most; `opening the door on the way` for door 2 of 300230000; 18602 at var0=2.
+    Still open: doors hanging more than 0.4 m over the floor are never seen as crossed (300230000 door 360: 0.6 m), as before.

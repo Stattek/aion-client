@@ -147,10 +147,12 @@ impl Bot<'_> {
     /// doorway we already stand in: then the way leads out of it).
     pub(super) fn shut_door_on(&mut self, from: Position, corners: &[[f32; 3]]) -> Option<u32> {
         let from = xyz(&from);
+        let nav = self.nav_map()?;
+        let crosses = |d: &DoorBox| d.crossed_along(from, corners, DOOR_PAD, |x, y, z| nav.ground_z(x, y, z));
         let door = self
             .closed_doors()
             .into_iter()
-            .find(|d| !d.near(from, DOOR_PAD) && path_crosses(d, from, corners) && self.door_standing(d.id) == Standing::Shut)?;
+            .find(|d| !d.near(from, DOOR_PAD) && self.door_standing(d.id) == Standing::Shut && crosses(d))?;
         let map = self.world.world_id;
         let notes = self.door_notes();
         if notes.logged.replace(door.id) != Some(door.id) {
@@ -332,7 +334,7 @@ mod tests {
     #[test]
     fn paths_through_doorways() {
         // a door across a corridor along x, at x = 10
-        let door = DoorBox { id: 5, min: [9.8, 0.0, 100.0], max: [10.2, 3.0, 104.0] };
+        let door = DoorBox::upright(5, [9.8, 0.0, 100.0], [10.2, 3.0, 104.0]);
         let from = [0.0, 1.5, 100.0];
         assert!(path_crosses(&door, from, &[[5.0, 1.5, 100.0], [20.0, 1.5, 100.0]]));
         assert!(!path_crosses(&door, from, &[[5.0, 1.5, 100.0], [9.0, 1.5, 100.0]]));
