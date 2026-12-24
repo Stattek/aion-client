@@ -55,7 +55,7 @@ machine, bind it to this machine's Tailscale address, since Tailscale encrypts t
 
 ## Screen
 
-From 120x34 on, the header has each side's logo with its bots in the world, their median level and
+From 120x34 on, the header has each side's logo with its bots in the world, their median (`med`) and average (`avg`) level and
 how many are dead, and between them experience, quests, kills and deaths: per hour (over the last 10
 minutes, or the whole run during this view's first minute), a graph of those 10 minutes, and the
 total. Smaller terminals get one line. The tab line shows how many bots need a look.

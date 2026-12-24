@@ -108,19 +108,21 @@ fn draw_splash(f: &mut Frame, app: &App, snap: &Snapshot, now: Instant) {
     f.render_widget(Paragraph::new(text).alignment(Alignment::Center), at);
 }
 
-/// How a side is doing: its bots in the world and in all, their median level, how many are dead.
+/// How a side is doing: its bots in the world and in all, their median and average level, how many are dead.
 struct SideStats {
     online: usize,
     all: usize,
     /// `None` with no bot in the world.
-    level: Option<f64>,
+    level: Option<(f64, f64)>,
     dead: usize,
 }
 
 fn side_stats(bots: &[BotSummary], side: Side) -> SideStats {
     let of: Vec<&BotSummary> = bots.iter().filter(|b| b.race == side.name()).collect();
     let on: Vec<&&BotSummary> = of.iter().filter(|b| b.conn == Conn::InWorld).collect();
-    SideStats { online: on.len(), all: of.len(), level: median(on.iter().map(|b| b.level as f64).collect()), dead: on.iter().filter(|b| b.dead).count() }
+    let levels: Vec<f64> = on.iter().map(|b| b.level as f64).collect();
+    let average = levels.iter().sum::<f64>() / levels.len().max(1) as f64;
+    SideStats { online: on.len(), all: of.len(), level: median(levels).map(|m| (m, average)), dead: on.iter().filter(|b| b.dead).count() }
 }
 
 /// The middle one, or halfway between the middle two.
@@ -150,7 +152,10 @@ fn draw_banner(f: &mut Frame, app: &App, snap: &Snapshot, area: Rect) {
         let text = vec![
             Line::styled(title, Style::new().fg(side.color()).bold()),
             Line::from(vec![Span::raw(s.online.to_string()).bold(), Span::styled(format!(" of {} online", s.all), DIM)]),
-            Line::from(vec![Span::styled("median level ", DIM), Span::raw(s.level.map_or("-".into(), |l| l.to_string()))]),
+            // (as wide as the column at most: "med 31.5 avg 30.4")
+            s.level.map_or(Line::styled("no levels", DIM), |(median, average)| {
+                Line::from(vec![Span::styled("med ", DIM), Span::raw(median.to_string()), Span::styled(" avg ", DIM), Span::raw(format!("{average:.1}"))])
+            }),
             if s.dead > 0 { Line::styled(format!("{} dead", s.dead), Style::new().fg(BAD).bold()) } else { Line::styled("none dead", DIM) },
         ];
         f.render_widget(Paragraph::new(text).alignment(align), at);
