@@ -208,6 +208,12 @@ const QUEST_TARGET_RETRY: Duration = Duration::from_secs(15);
 const QUEST_TARGET_RETRIES: u8 = 3;
 /// How close we walk up to a target after a cast at it was refused for no line of sight.
 const SIGHT_CLOSE_IN: f32 = 2.0;
+/// Whether a class fights from afar with most of its skills: Ranger, mages, Priest and Cleric, Engineer
+/// and Gunner, Artist and Bard. The others have a long-range skill or two at most.
+fn ranged_class(class_id: u32) -> bool {
+    matches!(class_id, 5..=10 | 12 | 14..=16)
+}
+
 /// Ranged classes fight from this much inside their longest attack's range.
 const EDGE_MARGIN: f32 = 2.0;
 /// How far a kill task looks for its targets in a solo instance: all of it.
@@ -1249,7 +1255,9 @@ impl Bot<'_> {
         match self.skills.as_ref().and_then(|b| b.preferred_range()) {
             // at the edge of it, to get away from area attacks (15 m at most until 2026-12-25: inside
             // the 17 m ones of the fortress bosses)
-            Some(r) if self.world.stats.mp >= 20 => (r - EDGE_MARGIN).max(melee),
+            Some(r) if self.world.stats.mp >= 20 && ranged_class(self.class_now()) => (r - EDGE_MARGIN).max(melee),
+            // (a melee class with a long pull, like Aether Leash: that first, then right up to it)
+            Some(r) if self.world.stats.mp >= 20 => (r - 3.0).min(15.0).max(melee),
             _ => melee,
         }
     }
@@ -4223,11 +4231,13 @@ impl Bot<'_> {
                         let to = npc.position;
                         // a ranged class: from here as long as something that reaches is nearly ready,
                         // closer for a shorter skill, right up to it only without any
-                        match self.skills.as_ref().and_then(|b| b.next_range(dist, self.world.stats.mp, stance::WAIT_FOR_RANGED)) {
+                        // (2026-12-25: Templars stood 12 m from a guard for 30 s, until Aether Leash was ready again)
+                        let from_afar = ranged_class(self.class_now());
+                        match self.skills.as_ref().filter(|_| from_afar).and_then(|b| b.next_range(dist, self.world.stats.mp, stance::WAIT_FOR_RANGED)) {
                             Some(r) if r >= dist => return Ok(()),
                             Some(r) => return self.move_to(s, to, (r - 1.0).max(range * 0.7), Goal::Attack(target)),
                             // (against a tough one a caster has nothing to gain from up close)
-                            None if self.skills.as_ref().is_some_and(|b| b.preferred_range().is_some()) && self.world.stats.mp >= 20 && self.tough_foe(target) => return Ok(()),
+                            None if from_afar && self.skills.as_ref().is_some_and(|b| b.preferred_range().is_some()) && self.world.stats.mp >= 20 && self.tough_foe(target) => return Ok(()),
                             None => {}
                         }
                         return self.move_to(s, to, range * 0.7, Goal::Attack(target));
@@ -5617,5 +5627,12 @@ mod tests {
         for to in spots {
             assert!(nav.find_path(entrance, to).is_some(), "entrance to {to:?}");
         }
+    }
+
+    /// Templars, Gladiators, Assassins, Chanters and Aethertechs go right up to it, whatever their pull reaches.
+    #[test]
+    fn who_fights_from_afar() {
+        assert!([1, 2, 4, 11, 13].iter().all(|c| !ranged_class(*c)));
+        assert!([5, 7, 8, 10, 14, 16].iter().all(|c| ranged_class(*c)));
     }
 }

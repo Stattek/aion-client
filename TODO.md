@@ -1383,6 +1383,8 @@ Bot behaviour still to build, in order.
        What a skill takes is learned from the hits, shared by all bots.
     2. **The edge of the range** (`engage_range`): 2 m inside the longest attack, not 15 m at most; closer only for a shorter skill when nothing that
        reaches is ready within 2.5 s. No line of sight: closer in steps (`close_in_for_sight`).
+       Only for classes that fight from afar (`ranged_class`): in the first live run (logs/aion-bots-20261224-233035.log) Templars and Gladiators
+       stood off until their one long-range skill was ready again, 18 to 30 s.
     3. **Tanks first** (`bot/stance.rs`), at elites, bosses, and siege guards and bosses: tanks taunt until one has it, the others hold back up to 4 s, use no taunts, and
        stand 6 m apart (melee 2.5 m).
     4. **Skills** (`combat.rs`): Bards cast mana songs as heals (41 % of the Asmodian ones); follow-ups went out without the skill before them (76 of 81
