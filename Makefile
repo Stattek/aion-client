@@ -104,7 +104,7 @@ help:
 	@echo "make maps        map pictures for the viewer's World tab, missing images downloaded (DOWNLOAD=0: not)"
 	@echo "make audit       quest coverage per race; LEVEL=20: what quests and hunting spots give per hour at that level"
 	@echo "make clean-logs  delete logs/"
-	@echo "make clean       Cleans up build directory."
+	@echo "make clean       cleans up build directory."
 
 build:
 	cargo build --release -p aion-bot -p aion-botctl
