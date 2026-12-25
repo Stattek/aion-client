@@ -50,6 +50,10 @@ pub fn auto_attack_hit_ms(attack_speed_ms: u16) -> u16 {
     ((attack_speed_ms as f32 * 0.35).round() as u16).clamp(200, 700)
 }
 
+/// After a refusal for our abnormal state (1300066) no other skill for this long, only those that
+/// work in it: healers tried several a second (2026-12-24).
+const ABNORMAL_WAIT: Duration = Duration::from_secs(1);
+
 /// Skill refusals the server reports with SM_SYSTEM_MESSAGE (`SM_SYSTEM_MESSAGE.STR_SKILL_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -63,8 +67,10 @@ pub enum Refusal {
     NotEnoughMp,
     /// 1300021
     NotReady,
-    /// 1300026, 1300066, 1300006
+    /// 1300026, 1300006
     CantCast,
+    /// 1300066: stunned, asleep, … (`Player.canAttack`): only Remove Shock and the like work.
+    Abnormal,
     /// 1300023 `STR_SKILL_CANCELED`: the cast was interrupted (a hit, a move).
     Interrupted,
     /// 1300018 `STR_SKILL_NOT_ENOUGH_ITEM`: an item the skill uses up is missing.
@@ -79,7 +85,8 @@ impl Refusal {
             1300022 => Refusal::TooFar,
             1300015 => Refusal::NotEnoughMp,
             1300021 => Refusal::NotReady,
-            1300026 | 1300066 | 1300006 => Refusal::CantCast,
+            1300026 | 1300006 => Refusal::CantCast,
+            1300066 => Refusal::Abnormal,
             1300023 => Refusal::Interrupted,
             1300018 => Refusal::NotEnoughItem,
             _ => return None,
@@ -240,6 +247,8 @@ pub struct SkillBook {
     cooldown_until: HashMap<u32, Instant>,
     disabled_until: HashMap<u16, Instant>,
     next_skill_at: Instant,
+    /// The server refused a skill for our abnormal state: until then only what works in it (`ABNORMAL_WAIT`).
+    unable_until: Instant,
     pending: Option<Pending>,
     last_chain: Option<(String, Instant)>,
     last_buff: HashMap<u16, Instant>,
@@ -271,6 +280,7 @@ impl SkillBook {
             cooldown_until: HashMap::new(),
             disabled_until: HashMap::new(),
             next_skill_at: Instant::now(),
+            unable_until: Instant::now(),
             pending: None,
             last_chain: None,
             last_buff: HashMap::new(),
@@ -556,6 +566,9 @@ impl SkillBook {
         if let Some(t) = candidates.iter().find(|t| t.is_self_buff() && t.target_status & ctx.abnormals != 0) {
             return Some(make(t, SkillTarget::Me, 0.0));
         }
+        if now < self.unable_until {
+            return None;
+        }
         if ctx.hp_percent < 50 {
             // a heal with a cast time is cancelled by every hit taken: only out of a fight
             let castable = |t: &&&SkillTemplate| t.cast_ms == 0 || ctx.target_distance.is_none();
@@ -656,7 +669,7 @@ impl SkillBook {
     /// A heal for a group member `distance` meters away (`Friend`), or for ourselves (`Me`, at
     /// distance 0): instant ones first, then the strongest (longest cooldown).
     pub fn choose_heal(&self, mp: u32, distance: f32, me: bool, inventory: &HashMap<u32, (u32, u64)>) -> Option<Choice> {
-        if self.busy() {
+        if self.busy() || Instant::now() < self.unable_until {
             return None;
         }
         let now = Instant::now();
@@ -728,6 +741,10 @@ impl SkillBook {
     /// hold on another monster).
     pub fn on_system_message(&mut self, msg_id: u32) -> Option<Refusal> {
         let reason = Refusal::from_msg_id(msg_id)?;
+        // (also for an auto-attack, which has no cast pending)
+        if reason == Refusal::Abnormal {
+            self.unable_until = Instant::now() + ABNORMAL_WAIT;
+        }
         let p = self.pending.take()?;
         debug!(skill = p.skill_id, ?reason, "cast refused");
         self.next_skill_at = Instant::now() + Duration::from_millis(300);
@@ -990,6 +1007,31 @@ mod tests {
         assert!(book.is_held(77), "others fighting");
         book.on_hit(1, 77);
         assert!(!book.is_held(77) && book.held().is_empty(), "hit: awake");
+    }
+
+    /// Against the server data: refused for an abnormal state, no attack or heal for a moment, but
+    /// Remove Shock goes out.
+    #[test]
+    fn waits_out_an_abnormal_state() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let status = data.skills.get(283).unwrap().target_status;
+        let mut book = SkillBook::new(data, false, false, 7);
+        // Remove Shock, Flame Cage
+        book.learn(&[(283, 1), (1515, 1)]);
+        let inv = HashMap::new();
+        let none = |_: u16| None;
+        let ctx = fight(&inv, &none, &[]);
+        let attack = book.choose(&ctx).unwrap();
+        assert_eq!(attack.skill_id, 1515);
+        book.on_sent(&attack);
+        assert_eq!(book.on_system_message(1300066), Some(Refusal::Abnormal));
+        book.next_skill_at = Instant::now();
+        assert!(book.choose(&ctx).is_none(), "not again at once");
+        let stunned = Context { abnormals: status & status.wrapping_neg(), ..fight(&inv, &none, &[]) };
+        assert_eq!(book.choose(&stunned).map(|c| c.skill_id), Some(283));
+        book.unable_until = Instant::now();
+        assert_eq!(book.choose(&ctx).map(|c| c.skill_id), Some(1515));
     }
 
     /// Against the server data (TODO 38): an area skill waits while another monster is held.

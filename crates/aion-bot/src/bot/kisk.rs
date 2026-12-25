@@ -10,10 +10,14 @@
 //! siege starts, enemy kisks inside the FORT zone are destroyed: one placed before stands outside it.
 //! After a death CM_REVIVE `KISK` brings us back at it with 30 % HP and MP and takes one of its revives.
 //!
-//! Who brings one (`carriers`): two bots of a group a Group Kisk, two of an alliance an Alliance Kisk, the
-//! second for when the first is gone; a bot alone a Group Kisk of its own (the Personal one costs the
+//! Who brings one (`carriers`): three bots of a group a Group Kisk, three of an alliance an Alliance Kisk,
+//! the others for when the first is used up; a bot alone a Group Kisk of its own (the Personal one costs the
 //! same, has 3 revives instead of 18 and isn't sold in Reshanta). They buy it in Reshanta where they
 //! arrive, when a merchant is a short walk away; without one the bot goes to the siege all the same.
+//!
+//! Never without one (2026-12-24: 15 of 15 used up within half an hour, one replaced): with `LOW` revives left the
+//! next carrier who comes back to life there places its own beside it (`succeed_kisk`), and the others bind
+//! to that one when they next do. When a team has none left at all, `fetch_kisk` sends for another.
 //!
 //! What stands where is shared between our bots (`STANDING`): members come to bind from out of sight.
 
@@ -37,12 +41,21 @@ use crate::coord::BotName;
 /// STR_ASK_REGISTER_BINDSTONE.
 pub(super) const KISK_QUESTION: u32 = 160018;
 /// How many of a group or alliance bring a kisk (a bot alone: one).
-const CARRIERS: usize = 2;
+const CARRIERS: usize = 3;
+/// A kisk with this many revives left (or fewer) needs a successor.
+const LOW: u32 = 5;
+/// The successor goes this near to it (we come back to life within 30 m of it).
+const BESIDE: f32 = 30.0;
 /// Kinah left after buying one: teleports to and from the Abyss.
 const KINAH_LEFT: u64 = 50_000;
 /// A merchant is worth it within this walk, and given up after this long.
 const BUY_WALK: f32 = 400.0;
 const BUY_FOR: Duration = Duration::from_secs(3 * 60);
+/// With none left (`fetch_kisk`) a longer walk is worth it.
+const FETCH_WALK: f32 = 800.0;
+/// Fetching another ends after this long, or this many more deaths, without being bound to one.
+const FETCH_FOR: Duration = Duration::from_secs(20 * 60);
+const FETCH_DEATHS: u32 = 2;
 /// Purchases, casts and binds that failed this often aren't tried again in this siege; casts broken off
 /// by a hit or a move count by themselves.
 const TRIES: u32 = 2;
@@ -148,6 +161,22 @@ pub(super) struct KiskPlan {
     failed_binds: HashMap<u32, u32>,
     /// CM_REVIVE `KISK` sent.
     reviving: bool,
+    /// Died since we were last bound to one or came back to life at one.
+    died: bool,
+    /// Without a kisk, after another one (`fetch_kisk`).
+    fetching: Option<Fetching>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Fetching {
+    since: Instant,
+    deaths: u32,
+}
+
+impl Fetching {
+    fn in_vain(&self, now: Instant) -> bool {
+        self.deaths >= FETCH_DEATHS || now.saturating_duration_since(self.since) > FETCH_FOR
+    }
 }
 
 impl KiskPlan {
@@ -161,6 +190,10 @@ impl KiskPlan {
         self.place_at = None;
         self.casting = None;
         self.binding = None;
+        self.died = true;
+        if let Some(f) = self.fetching.as_mut() {
+            f.deaths += 1;
+        }
     }
 
     /// Somewhere else: there may be a merchant here.
@@ -175,7 +208,17 @@ impl KiskPlan {
 
     /// Whether we came back to life at the kisk just now.
     pub(super) fn revived_there(&mut self) -> bool {
-        std::mem::take(&mut self.reviving)
+        let there = std::mem::take(&mut self.reviving);
+        if there {
+            self.died = false;
+        }
+        there
+    }
+
+    fn bound(&mut self) {
+        self.binding = None;
+        self.died = false;
+        self.fetching = None;
     }
 
     fn just_placed(&self, now: Instant) -> bool {
@@ -199,6 +242,17 @@ fn carriers(team: &[(u32, Carry)], want: usize) -> Vec<u32> {
 fn usable(k: &Standing, me: u32, members: &[u32], alliance: bool, now: Instant) -> bool {
     let allowed = k.creator == me || (members.contains(&k.creator) && (k.use_mask == 5 || (k.use_mask == 4 && !alliance)));
     allowed && k.members < k.max_members && k.revives > 0 && k.expires > now + TIME_LEFT
+}
+
+/// Whether a kisk with this many revives left is to be replaced.
+fn low(revives: u32) -> bool {
+    revives <= LOW
+}
+
+/// Which of two kisks to bind to (each with how far it is): one that isn't about to be used up, then the
+/// nearer one.
+fn better(a: (u32, f32), b: (u32, f32)) -> std::cmp::Ordering {
+    low(a.0).cmp(&low(b.0)).then(a.1.total_cmp(&b.1))
 }
 
 /// The kinds that serve our team, the one to buy first.
@@ -329,7 +383,8 @@ impl Bot<'_> {
     pub(super) fn kisk_carry(&self) -> Carry {
         let now = Instant::now();
         let p = &self.kisk;
-        let own = self.world.kisks.values().any(|k| k.creator == self.world.me && k.stands(now));
+        // (one about to be used up doesn't count: it needs a successor)
+        let own = self.world.kisks.values().any(|k| k.creator == self.world.me && k.stands(now) && !low(k.revives));
         let has = own || p.casting.is_some() || (p.may_place(now) && (p.buying.is_some() || self.kisk_in_cube().is_some()));
         let can = p.may_place(now)
             && !p.no_shop
@@ -338,6 +393,17 @@ impl Bot<'_> {
             && !self.server_full()
             && self.kisk_to_buy().is_some_and(|(_, price)| affordable(self.world.item_count(KINAH), price));
         Carry { has, can }
+    }
+
+    /// Whether a kisk of our own stands: the server refuses a second one.
+    fn own_kisk_stands(&self) -> bool {
+        let now = Instant::now();
+        self.world.kisks.values().any(|k| k.creator == self.world.me && k.stands(now))
+    }
+
+    /// Whether we have a kisk with us and may place it now.
+    fn may_place_ours(&self, now: Instant) -> bool {
+        self.kisk.may_place(now) && !self.own_kisk_stands() && self.kisk_in_cube().is_some()
     }
 
     /// Whether we would revive at our kisk now.
@@ -359,10 +425,10 @@ impl Bot<'_> {
         if self.world.flying || self.kisk.casting.is_some() {
             return Ok(false);
         }
-        if self.world.bound_kisk().is_some_and(|(k, _)| k.map == map && k.position.distance(&spot) <= KISK_NEAR) {
-            return Ok(false);
+        if let Some((k, info)) = self.world.bound_kisk().filter(|(k, _)| k.map == map && k.position.distance(&spot) <= KISK_NEAR) {
+            return if low(info.revives) { self.succeed_kisk(s, loc, early, spot, k.position, now) } else { Ok(false) };
         }
-        if let Some((id, at)) = self.kisk_to_bind(spot, early, now) {
+        if let Some((id, at)) = self.kisk_to_bind(spot, early, false, now) {
             if self.go_to_kisk(s, loc, id, at)? {
                 return Ok(true);
             }
@@ -377,25 +443,90 @@ impl Bot<'_> {
         Ok(false)
     }
 
+    /// Our kisk (at `old`) is about to be used up: binds to its successor, or places one beside it.
+    fn succeed_kisk(&mut self, s: &Session, loc: u32, early: bool, spot: Position, old: Position, now: Instant) -> Result<bool, ClientError> {
+        if let Some((id, at)) = self.kisk_to_bind(spot, early, true, now) {
+            if self.go_to_kisk(s, loc, id, at)? {
+                return Ok(true);
+            }
+        }
+        // (one stands somewhere near the fortress: that is enough)
+        if !self.may_place_ours(now) || self.kisk_to_bind(spot, true, true, now).is_some() {
+            return Ok(false);
+        }
+        let here = self.world.position;
+        if here.distance(&old) <= BESIDE || self.kisk.place_at.is_some_and(|p| p.distance(&here) <= AT_PLACE) {
+            return self.place_kisk(s, loc, early, now);
+        }
+        Ok(false)
+    }
+
+    /// After too many deaths, bound to no kisk: whether the siege goes on for us all the same. True while we
+    /// still live the life our last kisk gave us, and while another can be had: one of our team stands or is
+    /// brought, we have one with us, or buy one (then we are on our way to the merchant, `on_the_way`; else
+    /// the usual steps go on). False: no kisk to be had, or `Fetching::in_vain`.
+    pub(super) fn fetch_kisk(&mut self, s: &Session, loc: u32) -> Result<bool, ClientError> {
+        let now = Instant::now();
+        if !self.kisk.died {
+            return Ok(true);
+        }
+        let fetching = match self.kisk.fetching {
+            Some(f) => f,
+            None => {
+                info!(loc, kinah = self.world.item_count(KINAH), "siege: no kisk left, after another one");
+                let f = Fetching { since: now, deaths: 0 };
+                self.kisk.fetching = Some(f);
+                f
+            }
+        };
+        if fetching.in_vain(now) {
+            info!(loc, deaths = fetching.deaths, minutes = now.duration_since(fetching.since).as_secs() / 60, "siege: no other kisk in time");
+            return Ok(false);
+        }
+        if self.world.flying || self.may_place_ours(now) || self.team_kisk_stands(now) {
+            return Ok(true);
+        }
+        // (back to the Abyss first: a merchant stands where we arrive)
+        if self.siege_goes_on() == Some(self.world.world_id) {
+            if self.kisk_shopping(s, loc, now)? {
+                return Ok(true);
+            }
+        } else if self.kisk_carry().can {
+            return Ok(true);
+        }
+        Ok(self.siege_team(loc).iter().any(|(id, c)| *id != self.world.me && (c.has || c.can)))
+    }
+
+    /// Whether a kisk that takes us stands on this map.
+    fn team_kisk_stands(&self, now: Instant) -> bool {
+        let members = self.team_members();
+        let alliance = self.world.group.as_ref().is_some_and(|g| g.alliance);
+        let standing = STANDING.lock().unwrap_or_else(|e| e.into_inner());
+        standing.iter().any(|(id, k)| k.map == self.world.world_id && usable(k, self.world.me, &members, alliance, now) && self.kisk.failed_binds.get(id).is_none_or(|n| *n < TRIES))
+    }
+
     /// Whether we have a kisk to place near `spot`, where our team has none we can bind to.
     pub(super) fn kisk_to_place(&self, spot: Position) -> bool {
         let now = Instant::now();
         let bound = self.world.bound_kisk().is_some_and(|(k, _)| k.map == self.world.world_id && k.position.distance(&spot) <= KISK_NEAR);
-        !bound && self.kisk.may_place(now) && self.kisk_in_cube().is_some() && self.kisk_to_bind(spot, true, now).is_none()
+        !bound && self.may_place_ours(now) && self.kisk_to_bind(spot, true, false, now).is_none()
     }
 
-    /// The nearest kisk of our team that takes us, near where we land and near us (from farther off we
-    /// come by air, and look for it when we have landed).
-    fn kisk_to_bind(&self, spot: Position, early: bool, now: Instant) -> Option<(u32, Position)> {
+    /// The kisk of our team that takes us, near where we land and near us (from farther off we come by air,
+    /// and look for it when we have landed): the nearest, those about to be used up last. `fresh`: not
+    /// those, nor the one we are bound to.
+    fn kisk_to_bind(&self, spot: Position, early: bool, fresh: bool, now: Instant) -> Option<(u32, Position)> {
         let (me, map, here) = (self.world.me, self.world.world_id, self.world.position);
         let members = self.team_members();
         let alliance = self.world.group.as_ref().is_some_and(|g| g.alliance);
+        let bound = self.world.kisk.map(|k| k.object_id);
         let mut standing = STANDING.lock().unwrap_or_else(|e| e.into_inner());
         standing.retain(|_, k| k.expires > now);
         standing
             .iter()
             .filter(|(id, k)| k.map == map && k.at.distance(&spot) <= KISK_NEAR && k.at.distance(&here) <= if early { KISK_NEAR } else { PASSING } && usable(k, me, &members, alliance, now) && self.kisk.failed_binds.get(id).is_none_or(|n| *n < TRIES))
-            .min_by(|a, b| a.1.at.distance(&here).total_cmp(&b.1.at.distance(&here)))
+            .filter(|(id, k)| !fresh || (!low(k.revives) && bound != Some(**id)))
+            .min_by(|a, b| better((a.1.revives, a.1.at.distance(&here)), (b.1.revives, b.1.at.distance(&here))))
             .map(|(id, k)| (*id, k.at))
     }
 
@@ -475,11 +606,12 @@ impl Bot<'_> {
         let quests = &self.travel.as_ref()?.data.quests;
         let here = self.world.position;
         let start = [here.x, here.y, here.z];
+        let most = if self.kisk.fetching.is_some() { FETCH_WALK } else { BUY_WALK };
         sellers(quests, item, self.quest_race(), self.world.world_id)
             .into_iter()
-            .filter(|(_, p)| p.distance(&here) <= BUY_WALK)
+            .filter(|(_, p)| p.distance(&here) <= most)
             .filter_map(|(npc, p)| Some((npc, p, path_len(start, &nav.find_path(start, [p.x, p.y, p.z])?))))
-            .filter(|(.., walk)| *walk <= BUY_WALK)
+            .filter(|(.., walk)| *walk <= most)
             .min_by(|a, b| a.2.total_cmp(&b.2))
     }
 
@@ -509,7 +641,7 @@ impl Bot<'_> {
     /// At the place: our kisk, unless another of the team is at it.
     fn place_kisk(&mut self, s: &Session, loc: u32, early: bool, now: Instant) -> Result<bool, ClientError> {
         let Some((object_id, item, count)) = self.kisk_in_cube() else { return Ok(false) };
-        if !self.kisk.may_place(now) || !self.calm() {
+        if !self.kisk.may_place(now) || self.own_kisk_stands() || !self.calm() {
             return Ok(false);
         }
         let team = self.world.group.as_ref().map_or(self.world.me, |g| g.id);
@@ -604,6 +736,7 @@ impl Bot<'_> {
                     let id = self.kisk.binding.take().unwrap_or_default();
                     if let Some(k) = STANDING.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
                         self.world.kisk = Some(aion_client::world::BoundKisk { object_id: id, map: k.map, position: k.at });
+                        self.kisk.bound();
                     }
                     // (should we not know enough of it to count it as ours: not again)
                     self.kisk.failed_binds.insert(id, TRIES);
@@ -638,7 +771,7 @@ impl Bot<'_> {
             }
             WorldEvent::KiskBound(id) => {
                 self.kisk_placed();
-                self.kisk.binding = None;
+                self.kisk.bound();
                 self.publish_kisk(id);
                 let info = self.world.kisks.get(&id);
                 let owner = info.map(|k| self.team_name(k.creator)).unwrap_or_default();
@@ -713,14 +846,14 @@ mod tests {
     const CAN: Carry = Carry { has: false, can: true };
     const NOT: Carry = Carry { has: false, can: false };
 
-    /// Two of a group, those who have one first: who comes later doesn't take their place.
+    /// Three of a group, those who have one first: who comes later doesn't take their place.
     #[test]
     fn who_brings_a_kisk() {
         assert_eq!(carriers(&[(9, CAN)], 1), [9]);
-        assert_eq!(carriers(&[(9, CAN), (7, CAN), (8, CAN)], CARRIERS), [7, 8]);
-        // 7 and 8 bought theirs; 3 joins, then 8 leaves
-        assert_eq!(carriers(&[(7, HAS), (8, HAS), (3, CAN), (9, CAN)], CARRIERS), [7, 8]);
-        assert_eq!(carriers(&[(7, HAS), (3, CAN), (9, CAN)], CARRIERS), [7, 3]);
+        assert_eq!(carriers(&[(9, CAN), (7, CAN), (8, CAN)], CARRIERS), [7, 8, 9]);
+        // 7, 8 and 9 bought theirs; 3 joins, then 8 leaves
+        assert_eq!(carriers(&[(7, HAS), (8, HAS), (3, CAN), (9, HAS)], CARRIERS), [7, 8, 9]);
+        assert_eq!(carriers(&[(7, HAS), (3, CAN), (9, HAS), (4, CAN)], CARRIERS), [7, 9, 3]);
         // who can't afford one (or was refused) is passed over
         assert_eq!(carriers(&[(1, NOT), (2, CAN), (3, NOT)], CARRIERS), [2]);
         assert!(affordable(80_000, 30_000) && !affordable(79_999, 30_000) && !affordable(100_000, 90_000));
@@ -741,6 +874,42 @@ mod tests {
         assert!(!usable(&Standing { members: 6, ..k }, 1, &[5], false, now), "full");
         assert!(!usable(&Standing { revives: 0, ..k }, 1, &[5], false, now));
         assert!(!usable(&Standing { expires: now + Duration::from_secs(60), ..k }, 1, &[5], false, now), "about to go");
+    }
+
+    /// A kisk about to be used up comes last, however near.
+    #[test]
+    fn which_kisk_we_bind_to() {
+        use std::cmp::Ordering::*;
+        assert!(low(0) && low(LOW) && !low(LOW + 1));
+        assert_eq!(better((LOW, 2.0), (18, 30.0)), Greater);
+        assert_eq!(better((9, 2.0), (18, 30.0)), Less, "both good: the nearer");
+        assert_eq!(better((1, 9.0), (LOW, 3.0)), Greater);
+    }
+
+    /// Going for another kisk ends by itself: after a while, or two more deaths; one we are bound to
+    /// starts it all over.
+    #[test]
+    fn fetching_another_ends() {
+        let now = Instant::now();
+        let f = Fetching { since: now, deaths: 0 };
+        assert!(!f.in_vain(now) && !f.in_vain(now + FETCH_FOR) && f.in_vain(now + FETCH_FOR + Duration::from_secs(1)));
+        let mut p = KiskPlan::default();
+        p.died();
+        assert!(p.died && p.fetching.is_none());
+        p.fetching = Some(f);
+        p.died();
+        assert!(!p.fetching.unwrap().in_vain(now));
+        p.died();
+        assert!(p.fetching.unwrap().in_vain(now));
+        p.bound();
+        assert!(!p.died && p.fetching.is_none());
+        // back to life at the kisk with its last revive: that life first
+        p.died();
+        p.revives_there();
+        assert!(p.revived_there() && !p.died);
+        // back at the obelisk
+        p.died();
+        assert!(!p.revived_there() && p.died);
     }
 
     #[test]

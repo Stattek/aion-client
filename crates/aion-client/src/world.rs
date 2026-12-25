@@ -91,6 +91,9 @@ impl Npc {
     }
 }
 
+/// An SM_PLAYER_INFO about us farther than this (m) from where we were: a teleport on the same map.
+const MOVED_AWAY: f32 = 5.0;
+
 #[derive(Debug, Clone, Default)]
 pub struct World {
     pub me: u32,
@@ -748,7 +751,16 @@ impl World {
                     self.position = Position { heading: self.position.heading, ..*position };
                     return None;
                 }
-                // moved on the same map (bind point revive, teleport): no map load, no CM_LEVEL_READY
+                // moved on the same map (bind point revive, teleport): no map load, no CM_LEVEL_READY.
+                // The server forgets what we saw without telling us (`PlayerController.notSee`: no
+                // SM_DELETE while we aren't spawned) and sends what is in sight now after this packet:
+                // kept, a guard that died meanwhile looked alive for good (2026-12-24, 1132 and 1141).
+                // (in place, as for a class change, nothing is sent again)
+                if self.position.distance(position) > MOVED_AWAY {
+                    self.npcs.clear();
+                    self.gatherables.clear();
+                    self.targeted_by.clear();
+                }
                 self.position = Position { heading: self.position.heading, ..*position };
                 // (a dead player can be moved too: `teleportDeadTo`, TODO 34.20)
                 self.dead = details.as_ref().is_some_and(|d| d.dead());
@@ -1271,6 +1283,22 @@ mod tests {
         let away = Position { x: 300.0, ..at };
         assert!(matches!(w.apply(&info(away)), Some(WorldEvent::Respawned)));
         assert_eq!(w.position.x, 300.0);
+    }
+
+    /// After a same-map teleport (a revive at a kisk) only what the server sends again is there; an
+    /// SM_PLAYER_INFO about us in place (a class change) forgets nothing.
+    #[test]
+    fn same_map_teleport_forgets_what_we_saw() {
+        let mut w = World::new(1, 1, Position::default());
+        let info = NpcInfo { object_id: 70, template_id: 0, creature_type: 8, state: 0, position: Position::default(), hp_percent: 14, max_hp: 0, level: 40, player: false, creator: 0, speed: 0.0, attack_speed: 0 };
+        w.apply(&ServerPacket::NpcInfo(info.clone()));
+        let me = |x| ServerPacket::PlayerInfo { object_id: 1, position: Position { x, ..Position::default() }, details: None };
+        w.apply(&me(1.0));
+        assert!(w.npcs.contains_key(&70), "in place");
+        w.apply(&me(60.0));
+        assert!(w.npcs.is_empty(), "elsewhere");
+        w.apply(&ServerPacket::NpcInfo(info));
+        assert!(w.npcs.contains_key(&70), "in sight from there too");
     }
 
     /// SM_ATTACK_STATUS for us: a truncated percent that matches the HP we know is no damage.

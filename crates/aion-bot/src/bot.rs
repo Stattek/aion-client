@@ -2627,6 +2627,8 @@ impl Bot<'_> {
                 self.siege.died();
                 self.kisk.died();
                 self.ways.clear();
+                // (a death is why the same leap is needed again: the drop to Sulfur's boss, 2026-12-24)
+                self.leaps_done.clear();
                 if let Some(brain) = self.brain.as_mut() {
                     brain.died_on(self.working_on);
                     if self.working_on == 0 {
@@ -4102,6 +4104,9 @@ impl Bot<'_> {
                         // they stayed where they were, 2026-11-28, 244 refusals again within 1.5 s)
                         return self.move_to(s, to, (range * 0.7).min(SIGHT_CLOSE_IN), Goal::Attack(target));
                     }
+                }
+                if refused == Some(Refusal::InvalidTarget) && !self.fighting_us(target) {
+                    self.siege_npc_gone(target);
                 }
                 if bad_target || (unanswered && !fighting) {
                     self.blacklist.insert(target, now);

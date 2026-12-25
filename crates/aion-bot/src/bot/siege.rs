@@ -31,6 +31,11 @@
 //! once it fights one of ours all near it are on it (`boss_call`). Every bot reports where it is once a second (`siege_tick`). In
 //! the siege of 2026-12-24 01:18 37 bots stood in the courtyard of 1132 until its end: the boss is 39 m away in a
 //! straight line and 231 m on foot, which the length rule for fights refused (`bot::walk_worth_it`).
+//!
+//! As one force (the user, 2026-12-25): the first bot of a race to join settles the fortress for all of them (`Force`),
+//! and they go on to another only when it is won. The guards around the boss go before it, a few hold it meanwhile
+//! (`boss_or_guard`). It heals fully within half a minute of nobody fighting it: then, and only then, they gather
+//! before going in again, 5 min at most (`regroups`). A gate where too many die is left for another (`died_at_gate`).
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -111,6 +116,28 @@ const REPORT_FRESH: Duration = Duration::from_secs(10);
 const REPORT_EVERY: Duration = Duration::from_secs(1);
 /// Another bot's attacker is ours too, this near.
 const HELP_RADIUS: f32 = 30.0;
+/// While guards stand around the boss (this near it, at its height), a third of those near hold it, at
+/// most this many; the others kill those guards.
+const BOSS_ROOM: f32 = 25.0;
+const HOLD_MOST: usize = 8;
+/// The boss heals when nobody fights it (a quarter every 6 s): after this long it is as good as new, …
+const BOSS_RESET: Duration = Duration::from_secs(25);
+/// … and bots gather again before they go for it: this near each other, this many (more where they have to
+/// drop into its hall), for at most this long from the first one there. Then they have this long to get at it.
+const REGROUP_NEAR: f32 = 60.0;
+const REGROUP: usize = 10;
+const REGROUP_HALL: usize = 30;
+const REGROUP_FOR: Duration = Duration::from_secs(5 * 60);
+const REGROUP_GO: Duration = Duration::from_secs(60);
+/// Without a drop they gather this far before the boss; nearer they are in its room already.
+const REGROUP_AT: std::ops::RangeInclusive<f32> = 40.0..=80.0;
+/// So many of ours dead within this long and this near a gate that is still nearly whole: to another one.
+const GATE_DEATHS_MOST: usize = 10;
+const GATE_DEATHS_IN: Duration = Duration::from_secs(5 * 60);
+const GATE_AREA: f32 = 60.0;
+const GATE_WHOLE: u8 = 95;
+/// The fortress our race goes for is kept in mind this long at most.
+const FORCE_FOR: Duration = Duration::from_secs(150 * 60);
 /// How far around us siege NPCs are looked for.
 const SIGHT: f32 = 150.0;
 
@@ -129,6 +156,8 @@ struct Sieger {
     foe: Option<u32>,
     /// The boss, when it fights this bot or this bot it.
     boss: Option<u32>,
+    /// It waits for the others before going for the boss again.
+    regroup: bool,
     /// What it can do about a kisk for its team.
     kisk: Carry,
     seen: Instant,
@@ -163,6 +192,49 @@ static SIEGERS: LazyLock<Mutex<HashMap<u32, Sieger>>> = LazyLock::new(|| Mutex::
 /// Fortress → the drop to its boss (`drop_in`), looked for once.
 static DROPS: LazyLock<Mutex<HashMap<u32, Option<Leap>>>> = LazyLock::new(Default::default);
 
+/// The one fortress the bots of a race go for (the user: a single force).
+#[derive(Debug, Clone, Copy)]
+struct Force {
+    loc: u32,
+    made: Instant,
+    /// It has come under siege.
+    on: bool,
+}
+static FORCES: LazyLock<Mutex<HashMap<SiegeRace, Force>>> = LazyLock::new(Default::default);
+/// Siege NPCs one of our bots saw die: another bot may have missed it.
+static FALLEN: LazyLock<Mutex<HashMap<u32, Instant>>> = LazyLock::new(Default::default);
+/// (fortress, our race) → when its boss last fought one of ours.
+static BOSS_FOUGHT: LazyLock<Mutex<HashMap<(u32, SiegeRace), Instant>>> = LazyLock::new(Default::default);
+/// (fortress, our race) → bots gather again before the boss: since when, and when they went.
+type Regroups = HashMap<(u32, SiegeRace), (Instant, Option<Instant>)>;
+static REGROUPS: LazyLock<Mutex<Regroups>> = LazyLock::new(Default::default);
+/// (fortress, our race, gate) → when ours died at it, and gates we left for that.
+type AtGates<T> = HashMap<(u32, SiegeRace, usize), T>;
+static GATE_DEATHS: LazyLock<Mutex<AtGates<Vec<Instant>>>> = LazyLock::new(Default::default);
+static GATES_LEFT: LazyLock<Mutex<AtGates<Instant>>> = LazyLock::new(Default::default);
+
+fn gate_left(loc: u32, race: SiegeRace, gate: usize) -> bool {
+    GATES_LEFT.lock().unwrap_or_else(|e| e.into_inner()).get(&(loc, race, gate)).is_some_and(|t| t.elapsed() < GAVE_UP_FOR)
+}
+
+/// One of ours died at a gate that holds: enough of them, and our race takes another way in (`approach`).
+fn died_at_gate(loc: u32, race: SiegeRace, gate: usize) {
+    let now = Instant::now();
+    let many = {
+        let mut deaths = GATE_DEATHS.lock().unwrap_or_else(|e| e.into_inner());
+        let at = deaths.entry((loc, race, gate)).or_default();
+        at.retain(|t| now.duration_since(*t) < GATE_DEATHS_IN);
+        at.push(now);
+        at.len()
+    };
+    if many < GATE_DEATHS_MOST || gate_left(loc, race, gate) {
+        return;
+    }
+    GATES_LEFT.lock().unwrap_or_else(|e| e.into_inner()).insert((loc, race, gate), now);
+    APPROACHES.lock().unwrap_or_else(|e| e.into_inner()).retain(|(l, _, r), a| !(*l == loc && *r == race && a.gate == gate));
+    info!(loc, gate, deaths = many, "siege: too many of us die at this gate, another one if there is a way");
+}
+
 /// Our session ended (logout, disconnect, relog): not on any siege any more. The next session's
 /// bot starts without one (TODO 34.16).
 pub(super) fn session_over(me: u32) {
@@ -182,6 +254,10 @@ struct Joined {
     fighting: Option<u32>,
     /// The siege hasn't started yet.
     early: Option<Early>,
+    /// The gate we are at while it holds (nearly whole), and our race.
+    at_gate: Option<(SiegeRace, usize)>,
+    /// Waiting for the others before the boss.
+    regroup: bool,
 }
 
 /// Waiting for a siege to start.
@@ -202,6 +278,8 @@ pub(super) struct SiegePlan {
     gave_up: HashMap<u32, Instant>,
     /// Fortress → not waited for before its siege until then.
     no_early: HashMap<u32, Instant>,
+    /// We gave up on one: none at all until then (our race stays together, the user).
+    out_until: Option<Instant>,
     reported: Option<Instant>,
 }
 
@@ -222,6 +300,10 @@ impl SiegePlan {
             j.fighting = None;
             // (we come back to life far away: the way to the gate again)
             j.off = false;
+            j.regroup = false;
+            if let Some((race, gate)) = j.at_gate.take() {
+                died_at_gate(j.loc, race, gate);
+            }
             if let Some(e) = j.early.as_mut() {
                 e.there = false;
             }
@@ -269,7 +351,8 @@ fn race_id(r: SiegeRace) -> u8 {
 }
 
 /// The fortress to join: under siege, held by someone else, one we can take on (`test`: any),
-/// not given up lately; one a group member is on first, else the nearest (same map first).
+/// not given up lately; one a group member is on first, then one the other race's bots don't go for
+/// (`taken`: theirs) or can't, as it is their race's, else the nearest (same map first).
 /// `soon`: not one under siege, but one that comes under siege within the hour.
 #[allow(clippy::too_many_arguments)]
 fn pick_fortress(
@@ -280,6 +363,7 @@ fn pick_fortress(
     test: bool,
     gave_up: &HashMap<u32, Instant>,
     members_on: &[u32],
+    taken: Option<u32>,
     map: u32,
     at: Position,
     now: Instant,
@@ -302,12 +386,48 @@ fn pick_fortress(
         .min_by(|a, b| {
             let d = |f: &Fortress| {
                 let boss = f.sets.values().find_map(|s| s.bosses.first()).map(|b| Position { x: b.x, y: b.y, z: b.z, heading: 0 });
-                (f.world != map, boss.map_or(f32::MAX, |p| p.distance(&at)))
+                let both = sieges.get(&f.id).is_some_and(|s| s.race == race_id(SiegeRace::Balaur));
+                (taken == Some(f.id), both, f.world != map, boss.map_or(f32::MAX, |p| p.distance(&at)))
             };
             let (da, db) = (d(a), d(b));
-            da.0.cmp(&db.0).then(da.1.total_cmp(&db.1))
+            (da.0, da.1, da.2).cmp(&(db.0, db.1, db.2)).then(da.3.total_cmp(&db.3))
         })
         .map(|f| f.id)
+}
+
+/// What the choice our race has made means for a bot that looks for a siege.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    /// None made, or that one is ours now, or all is over: free to choose.
+    Free,
+    /// This one and no other.
+    Only(u32),
+}
+
+/// `ours`: our race holds it now, so we killed its boss. `on`: under siege, `was_on`: it was before, `soon`:
+/// announced. `others`: other fortresses we could take are still under siege; we don't scatter to them.
+fn choice(loc: u32, ours: bool, on: bool, was_on: bool, soon: bool, others: bool) -> Choice {
+    if ours || !(on || soon || (was_on && others)) {
+        Choice::Free
+    } else {
+        Choice::Only(loc)
+    }
+}
+
+/// How many of the `near` hold the boss while others clear its room.
+fn holders(near: usize) -> usize {
+    (near / 3).clamp(1, HOLD_MOST)
+}
+
+/// Guards that kill from afar go first: mages, scouts, archers.
+fn shoots(name: &str) -> bool {
+    ["mage", "magus", "scout", "bow", "archer", "ranger", "sniper"].iter().any(|n| name.contains(n))
+}
+
+/// Whether to go for the boss now: it fights one of ours or did a moment ago (`since`), it never fought us, it
+/// is hurt, enough of us are `here` (of `all` on this siege), or we waited long enough.
+fn goes_in(since: Option<Duration>, hurt: bool, here: usize, all: usize, want: usize, waited: Duration) -> bool {
+    since.is_none_or(|t| t < BOSS_RESET) || hurt || here >= want.min(all) || waited >= REGROUP_FOR
 }
 
 /// Outside the gate nearest to `from`: `STAGE_OFFSET` m from it or more, away from the boss,
@@ -625,6 +745,12 @@ impl Bot<'_> {
         }
     }
 
+    /// Too much for us: not another fortress either, this hour.
+    fn give_up_siege(&mut self, why: &str) {
+        self.siege.out_until = Some(Instant::now() + GAVE_UP_FOR);
+        self.leave_siege(why);
+    }
+
     /// No way to the Abyss from here: another try before long.
     fn no_way_to_siege(&mut self, why: &str) {
         let loc = self.siege.joined.as_ref().filter(|j| j.early.is_none()).map(|j| j.loc);
@@ -650,6 +776,7 @@ impl Bot<'_> {
             level: self.my_level(),
             hp: if self.world.dead { 0 } else { self.world.hp_percent() },
             boss: boss.filter(|id| target == Some(*id) || self.fighting_us(*id)),
+            regroup: self.siege.joined.as_ref().is_some_and(|j| j.regroup),
             kisk: self.kisk_carry(),
             attacker: super::player_attacker(&self.world, &self.blacklist).map(|(id, _)| id),
             foe: self.world.attacked_by.filter(|(id, t)| t.elapsed() < super::FIGHT_FRESH && self.world.npcs.get(id).is_some_and(|n| !n.dead && !n.info.player && !is_boss(n.info.template_id))).map(|(id, _)| id),
@@ -668,6 +795,15 @@ impl Bot<'_> {
         self.siege.reported = Some(Instant::now());
         let report = self.report(loc);
         SIEGERS.lock().unwrap().insert(self.world.me, report);
+        let race = our_siege_race(self.race);
+        if report.boss.is_some() {
+            BOSS_FOUGHT.lock().unwrap_or_else(|e| e.into_inner()).insert((loc, race), Instant::now());
+            REGROUPS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(loc, race));
+        }
+        let at_gate = self.holding_gate(loc).map(|g| (race, g));
+        if let Some(j) = self.siege.joined.as_mut().filter(|_| !self.world.dead) {
+            j.at_gate = at_gate;
+        }
         let target = match &self.state {
             super::State::Attacking { target, .. } => *target,
             super::State::Moving { goal: Goal::Attack(t), .. } => *t,
@@ -690,10 +826,102 @@ impl Bot<'_> {
         if !self.siege_target(target) || self.fighting_us(target) || self.skills.as_ref().is_some_and(|b| b.busy()) {
             return Ok(());
         }
-        let Some((boss, pos)) = self.boss_call(loc).filter(|(id, _)| *id != target) else { return Ok(()) };
+        let Some(boss) = self.boss_call(loc) else { return Ok(()) };
+        let guards = self.boss_guards(loc, boss.1);
+        let (id, role, pos) = self.boss_or_guard(boss, &guards);
+        // (on one of its guards already: that one first)
+        if id == target || (role == Role::Guard && guards.iter().any(|g| g.0 == target)) {
+            return Ok(());
+        }
         self.stop_moving(s)?;
-        self.attack_siege_npc(s, loc, boss, Role::Boss, pos)?;
+        self.attack_siege_npc(s, loc, id, role, pos)?;
         Ok(())
+    }
+
+    /// The gate we stand at while it is nearly whole.
+    fn holding_gate(&self, loc: u32) -> Option<usize> {
+        if self.siege.joined.as_ref().is_none_or(|j| j.early.is_some()) || self.world.world_id != self.siege_goes_on()? {
+            return None;
+        }
+        let (_, set) = self.fortress(loc)?;
+        let me = self.world.position;
+        let seen = self.siege_npcs(&set);
+        set.gates.iter().position(|g| {
+            let at = Position { x: g.x, y: g.y, z: g.z, heading: 0 };
+            at.distance(&me) <= GATE_AREA
+                && seen.iter().any(|(id, r, p)| *r == Role::Gate && p.distance(&at) <= GATE_NEAR && self.world.npcs.get(id).is_some_and(|n| n.hp_percent >= GATE_WHOLE))
+        })
+    }
+
+    /// The guards around the boss (at `boss`) that we can beat, those to kill first in front.
+    fn boss_guards(&self, loc: u32, boss: Position) -> Vec<(u32, Role, Position)> {
+        let Some((_, set)) = self.fortress(loc) else { return Vec::new() };
+        let me = self.world.position;
+        let mut found: Vec<_> = self
+            .siege_npcs(&set)
+            .into_iter()
+            .filter(|(_, r, p)| *r == Role::Guard && p.distance(&boss) <= BOSS_ROOM && (p.z - boss.z).abs() <= GUARD_HEIGHT)
+            .filter(|(id, ..)| self.is_guard(*id) && !self.blacklisted(*id) && self.beatable(*id))
+            .collect();
+        let far = |id: u32| {
+            let t = self.world.npcs.get(&id).and_then(|n| self.travel.as_ref()?.data.quests.npc(n.info.template_id));
+            !t.is_some_and(|t| shoots(&t.name))
+        };
+        found.sort_by(|a, b| far(a.0).cmp(&far(b.0)).then(a.2.distance(&me).total_cmp(&b.2.distance(&me))));
+        found
+    }
+
+    /// The boss, or one of its `guards` while enough others hold it, or nobody fights it yet.
+    fn boss_or_guard(&self, boss: (u32, Position), guards: &[(u32, Role, Position)]) -> (u32, Role, Position) {
+        let on_boss = (boss.0, Role::Boss, boss.1);
+        let Some(&guard) = guards.first() else { return on_boss };
+        if self.fighting_us(boss.0) {
+            return on_boss;
+        }
+        let near = self.siege_allies(BOSS_CALL);
+        let on: Vec<u32> = near.iter().filter(|(_, b)| b.boss == Some(boss.0)).map(|(id, _)| *id).collect();
+        // (too many went at once: those with the lowest ids stay)
+        let ahead = if self.siege_target(boss.0) { on.iter().filter(|id| **id < self.world.me).count() } else { on.len() };
+        if !on.is_empty() && ahead < holders(near.len() + 1) {
+            on_boss
+        } else {
+            guard
+        }
+    }
+
+    /// Before the boss: whether to wait here for the others, as it has healed since it last fought us. One
+    /// clock for all: the first one here starts it.
+    fn regroups(&mut self, loc: u32, set: &SiegeSet, hall: bool) -> bool {
+        let key = (loc, our_siege_race(self.race));
+        let since = BOSS_FOUGHT.lock().unwrap_or_else(|e| e.into_inner()).get(&key).map(|t| t.elapsed()).filter(|t| *t < GAVE_UP_FOR);
+        let hurt = self.siege_npcs(set).iter().any(|(id, r, _)| *r == Role::Boss && self.world.npcs.get(id).is_some_and(|n| n.hp_percent < 100));
+        let here = self.siege_allies(REGROUP_NEAR).iter().filter(|(_, b)| b.regroup).count() + 1;
+        let all = SIEGERS.lock().unwrap().values().filter(|b| b.loc == loc && b.race == self.race && b.seen.elapsed() < REPORT_FRESH).count();
+        let now = Instant::now();
+        let mut groups = REGROUPS.lock().unwrap_or_else(|e| e.into_inner());
+        // (they went, and nobody got at it: again)
+        let group = groups.entry(key).or_insert((now, None));
+        let first = here == 1 && !self.siege.joined.as_ref().is_some_and(|j| j.regroup);
+        if group.1.map_or(first, |t| t.elapsed() >= REGROUP_GO) {
+            *group = (now, None);
+        }
+        let want = if hall { REGROUP_HALL } else { REGROUP };
+        let waited = now.duration_since(group.0);
+        let goes = group.1.is_some() || goes_in(since, hurt, here, all, want, waited);
+        if goes && since.is_some_and(|t| t >= BOSS_RESET) && !hurt && group.1.is_none() {
+            group.1 = Some(now);
+            info!(loc, here, all, waited_s = waited.as_secs(), "siege: for the boss together");
+        }
+        if goes && group.1.is_none() {
+            groups.remove(&key);
+        }
+        drop(groups);
+        let Some(j) = self.siege.joined.as_mut() else { return false };
+        if !goes && !j.regroup {
+            info!(loc, here, all, "siege: the boss has healed, waiting for the others");
+        }
+        j.regroup = !goes;
+        !goes
     }
 
     /// The boss, when it fights one of ours and we are near it on foot: at 1132 it is right below the
@@ -718,9 +946,12 @@ impl Bot<'_> {
     /// The living siege NPCs in sight that we can attack.
     fn siege_npcs(&self, set: &SiegeSet) -> Vec<(u32, Role, Position)> {
         let me = self.world.position;
+        let fallen = FALLEN.lock().unwrap_or_else(|e| e.into_inner());
         self.world
             .npcs
             .values()
+            // (one that came into sight after that is another of the same id)
+            .filter(|n| fallen.get(&n.info.object_id).is_none_or(|t| n.seen > *t))
             .filter(|n| !n.dead && n.info.is_attackable() && n.position.distance(&me) <= SIGHT)
             .filter_map(|n| role(set, n.info.template_id).map(|r| (n.info.object_id, r, n.position)))
             .collect()
@@ -755,6 +986,9 @@ impl Bot<'_> {
                 Some((i, spot, danger, path_len([me.x, me.y, me.z], &[gate])))
             })
             .collect();
+        // (not where we died too often, unless there is no other)
+        let good: Vec<_> = ways.iter().filter(|w| !gate_left(loc, ours, w.0)).copied().collect();
+        let ways = if good.is_empty() { ways } else { good };
         let best = safer_gate(&ways.iter().map(|(i, _, danger, far)| (*i, *danger, taken == Some(*i), *far)).collect::<Vec<_>>());
         let found = best.and_then(|g| ways.iter().find(|w| w.0 == g)).map(|w| (w.0, w.1));
         // (nowhere is safe, as may be at an upper fortress: right outside the gate)
@@ -810,6 +1044,8 @@ impl Bot<'_> {
             .filter_map(|(_, b)| b.foe)
             .filter_map(|id| self.world.npcs.get(&id))
             .filter(|n| !n.dead && !n.info.player && n.info.is_attackable() && n.position.distance(&me) <= HELP_RADIUS && !self.blacklisted(n.info.object_id))
+            // (1141, 2026-12-24: 41 bots helped against a guard far too strong for those there, one after another)
+            .filter(|n| self.beatable(n.info.object_id))
             .map(|n| (n.info.object_id, n.position))
             .collect();
         foes.sort_by(|a, b| a.1.distance(&me).total_cmp(&b.1.distance(&me)));
@@ -1017,13 +1253,20 @@ impl Bot<'_> {
         // (back at a kisk we are in the fight again within a minute)
         let holds = self.kisk_holds();
         let j = self.siege.joined.as_ref().unwrap();
-        if j.deaths >= MAX_DEATHS && !holds {
-            self.leave_siege("too many deaths");
+        let (too_many, no_target) = (j.deaths >= MAX_DEATHS && !holds, j.last_target.is_some_and(|t| t.elapsed() > NO_TARGET_FOR));
+        if no_target {
+            self.give_up_siege("no target for 20 min");
             return Ok(false);
         }
-        if j.last_target.is_some_and(|t| t.elapsed() > NO_TARGET_FOR) {
-            self.leave_siege("no target for 20 min");
-            return Ok(false);
+        // (with another kisk to be had it goes on)
+        if too_many {
+            if !self.fetch_kisk(s, loc)? {
+                self.give_up_siege("too many deaths");
+                return Ok(false);
+            }
+            if self.on_the_way() {
+                return Ok(true);
+            }
         }
         if self.travel.as_ref().is_some_and(|t| t.data.travel.is_instance(self.world.world_id)) {
             return Ok(false);
@@ -1040,6 +1283,12 @@ impl Bot<'_> {
             debug!(target = id, "siege: helping a bot under attack");
             self.engage(s, id, pos)?;
             return Ok(true);
+        }
+        // our race takes another gate now
+        if let Some((race, gate)) = self.siege.joined.as_ref().filter(|j| j.off).and_then(|j| j.at_gate) {
+            if gate_left(loc, race, gate) && self.approach(loc, &set).is_some_and(|a| a.gate != gate) {
+                self.siege.joined.as_mut().unwrap().off = false;
+            }
         }
         if !self.siege.joined.as_ref().unwrap().off && self.to_the_gate(s, loc, &set)? {
             return Ok(true);
@@ -1142,8 +1391,10 @@ impl Bot<'_> {
             return self.attack_siege_npc(s, loc, id, role, pos);
         }
         // the boss fights one of ours: all on it (what is at us was fought first, `next_threat`)
-        if let Some((id, pos)) = self.boss_call(loc) {
-            return self.attack_siege_npc(s, loc, id, Role::Boss, pos);
+        // (but its guards by those it doesn't need)
+        if let Some(boss) = self.boss_call(loc) {
+            let (id, role, pos) = self.boss_or_guard(boss, &self.boss_guards(loc, boss.1));
+            return self.attack_siege_npc(s, loc, id, role, pos);
         }
         if let Some(March { corners: way, leap }) = way {
             let left = path_len([me.x, me.y, me.z], &way);
@@ -1159,7 +1410,18 @@ impl Bot<'_> {
             if let Some((id, role, pos)) = guard {
                 return self.attack_siege_npc(s, loc, id, role, pos);
             }
-            if let (Some((n, leap)), Some(nav)) = (drop.filter(|(_, l)| !self.leap_refused(l)), nav.as_ref()) {
+            let hall = drop.is_some();
+            // (past the drop there is no going back)
+            let before = hall || (REGROUP_AT.contains(&left) && nav.as_ref().is_some_and(|n| self.drop_to_boss(n, loc, set).is_none()));
+            if role == Role::Boss && before && self.regroups(loc, set, hall) {
+                if let Some(j) = self.siege.joined.as_mut() {
+                    j.last_target = Some(now);
+                }
+                self.state = wait(2);
+                return Ok(true);
+            }
+            // (however often we did it: after a death it is the way back. 36 bots stood here on 2026-12-24)
+            if let (Some((n, leap)), Some(nav)) = (drop, nav.as_ref()) {
                 debug!(loc, ?role, from = ?leap.from, to = ?leap.to, "siege: down to the boss's hall");
                 self.walk_then_leap(s, nav, me, way[..n].to_vec(), leap, None)?;
                 return Ok(true);
@@ -1170,6 +1432,12 @@ impl Bot<'_> {
                     return Ok(true);
                 }
                 // (a leg that doesn't work: straight for the target)
+            }
+        }
+        // its guards before we wake the boss
+        if let Some((id, Role::Boss, pos)) = goal {
+            if let Some(&(id, role, pos)) = self.boss_guards(loc, pos).first().filter(|_| !self.fighting_us(id)) {
+                return self.attack_siege_npc(s, loc, id, role, pos);
             }
         }
         match goal {
@@ -1232,19 +1500,51 @@ impl Bot<'_> {
         if self.world.sieges.is_empty() || !self.is_daeva() || self.world.dead {
             return None;
         }
+        if !self.siege.test && !self.player_led() && self.siege.out_until.is_some_and(|t| now < t) {
+            return None;
+        }
         let t = self.travel.as_ref()?;
         let forts = &t.data.siege.fortresses;
         let members_on: Vec<u32> = {
             let siegers = SIEGERS.lock().unwrap();
             self.world.group.as_ref().map(|g| g.members.values().filter(|m| m.online).filter_map(|m| siegers.get(&m.info.object_id).map(|b| b.loc)).collect()).unwrap_or_default()
         };
+        let ours = our_siege_race(self.race);
+        let taken = FORCES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(r, f)| **r != ours && f.made.elapsed() < FORCE_FOR).map(|(_, f)| f.loc);
+        let only = if self.player_led() { Choice::Free } else { self.race_choice(now) };
         let pick = |not: &HashMap<u32, Instant>, soon| {
-            pick_fortress(&self.world.sieges, forts, our_siege_race(self.race), self.my_level(), self.siege.test, not, &members_on, self.world.world_id, self.world.position, now, soon)
+            let any = |sieges: &HashMap<u32, SiegeLoc>, on: &[u32]| {
+                pick_fortress(sieges, forts, ours, self.my_level(), self.siege.test, not, on, taken, self.world.world_id, self.world.position, now, soon)
+            };
+            match only {
+                Choice::Free => any(&self.world.sieges, &members_on),
+                Choice::Only(loc) => {
+                    let one: HashMap<u32, SiegeLoc> = self.world.sieges.get(&loc).map(|l| (loc, *l)).into_iter().collect();
+                    any(&one, &members_on)
+                }
+            }
         };
         // one that is about to start, when no other goes on (a player leading us decides themselves)
         let soon = || (!self.player_led() && sets_out_early(self.sieges_start(), now)).then(|| pick(&self.siege.no_early, true)).flatten();
         let loc = pick(&self.siege.gave_up, false).or_else(soon)?;
         Some((loc, members_on.contains(&loc)))
+    }
+
+    /// What our race's bots have settled on, as this bot sees the sieges now.
+    fn race_choice(&self, now: Instant) -> Choice {
+        let ours = our_siege_race(self.race);
+        let mut forces = FORCES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(f) = forces.get_mut(&ours) else { return Choice::Free };
+        let st = self.world.sieges.get(&f.loc);
+        f.on |= st.is_some_and(|l| l.vulnerable);
+        let fits = |id: u32| self.siege.test || self.travel.as_ref().and_then(|t| t.data.siege.fortresses.get(&id)).is_some_and(|x| x.boss_level > 0 && x.boss_level <= LOWER_BOSS_LEVEL);
+        let others = self.world.sieges.values().any(|l| l.id != f.loc && l.vulnerable && l.race != race_id(ours) && fits(l.id));
+        let c = choice(f.loc, st.is_some_and(|l| l.race == race_id(ours)), st.is_some_and(|l| l.vulnerable), f.on, st.is_some_and(|l| l.next_state == 1), others);
+        if c == Choice::Free || now.duration_since(f.made) > FORCE_FOR {
+            forces.remove(&ours);
+            return Choice::Free;
+        }
+        c
     }
 
     /// The map of the siege we are on, or could join.
@@ -1273,10 +1573,23 @@ impl Bot<'_> {
             return false;
         }
         let early = self.world.sieges.get(&loc).is_some_and(|st| !st.vulnerable);
+        // the first of a race to join settles it for all (not one that a player leads)
+        if !self.player_led() {
+            let mut forces = FORCES.lock().unwrap_or_else(|e| e.into_inner());
+            match forces.get(&our_siege_race(self.race)) {
+                // (another did so just now: that one, on the next look)
+                Some(f) if f.loc != loc => return false,
+                Some(_) => {}
+                None => {
+                    forces.insert(our_siege_race(self.race), Force { loc, made: now, on: !early });
+                    info!(loc, "siege: our race goes for this fortress");
+                }
+            }
+        }
         info!(loc, level, test = self.siege.test, with_group, early, "joining the siege");
         self.kisk.new_siege();
         Stats::inc(&self.stats.siege_joins);
-        self.siege.joined = Some(Joined { loc, joined: now, deaths: 0, last_target: None, off: false, fighting: None, early: early.then(Early::default) });
+        self.siege.joined = Some(Joined { loc, joined: now, deaths: 0, last_target: None, off: false, fighting: None, early: early.then(Early::default), at_gate: None, regroup: false });
         SIEGERS.lock().unwrap().insert(self.world.me, self.report(loc));
         true
     }
@@ -1307,8 +1620,24 @@ impl Bot<'_> {
         }
     }
 
-    /// An NPC died: count it when it was the siege NPC we went for.
+    /// The server says the siege NPC we go for is no target (any more): not that one for a while.
+    pub(super) fn siege_npc_gone(&mut self, id: u32) {
+        let Some(j) = self.siege.joined.as_mut().filter(|j| j.fighting == Some(id)) else { return };
+        j.fighting = None;
+        debug!(loc = j.loc, target = id, "siege: no target any more, the next one");
+        self.blacklist.insert(id, Instant::now());
+    }
+
+    /// An NPC died: tell the others, and count it when it was the siege NPC we went for.
     pub(super) fn on_siege_npc_died(&mut self, id: u32) {
+        let template = self.world.npcs.get(&id).map(|n| n.info.template_id);
+        if let (Some(loc), Some(template)) = (self.joined_siege(), template) {
+            if self.fortress(loc).is_some_and(|(_, set)| role(&set, template).is_some()) {
+                let mut fallen = FALLEN.lock().unwrap_or_else(|e| e.into_inner());
+                fallen.retain(|_, t| t.elapsed() < GAVE_UP_FOR);
+                fallen.insert(id, Instant::now());
+            }
+        }
         if let Some(j) = self.siege.joined.as_mut() {
             if j.fighting == Some(id) {
                 j.fighting = None;
@@ -1354,7 +1683,7 @@ mod tests {
         let forts = HashMap::from([(1131, fort(1131, 40)), (1211, fort(1211, 50))]);
         let sieges = HashMap::from([(1131, loc(1131, 2, true)), (1211, loc(1211, 2, true))]);
         let none = HashMap::new();
-        let pick = |level, test, gave: &HashMap<u32, Instant>, members: &[u32]| pick_fortress(&sieges, &forts, SiegeRace::Elyos, level, test, gave, members, 400010000, p(0.0, 0.0, 0.0), now, false);
+        let pick = |level, test, gave: &HashMap<u32, Instant>, members: &[u32]| pick_fortress(&sieges, &forts, SiegeRace::Elyos, level, test, gave, members, None, 400010000, p(0.0, 0.0, 0.0), now, false);
         assert_eq!(pick(30, false, &none, &[]), Some(1131));
         assert_eq!(pick(29, false, &none, &[]), None, "too low");
         // the test flag takes any, the upper one too
@@ -1365,9 +1694,9 @@ mod tests {
         assert_eq!(pick(26, false, &none, &[1211]), Some(1211));
         // not under siege, or ours already
         let closed = HashMap::from([(1131, loc(1131, 2, false))]);
-        assert_eq!(pick_fortress(&closed, &forts, SiegeRace::Elyos, 40, false, &none, &[], 0, p(0.0, 0.0, 0.0), now, false), None);
+        assert_eq!(pick_fortress(&closed, &forts, SiegeRace::Elyos, 40, false, &none, &[], None, 0, p(0.0, 0.0, 0.0), now, false), None);
         let ours = HashMap::from([(1131, loc(1131, 0, true))]);
-        assert_eq!(pick_fortress(&ours, &forts, SiegeRace::Elyos, 40, false, &none, &[], 0, p(0.0, 0.0, 0.0), now, false), None);
+        assert_eq!(pick_fortress(&ours, &forts, SiegeRace::Elyos, 40, false, &none, &[], None, 0, p(0.0, 0.0, 0.0), now, false), None);
     }
 
     /// Announced sieges: only those, half an hour before (or at once, not knowing when), and not for ever.
@@ -1379,7 +1708,7 @@ mod tests {
         let soon = |id, race| SiegeLoc { next_state: 1, ..loc(id, race, false) };
         let sieges: HashMap<u32, SiegeLoc> = [(1131, loc(1131, 2, false)), (1132, soon(1132, 0)), (1141, soon(1141, 2))].into();
         let none = HashMap::new();
-        let pick = |not: &HashMap<u32, Instant>, soon| pick_fortress(&sieges, &forts, SiegeRace::Elyos, 40, false, not, &[], 400010000, p(0.0, 0.0, 0.0), now, soon);
+        let pick = |not: &HashMap<u32, Instant>, soon| pick_fortress(&sieges, &forts, SiegeRace::Elyos, 40, false, not, &[], None, 400010000, p(0.0, 0.0, 0.0), now, soon);
         assert_eq!(pick(&none, false), None, "none under siege");
         assert_eq!(pick(&none, true), Some(1141), "1132 is ours, 1131 not announced");
         assert_eq!(pick(&[(1141, now + min(5))].into(), true), None);
@@ -1387,6 +1716,52 @@ mod tests {
         assert!(sets_out_early(Some(now), now + min(1)) && !sets_out_early(Some(now), now + min(5)), "it should have started");
         assert!(!waited_in_vain(min(32), Some(min(0)), Some(min(1))));
         assert!(waited_in_vain(min(36), Some(min(6)), None) && waited_in_vain(min(20), None, Some(min(6))) && waited_in_vain(min(71), None, None));
+    }
+
+    /// A race's bots stay together: another fortress only once theirs is won, or the hour is over.
+    #[test]
+    fn one_force_per_race() {
+        assert_eq!(choice(1132, false, true, true, false, true), Choice::Only(1132));
+        assert_eq!(choice(1132, false, false, false, true, false), Choice::Only(1132), "announced");
+        assert_eq!(choice(1132, true, false, true, false, true), Choice::Free, "won: on to the next");
+        assert_eq!(choice(1132, false, false, true, false, true), Choice::Only(1132), "someone else took it: no scattering");
+        assert_eq!(choice(1132, false, false, true, false, false), Choice::Free, "all over");
+        // the two races apart: not the other's, and the one only we can take before one of the Balaur
+        let now = Instant::now();
+        let forts: HashMap<u32, Fortress> = [(1131, fort(1131, 40)), (1132, fort(1132, 40)), (1141, fort(1141, 40))].into();
+        let sieges: HashMap<u32, SiegeLoc> = [(1131, loc(1131, 2, true)), (1141, loc(1141, 2, true))].into();
+        let pick = |sieges: &HashMap<u32, SiegeLoc>, taken| pick_fortress(sieges, &forts, SiegeRace::Elyos, 40, false, &HashMap::new(), &[], taken, 400010000, p(0.0, 0.0, 0.0), now, false);
+        assert_eq!(pick(&sieges, Some(1141)), Some(1131));
+        assert_eq!(pick(&sieges, Some(1131)), Some(1141));
+        assert_eq!(pick(&[(1141, loc(1141, 2, true))].into(), Some(1141)), Some(1141), "the only one");
+    }
+
+    #[test]
+    fn guards_of_the_boss() {
+        assert_eq!((holders(1), holders(9), holders(31)), (1, 3, 8));
+        assert!(shoots("veteran high mage") && shoots("seasoned lead scout") && shoots("veteran strongbow") && !shoots("seasoned crusader"));
+    }
+
+    #[test]
+    fn together_after_a_reset() {
+        let s = Duration::from_secs;
+        assert!(goes_in(None, false, 1, 40, 30, s(0)), "the first time nobody waits");
+        assert!(goes_in(Some(s(5)), false, 1, 40, 30, s(0)), "it still fights");
+        assert!(goes_in(Some(s(60)), true, 1, 40, 30, s(0)), "still hurt");
+        assert!(!goes_in(Some(s(60)), false, 12, 40, 30, s(100)));
+        assert!(goes_in(Some(s(60)), false, 30, 40, 30, s(100)) && goes_in(Some(s(60)), false, 8, 8, 10, s(1)), "enough, or all there are");
+        assert!(goes_in(Some(s(60)), false, 2, 40, 30, s(300)), "five minutes at most");
+    }
+
+    /// Ten deaths at a gate in five minutes: not that one any more. (A fortress id no other test uses.)
+    #[test]
+    fn leaves_a_deadly_gate() {
+        for _ in 0..GATE_DEATHS_MOST - 1 {
+            died_at_gate(9999, SiegeRace::Elyos, 0);
+        }
+        assert!(!gate_left(9999, SiegeRace::Elyos, 0));
+        died_at_gate(9999, SiegeRace::Elyos, 0);
+        assert!(gate_left(9999, SiegeRace::Elyos, 0) && !gate_left(9999, SiegeRace::Elyos, 1) && !gate_left(9999, SiegeRace::Asmodians, 0));
     }
 
     #[test]
