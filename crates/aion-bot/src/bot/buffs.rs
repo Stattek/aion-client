@@ -7,13 +7,15 @@
 //!
 //! Our bots share a `Board`: one buffer per target and effect (`CLAIM`), a weaker buffer leaves
 //! the target to a stronger one near it for a moment (`YIELD`), and a target on which a buff didn't
-//! show (hidden, protected, out of sight) is left alone for a while by all (`SKIP`).
+//! show (hidden, protected) is left alone for a while by all (`SKIP`). One the server refused (out of
+//! sight, too far) says nothing about the others: only the bot refused leaves the target, and
+//! shortly (`REFUSED_SKIP`).
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use aion_client::combat::BUFF_REFRESH;
+use aion_client::combat::{Refusal, BUFF_REFRESH};
 use aion_client::world::{Effect, Friend};
 use aion_client::{ClientError, Session};
 use aion_data::SkillTemplate;
@@ -42,6 +44,10 @@ const SHOWS_WITHIN: Duration = Duration::from_secs(3);
 /// A target the buff didn't show on is left alone this long, twice as long each time, up to `SKIP_MOST`.
 const SKIP: Duration = Duration::from_secs(60);
 const SKIP_MOST: Duration = Duration::from_secs(30 * 60);
+/// The server refused it: we alone leave the target this long.
+const REFUSED_SKIP: Duration = Duration::from_secs(5);
+/// A refusal comes this soon after the cast (within 10 ms in the log of 2026-12-25).
+const REFUSED_WITHIN: Duration = Duration::from_millis(1500);
 /// What a buffer published counts this long (one in a fight stops publishing).
 const BUFFER_FRESH: Duration = Duration::from_secs(3);
 /// `unbuffed_near` was asked this recently: they still gather.
@@ -144,6 +150,8 @@ struct Board {
     /// (target, effect id) → until when nobody else casts it.
     claims: HashMap<(u32, u32), Instant>,
     skips: HashMap<(u32, u32), Skip>,
+    /// (buffer, target) → until when that buffer leaves it: refused from where it stood.
+    refused: HashMap<(u32, u32), Instant>,
     gatherings: Vec<Gathering>,
 }
 
@@ -183,9 +191,13 @@ impl Board {
         gift.effects.iter().any(|(id, _)| self.skips.get(&(target, *id)).is_some_and(|s| now < s.until))
     }
 
+    fn refused_to(&self, bot: u32, target: u32, now: Instant) -> bool {
+        self.refused.get(&(bot, target)).is_some_and(|until| now < *until)
+    }
+
     /// Whether bot `me` gives `gift` to `target` at `to`, who has lacked it within our reach for `waited`.
     fn verdict(&self, me: u32, gift: &Gift, target: u32, to: &Position, waited: Duration, now: Instant) -> Verdict {
-        if self.skipped(target, gift, now) {
+        if self.skipped(target, gift, now) || self.refused_to(me, target, now) {
             return Verdict::Skipped;
         }
         if gift.effects.iter().any(|(id, _)| self.claims.get(&(target, *id)).is_some_and(|until| now < *until)) {
@@ -193,7 +205,7 @@ impl Board {
         }
         let Some(us) = self.buffers.get(&me) else { return Verdict::Give };
         let better = |b: &Buffer| b.gifts.iter().any(|g| gift.beaten_by(g) && b.can_give(g, to, self.keep(b.map, b.race, &b.at, now)));
-        if waited < YIELD && self.free(us.map, us.race, now).any(|(id, b)| *id != me && *id != target && better(b)) {
+        if waited < YIELD && self.free(us.map, us.race, now).any(|(id, b)| *id != me && *id != target && !self.refused_to(*id, target, now) && better(b)) {
             return Verdict::Yield;
         }
         Verdict::Give
@@ -202,6 +214,15 @@ impl Board {
     fn claim(&mut self, gift: &Gift, target: u32, now: Instant) {
         self.claims.retain(|_, until| now < *until);
         self.claims.extend(gift.effects.iter().map(|(id, _)| ((target, *id), now + CLAIM)));
+    }
+
+    /// The server refused `bot` the buff: another may give it at once.
+    fn refuse(&mut self, bot: u32, gift: &Gift, target: u32, now: Instant) {
+        for (id, _) in &gift.effects {
+            self.claims.remove(&(target, *id));
+        }
+        self.refused.retain(|_, until| now < *until);
+        self.refused.insert((bot, target), now + REFUSED_SKIP);
     }
 
     /// The buff is on.
@@ -227,9 +248,9 @@ impl Board {
 
     /// Whether a free buffer could give someone at `to` with `held` a buff they lack, from where it stands.
     fn could_get(&self, map: u32, race: Race, target: u32, to: &Position, held: &[(u32, u16)], now: Instant) -> bool {
-        self.free(map, race, now).any(|(_, b)| {
+        self.free(map, race, now).any(|(bot, b)| {
             let keep = self.keep(map, race, &b.at, now);
-            b.gifts.iter().any(|g| g.lacked(held) && b.can_give(g, to, keep) && !self.skipped(target, g, now))
+            b.gifts.iter().any(|g| g.lacked(held) && b.can_give(g, to, keep) && !self.skipped(target, g, now)) && !self.refused_to(*bot, target, now)
         })
     }
 }
@@ -279,6 +300,15 @@ struct Sent {
     skill: String,
     gift: Gift,
     due: Instant,
+    /// A refusal until then answers it.
+    answer: Instant,
+}
+
+/// Which of the buffs `sent` a refusal that came now answers: the last one, with its target still
+/// selected (whatever we cast at an enemy or a friend since has selected that one).
+fn refused_buff(sent: &[Sent], selected: Option<u32>, now: Instant) -> Option<usize> {
+    let last = sent.len().checked_sub(1)?;
+    (now < sent[last].answer && selected == Some(sent[last].target)).then_some(last)
 }
 
 #[derive(Debug, Default)]
@@ -302,7 +332,18 @@ impl Bot<'_> {
         held
     }
 
-    /// Which of the buffs sent show on their targets, and which were refused.
+    /// The server refused our last cast: whether that was a buff for another player, which says
+    /// nothing about the enemy we fight. Ask `heal_refused` first.
+    pub(super) fn buff_refused(&mut self, reason: Refusal) -> bool {
+        let now = Instant::now();
+        let Some(i) = refused_buff(&self.buffs.sent, self.world.target, now) else { return false };
+        let sent = self.buffs.sent.remove(i);
+        debug!(skill = sent.gift.skill, name = sent.skill, target = %BotName(&sent.name), ?reason, "buff for another player refused");
+        board().refuse(self.world.me, &sent.gift, sent.target, now);
+        true
+    }
+
+    /// Which of the buffs sent show on their targets, and which got no answer and don't.
     fn check_buffs_sent(&mut self, now: Instant) {
         for sent in std::mem::take(&mut self.buffs.sent) {
             // (out of sight or dead: it says nothing)
@@ -413,8 +454,8 @@ impl Bot<'_> {
                 book.on_sent(&choice);
             }
             Stats::inc(&self.stats.casts);
-            let due = now + SHOWS_WITHIN + Duration::from_millis(choice.cast_ms as u64);
-            self.buffs.sent.push(Sent { target: p.id, name, skill: choice.name, gift: gift.clone(), due });
+            let cast = Duration::from_millis(choice.cast_ms as u64);
+            self.buffs.sent.push(Sent { target: p.id, name, skill: choice.name, gift: gift.clone(), due: now + cast + SHOWS_WITHIN, answer: now + cast + REFUSED_WITHIN });
             return Ok(true);
         }
         Ok(false)
@@ -511,8 +552,47 @@ mod tests {
         assert_eq!(b.verdict(1, &etude(), TARGET, &at(5.0), SETTLE, now + BUFFER_FRESH), Verdict::Give);
     }
 
+    /// 45 of 53 failures were refusals (2026-12-25), and each kept all our buffers off the target.
     #[test]
-    fn refused_targets_wait_longer_each_time() {
+    fn a_refusal_is_one_buffers_own() {
+        let now = Instant::now();
+        let mut b = Board::default();
+        b.publish(1, buffer(0.0, 1000, prayer(), now));
+        b.publish(2, buffer(1.0, 1000, etude(), now));
+        b.claim(&prayer(), TARGET, now);
+        b.refuse(1, &prayer(), TARGET, now);
+        let verdict = |b: &Board, me, gift: Gift, target, now| b.verdict(me, &gift, target, &at(5.0), SETTLE, now);
+        assert_eq!(verdict(&b, 1, prayer(), TARGET, now), Verdict::Skipped);
+        assert_eq!(verdict(&b, 1, prayer(), 78, now), Verdict::Give, "someone else");
+        assert_eq!(verdict(&b, 2, etude(), TARGET, now), Verdict::Give, "at once, and the stronger one isn't waited for");
+        assert_eq!(verdict(&b, 1, prayer(), TARGET, now + REFUSED_SKIP), Verdict::Give);
+        // nobody waits for a buff its only giver can't get to them
+        b.buffers.remove(&2);
+        assert!(!b.could_get(MAP, Race::Elyos, TARGET, &at(5.0), &[], now));
+        assert!(b.could_get(MAP, Race::Elyos, 78, &at(5.0), &[], now));
+    }
+
+    #[test]
+    fn whose_refusal_it_is() {
+        let now = Instant::now();
+        let sent = |target, at: Instant| Sent {
+            target,
+            name: String::new(),
+            skill: String::new(),
+            gift: prayer(),
+            due: at + SHOWS_WITHIN,
+            answer: at + REFUSED_WITHIN,
+        };
+        let two = [sent(TARGET, now), sent(78, now)];
+        assert_eq!(refused_buff(&two, Some(78), now), Some(1));
+        assert_eq!(refused_buff(&two, Some(TARGET), now), None, "only the last cast is answered");
+        assert_eq!(refused_buff(&two, Some(5), now), None, "an attack since");
+        assert_eq!(refused_buff(&two, Some(78), now + REFUSED_WITHIN), None, "too late");
+        assert_eq!(refused_buff(&[], Some(78), now), None);
+    }
+
+    #[test]
+    fn targets_it_never_shows_on_wait_longer_each_time() {
         let mut now = Instant::now();
         let mut b = Board::default();
         let verdict = |b: &Board, now| b.verdict(1, &prayer(), TARGET, &at(5.0), LONG, now);
@@ -559,7 +639,7 @@ mod tests {
         let could = |b: &Board, x, held: &[(u32, u16)]| b.could_get(MAP, Race::Elyos, TARGET, &at(x), held, now);
         assert!(could(&b, 13.0, &[]) && !could(&b, 14.0, &[]) && !could(&b, 5.0, &[(HP, 150)]));
         b.missed(&prayer(), TARGET, now);
-        assert!(!could(&b, 5.0, &[]), "nobody waits for one that is refused");
+        assert!(!could(&b, 5.0, &[]), "nobody waits for one it never shows on");
     }
 
     #[test]

@@ -80,7 +80,7 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 /// Möller–Trumbore, for the segment `a`..`b`.
-fn segment_hits(a: [f32; 3], b: [f32; 3], t: &[[f32; 3]; 3]) -> bool {
+pub(crate) fn segment_hits(a: [f32; 3], b: [f32; 3], t: &[[f32; 3]; 3]) -> bool {
     let d = sub(b, a);
     let (e1, e2) = (sub(t[1], t[0]), sub(t[2], t[0]));
     let h = cross(d, e2);

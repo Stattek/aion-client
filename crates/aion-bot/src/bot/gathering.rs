@@ -26,7 +26,6 @@ use tracing::{debug, info, warn};
 use super::jobs::{Ask, JobKind};
 use super::{pack_exposure, AirRoute, Bot, Goal, State, BASE_FLY_TIME, FP_MARGIN};
 use crate::quests::Task;
-use aion_client::movement::Mover;
 use aion_proto::game::sm::quest_status;
 use crate::quests::Location;
 use crate::stats::Stats;
@@ -322,12 +321,9 @@ impl Bot<'_> {
         if !self.can_fly_at(at) {
             return Ok(false);
         }
+        let Some(way) = self.air_way(from, at) else { return Ok(false) };
         debug!(object_id, quest, distance = d, fp = self.world.fp, "flying to a node");
-        let speed = self.world.fly_speed.filter(|v| (1.0..=30.0).contains(v)).unwrap_or_else(|| self.fly_speed());
-        let (mover, packet) = Mover::start(from, at, speed);
-        s.send(packet)?;
-        Stats::inc(&self.stats.moves);
-        self.state = State::Moving { mover, goal: Goal::Gather { object_id, quest } };
+        self.fly_through(s, &way, Goal::Gather { object_id, quest })?;
         Ok(true)
     }
 

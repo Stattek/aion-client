@@ -142,6 +142,10 @@ pub struct SkillTemplate {
     pub hit: HitKind,
     /// Percent of the target's max HP it takes (`<noreducespellatk percent="true">`; 0 = none), besides `hit`.
     pub hit_max_hp: u32,
+    /// How its instant damage can be kept off (`None`: it does none).
+    pub attack: Option<Attack>,
+    /// What it keeps off whoever it is on.
+    pub guard: Guard,
     /// `shared="true"`: its damage is divided among all it hits.
     pub shared_damage: bool,
     /// Takes its target out of action or holds it (stun, stumble, sleep, fear, root, pull, …), itself
@@ -153,6 +157,10 @@ pub struct SkillTemplate {
     ward: bool,
     /// `skilltype="PHYSICAL"`.
     physical: bool,
+    /// `skilltype="MAGICAL"`.
+    magical: bool,
+    /// `<evade>`: Remove Shock.
+    evade: bool,
     /// `<subeffect skill_id>`.
     subeffects: Vec<u16>,
 }
@@ -216,6 +224,65 @@ impl HitKind {
             (Weapon { percent, flat: f }, Magic { flat, .. }) | (Magic { flat, .. }, Weapon { percent, flat: f }) => Weapon { percent, flat: f + flat },
         }
     }
+}
+
+/// What the server lets keep an attack skill's damage off (`EffectTemplate.isDodgedOrResisted`,
+/// `AttackUtil.calculateSkillResult`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Attack {
+    /// Its damage has an element: magic resistance goes against it, else evasion. (Not by
+    /// `skilltype`: 105 areas of type MAGICAL do plain physical damage.)
+    pub magical: bool,
+    /// `noresist` or `cannotmiss`: neither evaded nor resisted.
+    pub sure: bool,
+    /// `cannotmiss`: not parried either.
+    pub cannot_miss: bool,
+    /// Shields see a magical hit (`HitType.MAHIT`), else a physical one. This one is by `skilltype`.
+    pub spell: bool,
+}
+
+/// What a buff does against attacks (`AttackStatusObserver`, `AttackShieldObserver`, stats).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Guard {
+    /// So many hits evaded, resisted or parried for certain (`alwaysdodge`, …). Normal hits use
+    /// them up too.
+    pub dodges: u32,
+    pub resists: u32,
+    pub parries: u32,
+    /// More evasion, magic resistance and physical defence.
+    pub evasion: u32,
+    pub resistance: u32,
+    pub defence: u32,
+    pub shield: Option<Shield>,
+}
+
+/// `<shield>`: takes `per_hit` (percent or HP) of each hit, `total` HP in all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shield {
+    pub percent: bool,
+    pub per_hit: u32,
+    pub total: u32,
+    /// Only against magical (`true`) or physical hits.
+    pub only: Option<bool>,
+}
+
+/// A parried skill still does this much (`AttackUtil.calculateSkillResult`).
+const PARRIED: f32 = 0.6;
+/// The most evasion and magic resistance can do (`StatCapUtil`: 300 and 900 in 1 000).
+const EVASION_CAP: f32 = 0.3;
+const RESISTANCE_CAP: f32 = 0.9;
+/// A guard that has its answer to an attack from this share of it on (`SkillTemplate::matches`).
+const MATCHES_FROM: f32 = 0.2;
+
+/// `AbnormalState` bits in which only skills with an `<evade>` work (`CANT_ATTACK_STATE`,
+/// `Skill.canUseSkill`), and those that rule out the magical and the physical ones.
+const CANT_ACT: u64 = 1 << 2 | 1 << 3 | 1 << 9 | 1 << 11 | 1 << 12 | 1 << 14 | 1 << 15 | 1 << 16 | 1 << 19 | 1 << 22 | 1 << 31;
+const SILENCE: u64 = 1 << 8;
+const BIND: u64 = 1 << 20;
+
+/// Whether those `AbnormalState` bits keep us from acting at all, Remove Shock aside.
+pub fn cant_act(abnormals: u64) -> bool {
+    abnormals & CANT_ACT != 0
 }
 
 /// Effects that take their target out of action or hold it where it is.
@@ -346,11 +413,15 @@ impl SkillTemplate {
             taunt: false,
             hit: HitKind::None,
             hit_max_hp: 0,
+            attack: None,
+            guard: Guard::default(),
             shared_damage: false,
             controls: false,
             slot: String::new(),
             ward: false,
             physical: false,
+            magical: false,
+            evade: false,
             subeffects: Vec::new(),
         }
     }
@@ -372,6 +443,15 @@ impl SkillTemplate {
         self.controls |= CONTROLS.contains(&tag);
         self.ward |= matches!(tag, b"shield" | b"protect" | b"reflector" | b"mpshield");
         if INSTANT_DAMAGE.contains(&tag) {
+            // (the first one decides: without it none of the others lands, `Effect.initialize`)
+            if self.attack.is_none() {
+                self.attack = Some(Attack {
+                    magical: attr(e, b"element").is_some_and(|v| v != "NONE"),
+                    sure: is(b"noresist") || is(b"cannotmiss"),
+                    cannot_miss: is(b"cannotmiss"),
+                    spell: self.magical && tag != b"noreducespellatk",
+                });
+            }
             // (`dispelbuffcounteratk`: `value` is how many buffs it takes off)
             let amount = if tag == b"dispelbuffcounteratk" { num(b"hitvalue").max(0) as u32 } else { amount };
             if tag == b"noreducespellatk" && percent {
@@ -405,6 +485,24 @@ impl SkillTemplate {
             b"mpheal" if !percent => self.mana_now += amount * (num(b"duration2").max(0) / num(b"checktime").max(1)) as u32,
             // (Taunt: `value="1"`, the hate is in `hopb`)
             b"hostileup" => self.threat = if value < 0 { -1 } else { 1 },
+            b"evade" => self.evade = true,
+            b"alwaysdodge" => self.guard.dodges += amount,
+            b"alwaysresist" => self.guard.resists += amount,
+            b"alwaysparry" => self.guard.parries += amount,
+            b"shield" => {
+                // (the few that work by chance, or only against hits from behind, … don't count)
+                let only = match attr(e, b"hittype").as_deref() {
+                    None | Some("EVERYHIT" | "SKILL") => Some(None),
+                    Some("PHHIT") => Some(Some(false)),
+                    Some("MAHIT") => Some(Some(true)),
+                    _ => None,
+                };
+                let certain = attr(e, b"hittypeprob2").is_none_or(|v| v == "100");
+                if let Some(only) = only.filter(|_| certain) {
+                    let per_hit = num(b"hitvalue").saturating_add(num(b"hitdelta").saturating_mul(level)).max(0) as u32;
+                    self.guard.shield = Some(Shield { percent, per_hit, total: amount, only });
+                }
+            }
             _ => {}
         }
     }
@@ -500,6 +598,54 @@ impl SkillTemplate {
         !self.beaten_by(on) && (self.shared_effects(on).next().is_some() || same_cooldown())
     }
 
+    /// The share of `damage` it keeps off whoever it is on, for an attack of this kind: 1 is all.
+    /// Reflectors, more HP and resistance to stuns keep none off.
+    pub fn keeps_off(&self, attack: Attack, damage: f32) -> f32 {
+        let g = &self.guard;
+        let by_chance = self.wards_off(attack);
+        if by_chance >= 1.0 || damage <= 0.0 {
+            return by_chance;
+        }
+        let mut left = 1.0 - by_chance;
+        if !attack.magical {
+            if g.parries > 0 && !attack.cannot_miss {
+                left *= PARRIED;
+            }
+            left *= 1.0 - (g.defence as f32 / 10.0 / damage).min(1.0);
+        }
+        if let Some(s) = g.shield.filter(|s| s.only.is_none_or(|spell| spell == attack.spell)) {
+            let taken = if s.percent { damage * s.per_hit as f32 / 100.0 } else { s.per_hit as f32 };
+            left *= 1.0 - (taken.min(s.total as f32) / damage).min(1.0);
+        }
+        1.0 - left
+    }
+
+    /// How likely it makes us evade (physical) or resist (magical) the attack.
+    fn wards_off(&self, attack: Attack) -> f32 {
+        let g = &self.guard;
+        let (certain, more, cap) = if attack.magical { (g.resists, g.resistance, RESISTANCE_CAP) } else { (g.dodges, g.evasion, EVASION_CAP) };
+        if attack.sure {
+            0.0
+        } else if certain > 0 {
+            1.0
+        } else {
+            // (at most: the chance is ours less its accuracy, below 0 for many; we don't know ours)
+            (more as f32 / 1000.0).min(cap) / 2.0
+        }
+    }
+
+    /// Whether it is the answer to this kind of attack: evasion to a physical one, magic resistance
+    /// to a magical one.
+    pub fn matches(&self, attack: Attack) -> bool {
+        self.wards_off(attack) >= MATCHES_FROM
+    }
+
+    /// Whether the server lets it be cast with those `AbnormalState` bits on us
+    /// (`PlayerRestrictions.canUseSkill`).
+    pub fn works_in(&self, abnormals: u64) -> bool {
+        self.evade || !(cant_act(abnormals) || (self.magical && abnormals & SILENCE != 0) || (self.physical && abnormals & BIND != 0))
+    }
+
     pub fn is_self_buff(&self) -> bool {
         self.sub_type == "BUFF" && matches!(self.first_target.as_str(), "ME" | "TARGETORME")
     }
@@ -567,6 +713,7 @@ impl SkillData {
                         s.sub_type = attr(&e, b"skillsubtype").unwrap_or_default();
                         s.slot = attr(&e, b"tslot").unwrap_or_default();
                         s.physical = attr(&e, b"skilltype").as_deref() == Some("PHYSICAL");
+                        s.magical = attr(&e, b"skilltype").as_deref() == Some("MAGICAL");
                         dot = false;
                         s.cooldown = attr(&e, b"cooldown").and_then(|v| v.parse().ok()).unwrap_or(0);
                         s.cooldown_id = attr(&e, b"cooldownId").and_then(|v| v.parse().ok());
@@ -603,7 +750,16 @@ impl SkillData {
                             // (within `<statup>`; a minus is the price of an attack buff)
                             b"change" => {
                                 let stat = attr(&e, b"stat").unwrap_or_default();
-                                let up = attr(&e, b"value").and_then(|v| v.parse::<i32>().ok()).is_some_and(|v| v > 0);
+                                let value = attr(&e, b"value").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+                                let up = value > 0;
+                                if up && attr(&e, b"func").as_deref() == Some("ADD") {
+                                    match stat.as_str() {
+                                        "EVASION" => s.guard.evasion += value as u32,
+                                        "MAGICAL_RESIST" => s.guard.resistance += value as u32,
+                                        "PHYSICAL_DEFENSE" => s.guard.defence += value as u32,
+                                        _ => {}
+                                    }
+                                }
                                 s.defensive |= up && matches!(stat.as_str(), "PHYSICAL_DEFENSE" | "EVASION" | "PARRY" | "BLOCK" | "MAGICAL_RESIST" | "MAXHP");
                             }
                             t if t.starts_with(b"spellatk") || t.starts_with(b"skillatk") => s.damages = true,
@@ -856,6 +1012,52 @@ mod tests {
         assert_eq!((s(20430).hit, s(20430).hit_max_hp), (HitKind::None, 90), "Fatal Fury");
         // no area without a shape, and none with a height of 0
         assert!(data.iter().all(|t| t.area == t.shape.is_some() && t.shape.is_none_or(|a| a.altitude > 0.0)));
+    }
+
+    /// What keeps the areas of Sulfur's boss off, by the server's rules.
+    #[test]
+    fn answers_to_boss_skills() {
+        let Some(data) = data() else { return };
+        let s = |id| data.get(id).unwrap();
+        let physical = Attack::default();
+        // Wrathful Strike, Aerial Thrust, Crashing Wind Strike, Crippling Cut: evaded like any hit
+        for id in [17553, 17991, 17994, 17556] {
+            assert_eq!(s(id).attack, Some(physical), "{id}");
+        }
+        // Swoon, Soul Freeze: resisted
+        let magical = Attack { magical: true, spell: true, ..physical };
+        for id in [17988, 17999] {
+            assert_eq!(s(id).attack, Some(magical), "{id}");
+        }
+        assert_eq!(s(20430).attack.map(|a| (a.magical, a.sure, a.spell)), Some((true, true, false)), "Fatal Fury");
+        let sure = Attack { sure: true, ..physical };
+        // Focused Evasion does both, but nothing against an attack that always lands
+        for (a, off) in [(physical, 1.0), (magical, 1.0), (sure, 0.0)] {
+            assert_eq!((s(3195).keeps_off(a, 2000.0), s(3195).matches(a)), (off, off > 0.0), "{a:?}");
+        }
+        // Spelldodging: magical only; Wall of Steel parries 4 parts in 10 of a physical one
+        assert!(s(3272).matches(magical) && s(3272).keeps_off(physical, 2000.0) == 0.0);
+        assert!((s(706).keeps_off(physical, 2000.0) - 0.4).abs() < 1e-4 && !s(706).matches(physical));
+        assert_eq!(s(706).keeps_off(Attack { cannot_miss: true, ..sure }, 2000.0), 0.0);
+        assert_eq!(s(706).keeps_off(magical, 2000.0), 0.0);
+        // Iron Skin halves anything; Boon of Iron-Clad only takes physical hits
+        for a in [physical, magical, sure] {
+            assert!((s(3127).keeps_off(a, 2000.0) - 0.5).abs() < 1e-4 && !s(3127).matches(a));
+        }
+        assert_eq!((s(1446).keeps_off(sure, 2000.0), s(1446).keeps_off(magical, 2000.0)), (1.0, 0.0));
+        // Aether Armor: 800 magic resistance; Holy Shield only strikes back
+        assert!(s(2938).matches(magical) && s(2938).keeps_off(physical, 2000.0) == 0.0);
+        assert_eq!(s(2966).keeps_off(physical, 2000.0), 0.0);
+    }
+
+    #[test]
+    fn what_works_when_held() {
+        let Some(data) = data() else { return };
+        let s = |id| data.get(id).unwrap();
+        let (airborne, rooted, silenced) = (1 << 16, 1 << 4, 1 << 8);
+        assert!(s(283).works_in(airborne) && !s(3195).works_in(airborne), "Remove Shock only");
+        assert!(s(3195).works_in(rooted) && !s(3195).works_in(silenced));
+        assert!(cant_act(airborne) && !cant_act(rooted) && !cant_act(silenced));
     }
 
     #[test]

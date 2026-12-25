@@ -77,7 +77,8 @@ impl Bot<'_> {
         let st = &self.world.stats;
         let mp = if st.max_mp == 0 { 100 } else { st.mp * 100 / st.max_mp };
         let now = Instant::now();
-        let attackers = self.world.targeting_me(TARGETED_FRESH).count();
+        // (waiting outside a boss's areas we want our HP back, as with several on us)
+        let attackers = if self.stance.out.is_some() { 3 } else { self.world.targeting_me(TARGETED_FRESH).count() };
         let p = &self.consumables;
         for kinds in wanted(self.world.hp_percent(), mp, is_magical_class(self.class_now()), hard_fight, attackers) {
             if let [Consumable::Buff(b)] = kinds[..] {

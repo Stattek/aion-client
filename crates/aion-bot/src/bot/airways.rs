@@ -4,16 +4,18 @@
 //! to in hops: land, wait for the flight time to come back, take off again. The islands of
 //! Reshanta don't lie on straight lines, so the hops are searched (A*) over landing spots all
 //! over the map (`NavMap::landing_spots`), each leg a flight `plan_air_route_with` accepts: inside
-//! the fly area, within a full flight time, and not through the shield of a fortress that isn't
-//! ours (the server kills who touches one). A teleporter or flight transport on the island we
+//! the fly area, within a full flight time, and clear of what is in the sky ([`Sky`]): walls and
+//! rock, the gates of a fortress while they stand, and the shield of one that isn't ours (the
+//! server kills who touches one). A teleporter or flight transport on the island we
 //! stand on is another way to start: the search begins at its landing as well, with what it
 //! takes to get there as a head start to make up for.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
-use aion_nav::NavMap;
+use aion_nav::{NavMap, Walls};
 use aion_proto::game::types::Position;
 use tracing::info;
 
@@ -27,12 +29,52 @@ const SPOT_CELL_Z: f32 = 30.0;
 const GRID: f32 = 128.0;
 /// Flight time comes back at 1 per 2 s on the ground: a second flown costs three.
 const REGEN_FACTOR: f32 = 3.0;
-/// Nodes looked at before a search gives up.
-const MAX_EXPANSIONS: usize = 6000;
+/// A search gives up after going on from this many nodes, or checking this many flights (the way from
+/// Primum to Siel's fortresses (1131, 1132) at the slowest takes 140 and 6,000).
+const MAX_EXPANSIONS: usize = 1000;
+const MAX_FLIGHTS: usize = 12_000;
+/// What is left counts for more than it can cost at best: ways up to this much longer than the shortest
+/// (1 % in the test's), for a tenth of the flights to check.
+const GREED: f32 = 1.25;
+/// A landing spot is free this far up (as high as the first choice of a flight climbs), and what has
+/// nothing over it this far is under no roof (the hall of 1141 is 30 m high).
+const CLIMB: f32 = 25.0;
+const ROOF: f32 = 60.0;
+/// Whether one can land somewhere: tried from this many of the landing spots nearest, at most this far off.
+const LANDS_FROM: usize = 40;
+const LANDS_WITHIN: f32 = 120.0;
+/// From (or to) a place under a roof one walks to open ground at most this far off, of the nearest this many.
+const ROOF_WALK: f32 = 150.0;
+const ROOF_SPOTS: usize = 12;
+/// No way from here to there: not looked for again so soon.
+const NO_WAY_FOR: Duration = Duration::from_secs(60);
 /// Dialog, animation and loading of a teleport, in seconds.
 const TELEPORT_SECS: f32 = 15.0;
 /// A plan is followed while we are this close to where its last hop should have landed us.
 const ON_PLAN: f32 = 20.0;
+
+/// What a flight has to stay clear of.
+pub(super) struct Sky<'a> {
+    /// The fortress shields that kill us.
+    pub shields: Vec<&'a aion_nav::Shield>,
+    /// `None` without the server's geodata.
+    pub walls: Option<&'a Walls>,
+    /// The fortress gates that stand (their `static_id`).
+    pub gates: Vec<u32>,
+}
+
+impl Sky<'_> {
+    /// Whether nothing is in the way of a straight flight from `a` to `b`.
+    pub(super) fn clear(&self, a: [f32; 3], b: [f32; 3]) -> bool {
+        !self.walls.is_some_and(|w| w.in_the_way(a, b, &self.gates)) && self.shields.iter().all(|s| !s.crossed_by(a, b))
+    }
+}
+
+/// Whether one can climb `up` m from the ground at `p`: not under a roof, or in a hollow of the rock (of
+/// Reshanta's landing spots of old 12 % were, and flights left them through the stone).
+fn open_above(walls: Option<&Walls>, p: [f32; 3], up: f32) -> bool {
+    walls.is_none_or(|w| !w.in_the_way([p[0], p[1], p[2] + 1.0], [p[0], p[1], p[2] + up], &[]))
+}
 
 /// The landing spots of a map.
 #[derive(Debug, Default)]
@@ -70,6 +112,13 @@ impl AirGraph {
         best
     }
 
+    /// The spots within `reach` of `p`, the nearest first.
+    fn nearest_first(&self, p: [f32; 3], reach: f32) -> Vec<[f32; 3]> {
+        let mut spots: Vec<[f32; 3]> = self.near(p, reach).into_iter().map(|i| self.nodes[i as usize]).collect();
+        spots.sort_by(|a, b| dist(*a, p).total_cmp(&dist(*b, p)));
+        spots
+    }
+
     /// The spots within `reach` of `p` (3D).
     fn near(&self, p: [f32; 3], reach: f32) -> Vec<u32> {
         let (x0, y0) = Self::cell(p[0] - reach, p[1] - reach);
@@ -101,11 +150,15 @@ pub(super) struct Trip {
     pub secs: f32,
 }
 
+/// A way to `node`: flown from `prev`, or (`flown` false) a flight from there still to be checked, with
+/// the least it can cost.
 #[derive(PartialEq)]
 struct Open {
     f: f32,
     g: f32,
     node: usize,
+    prev: usize,
+    flown: bool,
 }
 
 impl Eq for Open {}
@@ -122,10 +175,11 @@ impl PartialOrd for Open {
     }
 }
 
-/// The quickest chain of flights to `to` from one of `starts` (a position and the seconds it
+/// A quick chain of flights to `to` from one of `starts` (a position and the seconds it
 /// takes to get there first). `flight(a, b)`: the seconds in the air of a flight from `a` to
 /// `b`, `None` when there is none; `reach`: no flight spans more; `speed`: for the estimate of
 /// what is left. A hop costs its flight, the wait for the flight time it used, and `per_hop`.
+/// Checking a flight is what takes time: each only when its turn comes.
 pub(super) fn plan_trip(
     graph: &AirGraph,
     starts: &[([f32; 3], f32)],
@@ -139,52 +193,64 @@ pub(super) fn plan_trip(
     // node ids: spots, then the goal, then the starts
     let goal = n;
     let pos = |i: usize| if i < n { graph.nodes[i] } else if i == goal { to } else { starts[i - n - 1].0 };
-    // (the least a meter costs: flown at `speed`, no waiting)
-    let h = |i: usize| dist(pos(i), to) / speed.max(0.1);
-    let mut best: HashMap<usize, f32> = HashMap::new();
-    let mut prev: HashMap<usize, usize> = HashMap::new();
+    // (the least a flight of `d` meters costs)
+    let least = |d: f32| d / speed.max(0.1) * REGEN_FACTOR;
+    let h = |i: usize| {
+        let d = dist(pos(i), to);
+        GREED * (least(d) + per_hop * (d / reach.max(0.1)).ceil())
+    };
+    // how we got to a node, and the cheapest flight to it known
+    let mut done: HashMap<usize, (f32, usize)> = HashMap::new();
+    let mut known: HashMap<usize, f32> = HashMap::new();
     let mut open = BinaryHeap::new();
     for (i, (_, head)) in starts.iter().enumerate() {
         let id = n + 1 + i;
-        best.insert(id, *head);
-        open.push(Open { f: head + h(id), g: *head, node: id });
+        open.push(Open { f: head + h(id), g: *head, node: id, prev: id, flown: true });
     }
-    let mut expanded = 0;
-    while let Some(Open { g, node, .. }) = open.pop() {
-        if best.get(&node).is_some_and(|b| g > *b) {
+    let mut checked = 0;
+    while let Some(Open { g, node, prev, flown, .. }) = open.pop() {
+        if done.contains_key(&node) {
             continue;
         }
+        if !flown {
+            if known.get(&node).is_some_and(|k| *k <= g) {
+                continue;
+            }
+            checked += 1;
+            if checked > MAX_FLIGHTS {
+                return None;
+            }
+            let Some(secs) = flight(pos(prev), pos(node)) else { continue };
+            let g = done[&prev].0 + secs * REGEN_FACTOR + per_hop;
+            if known.get(&node).is_none_or(|k| g < *k) {
+                known.insert(node, g);
+                open.push(Open { f: g + h(node), g, node, prev, flown: true });
+            }
+            continue;
+        }
+        done.insert(node, (g, prev));
         if node == goal {
             let mut stops = Vec::new();
             let mut at = goal;
             while at <= goal {
                 stops.push(pos(at));
-                at = prev[&at];
+                at = done[&at].1;
             }
             stops.reverse();
             return Some(Trip { start: at - n - 1, stops, secs: g });
         }
-        expanded += 1;
-        if expanded > MAX_EXPANSIONS {
+        if done.len() > MAX_EXPANSIONS {
             return None;
         }
         let here = pos(node);
-        let mut next: Vec<usize> = graph.near(here, reach).into_iter().map(|i| i as usize).filter(|i| *i != node).collect();
+        let mut next: Vec<usize> = graph.near(here, reach).into_iter().map(|i| i as usize).collect();
         if dist(here, to) <= reach {
             next.push(goal);
         }
-        for m in next {
-            // (cheapest possible first: skips the flight check for what can't improve)
-            let least = g + dist(here, pos(m)) / speed.max(0.1) * REGEN_FACTOR + per_hop;
-            if best.get(&m).is_some_and(|b| *b <= least) {
-                continue;
-            }
-            let Some(secs) = flight(here, pos(m)) else { continue };
-            let cost = g + secs * REGEN_FACTOR + per_hop;
-            if best.get(&m).is_none_or(|b| cost < *b) {
-                best.insert(m, cost);
-                prev.insert(m, node);
-                open.push(Open { f: cost + h(m), g: cost, node: m });
+        for m in next.into_iter().filter(|m| !done.contains_key(m)) {
+            let g = g + least(dist(here, pos(m))) + per_hop;
+            if known.get(&m).is_none_or(|k| g < *k) {
+                open.push(Open { f: g + h(m), g, node: m, prev: node, flown: false });
             }
         }
     }
@@ -192,19 +258,19 @@ pub(super) fn plan_trip(
 }
 
 /// `plan_trip` with the game's flights: inside the fly area of `map`, within a full flight time
-/// `max_fp` at `speed`, clear of `shields`.
+/// `max_fp` at `speed`, every leg `clear` ([`Sky::clear`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_flights(
     t: &aion_data::TravelData,
     map: u32,
     graph: &AirGraph,
-    shields: &[&aion_nav::Shield],
+    clear: impl Fn([f32; 3], [f32; 3]) -> bool,
     starts: &[([f32; 3], f32)],
     to: [f32; 3],
     max_fp: u32,
     speed: f32,
 ) -> Option<Trip> {
-    let flight = |a: [f32; 3], b: [f32; 3]| match plan_air_route_with(t, map, at(a), at(b), max_fp, max_fp, speed, |p, q| shields.iter().all(|s| !s.crossed_by(p, q))) {
+    let flight = |a: [f32; 3], b: [f32; 3]| match plan_air_route_with(t, map, at(a), at(b), max_fp, max_fp, speed, &clear) {
         Some(AirRoute::Go(c)) => Some(aion_nav::query::path_len(a, &c.iter().map(|p| xyz(*p)).collect::<Vec<_>>()) / speed),
         _ => None,
     };
@@ -215,12 +281,17 @@ pub(super) fn plan_flights(
 /// The landing spots by map, built from the navmesh the first time a bot needs them.
 static GRAPHS: LazyLock<Mutex<HashMap<u32, Arc<AirGraph>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// The landing spots on the map that one can also climb from.
+fn open_spots(nav: &NavMap) -> Vec<[f32; 3]> {
+    nav.landing_spots(SPOT_CELL, SPOT_CELL_Z, |p| open_above(nav.walls(), p, CLIMB))
+}
+
 pub(super) fn graph_of(nav: &NavMap) -> Arc<AirGraph> {
     let mut graphs = GRAPHS.lock().unwrap();
     graphs
         .entry(nav.map_id())
         .or_insert_with(|| {
-            let g = AirGraph::new(nav.landing_spots(SPOT_CELL, SPOT_CELL_Z));
+            let g = AirGraph::new(open_spots(nav));
             info!(map = nav.map_id(), spots = g.len(), "landing spots for island hopping");
             Arc::new(g)
         })
@@ -242,6 +313,8 @@ pub(super) struct AirPlan {
     ahead: Vec<Position>,
     /// Where the hop we last took lands.
     landing: Option<Position>,
+    /// The last search that found no way: from where, to where, and when.
+    in_vain: Option<(Position, Position, Instant)>,
 }
 
 /// Someone this far from where a trip to them goes is still there.
@@ -260,6 +333,60 @@ fn xyz(p: Position) -> [f32; 3] {
 }
 
 impl Bot<'_> {
+    /// What is in the sky here for us (`nav`: this map's, `Bot::nav_map`).
+    pub(super) fn sky<'b>(&'b self, nav: Option<&'b NavMap>) -> Sky<'b> {
+        Sky { shields: self.enemy_shields(), walls: nav.and_then(NavMap::walls), gates: self.standing_gates() }
+    }
+
+    /// The gates on this map that stand, as far as our bots know: of the fortresses under siege (at peace
+    /// they have none) those nobody saw broken.
+    pub(super) fn standing_gates(&self) -> Vec<u32> {
+        let Some(t) = self.travel.as_ref() else { return Vec::new() };
+        let on = |id: &u32| self.world.sieges.get(id).is_some_and(|st| st.vulnerable);
+        let mut ids = Vec::new();
+        for f in t.data.siege.fortresses.values().filter(|f| f.world == self.world.world_id && on(&f.id)) {
+            for set in f.sets.values() {
+                ids.extend(set.gates.iter().enumerate().filter(|(i, _)| !super::siege::gate_open(f.id, *i)).filter_map(|(_, g)| g.static_id));
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// The way for us in the air at `from` to `to`: straight, else over or round what is in between.
+    /// `None` when there is none, or the flight time doesn't last.
+    pub(super) fn air_way(&self, from: Position, to: Position) -> Option<Vec<Position>> {
+        let nav = self.nav_map();
+        let sky = self.sky(nav.as_deref());
+        if sky.clear(xyz(from), xyz(to)) {
+            return Some(vec![to]);
+        }
+        let travel = self.travel.as_ref()?;
+        let fp = if self.world.max_fp > 0 { self.world.fp } else { BASE_FLY_TIME };
+        match plan_air_route_with(&travel.data.travel, self.world.world_id, from, to, fp, fp, self.fly_speed(), |a, b| sky.clear(a, b))? {
+            AirRoute::Go(corners) => Some(corners),
+            AirRoute::Wait(_) => None,
+        }
+    }
+
+    /// The open ground nearest to `p`, which is under a roof, that a walk joins with it (and the walk
+    /// from `p` there); `None` when `p` is in the open.
+    pub(super) fn out_from_roof(&self, nav: &NavMap, p: Position) -> Option<(Position, Vec<[f32; 3]>)> {
+        // (as in `air_hop`: only where one may fly everywhere are there landing spots)
+        let hops = self.travel.as_ref().and_then(|t| t.data.travel.maps.get(&self.world.world_id)).is_some_and(|m| m.fly);
+        if !hops || open_above(nav.walls(), xyz(p), ROOF) {
+            return None;
+        }
+        let shields = self.enemy_shields();
+        graph_of(nav)
+            .nearest_first(xyz(p), ROOF_WALK)
+            .into_iter()
+            .filter(|s| super::siege::open_sky(&shields, s) && open_above(nav.walls(), *s, ROOF))
+            .take(ROOF_SPOTS)
+            .find_map(|s| Some((at(s), nav.find_path(xyz(p), s).filter(|way| aion_nav::query::path_len(xyz(p), way) <= 2.0 * ROOF_WALK)?)))
+    }
+
     /// The ground nearest to a player in the air at `p`: below them, or the nearest landing spot
     /// that isn't behind a fortress shield.
     pub(super) fn ground_near(&self, nav: &NavMap, p: Position) -> Option<Position> {
@@ -298,12 +425,18 @@ impl Bot<'_> {
                 }
             }
         }
-        self.air_plan = AirPlan::default();
+        // (looked for just now, by a bot that has nothing better to do than to ask again)
+        let near = |a: Position, b: Position| a.distance(&b) < 10.0;
+        let in_vain = self.air_plan.in_vain.filter(|(f, t, when)| near(*f, from) && near(*t, to) && when.elapsed() < NO_WAY_FOR);
+        self.air_plan = AirPlan { in_vain, ..Default::default() };
+        if in_vain.is_some() {
+            return None;
+        }
         let max_fp = if self.world.max_fp > 0 { self.world.max_fp } else { BASE_FLY_TIME };
         let speed = self.fly_speed();
         let graph = graph_of(nav);
         // teleports and flight transports whose NPC we can walk to
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         let mut rides: Vec<(Flight, f32)> = Vec::new();
         let mut walks: HashMap<u32, Option<f32>> = HashMap::new();
         for f in travel.flights(&self.world) {
@@ -318,8 +451,23 @@ impl Bot<'_> {
         }
         let mut starts = vec![(xyz(from), 0.0)];
         starts.extend(rides.iter().map(|(f, secs)| (xyz(f.end), *secs)));
-        let shields = self.enemy_shields();
-        let trip = plan_flights(&travel.data.travel, self.world.world_id, &graph, &shields, &starts, xyz(to), max_fp, speed)?;
+        // (into a hall nobody flies: to the open ground outside, and the rest is a walk)
+        let lands = {
+            let sky = self.sky(Some(nav));
+            // (from outside: a spot in the same hall says nothing)
+            let near: Vec<[f32; 3]> = graph.nearest_first(xyz(to), LANDS_WITHIN).into_iter().filter(|s| open_above(nav.walls(), *s, ROOF)).take(LANDS_FROM).collect();
+            let flies = |s: &[f32; 3]| plan_air_route_with(&travel.data.travel, self.world.world_id, at(*s), to, max_fp, max_fp, speed, |a, b| sky.clear(a, b)).is_some();
+            near.is_empty() || near.iter().any(flies)
+        };
+        let land = if lands { Some(to) } else { self.out_from_roof(nav, to).map(|(spot, _)| spot) };
+        let trip = land.and_then(|land| {
+            let sky = self.sky(Some(nav));
+            plan_flights(&travel.data.travel, self.world.world_id, &graph, |a, b| sky.clear(a, b), &starts, xyz(land), max_fp, speed)
+        });
+        let Some(trip) = trip else {
+            self.air_plan.in_vain = Some((from, to, Instant::now()));
+            return None;
+        };
         info!(?from, ?to, hops = trip.stops.len(), secs = trip.secs as u32, ride = trip.start > 0, "a way through the air");
         if trip.start > 0 {
             return Some(AirStep::Ride(rides[trip.start - 1].0));
@@ -428,6 +576,101 @@ mod tests {
         assert!(g.near([5000.0, 5000.0, 0.0], 100.0).is_empty());
     }
 
+    fn geo_of(static_data: &std::ffi::OsStr) -> std::path::PathBuf {
+        std::path::Path::new(static_data).with_file_name("geo")
+    }
+
+    /// The first leg of a flight with something solid on it (the middle of the body only: apart from what
+    /// the planner asks).
+    fn runs_into(sky: &Sky, from: [f32; 3], corners: &[[f32; 3]]) -> Option<([f32; 3], [f32; 3])> {
+        let walls = sky.walls.unwrap();
+        let body = |p: [f32; 3]| [p[0], p[1], p[2] + 1.0];
+        let mut prev = from;
+        corners.iter().find_map(|&c| {
+            let leg = (std::mem::replace(&mut prev, c), c);
+            walls.between(body(leg.0), body(leg.1), &sky.gates).then_some(leg)
+        })
+    }
+
+    #[test]
+    fn no_way_and_no_endless_search() {
+        // the goal is walled in: every flight there is blocked
+        let g = AirGraph::new((0..60).flat_map(|x| (0..60).map(move |y| [x as f32 * 40.0, y as f32 * 40.0, 100.0])).collect());
+        let to = [1200.0, 1200.0, 100.0];
+        let asked = std::cell::Cell::new(0);
+        let fly = |a: [f32; 3], b: [f32; 3]| {
+            asked.set(asked.get() + 1);
+            (b != to).then(|| dist(a, b) / 10.0)
+        };
+        assert_eq!(plan(&g, &[([0.0, 0.0, 100.0], 0.0)], to, fly), None);
+        assert!(asked.get() <= MAX_FLIGHTS);
+    }
+
+    /// Reshanta with the walls of Sulfur Fortress (1141): in the siege of 2026-12-25 bots flew out of its hall
+    /// through the roof, and to its gates through the rock.
+    #[test]
+    fn no_flight_through_the_walls_of_1141() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let navdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav");
+        let map = 400010000u32;
+        let Ok(file) = aion_nav::NavFile::read(&aion_nav::NavFile::path(&navdir, map)) else {
+            eprintln!("no nav/{map}.nav, skipping");
+            return;
+        };
+        let data = aion_data::GameData::load(std::path::Path::new(&dir)).unwrap();
+        let nav = NavMap::new(file).with_geo(Some(geo_of(&dir)));
+        let walls = nav.walls().expect("geodata next to the static data");
+        let fort = &data.siege.fortresses[&1141];
+        let gates: Vec<u32> = fort.sets.values().flat_map(|s| &s.gates).filter_map(|g| g.static_id).collect();
+        assert!(gates.contains(&49) && gates.contains(&50), "{gates:?}");
+        let sky = Sky { shields: Vec::new(), walls: Some(walls), gates };
+        let fly = |a: [f32; 3], b: [f32; 3]| match plan_air_route_with(&data.travel, map, at(a), at(b), 60, 60, 12.0, |p, q| sky.clear(p, q)) {
+            Some(AirRoute::Go(c)) => Some(c.into_iter().map(xyz).collect::<Vec<_>>()),
+            _ => None,
+        };
+        // where they landed, the hall, the courtyard inside each gate, and islands they flew from and to
+        let hall = [1387.0, 1193.0, 1469.0];
+        let landings = [[1273.2, 1155.453, 1507.9], [1473.372, 1217.886, 1511.773]];
+        let inside = [[1345.0, 1163.0, 1513.5], [1411.0, 1213.0, 1513.5]];
+        let islands = [[1706.94, 1014.84, 1497.16], [1748.0, 1049.0, 1447.0], [1282.0, 1388.0, 1509.0], [1544.0, 1005.0, 1478.0]];
+        let mut places = vec![hall];
+        places.extend(landings.iter().chain(&inside).chain(&islands).copied());
+        let mut flown = 0;
+        for a in &places {
+            for b in places.iter().filter(|b| *b != a) {
+                if let Some(c) = fly(*a, *b) {
+                    flown += 1;
+                    assert_eq!(runs_into(&sky, [a[0], a[1], a[2] + 1.0], &c), None, "{a:?} -> {b:?}");
+                }
+            }
+        }
+        eprintln!("{flown} flights between {} places", places.len());
+        // out of the hall (06:04:24 to 06:04:28) there is none
+        assert!(!open_above(Some(walls), hall, ROOF));
+        for b in landings.iter().chain(&islands) {
+            assert_eq!(fly(hall, *b), None, "out of the hall to {b:?}");
+            assert_eq!(fly(*b, hall), None, "into the hall from {b:?}");
+        }
+        // no gate is flown through, but for a broken one
+        let through = |gate: [f32; 3], s: &Sky| {
+            let (x, y) = (gate[0] - hall[0], gate[1] - hall[1]);
+            let len = x.hypot(y);
+            let beside = |m: f32| [gate[0] + x / len * m, gate[1] + y / len * m, gate[2] + 2.0];
+            s.clear(beside(4.0), beside(-4.0))
+        };
+        let open = Sky { shields: Vec::new(), walls: Some(walls), gates: Vec::new() };
+        for g in &fort.sets.values().next().unwrap().gates {
+            assert!(!through([g.x, g.y, g.z], &sky) && through([g.x, g.y, g.z], &open), "{g:?}");
+        }
+        // and what is open is flown as before: from the island east of it to the gate, over the rock in between
+        assert!(fly(islands[0], landings[1]).is_some());
+        assert!(fly(islands[3], landings[0]).is_some());
+        // the drop to the boss through the hole in the courtyard, not the glides through the hall's floor
+        assert!(!walls.leap_blocked([1382.4751, 1175.4751, 1514.4], [1381.6161, 1176.825, 1507.6], &sky.gates));
+        assert!(walls.leap_blocked([1421.4001, 1171.3501, 1467.4], [1406.1077, 1166.6449, 1321.0554], &sky.gates));
+        assert!(walls.leap_blocked([1389.7501, 1174.9501, 1469.0], [1382.1027, 1160.986, 1297.4086], &sky.gates));
+    }
+
     #[test]
     fn a_trip_to_someone_walking_about() {
         let p = |x: f32| at([x, 0.0, 0.0]);
@@ -454,14 +697,15 @@ mod tests {
         };
         let shields: Vec<&aion_nav::Shield> = shields.iter().collect();
         let data = aion_data::GameData::load(std::path::Path::new(&dir)).unwrap();
-        let nav = NavMap::new(file);
+        let nav = NavMap::new(file).with_geo(Some(geo_of(&dir)));
         nav.load_all();
-        let graph = AirGraph::new(nav.landing_spots(SPOT_CELL, SPOT_CELL_Z));
+        let graph = AirGraph::new(open_spots(&nav));
+        let sky = Sky { shields: shields.clone(), walls: nav.walls(), gates: Vec::new() };
         let from = [1078.0, 2839.0, 1636.0];
         for player in [[2490.858, 2752.3533, 1563.5763], [2499.0176, 2746.2039, 1567.3938]] {
             assert!(nav.find_path(from, player).is_none());
             let ground = graph.nearest(player, |n| super::super::siege::open_sky(&shields, n)).unwrap();
-            let trip = plan_flights(&data.travel, map, &graph, &shields, &[(from, 0.0)], ground, BASE_FLY_TIME, RUN_SPEED).unwrap_or_else(|| panic!("no way to {player:?}"));
+            let trip = plan_flights(&data.travel, map, &graph, |a, b| sky.clear(a, b), &[(from, 0.0)], ground, BASE_FLY_TIME, RUN_SPEED).unwrap_or_else(|| panic!("no way to {player:?}"));
             eprintln!("to {player:?}: {} flights, {:.0} min, the last to {ground:?}, {:.0} m from them", trip.stops.len(), trip.secs / 60.0, at(ground).distance(&at(player)));
             assert!(trip.stops.len() >= 2);
             assert!(at(ground).distance(&at(player)) < 150.0);
@@ -487,16 +731,22 @@ mod tests {
             return;
         };
         let data = aion_data::GameData::load(std::path::Path::new(&dir)).unwrap();
-        let nav = NavMap::new(file);
+        let nav = NavMap::new(file).with_geo(Some(geo_of(&dir)));
         nav.load_all();
         let started = std::time::Instant::now();
-        let graph = AirGraph::new(nav.landing_spots(SPOT_CELL, SPOT_CELL_Z));
+        assert!(nav.walls().is_some());
+        eprintln!("walls: {} ms", started.elapsed().as_millis());
+        let started = std::time::Instant::now();
+        let graph = AirGraph::new(open_spots(&nav));
         eprintln!("{} landing spots ({} ms), {} shields", graph.len(), started.elapsed().as_millis(), shields.len());
         assert!(graph.len() > 500);
         // every fortress Balaur-held: all shields are deadly
         let shields: Vec<&aion_nav::Shield> = shields.iter().collect();
         let t = &data.travel;
-        let clear = |a: [f32; 3], b: [f32; 3]| shields.iter().all(|s| !s.crossed_by(a, b));
+        // (and under siege: their gates stand)
+        let gates = data.siege.fortresses.values().flat_map(|f| f.sets.values()).flat_map(|s| &s.gates).filter_map(|g| g.static_id).collect();
+        let sky = Sky { shields: shields.clone(), walls: nav.walls(), gates };
+        let clear = |a: [f32; 3], b: [f32; 3]| sky.clear(a, b);
         for (race, name, landing) in [(QuestRace::Elyos, "Teminon", 35u32), (QuestRace::Asmodians, "Primum", 38)] {
             let l = t.teleport_locations[&landing];
             let here = [l.x, l.y, l.z];
@@ -522,7 +772,7 @@ mod tests {
                     let mut starts = vec![(here, 0.0)];
                     starts.extend(rides.iter().map(|r| (xyz(r.end), 60.0 + r.seconds + TELEPORT_SECS)));
                     let started = std::time::Instant::now();
-                    let trip = plan_flights(t, map, &graph, &shields, &starts, xyz(spot), BASE_FLY_TIME, speed);
+                    let trip = plan_flights(t, map, &graph, clear, &starts, xyz(spot), BASE_FLY_TIME, speed);
                     let ms = started.elapsed().as_millis();
                     let Some(trip) = trip else { panic!("{name} -> {fort} at {speed} m/s: no way ({ms} ms)") };
                     eprintln!(
@@ -543,6 +793,7 @@ mod tests {
                         let corners: Vec<[f32; 3]> = c.iter().map(|p| xyz(*p)).collect();
                         assert!(aion_nav::query::path_len(prev, &corners) / speed + FP_MARGIN <= BASE_FLY_TIME as f32);
                         assert!(shields.iter().all(|s| !s.crossed_by_path([prev[0], prev[1], prev[2] + 1.0], &corners)));
+                        assert_eq!(runs_into(&sky, [prev[0], prev[1], prev[2] + 1.0], &corners), None, "{name} -> {fort}: leg {i}");
                         assert!(nav.snap(*stop).is_some(), "{name} -> {fort}: landing {stop:?} is off the navmesh");
                         prev = *stop;
                     }

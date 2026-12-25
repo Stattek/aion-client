@@ -13,6 +13,7 @@ pub mod raster;
 pub mod shields;
 pub mod stitch;
 pub mod store;
+pub mod walls;
 
 use std::path::PathBuf;
 
@@ -27,6 +28,7 @@ pub use query::{NavMap, NavRegistry};
 pub use raster::Terrain;
 pub use shields::Shield;
 pub use store::NavFile;
+pub use walls::Walls;
 
 #[derive(Debug, Error)]
 pub enum NavError {

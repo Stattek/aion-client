@@ -1369,7 +1369,7 @@ Bot behaviour still to build, in order.
     7. **Out of the hall again** (first live run, logs/aion-bots-20261224-212123.log, 1141): the Asmodians left gate 0 after 10 deaths and broke gate 1. In the
        hall they were within 60 m of gate 0, took themselves for standing at the gate they had left, and flew to gate 1, through the walls,
        every 30 s (28 of them, about 300 drops in 8 min). Only from outside is one at a gate now (`at_gate`), and who is inside doesn't go
-       back out for the landing place (`inside_fortress`). Flights know shields, but still not walls.
+       back out for the landing place (`inside_fortress`). Flights know walls since 57.
     8. **The open gate** (second live run, logs/aion-bots-20261224-215804.log): gate 1 of 1141 was broken, the Elyos went in, and the Asmodians hit gate 0 for
        minutes. Which gates are broken is shared by all bots now, of both races (`watch_gates`: 5 s within 50 m of its place without seeing it),
        and an open one goes before all others; who is at another one leaves it, unless it has 20 % or less left. No walk to a gate leads
@@ -1398,3 +1398,22 @@ Bot behaviour still to build, in order.
     Live checks: `enemy area attack` with its `decision`, `area attack landed` (`hit`, `lost_percent`, `died`); no 1300107 after Soothing Counterpoint; `group heal` with
     `in_group=false`; `buff for another player`, and few `didn't show`; how long bots live at the boss (22 to 27 s then) and its lowest HP.
     Open: whether tanks hold it (its 37 m reach hits everyone); casters standing idle with nothing ready; the HP we assume for players outside our group.
+57. **The bugs of the first won siege** (logs/aion-bots-20261224-235016.log, 1141, the Elyos took it at 06:04). Built (NOT live-tested):
+    1. **Kisk first** (`kisk.rs`, `siege.rs`): 22 of 87 were bound to one; 29 of 31 who came back at a kisk fought again before the end, 4 of 46 others. Who
+       carries one places it before the gate (tries for 45 s, helps nobody against guards before), the rest of the group waits where it lands, 90 s a
+       siege at most and only while a member brings one. 150 m to one that stands. After a death far away one is bought by the way (Morheim's
+       merchant stands by the portal). Not when a player leads.
+    2. **Refused buffs** (`buffs.rs`): a refusal (out of sight, too far) keeps only that bot off the target, for 5 s, not all buffers for 1 to 30 min.
+    3. **Heals into walls** (`group.rs`, 118 of about 1,000): refused for sight, a target is left to others until one of the two moved 5 m (20 s at most).
+       Healers stand where most of the group is in range (`better_place`), and go after one out of reach only when nobody in reach needs them.
+    4. **Melee at bosses** (`dodge.rs`, `stance.rs`, `combat.rs`): defensive buffs are saved for areas nobody next to the target gets out of, matched to
+       the attack: evasion, magic resistance, else a general one. 17553, 17991 and 17994 are physical and can be evaded. Assassins, Chanters and
+       Aethertechs go in only with HP for two of them, else they wait outside to be healed, 20 s at most.
+    5. **A lost fortress** (`leave_lost_fortress`): out at once, Return or Escape first, else on foot or by air.
+    6. **Flights through walls** (`aion-nav/walls.rs`, `airways.rs`): the server's collision meshes are read at run time (`AION_GEO`, else the submodule).
+       Of 204 legs of that run flown again in a copy of the planner, 170 went through something solid. Glides went through floors too.
+    7. `killed by` names the area attack (`area=`) and its caster; 30 deaths said "nothing hit us lately".
+    Live checks: `waiting for our group's kisk` and why it ends; `bound to a kisk` (22 of 87); `heal refused`; `sheltering from an area attack` (`kind`); how
+    long melee bots are out (`stepping out of its areas`, `going back in`); `the fortress is lost`, deaths after the end; `taking off` with its corners.
+    Open: nobody flies out of the hall of 1141 any more: without Return or Escape bots stay there and defend themselves. Trips across Reshanta take longer round
+    the rock. Doors and houses don't stop flights. "Last stretch straight" walks aren't checked. Low-level melee have few defensive skills for bosses.

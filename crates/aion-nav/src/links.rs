@@ -9,7 +9,7 @@
 //! few probes, since a leap is only looked for when walking failed and its ends are checked.
 //!
 //! The server (`PlayerMoveController`) takes fall damage only beyond 10 m (lethal from 50 m) and
-//! none while gliding; it doesn't check jumps against the terrain.
+//! none while gliding; it doesn't check jumps against anything solid, so we do (`walls`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -213,6 +213,8 @@ impl NavMap {
     /// without ceilings). Seen 2026-11-27: a "drop" off Pandaemonium's arena floor to the
     /// underside of a stair 8 m under that same floor; a signboard by the edge had eroded the
     /// floor's polygons away over the landing, so only the ceiling shows it.
+    /// And with the geodata at hand, whatever else is solid on the way ([`crate::Walls`]): 48 of the 79
+    /// leaps off pieces that lead nowhere in the logs to 2026-12-25 went through a floor or wall.
     pub fn through_floor(&self, from: [f32; 3], to: [f32; 3]) -> bool {
         let (lo, hi, room) = if to[2] < from[2] { (to, from, FALL_ROOM) } else { (from, to, JUMP_ROOM) };
         if self.ceiling(lo).is_some_and(|c| c < hi[2] + room) {
@@ -222,7 +224,7 @@ impl NavMap {
         if top > bottom && self.sample_between(lo[0], lo[1], bottom, top).is_some() {
             return true;
         }
-        to[2] < from[2] && hi[2] - lo[2] >= CEILING_SEEN && self.narrow_opening(lo, hi[2])
+        (to[2] < from[2] && hi[2] - lo[2] >= CEILING_SEEN && self.narrow_opening(lo, hi[2])) || self.walls().is_some_and(|w| w.leap_blocked(from, to, &[]))
     }
 
     /// Whether the navmesh at height `level` lies close by on two opposite sides of `at` (within

@@ -4,14 +4,21 @@
 //! from the edge of their range, apart from one another, so that an area attack hits few and
 //! leaves time to get out (`dodge`). At Sulfur's boss (2026-12-25) most died of its normal hits,
 //! one after another: nobody held it.
+//!
+//! Melee bots stay next to it all the same, where nobody gets out of its big areas in time: other
+//! than the tanks they go in only with the HP for two of them, else they wait outside until healed
+//! (`step_out_tick`).
 
 use std::time::{Duration, Instant};
 
 use aion_client::combat::Hate;
+use aion_client::{ClientError, Session};
 use aion_proto::game::types::Position;
+use tracing::debug;
 
+use super::aggro::TARGETED_FRESH;
 use super::pulls::{role_of, Role, Toughness};
-use super::Bot;
+use super::{Bot, Goal, State};
 
 /// A tank this near a foe can hold it.
 const TANK_NEAR: f32 = 30.0;
@@ -29,10 +36,49 @@ const DETOUR: f32 = 1.6;
 /// An attack that reaches from here ready within this: no stepping closer for a shorter one.
 pub(super) const WAIT_FOR_RANGED: Duration = Duration::from_millis(2500);
 
+/// Waiting outside a foe's areas: back in from this share of our HP at the latest, however hard
+/// they hit, and out again only this much below what we went in with.
+const NEARLY_FULL: f32 = 0.9;
+const HP_GAP: f32 = 0.1;
+/// Nobody waits outside for longer; whoever goes in unhealed then stays in this long.
+const OUT_AT_MOST: Duration = Duration::from_secs(20);
+const STAY_IN: Duration = Duration::from_secs(30);
+/// On the way in with too little HP: we stop this far (m) before the areas.
+const STOP_BEFORE: f32 = 4.0;
+/// No other look for a way out, or a better place outside, within this.
+const LOOK_AGAIN: Duration = Duration::from_secs(2);
+/// Waiting outside below this HP (%): our own heals.
+const HEAL_BELOW: u32 = 50;
+
 #[derive(Debug, Default)]
 pub(super) struct Stance {
     /// The tough foe we are at, and since when.
     foe: Option<(u32, Instant)>,
+    /// Out of a foe's areas until healed.
+    pub(super) out: Option<Out>,
+    /// We waited long enough: in until then, whatever our HP.
+    stay_in: Option<Instant>,
+    /// The last look for a way out.
+    looked: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Out {
+    /// Whom we fought.
+    back: u32,
+    since: Instant,
+}
+
+/// Melee bots other than tanks: those that wait outside while they are short of HP.
+pub(super) fn waits_outside(class: u32) -> bool {
+    !super::ranged_class(class) && role_of(class) == Role::Other
+}
+
+/// The share of our HP to go in with, and the one to step out below, when an area takes `share`:
+/// enough for two of them, or nearly all we have if we can't survive two at all.
+pub(super) fn hp_needed(share: f32) -> (f32, f32) {
+    let out = (2.0 * share).min(NEARLY_FULL - HP_GAP);
+    (out + HP_GAP, out)
 }
 
 /// The first spot around `foe`, `range` from it, with nobody within `apart`: straight ahead first,
@@ -104,6 +150,97 @@ impl Bot<'_> {
         !self.foe_target(id).is_some_and(|t| self.is_tank(t))
     }
 
+    /// Every step on our feet, after `dodge_areas`: a melee bot that isn't a tank waits out of reach
+    /// of a foe's big areas while it wouldn't survive two of them. True when it took the turn.
+    pub(super) fn step_out_tick(&mut self, s: &Session) -> Result<bool, ClientError> {
+        let now = Instant::now();
+        if let Some(out) = self.stance.out {
+            return self.stay_out(s, out, now);
+        }
+        if !waits_outside(self.class_now()) || !self.free_to_dodge() || self.stance.stay_in.is_some_and(|t| now < t) {
+            return Ok(false);
+        }
+        let Some(back) = self.fought() else { return Ok(false) };
+        let Some(foe) = self.area_foe() else { return Ok(false) };
+        // (one of them on us comes along: we would only bring it to the healers)
+        if self.world.targeting_me(TARGETED_FRESH).next().is_some() || self.stance.looked.is_some_and(|t| now < t + LOOK_AGAIN) {
+            return Ok(false);
+        }
+        let hp = self.world.stats.hp as f32 / self.world.stats.max_hp.max(1) as f32;
+        let inside = self.in_reach_of_areas(&foe, 0.0);
+        let (enter, leave) = hp_needed(foe.share);
+        let needed = if inside { leave } else { enter };
+        if hp >= needed {
+            return Ok(false);
+        }
+        if inside {
+            self.stance.looked = Some(now);
+            let Some(way) = self.way_clear_of(&foe) else { return Ok(false) };
+            let here = self.here();
+            self.walk_off(s, here, &way, now + OUT_AT_MOST)?;
+        } else if self.in_reach_of_areas(&foe, STOP_BEFORE) {
+            self.stop_moving(s)?;
+            self.state = State::Idle { until: now + OUT_AT_MOST };
+        } else {
+            return Ok(false); // still far off
+        }
+        debug!(foe = foe.id, npc = foe.npc, inside, hp = self.world.stats.hp, hp_percent = self.world.hp_percent(), area_percent = (foe.share * 100.0) as u32, back_from = (enter * 100.0) as u32, "stepping out of its areas until healed");
+        self.stance.out = Some(Out { back, since: now });
+        Ok(true)
+    }
+
+    /// Outside, or on the way there: until healed, for `OUT_AT_MOST`, or until something is on us.
+    fn stay_out(&mut self, s: &Session, out: Out, now: Instant) -> Result<bool, ClientError> {
+        let ours = matches!(self.state, State::Idle { .. } | State::Moving { goal: Goal::Dodge { .. }, .. });
+        let chased = self.world.targeting_me(TARGETED_FRESH).next().is_some();
+        let foe = self.area_foe().filter(|_| ours && !chased && self.free_to_dodge());
+        let Some(foe) = foe else {
+            debug!(ours, chased, "no longer waiting outside its areas");
+            self.stance.out = None;
+            // (not idle for as long as we meant to wait)
+            if ours {
+                self.stop_moving(s)?;
+                self.state = State::Idle { until: now };
+            }
+            return Ok(false);
+        };
+        let hp = self.world.stats.hp as f32 / self.world.stats.max_hp.max(1) as f32;
+        let late = now >= out.since + OUT_AT_MOST;
+        if hp >= hp_needed(foe.share).0 || late {
+            debug!(foe = foe.id, npc = foe.npc, hp = self.world.stats.hp, hp_percent = self.world.hp_percent(), late, waited_s = now.duration_since(out.since).as_secs(), "going back in");
+            self.stance.out = None;
+            self.stance.stay_in = late.then_some(now + STAY_IN);
+            self.stop_moving(s)?;
+            self.state = State::Idle { until: now };
+            let alive = |id: u32| self.world.npcs.get(&id).filter(|n| !n.dead).map(|n| (id, n.position));
+            let back = alive(out.back).or_else(|| alive(foe.id));
+            if let Some((id, at)) = back {
+                self.engage(s, id, at)?;
+            }
+            return Ok(true);
+        }
+        let until = out.since + OUT_AT_MOST;
+        if self.keep_walking(s, until)? {
+            return Ok(true);
+        }
+        // (its target moved, and its areas with it)
+        if self.in_reach_of_areas(&foe, 0.0) && self.stance.looked.is_none_or(|t| now >= t + LOOK_AGAIN) {
+            self.stance.looked = Some(now);
+            if let Some(way) = self.way_clear_of(&foe) {
+                let here = self.here();
+                self.walk_off(s, here, &way, until)?;
+                return Ok(true);
+            }
+        }
+        if self.consumable_step(s)? || self.try_heal_group(s)? || (self.world.hp_percent() < HEAL_BELOW && self.try_skill(s, None)?) {
+            return Ok(true);
+        }
+        if !self.skills.as_ref().is_some_and(|b| b.busy()) {
+            self.sit_down(s)?;
+        }
+        Ok(true)
+    }
+
     /// Where to stand against a tough foe at `foe`, `range` from it: apart from the others.
     /// `None`: straight at it, like against anything else (tanks too).
     pub(super) fn spread_spot(&self, id: u32, foe: Position, range: f32) -> Option<Position> {
@@ -138,6 +275,17 @@ mod tests {
 
     fn at(x: f32, y: f32) -> Position {
         Position { x, y, z: 0.0, heading: 0 }
+    }
+
+    /// Two hits' worth to stay in, some more to go in, never more than nearly full.
+    #[test]
+    fn hp_for_two_areas() {
+        let close = |(a, b): (f32, f32), (c, d): (f32, f32)| (a - c).abs() < 1e-4 && (b - d).abs() < 1e-4;
+        assert!(close(hp_needed(0.3), (0.7, 0.6)));
+        assert!(close(hp_needed(0.45), (0.9, 0.8)));
+        assert!(close(hp_needed(0.8), (0.9, 0.8)), "two would kill us whatever we have");
+        // Assassin, Chanter, Aethertech; not Gladiator, Templar, Ranger, Cleric
+        assert!([4, 11, 13].into_iter().all(waits_outside) && ![1, 2, 5, 10].into_iter().any(waits_outside));
     }
 
     /// Straight ahead when free, beside whoever stands there, nowhere when nothing is left.

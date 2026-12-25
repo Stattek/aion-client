@@ -183,11 +183,37 @@ const HEAL_REACH_OTHERS: f32 = 30.0;
 const HEAL_ALL_NEAR: f32 = 40.0;
 /// The next hit of a tough foe on its target comes within this.
 const NEXT_HIT: Duration = Duration::from_millis(2000);
-/// The server refused a heal (no line of sight, too far): that target waits this long.
+/// The server refused a heal (not for sight or range: `Blocked`) or didn't answer: that target waits
+/// this long.
 const HEAL_REFUSED_SKIP: Duration = Duration::from_secs(3);
+/// A heal refused for no line of sight: that target is left to others until it or we moved this far
+/// (2026-12-25: 118 of about 1 000 heals went into walls, from the same spot every 4 s) …
+const BLOCKED_MOVED: f32 = 5.0;
+/// … one refused as too far until it is this much nearer, either no longer than this.
+const BLOCKED_NEARER: f32 = 2.0;
+const BLOCKED_MOST: Duration = Duration::from_secs(20);
+/// Our heals reach this far when the data doesn't say; members this much nearer count as in range of
+/// a spot (they move).
+const HEAL_RANGE: f32 = 25.0;
+const RANGE_MARGIN: f32 = 2.0;
+/// Members this near belong to the fight.
+const TEAM_NEAR: f32 = 50.0;
+/// How often a healer looks for a better place or for someone out of reach (paths cost time), and
+/// changes its place at most.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
+const PLACE_EVERY: Duration = Duration::from_secs(5);
+/// Places around the foe: every so many degrees, this far from others (as `stance`), so many of the
+/// best looked at on the navmesh.
+const PLACE_TURN: f32 = 20.0;
+const PLACE_APART: f32 = 6.0;
+const PLACES_CHECKED: usize = 4;
+/// No longer walks than this to heal.
+const HEAL_WALK_MOST: f32 = 40.0;
+/// Kept from an area attack that is coming.
+const AREA_MARGIN: f32 = 2.0;
 /// No answer to a cast this long after it should have landed: there won't be one (`SkillBook::tick`).
 const HEAL_ANSWER: Duration = Duration::from_millis(3500);
-/// Too far for a heal: this near next time.
+/// Going after someone too far for a heal: this near.
 const HEAL_STEP_TO: f32 = 18.0;
 /// Bards sing for mana under this (%), their own first.
 const SONG_BELOW_MP: u32 = 60;
@@ -243,11 +269,98 @@ struct SentHeal {
 #[derive(Debug, Default)]
 struct HealPlan {
     last: Option<SentHeal>,
-    /// Someone about to die whom our heal didn't reach: closer to them, to within so many metres.
-    closer: Option<(u32, f32, Instant)>,
+    /// Whom our heals didn't reach from here.
+    blocked: HashMap<u32, Blocked>,
+    /// Walking to a spot from which we reach that one.
+    after: Option<(u32, Position)>,
+    /// When we last looked where to go, and last changed our place in a fight.
+    looked: Option<Instant>,
+    moved: Option<Instant>,
     /// Sitting in a fight for mana, since; and when we last got up from that.
     resting: Option<Instant>,
     rested: Option<Instant>,
+}
+
+/// Someone a heal of ours didn't reach: no use trying again before something changes.
+#[derive(Debug, Clone, Copy)]
+struct Blocked {
+    /// No line of sight, else too far.
+    sight: bool,
+    /// Where we and they were then.
+    from: Position,
+    at: Position,
+    until: Instant,
+}
+
+impl Blocked {
+    /// Whether to try again, with us at `me` and them at `at` now.
+    fn over(&self, me: &Position, at: Option<&Position>, now: Instant) -> bool {
+        now >= self.until
+            || if self.sight {
+                me.distance(&self.from) >= BLOCKED_MOVED || at.is_some_and(|at| at.distance(&self.at) >= BLOCKED_MOVED)
+            } else {
+                at.is_some_and(|at| at.distance(me) + BLOCKED_NEARER <= self.at.distance(&self.from))
+            }
+    }
+}
+
+/// A member of our group, as a healer looking for a place sees it.
+#[derive(Debug, Clone, Copy)]
+struct Mate {
+    at: Position,
+    /// Out of sight from there.
+    hidden: Option<Position>,
+}
+
+/// How many of `team` a healer at `p` reaches with heals of `range`. Those hidden from a spot are
+/// from all around it.
+fn in_healing_range(team: &[Mate], p: &Position, range: f32) -> usize {
+    team.iter().filter(|m| m.at.distance(p) <= range - RANGE_MARGIN && m.hidden.is_none_or(|h| h.distance(p) >= BLOCKED_MOVED)).count()
+}
+
+/// Whether a healer who has `here` members in range changes its place for one with `there`.
+fn clearly_better(here: usize, there: usize) -> bool {
+    there >= here + 2 || (here <= 1 && there > here)
+}
+
+/// Whether a healer with `reached` members in range still has most of its group (`all` near) there.
+fn keeps_most(reached: usize, all: usize) -> bool {
+    all == 0 || reached * 2 > all
+}
+
+/// The spots `range` from `foe` other than ours at `me`, to either side.
+fn ring(foe: Position, me: Position, range: f32) -> impl Iterator<Item = Position> {
+    let base = (me.y - foe.y).atan2(me.x - foe.x);
+    let most = (180.0 / PLACE_TURN) as i32;
+    (1 - most..=most).filter(|k| *k != 0).map(move |k| {
+        let a = base + (k as f32 * PLACE_TURN).to_radians();
+        Position { x: foe.x + range * a.cos(), y: foe.y + range * a.sin(), z: foe.z, heading: 0 }
+    })
+}
+
+/// Points a metre apart on the way from `from` along `corners`, the last one included, with how far
+/// it is to each.
+fn along(from: &Position, corners: &[[f32; 3]]) -> Vec<(Position, f32)> {
+    let mut points = Vec::new();
+    let (mut last, mut walked) = (*from, 0.0);
+    for &[x, y, z] in corners {
+        let corner = Position { x, y, z, heading: 0 };
+        let d = last.distance(&corner);
+        let steps = d.ceil().max(1.0);
+        for k in 1..=steps as u32 {
+            let part = k as f32 / steps;
+            let p = Position { x: last.x + (x - last.x) * part, y: last.y + (y - last.y) * part, z: last.z + (z - last.z) * part, heading: 0 };
+            points.push((p, walked + d * part));
+        }
+        walked += d;
+        last = corner;
+    }
+    points
+}
+
+/// Whether anyone in `range` of us (we included) that our heals get to needs one.
+fn needed_here(turns: &[Patient], range: f32, blocked: impl Fn(u32) -> bool) -> bool {
+    turns.iter().any(|p| p.distance <= range && !blocked(p.id))
 }
 
 /// Someone who may need a heal (`Bot::patients`).
@@ -272,6 +385,9 @@ struct Patient {
     healer: bool,
     /// A dangerous area attack lands on it then, if it stays where it is.
     area: Option<Duration>,
+    /// Healed below this HP (%) instead of `HEAL_BELOW`: it goes back to a boss only from there on
+    /// (`stance::hp_needed`).
+    heal_below: Option<u32>,
 }
 
 impl Patient {
@@ -283,6 +399,11 @@ impl Patient {
             _ => HEAL_URGENT,
         };
         self.hp < limit || (self.area.is_some() && self.hp <= AREA_KILLS)
+    }
+
+    /// Losing HP, or about to.
+    fn in_a_fight(&self) -> bool {
+        self.damage > 0 || self.foe || self.by_player || self.area.is_some()
     }
 
     /// Its turn, lowest first: ourselves close to dying (a dead healer heals nobody), others about to
@@ -297,7 +418,7 @@ impl Patient {
             Some(3)
         } else if self.healer && hp < HEAL_HEALER_BELOW {
             Some(4)
-        } else if hp < HEAL_BELOW {
+        } else if hp < self.heal_below.unwrap_or(HEAL_BELOW) {
             Some(5)
         } else {
             None
@@ -1062,7 +1183,9 @@ impl Bot<'_> {
                 if !self.can_fly_at(stop) {
                     return Ok(false);
                 }
-                self.fly_through(s, &[stop], Goal::Follow)?;
+                // (round walls and rock)
+                let Some(way) = self.air_way(at, stop) else { return Ok(false) };
+                self.fly_through(s, &way, Goal::Follow)?;
             }
         }
         Ok(true)
@@ -2320,8 +2443,15 @@ impl Bot<'_> {
     /// last 10 s, what had turned on us, and where the group was. (Of the 92 level 40+ deaths of
     /// 2026-12-22 the log said how far the leader was for 15.) `killer`: what hit us last, if
     /// it was lately. Before anything about the fight is cleared.
-    pub(super) fn log_death(&self, killer: Option<u32>) {
+    /// `area`: the area attack (caster, skill) that landed on us just now. The server names only its
+    /// first target, so for all others nothing had hit us (30 deaths of 2026-12-25).
+    pub(super) fn log_death(&self, killer: Option<u32>, area: Option<(u32, u16)>) {
         let now = Instant::now();
+        let killer = area.map(|(caster, _)| caster).or(killer);
+        let area = area.map(|(_, skill)| {
+            let name = self.travel.as_ref().and_then(|t| t.data.skills.get(skill)).map_or("?", |t| t.name.as_str());
+            format!("{name}({skill})")
+        });
         let here = self.world.position;
         let mut ids: Vec<u32> = self.world.targeting_me(DEATH_ATTACKERS).map(|n| n.info.object_id).collect();
         ids.extend(killer.filter(|k| !ids.contains(k)));
@@ -2358,7 +2488,7 @@ impl Bot<'_> {
         let lost = self.world.recent_damage();
         // (`killed by killer=<id>`: the run scripts look for it)
         if let Some(killer) = killer {
-            debug!(killer, level, max_hp, mp, lost_10s = lost, hits, ?attackers, group, nearest_m = ?nearest.map(|d| d as i32), helpers, healer, ?members, map, ?at, "killed by");
+            debug!(killer, area, level, max_hp, mp, lost_10s = lost, hits, ?attackers, group, nearest_m = ?nearest.map(|d| d as i32), helpers, healer, ?members, map, ?at, "killed by");
         } else {
             debug!(level, max_hp, mp, lost_10s = lost, hits, ?attackers, group, nearest_m = ?nearest.map(|d| d as i32), helpers, healer, ?members, map, ?at, "died, nothing hit us lately");
         }
@@ -2403,7 +2533,8 @@ impl Bot<'_> {
     }
 
     /// The server refused our last cast: whether that was a heal or a mana song, which says nothing
-    /// about the enemy we fight. Its target waits a little, and we go closer to one about to die.
+    /// about the enemy we fight. One it didn't reach is left to others until something changed
+    /// (`Blocked`).
     pub(super) fn heal_refused(&mut self, reason: Refusal) -> bool {
         let Some(h) = self.group_plan.heal.last.take().filter(|h| h.sent.elapsed() < h.cast + HEAL_ANSWER) else {
             return false;
@@ -2413,11 +2544,12 @@ impl Bot<'_> {
         if h.target == self.world.me || !matches!(reason, Refusal::Obstacle | Refusal::TooFar | Refusal::InvalidTarget) {
             return true;
         }
-        self.skip_heals_for(h.target);
-        if h.urgent && reason != Refusal::InvalidTarget {
-            let away = self.world.friends.get(&h.target).map_or(HEAL_STEP_TO, |f| f.position.distance(&self.world.position));
-            let stop = if reason == Refusal::TooFar { HEAL_STEP_TO.min(away * 0.8) } else { away * 0.5 };
-            self.group_plan.heal.closer = Some((h.target, stop, Instant::now()));
+        match self.world.position_of(h.target).filter(|_| reason != Refusal::InvalidTarget) {
+            Some(at) => {
+                let b = Blocked { sight: reason == Refusal::Obstacle, from: self.world.position, at, until: Instant::now() + BLOCKED_MOST };
+                self.group_plan.heal.blocked.insert(h.target, b);
+            }
+            None => self.skip_heals_for(h.target),
         }
         true
     }
@@ -2538,7 +2670,10 @@ impl Bot<'_> {
             hurt.retain(|p| p.member);
         }
         let puller = self.puller();
+        // (melee bots wait outside its areas until they have HP for two)
+        let wanted = self.area_foe().map(|f| ((super::stance::hp_needed(f.share).0 * 100.0).round() as u32).max(HEAL_BELOW));
         for p in &mut hurt {
+            p.heal_below = wanted.filter(|_| self.world.friends.get(&p.id).is_some_and(|f| super::stance::waits_outside(f.class_id)));
             p.foe = victims.contains(&p.id);
             p.tank = puller.is_some_and(|t| t == p.id && members.is_some_and(|m| !m.is_empty())) || ((p.damage > 0 || p.foe) && self.is_tank(p.id));
             p.area = self.area_hits_soon(p.id);
@@ -2564,19 +2699,36 @@ impl Bot<'_> {
         // heals that don't raise a target's HP (a chanter healed itself 2 646 times at 52-74 %
         // in 2 h, 2026-11-22), or that were refused: leave that target a while
         self.heal_skip.retain(|_, until| now < *until);
+        let (here, world) = (self.world.position, &self.world);
+        self.group_plan.heal.blocked.retain(|id, b| !b.over(&here, world.position_of(*id).as_ref(), now));
         let mut turns = heal_order(self.patients());
         let urgent = turns.iter().any(|p| p.dying());
-        if self.step_closer(s, &turns, now)? {
-            return Ok(true);
-        }
+        let me_dying = turns.iter().any(|p| p.me && p.dying());
         turns.retain(|p| !self.heal_skip.contains_key(&p.id));
+        let range = self.heal_range();
+        let walking = self.still_after(s, &turns, range)?;
         // (sitting in a fight: up only for someone about to die)
-        if self.group_plan.heal.resting.is_some() {
-            turns.retain(|p| p.dying());
+        let resting = self.group_plan.heal.resting.is_some();
+        let blocked = &self.group_plan.heal.blocked;
+        let open: Vec<Patient> = turns.iter().filter(|p| !blocked.contains_key(&p.id) && (!resting || p.dying())).cloned().collect();
+        let looks = !walking && !me_dying && self.group_plan.heal.looked.is_none_or(|t| now.duration_since(t) >= LOOK_EVERY);
+        if looks {
+            self.group_plan.heal.looked = Some(now);
+            // (before the heals: in a long fight there is always someone to heal)
+            if !resting && !open.iter().any(|p| p.dying() && p.distance <= range) && self.better_place(s, range, now)? {
+                return Ok(true);
+            }
         }
         // the most needy one our heals reach and nobody else is healing: one out of range (heals
         // reach 25 m, members count to 40 m) doesn't stop every heal, ours included (TODO 34.8)
-        let Some((p, choice, amount)) = self.next_heal(&turns) else {
+        let Some((p, choice, amount)) = self.next_heal(&open) else {
+            if walking {
+                return Ok(false);
+            }
+            if looks && self.go_after(s, &turns, range)? {
+                self.end_fight_rest(now);
+                return Ok(true);
+            }
             if urgent {
                 self.end_fight_rest(now);
                 return Ok(false);
@@ -2652,17 +2804,163 @@ impl Bot<'_> {
         })
     }
 
-    /// Our last heal didn't reach someone about to die: closer to them, unless we are close to dying too.
-    fn step_closer(&mut self, s: &Session, turns: &[Patient], now: Instant) -> Result<bool, ClientError> {
-        let Some((id, stop, at)) = self.group_plan.heal.closer.take() else { return Ok(false) };
-        if now.duration_since(at) > HEAL_REFUSED_SKIP || self.world.flying || turns.iter().any(|p| p.me && p.dying()) {
+    /// How far our heals reach.
+    fn heal_range(&self) -> f32 {
+        let heals = self.skills.iter().flat_map(|b| b.known()).filter(|t| t.is_friend_heal());
+        heals.map(|t| t.range.unwrap_or(HEAL_RANGE)).reduce(f32::max).unwrap_or(HEAL_RANGE)
+    }
+
+    /// The members of our group on this map, alive and near `at`.
+    fn team_near(&self, at: &Position) -> Vec<Mate> {
+        let w = &self.world;
+        let members = w.group.iter().flat_map(|g| g.members.values());
+        members
+            .filter(|m| m.online && m.info.hp > 0 && m.info.map_id == w.world_id)
+            .map(|m| {
+                let id = m.info.object_id;
+                let hidden = self.group_plan.heal.blocked.get(&id).filter(|b| b.sight).map(|b| b.from);
+                Mate { at: w.friends.get(&id).map_or(m.info.position, |f| f.position), hidden }
+            })
+            .filter(|m| m.at.distance(at) <= TEAM_NEAR)
+            .collect()
+    }
+
+    /// Whether an enemy's area attack is coming down at `p` or close to it, however it is shaped.
+    fn area_coming_at(&self, p: &Position) -> bool {
+        let Some(t) = self.travel.as_ref() else { return false };
+        self.world.enemy_casts_now().any(|c| {
+            let skill = t.data.skills.get(c.skill_id).filter(|k| matches!(k.target_relation.as_str(), "ENEMY" | "ALL"));
+            let Some(shape) = skill.and_then(|k| k.shape) else { return false };
+            let around = [Some(c.caster), c.target];
+            around.into_iter().flatten().filter_map(|id| self.world.position_of(id)).any(|at| at.distance(p) <= shape.radius.max(shape.dist) + AREA_MARGIN)
+        })
+    }
+
+    /// Whether going to `p` brings us near an aggressive monster that has no fight yet.
+    fn wakes_monsters(&self, p: &Position) -> bool {
+        self.world.npcs.values().any(|n| {
+            let near = || self.reach_of(n) + 1.0;
+            n.info.creature_type == 8
+                && !n.dead
+                && n.position.distance(p) <= near()
+                && n.position.distance(&self.world.position) > near()
+                && self.foe_target(n.info.object_id).is_none()
+        })
+    }
+
+    /// In a tough fight: to the spot at our distance from the foe with the most of our group in
+    /// healing range, when it is clearly better than here. (No line of sight in the navmesh: whoever
+    /// we were refused from here counts as out of sight.) True when we set out.
+    fn better_place(&mut self, s: &Session, range: f32, now: Instant) -> Result<bool, ClientError> {
+        let State::Attacking { target, .. } = self.state else { return Ok(false) };
+        if self.world.flying || self.group_plan.heal.moved.is_some_and(|t| now.duration_since(t) < PLACE_EVERY) || self.area_hits_soon(self.world.me).is_some() {
             return Ok(false);
         }
-        let Some(p) = turns.iter().find(|p| p.id == id && p.dying()) else { return Ok(false) };
-        debug!(target = id, name = %BotName(self.name_of(id)), distance = p.distance, stop, "closer, to heal it");
+        let Some((stance, _)) = self.healer_stance_at(target) else { return Ok(false) };
+        let Some(foe) = self.world.npcs.get(&target).filter(|n| !n.dead).map(|n| n.position) else { return Ok(false) };
+        let me = self.world.position;
+        let team = self.team_near(&foe);
+        let here = in_healing_range(&team, &me, range);
+        if here == team.len() {
+            return Ok(false);
+        }
+        let Some(nav) = self.nav_map() else { return Ok(false) };
+        let others: Vec<Position> = self.world.friends.values().filter(|f| !f.dead).map(|f| f.position).collect();
+        let mut spots: Vec<(usize, f32, Position)> = ring(foe, me, stance)
+            .filter_map(|p| {
+                let z = nav.ground_z(p.x, p.y, p.z).filter(|z| (z - foe.z).abs() < 6.0)?;
+                let p = Position { z, ..p };
+                let there = in_healing_range(&team, &p, range);
+                let fits = clearly_better(here, there) && !others.iter().any(|o| o.distance(&p) < PLACE_APART) && !self.wakes_monsters(&p);
+                fits.then(|| (there, p.distance(&me), p))
+            })
+            .collect();
+        spots.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.total_cmp(&b.1)));
+        for (there, straight, spot) in spots.into_iter().take(PLACES_CHECKED) {
+            let to = [spot.x, spot.y, spot.z];
+            let Some(way) = nav.find_path([me.x, me.y, me.z], to) else { continue };
+            // (a long way round to the foe: a wall between, as in `spread_spot`)
+            let Some(back) = nav.find_path(to, [foe.x, foe.y, foe.z]) else { continue };
+            let long = super::path_len([me.x, me.y, me.z], &way) > (straight * 1.6).min(HEAL_WALK_MOST) || super::path_len(to, &back) > stance * 1.2 + 2.0;
+            if long || along(&me, &way).iter().any(|(p, _)| self.area_coming_at(p)) || self.route_blocked(me, &way) {
+                continue;
+            }
+            debug!(target, here, there, team = team.len(), walk = straight, "a better place to heal from");
+            self.group_plan.heal.moved = Some(now);
+            self.move_to(s, spot, 0.5, Goal::Attack(target))?;
+            if self.on_the_way() {
+                return Ok(true);
+            }
+            // (`move_to` gives a target up that it finds no way to)
+            self.blacklist.remove(&target);
+            return Ok(false);
+        }
+        Ok(false)
+    }
+
+    /// Whether we are walking to someone out of reach (`go_after`) and go on: no longer once anyone
+    /// in reach needs a heal, or that one doesn't.
+    fn still_after(&mut self, s: &Session, turns: &[Patient], range: f32) -> Result<bool, ClientError> {
+        let Some((id, spot)) = self.group_plan.heal.after else { return Ok(false) };
+        let on = matches!(&self.state, State::Moving { mover, goal: Goal::Rally } if mover.destination().distance(&spot) < 1.5);
+        let blocked = &self.group_plan.heal.blocked;
+        if on && turns.iter().any(|p| p.id == id) && !needed_here(turns, range, |id| blocked.contains_key(&id)) {
+            return Ok(true);
+        }
+        self.group_plan.heal.after = None;
+        if on {
+            self.stop_moving(s)?;
+            self.state = State::Idle { until: Instant::now() };
+        }
+        Ok(false)
+    }
+
+    /// Nobody in reach needs a heal: towards the first who does out of reach or sight, only as far
+    /// as most of our group stays in healing range. Outside a group only to someone about to die
+    /// whom a heal of ours didn't reach. True when we set out.
+    fn go_after(&mut self, s: &Session, turns: &[Patient], range: f32) -> Result<bool, ClientError> {
+        let free = match &self.state {
+            State::Idle { .. } | State::Attacking { .. } => true,
+            State::Moving { goal, .. } => matches!(goal, Goal::Attack(_) | Goal::Rally | Goal::Follow | Goal::Wander),
+            _ => false,
+        };
+        if !free || self.world.flying || self.area_hits_soon(self.world.me).is_some() {
+            return Ok(false);
+        }
+        let plan = &self.group_plan.heal;
+        let any_hurt = self.world.group.is_some() && plan.resting.is_none();
+        let blocked = |id: u32| plan.blocked.contains_key(&id);
+        if needed_here(turns, range, blocked) {
+            return Ok(false);
+        }
+        let wanted = |p: &&Patient| if any_hurt { p.dying() || p.in_a_fight() } else { p.dying() && (blocked(p.id) || self.world.group.is_some()) };
+        let Some(p) = turns.iter().find(wanted) else { return Ok(false) };
+        // (out of sight: nearer, and far enough from here to try again)
+        let sight = plan.blocked.get(&p.id).is_some_and(|b| b.sight);
+        let (stop, least) = if sight { (p.distance * 0.5, BLOCKED_MOVED + 0.5) } else { (HEAL_STEP_TO.min(p.distance * 0.8), BLOCKED_NEARER) };
+        let me = self.world.position;
+        let Some(nav) = self.nav_map() else { return Ok(false) };
+        let Some(way) = nav.find_path([me.x, me.y, me.z], [p.at.x, p.at.y, p.at.z]) else { return Ok(false) };
+        let points = along(&me, &way);
+        let Some(end) = points.iter().position(|(at, walked)| *walked >= least && at.distance(&p.at) <= stop) else { return Ok(false) };
+        let (spot, walk) = points[end];
+        let team = self.team_near(&me);
+        if walk > HEAL_WALK_MOST
+            || !keeps_most(in_healing_range(&team, &spot, range), team.len())
+            || points[..=end].iter().any(|(at, _)| self.area_coming_at(at))
+            || self.wakes_monsters(&spot)
+            || self.route_blocked(me, &way)
+        {
+            return Ok(false);
+        }
+        debug!(target = p.id, name = %BotName(self.name_of(p.id)), distance = p.distance, walk, sight, "nobody in reach needs a heal: closer to one out of reach");
         self.group_plan.to_meeting = false;
-        self.move_to(s, p.at, stop, Goal::Rally)?;
-        Ok(self.on_the_way())
+        self.move_to(s, spot, 0.5, Goal::Rally)?;
+        if self.on_the_way() {
+            self.group_plan.heal.after = Some((p.id, spot));
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// A Bard's mana song: for itself, else for the healer of the group (its members' mana is all
@@ -2681,7 +2979,7 @@ impl Bot<'_> {
                 .iter()
                 .flat_map(|g| g.members.values())
                 .filter(|m| m.online && m.info.hp > 0 && m.info.map_id == w.world_id && m.info.max_mp > 0 && heals(m.info.class_id as u32))
-                .filter(|m| !self.heal_skip.contains_key(&m.info.object_id))
+                .filter(|m| !self.heal_skip.contains_key(&m.info.object_id) && !self.group_plan.heal.blocked.contains_key(&m.info.object_id))
                 .map(|m| (m.info.object_id, m.info.mp * 100 / m.info.max_mp, m.hp_percent(), m.info.position.distance(&w.position)))
                 .filter(|(_, mp, _, d)| *mp < SONG_BELOW_MP && *d <= HEAL_REACH_OTHERS)
                 .min_by_key(|(_, mp, ..)| *mp);
@@ -3294,6 +3592,77 @@ mod tests {
         assert_eq!(Patient { area, foe: true, ..patient(1, 60) }.next_hit(), area);
         assert_eq!(Patient { foe: true, ..patient(1, 60) }.next_hit(), Some(NEXT_HIT));
         assert_eq!(patient(1, 60).next_hit(), None);
+    }
+
+    fn spot(x: f32, y: f32) -> Position {
+        Position { x, y, z: 0.0, heading: 0 }
+    }
+
+    /// Botvf healed Botuz through a wall four times in 12 s from the same spot (2026-12-25).
+    #[test]
+    fn heals_refused_wait_for_a_change() {
+        let now = Instant::now();
+        let (me, them) = (spot(0.0, 0.0), spot(20.0, 0.0));
+        let wall = Blocked { sight: true, from: me, at: them, until: now + BLOCKED_MOST };
+        assert!(!wall.over(&me, Some(&them), now + Duration::from_secs(19)));
+        assert!(!wall.over(&spot(0.0, 4.0), Some(&spot(20.0, 4.0)), now), "neither moved far");
+        assert!(wall.over(&spot(0.0, 5.0), Some(&them), now) && wall.over(&me, Some(&spot(20.0, 5.0)), now));
+        assert!(!wall.over(&me, None, now) && wall.over(&me, None, now + BLOCKED_MOST), "nobody is forgotten");
+        let far = Blocked { sight: false, ..wall };
+        assert!(!far.over(&spot(0.0, 6.0), Some(&them), now), "moved, but no nearer");
+        assert!(!far.over(&spot(1.0, 0.0), Some(&them), now) && far.over(&spot(2.0, 0.0), Some(&them), now));
+        assert!(far.over(&me, Some(&them), now + BLOCKED_MOST));
+    }
+
+    #[test]
+    fn whom_heals_reach_from_a_spot() {
+        let mate = |x: f32| Mate { at: spot(x, 0.0), hidden: None };
+        let me = spot(0.0, 0.0);
+        let team = [mate(10.0), mate(23.0), mate(24.0), Mate { hidden: Some(me), ..mate(5.0) }];
+        assert_eq!(in_healing_range(&team, &me, 25.0), 2);
+        assert_eq!(in_healing_range(&team, &spot(0.0, 4.0), 25.0), 1, "still behind the wall, and one too far now");
+        assert_eq!(in_healing_range(&team, &spot(5.0, 0.0), 25.0), 4);
+        assert_eq!(in_healing_range(&[], &me, 25.0), 0);
+    }
+
+    #[test]
+    fn healers_move_for_clearly_better_places() {
+        assert!(clearly_better(0, 1) && clearly_better(1, 2) && clearly_better(2, 4));
+        assert!(!clearly_better(2, 3) && !clearly_better(0, 0) && !clearly_better(1, 1) && !clearly_better(4, 3));
+        // going after one: most of the group stays in range, half isn't most
+        assert!(keeps_most(3, 5) && keeps_most(1, 1) && keeps_most(0, 0));
+        assert!(!keeps_most(2, 5) && !keeps_most(1, 2) && !keeps_most(0, 1));
+    }
+
+    #[test]
+    fn places_around_the_foe() {
+        let (foe, me) = (spot(100.0, 0.0), spot(80.0, 0.0));
+        let places: Vec<Position> = ring(foe, me, 20.0).collect();
+        assert_eq!(places.len(), 17);
+        assert!(places.iter().all(|p| (p.distance(&foe) - 20.0).abs() < 0.01 && p.distance(&me) > 6.0));
+        assert!(places.iter().any(|p| p.distance(&spot(120.0, 0.0)) < 0.1), "the far side too");
+    }
+
+    #[test]
+    fn points_on_the_way() {
+        let points = along(&spot(0.0, 0.0), &[[3.0, 0.0, 0.0], [3.0, 2.5, 0.0]]);
+        assert_eq!(points.len(), 6);
+        assert_eq!(points[0], (spot(1.0, 0.0), 1.0));
+        let (end, walked) = points[5];
+        assert!(end.distance(&spot(3.0, 2.5)) < 0.01 && (walked - 5.5).abs() < 0.01);
+        assert!(along(&spot(0.0, 0.0), &[]).is_empty());
+    }
+
+    #[test]
+    fn those_in_reach_come_first() {
+        let far = Patient { distance: 30.0, ..patient(1, 20) };
+        let near = Patient { distance: 10.0, ..patient(2, 70) };
+        let none = |_: u32| false;
+        assert!(needed_here(&[far.clone(), near.clone()], 25.0, none));
+        assert!(!needed_here(&[far.clone()], 25.0, none));
+        assert!(!needed_here(&[far, near.clone()], 25.0, |id| id == 2), "behind a wall: no heal of ours gets there");
+        // we too: nobody runs off hurt
+        assert!(needed_here(&[Patient { me: true, distance: 0.0, ..near }], 25.0, none));
     }
 
     #[test]

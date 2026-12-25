@@ -261,8 +261,12 @@ const ASCENSION_QUESTS: [u32; 2] = [1006, 2008];
 const FLY_REUSE: Duration = Duration::from_secs(11);
 /// A flight for an object (`Bot::fly_then`) that ends this close to it gets to it.
 const FLY_THEN_REACH: f32 = 6.0;
-/// Cruise heights above the higher end tried, highest first.
-const CRUISE_HEIGHTS: [f32; 4] = [25.0, 15.0, 8.0, 4.0];
+/// Cruise heights above the higher end tried, highest first; the last two over rock and walls that
+/// stand in the way of the others.
+const CRUISE_HEIGHTS: [f32; 6] = [25.0, 15.0, 8.0, 4.0, 45.0, 70.0];
+/// And round them: this far off to the side halfway, at these heights.
+const DETOUR_SIDES: [f32; 4] = [25.0, -25.0, 50.0, -50.0];
+const DETOUR_HEIGHTS: [f32; 2] = [25.0, 8.0];
 /// Falls shorter than 10 m do no damage (`PlayerMoveController.MIN_FALL_DAMAGE_HEIGHT`): the
 /// landing may be this far above the ground when the fly area ends higher up.
 const SAFE_DROP: f32 = 8.0;
@@ -1780,7 +1784,7 @@ impl Bot<'_> {
     }
 
     /// A flight from `from` to `to` that stays inside the fly area all the way (take-off point,
-    /// cruise, landing at most `SAFE_DROP` above `to`) and fits the flight time.
+    /// cruise, landing at most `SAFE_DROP` above `to`), clear of walls and shields, and fits the flight time.
     /// Right after a landing (`FLY_REUSE`) a route that would do comes back as a wait.
     fn air_route(&self, from: Position, to: Position) -> Option<AirRoute> {
         let travel = self.travel.as_ref()?;
@@ -1798,8 +1802,9 @@ impl Bot<'_> {
         if max_fp <= reserve {
             return None;
         }
-        let shields = self.enemy_shields();
-        let clear = |a: [f32; 3], b: [f32; 3]| shields.iter().all(|s| !s.crossed_by(a, b));
+        let nav = self.nav_map();
+        let sky = self.sky(nav.as_deref());
+        let clear = |a: [f32; 3], b: [f32; 3]| sky.clear(a, b);
         let route = plan_air_route_with(&travel.data.travel, self.world.world_id, from, to, fp.saturating_sub(reserve), max_fp - reserve, self.fly_speed(), clear)?;
         let cooldown = self.fly_ready_at.saturating_duration_since(Instant::now());
         if cooldown.is_zero() {
@@ -1837,6 +1842,7 @@ impl Bot<'_> {
 
     fn taking_off(&mut self, s: &Session, corners: Vec<Position>, goal: Goal) -> Result<State, ClientError> {
         self.took_off_at = Some(self.world.position);
+        debug!(from = ?self.world.position, ?corners, "taking off");
         s.send(cm::emotion(emotion_type::FLY))?;
         self.fly_ready_at = Instant::now() + FLY_REUSE;
         Ok(State::TakingOff { corners, goal, since: Instant::now() })
@@ -1857,30 +1863,27 @@ impl Bot<'_> {
         self.travel.as_ref().is_some_and(|t| t.data.travel.can_fly_at(self.world.world_id, p.x, p.y, p.z))
     }
 
-    /// Where to fly down to from `p`: the nearest ground under or around it, else where we took off.
+    /// Where to fly down to from `p`: the nearest ground under or around it with nothing in between, else where
+    /// we took off.
     fn landing_spot(&self, p: Position) -> Option<Position> {
         if let Some((at, spot)) = self.landing_cache.get() {
             if at.distance(&p) < LANDING_RECHECK {
                 return spot;
             }
         }
-        let mut best: Option<(f32, Position)> = None;
-        let mut consider = |g: Option<Position>| {
-            if let Some(g) = g {
-                let d = g.distance(&p);
-                if best.is_none_or(|(b, _)| d < b) {
-                    best = Some((d, g));
-                }
-            }
-        };
-        consider(self.ground_below(p));
+        let mut spots: Vec<Position> = self.ground_below(p).into_iter().collect();
         for r in [15.0f32, 30.0, 50.0] {
             for i in 0..8 {
                 let a = i as f32 * std::f32::consts::FRAC_PI_4;
-                consider(self.ground_below(Position { x: p.x + r * a.cos(), y: p.y + r * a.sin(), ..p }));
+                spots.extend(self.ground_below(Position { x: p.x + r * a.cos(), y: p.y + r * a.sin(), ..p }));
             }
         }
-        let spot = best.map(|(_, g)| g).or(self.took_off_at);
+        spots.sort_by(|a, b| a.distance(&p).total_cmp(&b.distance(&p)));
+        // (not through a wall or a shield, unless there is no other)
+        let nav = self.nav_map();
+        let sky = self.sky(nav.as_deref());
+        let free = |g: &Position| sky.clear([p.x, p.y, p.z], [g.x, g.y, g.z + 1.0]);
+        let spot = spots.iter().copied().find(|g| free(g)).or_else(|| self.took_off_at.filter(|g| free(g))).or(spots.first().copied()).or(self.took_off_at);
         self.landing_cache.set(Some((p, spot)));
         spot
     }
@@ -1954,11 +1957,11 @@ impl Bot<'_> {
             if !self.can_fly_at(at) {
                 return Ok(false);
             }
-            let speed = self.world.fly_speed.filter(|v| (1.0..=30.0).contains(v)).unwrap_or_else(|| self.fly_speed());
-            let (mover, packet) = Mover::start(from, at, speed);
-            s.send(packet)?;
-            Stats::inc(&self.stats.moves);
-            self.state = State::Moving { mover, goal: Goal::Attack(target) };
+            let Some(corners) = self.air_way(from, at) else {
+                debug!(target, ?to, "a wall between us and it, and no way round");
+                return Ok(false);
+            };
+            self.fly_through(s, &corners, Goal::Attack(target))?;
             return Ok(true);
         }
         if !self.is_daeva() || !self.in_the_air(to) {
@@ -1990,7 +1993,11 @@ impl Bot<'_> {
     /// No flight from here reaches `to` (too long for the flight time): the walkable point
     /// nearest to it from which one does, and the path there. Points are tried on rings around
     /// the target (nearest first) at heights between ours and its, a few paths at most.
+    /// Under a roof first out into the open: from there a flight, or the first of several, may do.
     fn take_off_point(&self, nav: &NavMap, from: Position, to: Position) -> Option<(Position, Vec<[f32; 3]>)> {
+        if let Some(out) = self.out_from_roof(nav, from) {
+            return Some(out);
+        }
         let (low, high) = (from.z.min(to.z) - 6.0, from.z.max(to.z));
         let heights: Vec<f32> = (0..).map(|i| low + i as f32 * 12.0).take_while(|z| *z <= high + 12.0).collect();
         let mut paths_tried = 0;
@@ -2255,7 +2262,10 @@ impl Bot<'_> {
     pub(super) fn leap_blocked(&mut self, from: Position, path: &[[f32; 3]], leap: &Leap) -> bool {
         let mut all = path.to_vec();
         all.extend([leap.from, leap.to]);
-        self.route_blocked(from, &all)
+        // (`find_leap` knows the walls, but not which gates stand)
+        let gates = self.standing_gates();
+        let gate = !gates.is_empty() && self.nav_map().is_some_and(|nav| nav.walls().is_some_and(|w| w.leap_blocked(leap.from, leap.to, &gates)));
+        gate || self.route_blocked(from, &all)
     }
 
     fn move_to_at(&mut self, s: &Session, to: Position, stop_short: f32, goal: Goal, speed: f32) -> Result<(), ClientError> {
@@ -2659,7 +2669,7 @@ impl Bot<'_> {
                     return Ok(()); // SM_DIE after the death emotion
                 }
                 self.stop_moving(s)?;
-                self.dodge_died();
+                let area = self.dodge_died();
                 self.heal_broken_off();
                 self.weapon_drawn = false;
                 // an identify or soul bind dies with us
@@ -2667,7 +2677,7 @@ impl Bot<'_> {
                 Stats::inc(&self.stats.deaths);
                 let killer = self.world.attacked_by.filter(|(_, at)| at.elapsed() < KILLER_FRESH);
                 self.publish_death(killer.map(|(id, _)| id));
-                self.log_death(killer.map(|(id, _)| id));
+                self.log_death(killer.map(|(id, _)| id), area);
                 if let Some((killer, at)) = killer {
                     self.killers.retain(|_, t| t.elapsed() < KILLER_AVOID);
                     self.killers.insert(killer, at);
@@ -3742,7 +3752,7 @@ impl Bot<'_> {
         }
         // time out unanswered casts in every state, not only while fighting
         // (a heal's refusal says nothing about the enemy we fight)
-        let refused = self.refusal.take().filter(|r| !self.heal_refused(*r));
+        let refused = self.refusal.take().filter(|r| !self.heal_refused(*r) && !self.buff_refused(*r));
         let unanswered = self.skills.as_mut().is_some_and(|b| b.tick().is_some()) && !self.heal_unanswered();
         let bad_target = matches!(refused, Some(Refusal::Obstacle | Refusal::InvalidTarget));
         let range = self.attack_range();
@@ -4095,12 +4105,22 @@ impl Bot<'_> {
                                 self.fly_wait_until = Some(now + wait);
                                 State::Idle { until: now + wait }
                             }
-                            None => {
-                                if let Some(b) = self.brain.as_mut() {
-                                    b.failed(quest, "no flight from the take-off point");
+                            // (out from under a roof: maybe island by island from here)
+                            None => match self.nav_map().and_then(|nav| self.air_hop(&nav, self.world.position, to)) {
+                                Some(airways::AirStep::Fly(stop, AirRoute::Go(corners))) => {
+                                    info!(quest, ?stop, ?to, "flying to an island from the take-off point");
+                                    self.trap.cleared();
+                                    self.taking_off(s, corners, Goal::FlyTo { quest })?
                                 }
-                                State::Idle { until: now + Duration::from_secs(1) }
-                            }
+                                // (the next step waits for the flight time, or takes the teleport)
+                                Some(_) => State::Idle { until: now + Duration::from_millis(500) },
+                                None => {
+                                    if let Some(b) = self.brain.as_mut() {
+                                        b.failed(quest, "no flight from the take-off point");
+                                    }
+                                    State::Idle { until: now + Duration::from_secs(1) }
+                                }
+                            },
                         },
                         // the end of a flight is in the air when the goal floats (aerial spawns):
                         // stay up there, landing would be a fall
@@ -4990,7 +5010,7 @@ fn pack_detour(world: &World, nav: &NavMap, from: Position, to: Position, direct
 /// (or `max_fp` after waiting on the ground) at `speed`. Going down, a straight line to the
 /// landing comes first; then per cruise height climbing straight towards the point over the
 /// target, then climbing up, crossing over and coming down; going up, the straight line last
-/// (it may cut through the edge the target stands on).
+/// (it may cut through the edge the target stands on). Last of all, round what is in the way.
 /// (Nothing to stay clear of: only the tests of the route shapes use this.)
 #[cfg(test)]
 fn plan_air_route(t: &aion_data::TravelData, map: u32, from: Position, to: Position, fp: u32, max_fp: u32, speed: f32) -> Option<AirRoute> {
@@ -4998,7 +5018,7 @@ fn plan_air_route(t: &aion_data::TravelData, map: u32, from: Position, to: Posit
 }
 
 /// `plan_air_route` with something in the air to stay clear of: every leg has to be `clear`
-/// (the shields of fortresses, which kill who flies through them).
+/// (walls and rock, and the shields of fortresses, which kill who flies through them: `airways::Sky`).
 #[allow(clippy::too_many_arguments)]
 fn plan_air_route_with(t: &aion_data::TravelData, map: u32, from: Position, to: Position, fp: u32, max_fp: u32, speed: f32, clear: impl Fn([f32; 3], [f32; 3]) -> bool) -> Option<AirRoute> {
     let ok = |p: [f32; 3]| t.can_fly_at(map, p[0], p[1], p[2]);
@@ -5035,19 +5055,25 @@ fn plan_air_route_with(t: &aion_data::TravelData, map: u32, from: Position, to: 
     if land_z >= from.z {
         routes.push(straight);
     }
-    {
-        for corners in routes {
-            if !inside(&corners) {
-                continue;
-            }
-            let secs = path_len(start, &corners) / speed + FP_MARGIN;
-            if secs <= fp as f32 {
-                return Some(AirRoute::Go(corners.iter().map(|&[x, y, z]| Position { x, y, z, heading: 0 }).collect()));
-            }
-            if secs <= max_fp as f32 {
-                wait = Some(wait.map_or(secs, |w| w.min(secs)));
-            }
+    let (dx, dy) = (to.x - from.x, to.y - from.y);
+    let len = dx.hypot(dy).max(0.1);
+    for side in DETOUR_SIDES {
+        for h in DETOUR_HEIGHTS {
+            let cruise = from.z.max(to.z) + h;
+            let halfway = [from.x + dx / 2.0 - dy / len * side, from.y + dy / 2.0 + dx / len * side, cruise];
+            routes.push(vec![[from.x, from.y, cruise], halfway, [to.x, to.y, cruise], [to.x, to.y, land_z]]);
         }
+    }
+    for corners in routes {
+        // (the length first: looking for walls takes longer)
+        let secs = path_len(start, &corners) / speed + FP_MARGIN;
+        if secs > max_fp as f32 || (secs > fp as f32 && wait.is_some_and(|w| w <= secs)) || !inside(&corners) {
+            continue;
+        }
+        if secs <= fp as f32 {
+            return Some(AirRoute::Go(corners.iter().map(|&[x, y, z]| Position { x, y, z, heading: 0 }).collect()));
+        }
+        wait = Some(secs);
     }
     wait.map(|secs| AirRoute::Wait(Duration::from_secs_f32((secs - fp as f32) * 2.0 + 2.0)))
 }
@@ -5489,6 +5515,31 @@ mod tests {
         // a wall all the way up between the two: no flight
         let wall = |a: [f32; 3], b: [f32; 3]| (a[0] < 100.0) == (b[0] < 100.0);
         assert!(plan_air_route_with(&t, 9, from, to, 60, 60, RUN_SPEED, wall).is_none());
+    }
+
+    #[test]
+    fn air_routes_go_over_and_round_walls() {
+        use aion_nav::{geo::GeoMap, walls::block, Walls};
+        let p = |x: f32, y: f32, z: f32| Position { x, y, z, heading: 0 };
+        let mut t = aion_data::TravelData::default();
+        t.maps.insert(9, aion_data::MapInfo { fly: true, ..Default::default() });
+        let (from, to) = (p(10.0, 200.0, 100.0), p(110.0, 200.0, 100.0));
+        let route = |walls: &Walls| match plan_air_route_with(&t, 9, from, to, 60, 60, RUN_SPEED, |a, b| !walls.in_the_way(a, b, &[])) {
+            Some(AirRoute::Go(c)) => Some(c),
+            _ => None,
+        };
+        let walls = |blocks: Vec<_>| Walls::new(GeoMap::from_parts(9, blocks, None));
+        // a wall 40 m high right before the target: over it
+        let c = route(&walls(vec![block([90.0, 0.0, 90.0], [92.0, 400.0, 140.0])])).unwrap();
+        assert!(c[0].z == 145.0 && c.len() == 3, "{c:?}");
+        // a tower: round it
+        let c = route(&walls(vec![block([50.0, 190.0, 0.0], [70.0, 210.0, 500.0])])).unwrap();
+        assert!(c.len() == 4 && (c[1].y - 200.0).abs() == 25.0, "{c:?}");
+        // a room with the target in it: no flight, nor out of it
+        let room = vec![block([100.0, 190.0, 99.0], [120.0, 210.0, 99.5]), block([100.0, 190.0, 105.0], [120.0, 210.0, 106.0]), block([100.0, 190.0, 99.0], [101.0, 210.0, 106.0])];
+        let room = walls(room);
+        assert_eq!(route(&room), None);
+        assert!(plan_air_route_with(&t, 9, to, from, 60, 60, RUN_SPEED, |a, b| !room.in_the_way(a, b, &[])).is_none());
     }
 
     #[test]

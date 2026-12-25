@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use aion_data::skills::{cant_act, Attack};
 use aion_data::{weapon_key, Activation, BodyType, Counter, GameData, SkillTemplate, Spirit};
 use tracing::debug;
 
@@ -223,6 +224,54 @@ pub const SHORT_CAST_MS: u32 = 1000;
 /// out meanwhile).
 pub const BUFF_PAUSE: Duration = Duration::from_secs(3);
 
+/// A big hit on its way that we can't get away from (`SkillBook::choose_shelter`).
+#[derive(Debug, Clone, Copy)]
+pub struct Blow {
+    pub attack: Attack,
+    /// HP it takes from us.
+    pub damage: f32,
+    /// Until it lands.
+    pub left: Duration,
+}
+
+/// What a shelter is to the blow it is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShelterKind {
+    /// We evade a physical attack.
+    Evade,
+    /// We resist a magical one.
+    Resist,
+    /// Something that helps against any (a shield, a parry).
+    General,
+    /// Stunned or in the air: Remove Shock, the only thing the server allows, to shelter after it.
+    BreakFree,
+}
+
+#[derive(Debug, Clone)]
+pub struct Shelter {
+    pub choice: Choice,
+    pub kind: ShelterKind,
+    /// Too early by this: it is to run on past a second attack.
+    pub wait: Duration,
+}
+
+/// A second attack comes this long after the first (Sulfur's boss: Aerial Thrust, then Crashing
+/// Wind Strike 2.5 to 3 s later): a shelter is to last until then if it can.
+const FOLLOW_UP: Duration = Duration::from_millis(3500);
+/// But never later than this before the hit, besides its own delay.
+const SHELTER_LATEST: Duration = Duration::from_millis(1000);
+/// The way of a cast to the server.
+const SHELTER_LAG: Duration = Duration::from_millis(150);
+/// A buff counts as a shelter from this share of the damage on that it keeps off, and is saved for
+/// big hits from this one on.
+const SHELTERS_FROM: f32 = 0.1;
+pub const WORTH_SAVING: f32 = 0.2;
+
+/// How long before the hit a buff goes out that lasts `lasts` and takes `delay` to work.
+fn shelter_lead(lasts: Duration, delay: Duration) -> Duration {
+    lasts.saturating_sub(FOLLOW_UP).max(SHELTER_LATEST + delay)
+}
+
 /// Situation the skill choice depends on.
 #[derive(Clone, Copy)]
 pub struct Context<'a> {
@@ -316,6 +365,10 @@ pub struct SkillBook {
     held: HashMap<u32, Held>,
     /// The cast we broke off ourselves (`break_off`): its cancel doesn't hold the skill back.
     broken_off: Option<u16>,
+    /// The big hits we save our defensive buffs for, with their damage (`save_for`).
+    saving_for: Vec<(Attack, f32)>,
+    /// A shelter goes out then: nothing else before it, it would come too late behind the animation.
+    quiet_until: Instant,
 }
 
 impl SkillBook {
@@ -342,6 +395,8 @@ impl SkillBook {
             buff_sent: None,
             held: HashMap::new(),
             broken_off: None,
+            saving_for: Vec::new(),
+            quiet_until: Instant::now(),
         }
     }
 
@@ -661,6 +716,10 @@ impl SkillBook {
                 return Some(make(t, SkillTarget::Me, 0.0));
             }
         }
+        // a shelter is about to go out (`keep_quiet`)
+        if now < self.quiet_until {
+            return None;
+        }
         // a second monster on us: asleep or rooted while we finish the first (2026-12-22: the
         // level 40+ Sorcerers cast Root and Curse of Roots at the monster they were fighting, and
         // 35 of 43 were followed by damage on it within 4 s, which ends them)
@@ -675,7 +734,7 @@ impl SkillBook {
         let buff_turn = !ctx.in_fight || self.buff_sent.is_none_or(|at| now.duration_since(at) >= BUFF_PAUSE);
         let several = !ctx.others.is_empty();
         let due = |t: &&&SkillTemplate| t.target_status == 0 && !self.buff_wasted(t, ctx.on_me) && buff_due(t, (ctx.buff_left)(t.id), self.since_buff(t.id, now), ctx.in_fight);
-        if let Some(t) = candidates.iter().filter(|t| buff_turn && t.is_self_buff()).filter(due).min_by_key(|t| several && !t.defensive) {
+        if let Some(t) = candidates.iter().filter(|t| buff_turn && t.is_self_buff() && !self.saved(t)).filter(due).min_by_key(|t| several && !t.defensive) {
             return Some(make(t, SkillTarget::Me, 0.0));
         }
         // the spirit: healed below half, its buffs kept up like ours (no effect list for it: by
@@ -738,20 +797,84 @@ impl SkillBook {
             })
     }
 
-    /// A short buff that keeps damage off, at once: a big hit is coming and there is no getting out
-    /// of its way.
-    pub fn choose_shelter(&self, mp: u32, on_me: &[u16], inventory: &HashMap<u32, (u32, u64)>) -> Option<Choice> {
+    /// The big hits (and what they take) to save defensive buffs for: `choose` leaves alone those
+    /// that help against one of them. Empty: none are saved.
+    pub fn save_for(&mut self, blows: Vec<(Attack, f32)>) {
+        self.saving_for = blows;
+    }
+
+    /// Whether a buff is kept for a big hit. (Not one that follows up a chain: it would only expire.)
+    fn saved(&self, t: &SkillTemplate) -> bool {
+        !t.is_long_buff()
+            && t.cast_ms == 0
+            && t.chain.as_ref().is_none_or(|c| c.precategory.is_none())
+            && self.saving_for.iter().any(|(attack, damage)| t.keeps_off(*attack, *damage) >= WORTH_SAVING)
+    }
+
+    /// Nothing but heals for `wait`: a shelter goes out then.
+    pub fn keep_quiet(&mut self, wait: Duration) {
+        self.quiet_until = Instant::now() + wait;
+    }
+
+    /// Whether one of the buffs `on` us (skill, how long it still runs) shelters us from the blow.
+    pub fn sheltered_from(&self, blow: &Blow, on: &[(u16, Duration)]) -> bool {
+        on.iter()
+            .filter(|(_, left)| *left > blow.left)
+            .filter_map(|(id, _)| self.data.skills.get(*id))
+            .any(|t| !t.is_long_buff() && t.keeps_off(blow.attack, blow.damage) >= WORTH_SAVING)
+    }
+
+    /// A short buff that keeps a big hit off when there is no getting out of its way: one that
+    /// evades or resists it before a general one, then the one that takes the most off, unless it
+    /// would come too late. Held (`abnormals`), what the server still allows.
+    pub fn choose_shelter(&self, blow: &Blow, mp: u32, abnormals: u64, on_me: &[u16], inventory: &HashMap<u32, (u32, u64)>) -> Option<Shelter> {
         let now = Instant::now();
-        if self.busy() || now < self.unable_until {
+        if self.busy() {
             return None;
         }
+        let ready = |t: &SkillTemplate| {
+            t.is_self_buff()
+                && t.cast_ms == 0
+                && t.works_in(abnormals)
+                && self.ready(t, now)
+                && self.mech_ok(t)
+                && self.chain_ok(t, now)
+                && self.counter_ok(t, now)
+                && t.mp_cost <= mp
+                && t.dp_cost == 0
+                && has_items(t, inventory)
+        };
+        // (it also takes off what the follow-ups add against whoever is in the air or down: 71 to
+        // 81 % of the boss's attack)
+        if cant_act(abnormals) {
+            let t = self.known().find(|t| t.target_status & abnormals != 0 && ready(t))?;
+            return Some(Shelter { choice: self.choice_of(t, SkillTarget::Me, 0.0), kind: ShelterKind::BreakFree, wait: Duration::ZERO });
+        }
+        if now < self.unable_until {
+            return None;
+        }
+        // (`instant_skill`: works at once, else when its animation hits, `Skill.endCast`)
+        let delay = |t: &SkillTemplate| {
+            if t.motion.as_ref().is_some_and(|m| m.instant) {
+                return Duration::ZERO;
+            }
+            Duration::from_millis(self.data.skill_hit_times(t, self.body, self.weapon_key, 1.0, 0.0).map_or(0, |(hit, _)| hit as u64))
+        };
+        let percent = |t: &SkillTemplate| (t.keeps_off(blow.attack, blow.damage) * 100.0) as u32;
         let t = self
             .known()
-            .filter(|t| t.is_self_buff() && t.defensive && !t.is_long_buff() && t.cast_ms == 0 && t.target_status == 0)
-            .filter(|t| self.ready(t, now) && self.mech_ok(t) && self.chain_ok(t, now) && self.counter_ok(t, now))
-            .filter(|t| t.mp_cost <= mp && t.dp_cost == 0 && has_items(t, inventory) && !on_me.contains(&t.id) && !self.buff_wasted(t, on_me))
-            .min_by_key(|t| (t.cooldown, t.id))?;
-        Some(self.choice_of(t, SkillTarget::Me, 0.0))
+            .filter(|t| !t.is_long_buff() && t.target_status == 0 && ready(t))
+            .filter(|t| t.keeps_off(blow.attack, blow.damage) >= SHELTERS_FROM && delay(t) + SHELTER_LAG <= blow.left)
+            .filter(|t| !on_me.contains(&t.id) && !self.buff_wasted(t, on_me))
+            // (about as good: the one that is ready again sooner)
+            .max_by_key(|t| (t.matches(blow.attack), percent(t) / 10, std::cmp::Reverse((t.cooldown, t.id))))?;
+        let kind = match (t.matches(blow.attack), blow.attack.magical) {
+            (true, false) => ShelterKind::Evade,
+            (true, true) => ShelterKind::Resist,
+            _ => ShelterKind::General,
+        };
+        let wait = blow.left.saturating_sub(shelter_lead(Duration::from_millis(t.buff_ms as u64), delay(t)));
+        Some(Shelter { choice: self.choice_of(t, SkillTarget::Me, 0.0), kind, wait })
     }
 
     /// The long buffs we can cast on others.
@@ -1477,6 +1600,52 @@ mod tests {
         assert_eq!(book.choose(&fight(&inv, &none, &[])).map(|c| c.skill_id), Some(wisdom));
         let others = [Other { id: 77, distance: 3.0, hp_percent: 100 }];
         assert_eq!(book.choose(&fight(&inv, &none, &others)).map(|c| c.skill_id), Some(dodge));
+    }
+
+    /// The answer to the attack goes out first, a general one when it isn't ready or can't work,
+    /// and Remove Shock when we are in the air.
+    #[test]
+    fn shelters_that_match() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let attack = |id: u16| data.skills.get(id).unwrap().attack.unwrap();
+        let (strike, swoon) = (attack(17553), attack(17988));
+        let inv = HashMap::new();
+        let blow = |attack, ms| Blow { attack, damage: 2000.0, left: Duration::from_millis(ms) };
+        let pick = |book: &SkillBook, b: Blow, abnormals| book.choose_shelter(&b, 5000, abnormals, &[], &inv).map(|s| (s.choice.skill_id, s.kind, s.wait));
+        // a Templar with a sword: Focused Evasion, Spelldodging, Iron Skin, Holy Shield (only strikes back), Remove Shock
+        let mut book = SkillBook::new(data.clone(), false, false, 2);
+        book.learn(&[(3195, 1), (3272, 1), (3127, 1), (2966, 1), (283, 1)]);
+        let now = Duration::ZERO;
+        assert_eq!(pick(&book, blow(strike, 1000), 0), Some((3195, ShelterKind::Evade, now)));
+        // 5 s long: 1.5 s before the hit, to last past the next one
+        assert_eq!(pick(&book, blow(strike, 2500), 0), Some((3195, ShelterKind::Evade, Duration::from_millis(1000))));
+        assert!(pick(&book, blow(swoon, 1000), 0).is_some_and(|(_, kind, _)| kind == ShelterKind::Resist));
+        let sure = Attack { sure: true, ..strike };
+        assert_eq!(pick(&book, blow(sure, 1000), 0), Some((3127, ShelterKind::General, now)));
+        assert_eq!(pick(&book, blow(strike, 1000), 1 << 16), Some((283, ShelterKind::BreakFree, now)));
+        assert!(pick(&book, blow(strike, 100), 0).is_none(), "too late");
+        // its buffs are left alone while saved for the boss, not otherwise
+        let none = |_: u16| None;
+        assert!(book.choose(&fight(&inv, &none, &[])).is_some_and(|c| c.target == SkillTarget::Me));
+        book.save_for(vec![(strike, 2000.0), (swoon, 2000.0)]);
+        let saved = book.choose(&fight(&inv, &none, &[]));
+        assert!(saved.as_ref().is_none_or(|c| ![3195, 3272, 3127].contains(&c.skill_id)), "{saved:?}");
+        // used up: the general one
+        book.save_for(Vec::new());
+        answered(&mut book, 3195);
+        assert_eq!(pick(&book, blow(strike, 1000), 0), Some((3127, ShelterKind::General, now)));
+        let on = [(3195, Duration::from_secs(4))];
+        assert!(book.sheltered_from(&blow(strike, 1000), &on) && !book.sheltered_from(&blow(sure, 1000), &on));
+        assert!(!book.sheltered_from(&blow(strike, 4500), &on), "over before it lands");
+    }
+
+    #[test]
+    fn shelters_last_past_the_second_attack() {
+        let ms = Duration::from_millis;
+        assert_eq!(shelter_lead(ms(5000), ms(0)), ms(1500));
+        assert_eq!(shelter_lead(ms(10_000), ms(0)), ms(6500));
+        assert_eq!(shelter_lead(ms(3000), ms(400)), ms(1400), "too short for both: the first one");
     }
 
     fn data_skill(book: &SkillBook, id: u16) -> &SkillTemplate {

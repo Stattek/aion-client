@@ -19,7 +19,8 @@
 //! (SM_FORTRESS_STATUS). Bots set out `EARLY` before that and wait outside the FORT zones, where their
 //! kisks survive the start (`kisk`); when it starts all go to the gate. Not with a player leading them.
 //!
-//! Once it is on nobody waits for anybody (the user, 2026-12-24: it only costs time). `approach` picks the
+//! Once it is on nobody waits for anybody (the user, 2026-12-24: it only costs time), but for the group's kisk
+//! while one is on its way, 90 s at most (`kisk::kisk_awaited`). `approach` picks the
 //! gate with the safer way, and ground out of the guards' notice to land on; from there, from the waiting
 //! place or from a kisk after a death, bots walk to the gate round the guards. Who carries a kisk places it
 //! where it lands. A guard or monster at one of ours is fought by all near it (`ally_foe`).
@@ -36,8 +37,14 @@
 //! and they go on to another only when it is won. The guards around the boss go before it, a few hold it meanwhile
 //! (`boss_or_guard`). It heals fully within half a minute of nobody fighting it: then, and only then, they gather
 //! before going in again, 5 min at most (`regroups`). A gate where too many die is left for another (`died_at_gate`).
+//!
+//! Lost (`leave_lost_fortress`): when a siege ends and the fortress isn't ours, whoever of us stands in it or near
+//! its guards leaves at once, on that siege or not: Return or Escape, else on foot or by air to the nearest ground
+//! out of their notice. The gates and the shield are gone then (`FortressSiege.onSiegeFinish`: the PEACE set has no
+//! gates, and `PassByMaterialService` wants the fortress vulnerable). In the siege of 2026-12-25 the losers went
+//! back to their quests inside, and the new owner's guards killed seven of them within 4 min.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -54,7 +61,7 @@ use super::danger::{notice_ranges, way_danger, Foe};
 use super::jobs::{Ask, JobKind};
 use super::kisk::{self, Carry};
 use super::ways::Trip;
-use super::{Bot, Goal};
+use super::{Bot, Goal, State};
 use crate::stats::Stats;
 
 pub(super) const MIN_LEVEL: u8 = 30;
@@ -145,6 +152,22 @@ const GATE_SEEN: f32 = 50.0;
 const GATE_GONE: Duration = Duration::from_secs(5);
 /// The fortress our race goes for is kept in mind this long at most.
 const FORCE_FOR: Duration = Duration::from_secs(150 * 60);
+/// A lost fortress: this near its guards we leave, for at most this long. This much farther off than they notice
+/// us we are safe, looked for up to so far away.
+const LOST_NEAR: f32 = 100.0;
+const LOST_FOR: Duration = Duration::from_secs(5 * 60);
+const LOST_CLEAR: f32 = 20.0;
+const LOST_SEARCH: f32 = 600.0;
+/// So many of the nearest such places are tried for a way there; each guard that notices us on it is as bad as so
+/// many metres more.
+const LOST_PLACES: usize = 12;
+const NOTICED_COST: f32 = 60.0;
+/// Hit within this long somebody is after us; one still at us after `OUTRUN` can't be outrun.
+const LOST_HIT: Duration = Duration::from_secs(4);
+const OUTRUN: Duration = Duration::from_secs(10);
+/// Return or Escape is cast, and a way out set out on, this often at most.
+const LOST_CASTS: u8 = 3;
+const LOST_MOVES: u8 = 12;
 /// How far around us siege NPCs are looked for.
 const SIGHT: f32 = 150.0;
 
@@ -222,7 +245,7 @@ static GATES_LEFT: LazyLock<Mutex<AtGates<Instant>>> = LazyLock::new(Default::de
 /// (fortress, gate) broken, whoever did it, as one of our bots saw: all of both races go in there.
 static GATES_OPEN: LazyLock<Mutex<HashMap<(u32, usize), Instant>>> = LazyLock::new(Default::default);
 
-fn gate_open(loc: u32, gate: usize) -> bool {
+pub(super) fn gate_open(loc: u32, gate: usize) -> bool {
     GATES_OPEN.lock().unwrap_or_else(|e| e.into_inner()).get(&(loc, gate)).is_some_and(|t| t.elapsed() < GAVE_UP_FOR)
 }
 
@@ -308,6 +331,38 @@ struct Early {
     there: bool,
 }
 
+/// A fortress that somebody else holds after its siege, while we get away from it.
+#[derive(Debug)]
+struct Lost {
+    loc: u32,
+    map: u32,
+    since: Instant,
+    /// What stands in it, and how near it notices us.
+    guards: Vec<([f32; 3], f32)>,
+    /// We were near it: on our way out.
+    leaving: bool,
+    /// Where to, and whether on foot.
+    to: Option<(Position, bool)>,
+    /// No walk got under way (a shut door, say): by air.
+    no_walk: bool,
+    moves: u8,
+    casts: u8,
+    /// Under attack since.
+    hit: Option<Instant>,
+    /// The one we fight, as it can't be outrun.
+    stand: Option<u32>,
+}
+
+impl Lost {
+    /// How far the nearest guard is.
+    fn nearest(&self, map: u32, me: Position) -> f32 {
+        if map != self.map {
+            return f32::MAX;
+        }
+        self.guards.iter().map(|(at, _)| path_len([me.x, me.y, me.z], &[*at])).fold(f32::MAX, f32::min)
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct SiegePlan {
     /// Testing (`--siege-first`): any fortress under siege, any level, upper ones too.
@@ -320,6 +375,9 @@ pub(super) struct SiegePlan {
     /// We gave up on one: none at all until then (our race stays together, the user).
     out_until: Option<Instant>,
     reported: Option<Instant>,
+    /// Fortresses we saw under siege, ours to join or not.
+    seen_on: HashSet<u32>,
+    lost: Option<Lost>,
 }
 
 impl SiegePlan {
@@ -572,15 +630,47 @@ enum Leg {
     There,
 }
 
-/// `left` m to walk to the gate (`None`: no walk leads there), `at_spot`: at the landing place, `carries`:
-/// with a kisk to place there. (At the spot the kisk had its chance: on, whatever came of it.)
-fn next_leg(left: Option<f32>, at_spot: bool, carries: bool) -> Leg {
+/// `left` m to walk to the gate (`None`: no walk leads there), `at_spot`: at the landing place, `stops`: with a
+/// kisk to place there, or one of the group's to wait for. (At the spot the kisk had its chance: on, whatever
+/// came of it.)
+fn next_leg(left: Option<f32>, at_spot: bool, stops: bool) -> Leg {
     match left {
-        Some(left) if left <= AT_GATE + STAGE_OFFSET => Leg::There,
-        Some(left) if at_spot || !carries => Leg::Walk(left - AT_GATE),
+        Some(left) if left <= AT_GATE + STAGE_OFFSET && (at_spot || !stops) => Leg::There,
+        Some(left) if at_spot || !stops => Leg::Walk(left - AT_GATE),
         _ if at_spot => Leg::There,
         _ => Leg::Land,
     }
+}
+
+/// Whether a siege just ended with the fortress in other hands than ours. `was_on`: we saw it under siege.
+fn is_lost(was_on: bool, now: &SiegeLoc, ours: SiegeRace) -> bool {
+    was_on && !now.vulnerable && now.race != race_id(ours)
+}
+
+/// Whether we are done leaving a lost fortress, and why: `nearest`: how far its nearest guard is, `there`: at the
+/// place we went to.
+fn left_behind(after: Duration, nearest: f32, there: bool) -> Option<&'static str> {
+    if nearest > LOST_NEAR {
+        Some("away from it")
+    } else if there {
+        Some("out of its guards' notice")
+    } else if after >= LOST_FOR {
+        Some("too long")
+    } else {
+        None
+    }
+}
+
+/// Whether to turn on what is after us instead of running on: it has been at us for `hit_for`, and we can beat it.
+fn turns_on(hit_for: Duration, beatable: bool) -> bool {
+    beatable && hit_for >= OUTRUN
+}
+
+/// What the way out along `way` costs: its length, and more for every guard that notices us on it.
+fn way_out_cost(from: Position, way: &[[f32; 3]], guards: &[([f32; 3], f32)]) -> f32 {
+    let notices = |at: &[f32; 3], reach: f32| off_way(Position { x: at[0], y: at[1], z: at[2], heading: 0 }, from, way, reach).is_some_and(|d| d <= reach);
+    let noticed = guards.iter().filter(|(at, reach)| *reach > 0.0 && notices(at, *reach)).count();
+    path_len([from.x, from.y, from.z], way) + noticed as f32 * NOTICED_COST
 }
 
 /// The gate to take of `(gate, danger of its way, the other race's bots take it, how far)`.
@@ -774,7 +864,10 @@ impl Bot<'_> {
         }
         let Some(t) = self.travel.as_ref() else { return shields.iter().collect() };
         let race = race_id(our_siege_race(self.race));
-        shields.iter().filter(|s| shield_deadly(&t.data.siege.fortresses, &self.world.sieges, map, s, race)).collect()
+        let forts = &t.data.siege.fortresses;
+        // (the siege is over, and its shield with it: out through it)
+        let down = |s: &aion_nav::Shield| self.siege.lost.as_ref().is_some_and(|l| shield_fortress(forts, map, s) == Some(l.loc));
+        shields.iter().filter(|s| shield_deadly(forts, &self.world.sieges, map, s, race) && !down(*s)).collect()
     }
 
     /// Whether a path from `from` goes through such a shield.
@@ -789,6 +882,7 @@ impl Bot<'_> {
             let left = if j.early.is_some() { &mut self.siege.no_early } else { &mut self.siege.gave_up };
             left.insert(j.loc, Instant::now() + GAVE_UP_FOR);
             SIEGERS.lock().unwrap().remove(&self.world.me);
+            self.kisk.wait_over("off the siege");
         }
     }
 
@@ -809,7 +903,7 @@ impl Bot<'_> {
 
     fn report(&self, loc: u32) -> Sieger {
         let target = match &self.state {
-            super::State::Attacking { target, .. } => Some(*target),
+            State::Attacking { target, .. } => Some(*target),
             _ => None,
         };
         let sets = self.travel.as_ref().and_then(|t| t.data.siege.fortresses.get(&loc)).map(|f| &f.sets);
@@ -834,7 +928,12 @@ impl Bot<'_> {
     /// Every step: once a second, tells the other bots on the siege where we are, and leaves a guard
     /// that isn't at us for the boss when it fights one of ours. On a walk it stops for a bot under attack
     /// near it, and when the siege it was to wait for has started.
+    /// First of all: out of a fortress that was lost.
     pub(super) fn siege_tick(&mut self, s: &Session) -> Result<(), ClientError> {
+        self.watch_for_losses();
+        if self.leave_lost_fortress(s)? {
+            return Ok(());
+        }
         let Some(loc) = self.joined_siege() else { return Ok(()) };
         if self.siege.reported.is_some_and(|t| t.elapsed() < REPORT_EVERY) {
             return Ok(());
@@ -853,17 +952,17 @@ impl Bot<'_> {
             j.at_gate = at_gate;
         }
         let target = match &self.state {
-            super::State::Attacking { target, .. } => *target,
-            super::State::Moving { goal: Goal::Attack(t), .. } => *t,
-            super::State::Moving { goal: Goal::Siege { .. }, .. } if !self.world.flying => {
+            State::Attacking { target, .. } => *target,
+            State::Moving { goal: Goal::Attack(t), .. } => *t,
+            State::Moving { goal: Goal::Siege { .. }, .. } if !self.world.flying => {
                 let started = self.siege.joined.as_ref().is_some_and(|j| j.early.is_some()) && self.world.sieges.get(&loc).is_some_and(|st| st.vulnerable);
                 if started {
                     self.stop_moving(s)?;
-                    self.state = super::State::Idle { until: Instant::now() };
-                } else if let Some((id, pos)) = self.ally_foe() {
+                    self.state = State::Idle { until: Instant::now() };
+                } else if let Some((id, pos)) = self.ally_foe().filter(|_| !report.kisk.brings) {
                     debug!(target = id, "siege: helping a bot under attack");
                     self.stop_moving(s)?;
-                    self.state = super::State::Idle { until: Instant::now() };
+                    self.state = State::Idle { until: Instant::now() };
                     self.engage(s, id, pos)?;
                 }
                 return Ok(());
@@ -884,6 +983,217 @@ impl Bot<'_> {
         self.stop_moving(s)?;
         self.attack_siege_npc(s, loc, id, role, pos)?;
         Ok(())
+    }
+
+    /// Notices sieges that end with the fortress in other hands, whether we were on them or not.
+    fn watch_for_losses(&mut self) {
+        let Some(t) = self.travel.as_ref() else { return };
+        let ours = our_siege_race(self.race);
+        let mut lost = None;
+        for (id, st) in &self.world.sieges {
+            if st.vulnerable {
+                self.siege.seen_on.insert(*id);
+            } else if self.siege.seen_on.remove(id) && is_lost(true, st, ours) {
+                lost = t.data.siege.fortresses.get(id).map(|f| (*id, f.world)).filter(|(_, map)| *map == self.world.world_id).or(lost);
+            }
+        }
+        let Some((loc, map)) = lost else { return };
+        let Some((_, set)) = self.fortress(loc) else { return };
+        let Some(t) = self.travel.as_ref() else { return };
+        let mut guards = siege_foes(&t.data.quests, &set);
+        // (the hall and the gateways are the fortress too, whoever stands there now)
+        guards.extend(set.bosses.iter().chain(&set.gates).map(|b| ([b.x, b.y, b.z], 0.0)));
+        self.siege.lost = Some(Lost { loc, map, since: Instant::now(), guards, leaving: false, to: None, no_walk: false, moves: 0, casts: 0, hit: None, stand: None });
+    }
+
+    /// Out of the fortress that was lost, before anything else: Return or Escape, else away from its guards. What
+    /// is after us is fought only when it can't be outrun and we can beat it. True while that is what we do.
+    /// False too when there is no way out (or no more tries): the usual turn goes on, and what attacks us is
+    /// fought. (Dead we wait: `revives_at_kisk` brings us back elsewhere, as our siege is over.)
+    fn leave_lost_fortress(&mut self, s: &Session) -> Result<bool, ClientError> {
+        let (me, map, now) = (self.world.position, self.world.world_id, Instant::now());
+        if self.siege.lost.is_none() || self.world.dead || matches!(self.state, State::Dead { .. }) {
+            return Ok(false);
+        }
+        // (they stay with the player who leads them)
+        let led = self.player_led();
+        let flying = self.world.flying;
+        let hit_by = self.world.attacked_by.filter(|(id, t)| t.elapsed() < LOST_HIT && self.world.npcs.get(id).is_some_and(|n| !n.dead)).map(|(id, _)| id);
+        // (the last hit of a boss or guard that went with the siege doesn't count)
+        let hit = hit_by.is_some() || self.world.targeting_me(LOST_HIT).next().is_some();
+        let Some(lost) = self.siege.lost.as_mut() else { return Ok(false) };
+        let (loc, nearest) = (lost.loc, lost.nearest(map, me));
+        let there = !flying && lost.to.is_some_and(|(p, _)| p.distance(&me) <= GATHER_NEAR);
+        let done = if led { Some("a player leads us") } else { left_behind(lost.since.elapsed(), nearest, there) };
+        if let Some(why) = done {
+            if lost.leaving {
+                info!(loc, why, after_s = lost.since.elapsed().as_secs(), nearest, "siege: done leaving the lost fortress");
+            }
+            self.siege.lost = None;
+            if matches!(self.state, State::Moving { goal: Goal::Flee { from: 0 }, .. }) {
+                self.stop_moving(s)?;
+                self.state = State::Idle { until: now };
+            }
+            return Ok(false);
+        }
+        lost.hit = if hit { lost.hit.or(Some(now)) } else { None };
+        let hit_for = lost.hit.map_or(Duration::ZERO, |t| now.duration_since(t));
+        let stand = lost.stand;
+        if !std::mem::replace(&mut lost.leaving, true) {
+            info!(loc, nearest, joined = self.siege.joined.is_some(), hp = self.world.hp_percent(), "siege: the fortress is lost, leaving at once");
+            if self.joined_siege() == Some(loc) {
+                self.leave_siege("the fortress is lost");
+            }
+        }
+        // (a cast or an item under way is over in a moment)
+        if self.gear.busy() || self.kisk.is_casting() || self.skills.as_ref().is_some_and(|b| b.busy()) {
+            return Ok(true);
+        }
+        match &self.state {
+            // (arriving somewhere, or waiting for flight time to get out)
+            State::Idle { until } if now < *until && !hit => return Ok(true),
+            State::Idle { .. } | State::Looting { .. } => {}
+            State::Attacking { target, .. } | State::Moving { goal: Goal::Attack(target), .. } => {
+                if stand == Some(*target) && self.fighting_us(*target) {
+                    return Ok(true);
+                }
+            }
+            // on the way out, or from a player
+            State::Moving { goal: Goal::Flee { .. } | Goal::TakeOff { .. } | Goal::Siege { on_foot: false, .. }, .. } => {
+                if !turns_on(hit_for, true) {
+                    return Ok(true);
+                }
+            }
+            State::Moving { .. } if !flying => {}
+            // in the air, being teleported, talking: that ends by itself
+            _ => return Ok(true),
+        }
+        if flying {
+            // (down first: `airborne_step`)
+            if matches!(self.state, State::Attacking { .. } | State::Moving { goal: Goal::Attack(_), .. }) {
+                self.stop_moving(s)?;
+                self.state = State::Idle { until: now };
+            }
+            return Ok(true);
+        }
+        if let Some(id) = hit_by.filter(|id| turns_on(hit_for, self.can_take_on(*id))) {
+            let running = matches!(self.state, State::Moving { goal: Goal::Flee { .. } | Goal::TakeOff { .. } | Goal::Siege { .. }, .. });
+            if let Some(at) = self.world.npcs.get(&id).map(|n| n.position) {
+                debug!(target = id, running, "siege: can't outrun it, fighting it");
+                if let Some(l) = self.siege.lost.as_mut() {
+                    l.stand = Some(id);
+                }
+                self.stop_moving(s)?;
+                self.state = State::Idle { until: now };
+                self.engage(s, id, at)?;
+                return Ok(true);
+            }
+        }
+        // (too strong for us: on we run)
+        if matches!(self.state, State::Moving { goal: Goal::Flee { .. } | Goal::TakeOff { .. } | Goal::Siege { on_foot: false, .. }, .. }) {
+            return Ok(true);
+        }
+        let casts = self.siege.lost.as_ref().map_or(0, |l| l.casts);
+        if !hit && casts < LOST_CASTS && !self.near_bind_point() {
+            if let Some(skill) = self.way_out_skill() {
+                self.stand_up(s)?;
+                self.cast_way_out(s, skill, "the fortress is lost")?;
+                if let Some(l) = self.siege.lost.as_mut() {
+                    l.casts += 1;
+                }
+                return Ok(true);
+            }
+        }
+        self.run_from_lost(s, loc)
+    }
+
+    /// Sets out for ground out of notice of the guards. False: no way there, or none any more.
+    fn run_from_lost(&mut self, s: &Session, loc: u32) -> Result<bool, ClientError> {
+        while self.siege.lost.as_ref().is_some_and(|l| l.moves < LOST_MOVES) {
+            let known = self.siege.lost.as_ref().and_then(|l| l.to);
+            let Some((to, on_foot)) = known.or_else(|| self.way_from_lost()) else { break };
+            if known.is_none() {
+                info!(loc, ?to, on_foot, "siege: out of the lost fortress");
+            }
+            if let Some(l) = self.siege.lost.as_mut() {
+                l.to = Some((to, on_foot));
+                l.moves += 1;
+            }
+            self.stop_moving(s)?;
+            // (`Flee`: past the guards without stopping for them; it doesn't fly)
+            let goal = if on_foot { Goal::Flee { from: 0 } } else { Goal::Siege { loc, on_foot: false } };
+            self.move_to(s, to, 0.0, goal)?;
+            if self.on_the_way() {
+                return Ok(true);
+            }
+            if let Some(l) = self.siege.lost.as_mut() {
+                l.to = None;
+                // (from the same spot the same place comes up again)
+                l.moves = if on_foot { l.moves } else { LOST_MOVES };
+                l.no_walk = true;
+            }
+        }
+        if let Some(l) = self.siege.lost.as_mut().filter(|l| l.moves != u8::MAX) {
+            l.moves = u8::MAX;
+            info!(loc, at = ?self.world.position, "siege: no way out of the lost fortress");
+        }
+        Ok(false)
+    }
+
+    /// The best of the nearest places outside the lost fortress and out of notice of all that stands there: by a
+    /// walk past few guards, else by air. And whether on foot.
+    fn way_from_lost(&self) -> Option<(Position, bool)> {
+        let lost = self.siege.lost.as_ref()?;
+        let nav = self.nav_map()?;
+        let (_, set) = self.fortress(lost.loc)?;
+        let me = self.world.position;
+        let from = [me.x, me.y, me.z];
+        let boss = set.bosses.first().map(|b| [b.x, b.y, b.z])?;
+        // (beyond its gates, or a room without guards would do)
+        let walls = set.gates.iter().map(|g| (g.x - boss[0]).hypot(g.y - boss[1])).fold(0.0, f32::max) + STAGE_OFFSET;
+        let mut foes = lost.guards.clone();
+        foes.extend(self.foes_here().map(|f| notice_ranges(&f)).unwrap_or_default());
+        let safe = |q: &[f32; 3]| (q[0] - boss[0]).hypot(q[1] - boss[1]) > walls && foes.iter().all(|(at, reach)| path_len(*at, &[*q]) > reach + LOST_CLEAR);
+        let rings = (1..).map(|i| i as f32 * 30.0).take_while(|r| *r <= LOST_SEARCH);
+        let spots = rings.flat_map(|r| (0..16).map(move |i| (r, i as f32 * std::f32::consts::TAU / 16.0)));
+        let mut places: Vec<[f32; 3]> = Vec::new();
+        for (r, a) in spots {
+            for dz in [0.0, 30.0, -30.0] {
+                let Some(q) = nav.nearest_ground([from[0] + r * a.cos(), from[1] + r * a.sin(), from[2] + dz]) else { continue };
+                if places.len() < LOST_PLACES && safe(&q) && places.iter().all(|p| path_len(*p, &[q]) >= LOST_CLEAR) {
+                    places.push(q);
+                }
+            }
+            if places.len() >= LOST_PLACES {
+                break;
+            }
+        }
+        let at = |[x, y, z]: [f32; 3]| Position { x, y, z, heading: 0 };
+        let walk = |q: &[f32; 3]| nav.find_path(from, *q).filter(|w| !self.shield_on(me, w)).map(|w| (way_out_cost(me, &w, &foes), *q));
+        let on_foot = places.iter().filter(|_| !lost.no_walk).filter_map(walk).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, q)| (at(q), true));
+        on_foot.or_else(|| places.iter().map(|q| at(*q)).find(|p| self.air_route(me, *p).is_some()).map(|p| (p, false)))
+    }
+
+    /// Whether we, with those of our group near us, can beat `id`. (Players: `pvp_gate` decides.)
+    fn can_take_on(&self, id: u32) -> bool {
+        let Some(n) = self.world.npcs.get(&id) else { return false };
+        let hp = self.travel.as_ref().and_then(|t| t.data.quests.npc(n.info.template_id)).map_or(0, |t| t.max_hp);
+        n.info.player || can_beat(hp, n.hp_percent as u32, self.helpers_near(self.world.position) + 1)
+    }
+
+    /// Whether a walk of at most `most` m leads to `to`, with no gate or shield in the way.
+    pub(super) fn short_walk(&self, to: Position, most: f32) -> bool {
+        let Some(nav) = self.nav_map() else { return true };
+        let me = self.world.position;
+        let from = [me.x, me.y, me.z];
+        let Some(way) = nav.find_path(from, [to.x, to.y, to.z]) else { return false };
+        let gates = self.joined_siege().and_then(|loc| self.fortress(loc)).map(|(_, set)| self.siege_npcs(&set)).unwrap_or_default();
+        path_len(from, &way) <= most && !self.shield_on(me, &way) && gate_in_way(&gates, me, Some(&way)).is_none()
+    }
+
+    /// At the gate already, or past it: no kisk is placed at the landing place any more.
+    pub(super) fn past_the_landing(&self) -> bool {
+        self.siege.joined.as_ref().is_some_and(|j| j.off)
     }
 
     /// Tells all which gates near us are broken and which stand.
@@ -1265,7 +1575,7 @@ impl Bot<'_> {
         if let Some(e) = self.siege.joined.as_mut().and_then(|j| j.early.as_mut()) {
             e.there = true;
         }
-        self.state = super::State::Idle { until: now + Duration::from_secs(2) };
+        self.state = State::Idle { until: now + Duration::from_secs(2) };
         Ok(true)
     }
 
@@ -1369,7 +1679,9 @@ impl Bot<'_> {
             return self.travel_to_siege(s, fort.world);
         }
         // an enemy player at one of ours, or a guard
-        if let Some((id, pos)) = self.ally_attacker().or_else(|| self.ally_foe()) {
+        // (who brings a kisk places it first: 503 helped others with theirs in its cube until the siege was over)
+        let brings = self.kisk_carry().brings;
+        if let Some((id, pos)) = self.ally_attacker().or_else(|| self.ally_foe().filter(|_| !brings)) {
             debug!(target = id, "siege: helping a bot under attack");
             self.engage(s, id, pos)?;
             return Ok(true);
@@ -1387,12 +1699,21 @@ impl Bot<'_> {
         if !self.siege.joined.as_ref().is_some_and(|j| j.off) {
             return Ok(false);
         }
+        // (our group's kisk stands close by: bound to it a death costs a minute, not the siege)
+        if !holds && self.boss_call(loc).is_none() {
+            if let Some(a) = self.approach(loc, &set) {
+                if self.kisk_close_by(s, loc, a.spot)? {
+                    return Ok(true);
+                }
+            }
+        }
         let seen = self.siege_npcs(&set);
         self.march(s, loc, &set, &seen)
     }
 
-    /// To the gate, waiting for nobody: on foot where a walk leads there, else to the landing place first. Who
-    /// has a kisk to place goes by there too. False: we are at the gate (`Joined::off`), or can't get there.
+    /// To the gate: on foot where a walk leads there, else to the landing place first. Who has a kisk to place
+    /// goes by there too, and who waits for the one of the group (`kisk_awaited`). False: we are at the gate
+    /// (`Joined::off`), or can't get there.
     fn to_the_gate(&mut self, s: &Session, loc: u32, set: &SiegeSet) -> Result<bool, ClientError> {
         let Some(Approach { gate, spot, .. }) = self.approach(loc, set) else {
             warn!(loc, "no spot outside the gates");
@@ -1409,8 +1730,22 @@ impl Bot<'_> {
         let through = |w: &[[f32; 3]]| others.iter().any(|g| off_way(Position { x: g.x, y: g.y, z: g.z, heading: 0 }, me, w, GATE_HEIGHT).is_some_and(|d| d <= GATE_NEAR));
         let way = set.gates.get(gate).and_then(|g| self.walk_to_gate(g)).filter(|w| !through(w));
         let left = way.as_ref().map(|w| path_len([me.x, me.y, me.z], w));
-        let carries = self.kisk_to_place(spot);
-        match next_leg(left, at_spot, carries) {
+        let awaited = self.kisk_awaited(loc, spot, at_spot);
+        if awaited && at_spot {
+            self.state = State::Idle { until: Instant::now() + Duration::from_secs(1) };
+            return Ok(true);
+        }
+        let mut leg = next_leg(left, at_spot, awaited || self.kisk_to_place(spot));
+        // (where we can walk to the gate we can walk to the landing place; if not, the kisk isn't worth the siege)
+        if leg == Leg::Land && left.is_some() && !self.inside_fortress(set) {
+            debug!(loc, gate, ?spot, awaited, "siege: to the landing place for the kisk");
+            self.move_to(s, spot, 0.0, Goal::Siege { loc, on_foot: true })?;
+            if self.on_the_way() {
+                return Ok(true);
+            }
+            leg = next_leg(left, at_spot, false);
+        }
+        match leg {
             Leg::Walk(dist) => {
                 if let Some(&[x, y, z]) = stretch(me, way.as_deref().unwrap_or_default(), dist).last() {
                     debug!(loc, gate, dist, "siege: walking to the gate");
@@ -1449,7 +1784,7 @@ impl Bot<'_> {
     fn march(&mut self, s: &Session, loc: u32, set: &SiegeSet, seen: &[(u32, Role, Position)]) -> Result<bool, ClientError> {
         let now = Instant::now();
         let me = self.world.position;
-        let wait = |secs| super::State::Idle { until: now + Duration::from_secs(secs) };
+        let wait = |secs| State::Idle { until: now + Duration::from_secs(secs) };
         let open: Vec<(u32, Role, Position)> = seen.iter().filter(|(id, ..)| !self.blacklisted(*id)).copied().collect();
         let nav = self.nav_map();
         let (mut goal, mut to, mut way) = (None, None, None);
@@ -1692,6 +2027,12 @@ impl Bot<'_> {
 
     /// One teleport or portal towards the Abyss (`ways`).
     fn travel_to_siege(&mut self, s: &Session, map: u32) -> Result<bool, ClientError> {
+        // (a kisk where a merchant stands by the way)
+        if let Some(loc) = self.joined_siege().filter(|_| !self.world.flying && !self.player_led()) {
+            if self.kisk_shopping(s, loc, Some(map))? {
+                return Ok(true);
+            }
+        }
         let Some(brain) = self.brain.take() else {
             self.leave_siege("no travel planner");
             return Ok(false);
@@ -1930,6 +2271,40 @@ mod tests {
         // a kisk to place: by the landing place, and on from there whether it stands or not
         assert_eq!(next_leg(Some(600.0), false, true), Leg::Land);
         assert_eq!(next_leg(Some(100.0), true, true), Leg::Walk(100.0 - AT_GATE));
+        // (2026-12-25: the landing place of 1141 is 51 m from the gate, who came by near it went past with a kisk)
+        assert_eq!(next_leg(Some(50.0), false, true), Leg::Land);
+        assert_eq!(next_leg(Some(50.0), true, true), Leg::There);
+    }
+
+    /// Lost: under siege before, over now, and not ours. The winners stay.
+    #[test]
+    fn which_fortress_is_lost() {
+        assert!(is_lost(true, &loc(1141, 0, false), SiegeRace::Asmodians) && !is_lost(true, &loc(1141, 0, false), SiegeRace::Elyos));
+        assert!(is_lost(true, &loc(1141, 2, false), SiegeRace::Elyos), "the Balaur kept it");
+        assert!(!is_lost(true, &loc(1141, 0, true), SiegeRace::Asmodians), "it goes on");
+        assert!(!is_lost(false, &loc(1141, 0, false), SiegeRace::Asmodians), "there was none");
+    }
+
+    #[test]
+    fn leaving_a_lost_fortress_ends() {
+        let s = Duration::from_secs;
+        assert_eq!(left_behind(s(10), 30.0, false), None);
+        assert!(left_behind(s(10), LOST_NEAR + 1.0, false).is_some() && left_behind(s(10), f32::MAX, false).is_some());
+        assert!(left_behind(s(10), 50.0, true).is_some(), "where we wanted to go");
+        assert!(left_behind(LOST_FOR, 5.0, false).is_some());
+        let l = Lost { loc: 1141, map: 1, since: Instant::now(), guards: vec![([0.0, 0.0, 0.0], 20.0), ([90.0, 0.0, 0.0], 0.0)], leaving: false, to: None, no_walk: false, moves: 0, casts: 0, hit: None, stand: None };
+        assert!((l.nearest(1, p(100.0, 0.0, 0.0)) - 10.0).abs() < 0.1 && l.nearest(2, p(100.0, 0.0, 0.0)) > LOST_NEAR);
+    }
+
+    #[test]
+    fn runs_from_guards_rather_than_fights() {
+        assert!(!turns_on(Duration::ZERO, true) && turns_on(OUTRUN, true) && !turns_on(OUTRUN, false));
+        // a longer way past nobody, before the short one through a guard's notice
+        let guards = [([50.0, 0.0, 0.0], 15.0)];
+        let me = p(0.0, 0.0, 0.0);
+        let through = way_out_cost(me, &[[100.0, 0.0, 0.0]], &guards);
+        let round = way_out_cost(me, &[[50.0, 40.0, 0.0], [100.0, 0.0, 0.0]], &guards);
+        assert!((through - 100.0 - NOTICED_COST).abs() < 0.1 && round < through, "{through} {round}");
     }
 
     #[test]

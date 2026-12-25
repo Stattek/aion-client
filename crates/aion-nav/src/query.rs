@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use landmass::{
     Archipelago, ArchipelagoOptions, FromAgentRadius, Island, IslandId, PathStep, PermittedAnimationLinks,
@@ -13,7 +13,7 @@ use landmass::{
 };
 use tracing::{debug, info, warn};
 
-use crate::{NavFile, Result};
+use crate::{NavFile, Result, Walls};
 
 /// How far off the mesh a destination may be and still snap onto it (NPCs stand inside
 /// bushes, server z is a bit above the ground, …).
@@ -56,12 +56,21 @@ pub(crate) struct Loaded {
     ceilings: HashMap<IslandId, Arc<Vec<f32>>>,
 }
 
+/// Where the server's geodata is (as `aion-nav-build` takes it).
+const GEO_DIR: &str = "aion-server/game-server/data/geo";
+
+/// Of a box's polygons, how many [`NavMap::landing_spots`] asks about, the largest first.
+const SPOT_TRIES: usize = 4;
+
 /// The navmesh of one map.
 pub struct NavMap {
     pub(crate) file: NavFile,
     pub(crate) loaded: RwLock<Loaded>,
     /// Open edges per tile, for jump/drop links (`links`).
     pub(crate) edges: Mutex<HashMap<(u32, u32), Arc<Vec<crate::links::OpenEdge>>>>,
+    /// The geodata, and the map's solid geometry from it, read on first use.
+    geo: Option<PathBuf>,
+    walls: OnceLock<Option<Walls>>,
 }
 
 impl NavMap {
@@ -72,7 +81,34 @@ impl NavMap {
             file,
             loaded: RwLock::new(Loaded { archipelago: Archipelago::new(options), tiles: HashSet::new(), all: false, ceilings: HashMap::new() }),
             edges: Mutex::new(HashMap::new()),
+            geo: None,
+            walls: OnceLock::new(),
         }
+    }
+
+    /// With the server's geodata, so that leaps and flights know what is solid ([`Self::walls`]).
+    pub fn with_geo(mut self, geo_dir: Option<PathBuf>) -> Self {
+        self.geo = geo_dir;
+        self
+    }
+
+    /// What is solid on this map; `None` without geodata.
+    pub fn walls(&self) -> Option<&Walls> {
+        let load = || {
+            let started = std::time::Instant::now();
+            match Walls::load(self.geo.as_ref()?, self.map_id()) {
+                Ok(w) => {
+                    let (triangles, placed) = w.size();
+                    info!(map_id = self.map_id(), triangles, placed, ms = started.elapsed().as_millis() as u64, "walls loaded");
+                    Some(w)
+                }
+                Err(e) => {
+                    warn!(map_id = self.map_id(), "no walls, flights and leaps may go through them: {e}");
+                    None
+                }
+            }
+        };
+        self.walls.get_or_init(load).as_ref()
     }
 
     pub fn map_id(&self) -> u32 {
@@ -84,9 +120,9 @@ impl NavMap {
     }
 
     /// Places to land on, spread over the whole map: per box of `cell` m (horizontal) by
-    /// `cell_z` m (height) that has navmesh in it, the middle of its largest polygon.
-    pub fn landing_spots(&self, cell: f32, cell_z: f32) -> Vec<[f32; 3]> {
-        let mut best: HashMap<(i32, i32, i32), (f32, [f32; 3])> = HashMap::new();
+    /// `cell_z` m (height) that has navmesh in it, the middle of its largest polygon that is `open`.
+    pub fn landing_spots(&self, cell: f32, cell_z: f32, open: impl Fn([f32; 3]) -> bool) -> Vec<[f32; 3]> {
+        let mut found: HashMap<(i32, i32, i32), Vec<(f32, [f32; 3])>> = HashMap::new();
         for key in self.file.tiles.keys() {
             let Some(Ok(tile)) = self.file.tile(*key) else { continue };
             for poly in &tile.polygons {
@@ -99,13 +135,18 @@ impl NavMap {
                 // shoelace, on the horizontal plane
                 let area = (0..pts.len()).map(|i| { let (a, b) = (pts[i], pts[(i + 1) % pts.len()]); a[0] * b[1] - b[0] * a[1] }).sum::<f32>().abs() / 2.0;
                 let k = ((c[0] / cell).floor() as i32, (c[1] / cell).floor() as i32, (c[2] / cell_z).floor() as i32);
-                let e = best.entry(k).or_insert((0.0, c));
-                if area > e.0 {
-                    *e = (area, c);
+                if area >= 1.0 {
+                    found.entry(k).or_default().push((area, c));
                 }
             }
         }
-        let mut out: Vec<[f32; 3]> = best.into_values().filter(|(area, _)| *area >= 1.0).map(|(_, c)| c).collect();
+        let mut out: Vec<[f32; 3]> = found
+            .into_values()
+            .filter_map(|mut spots| {
+                spots.sort_by(|a, b| b.0.total_cmp(&a.0));
+                spots.into_iter().take(SPOT_TRIES).map(|(_, c)| c).find(|c| open(*c))
+            })
+            .collect();
         out.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])).then(a[2].total_cmp(&b[2])));
         out
     }
@@ -244,6 +285,8 @@ pub fn path_len(from: [f32; 3], corners: &[[f32; 3]]) -> f32 {
 /// Navmeshes by map id, loaded from `<dir>/<mapId>.nav` on first use and shared by all bots.
 pub struct NavRegistry {
     dir: PathBuf,
+    /// The server's geodata (`AION_GEO`, else in the submodule), for the maps' walls.
+    geo: Option<PathBuf>,
     /// One cell per map, loaded outside the registry's lock (TODO 34.37).
     maps: Mutex<HashMap<u32, Arc<std::sync::OnceLock<Option<Arc<NavMap>>>>>>,
     /// Door boxes by map (`doors.txt`), read on first use.
@@ -254,7 +297,12 @@ pub struct NavRegistry {
 
 impl NavRegistry {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, maps: Mutex::new(HashMap::new()), doors: std::sync::OnceLock::new(), shields: std::sync::OnceLock::new() }
+        let geo = std::env::var_os("AION_GEO").map_or_else(|| PathBuf::from(GEO_DIR), PathBuf::from);
+        let geo = Some(geo).filter(|g| g.join("models.mesh").is_file());
+        if geo.is_none() {
+            warn!("no geodata (AION_GEO): flights and leaps don't see walls");
+        }
+        Self { dir, geo, maps: Mutex::new(HashMap::new()), doors: std::sync::OnceLock::new(), shields: std::sync::OnceLock::new() }
     }
 
     /// The boxes of a map's doors (`aion-nav-build`); none when that file is missing.
@@ -315,7 +363,7 @@ impl NavRegistry {
         let started = std::time::Instant::now();
         let file = NavFile::read(&NavFile::path(&self.dir, map_id))?;
         let tiles = file.tiles.len();
-        let map = NavMap::new(file);
+        let map = NavMap::new(file).with_geo(self.geo.clone());
         map.load_all();
         info!(map_id, tiles, ms = started.elapsed().as_millis() as u64, "navmesh loaded");
         Ok(map)

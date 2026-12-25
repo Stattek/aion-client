@@ -4,7 +4,7 @@
 //!
 //! Coordinates are Aion's: x/y horizontal, z up.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -133,12 +133,34 @@ impl Models {
         Self::parse(&data, &path)
     }
 
+    /// Only the models with one of these names.
+    pub fn load_for(geo_dir: &Path, names: &HashSet<String>) -> Result<Self> {
+        let path = geo_dir.join("models.mesh");
+        let data = read(&path)?;
+        Self::parse_some(&data, &path, |n| names.contains(n))
+    }
+
     pub fn parse(data: &[u8], path: &Path) -> Result<Self> {
+        Self::parse_some(data, path, |_| true)
+    }
+
+    fn parse_some(data: &[u8], path: &Path, wanted: impl Fn(&str) -> bool) -> Result<Self> {
         let mut by_name = HashMap::new();
         let mut c = Cursor::new(data, path);
         while c.has_remaining() {
             let name = c.name()?;
             let count = c.u8()?;
+            if !name.split('|').any(&wanted) {
+                for _ in 0..count {
+                    let vertices = c.u16()? as usize;
+                    c.take(vertices * 12)?;
+                    let faces = c.u16()? as usize;
+                    let index_size = c.u8()? as usize;
+                    // (the indices, then the material and the intentions)
+                    c.take(faces * 3 * index_size + 2)?;
+                }
+                continue;
+            }
             let mut meshes = Vec::with_capacity(count as usize);
             let mut bounds = Aabb::EMPTY;
             for _ in 0..count {
@@ -176,7 +198,7 @@ impl Models {
             }
             let model = Arc::new(Model { meshes, bounds });
             // "a.cgf|b.cgf" names one model under several paths
-            for n in name.split('|') {
+            for n in name.split('|').filter(|n| wanted(n)) {
                 by_name.insert(n.to_string(), model.clone());
             }
         }
@@ -343,6 +365,9 @@ pub struct GeoMap {
     pub missing_models: usize,
     /// The door meshes among them (`DespawnableType` 6 and 7: a door's closed and open state).
     pub doors: Vec<crate::doors::GeoDoor>,
+    /// And the ones that stand while an NPC with this static id does (type 2, `PlaceableNode`): fortress
+    /// gates, artifacts.
+    pub placeables: Vec<(u32, Instance)>,
     /// Fortress shields: the meshes with material 11, whatever else their instance is.
     pub shields: Vec<crate::shields::Shield>,
 }
@@ -414,8 +439,10 @@ impl GeoMap {
                 }
                 if kind > 0 {
                     self.despawnable += 1;
-                    if let (6 | 7, Some(inst)) = (kind, &inst) {
-                        self.doors.push(crate::doors::GeoDoor { id: id as u32, open_state: kind == 7, points: inst.points() });
+                    match (kind, inst) {
+                        (6 | 7, Some(inst)) => self.doors.push(crate::doors::GeoDoor { id: id as u32, open_state: kind == 7, points: inst.points() }),
+                        (2, Some(inst)) => self.placeables.push((id as u32, inst)),
+                        _ => {}
                     }
                     continue;
                 }
@@ -509,6 +536,30 @@ impl GeoMap {
         }
         out
     }
+}
+
+/// The names of the models placed on a map (none without a `.geo` file).
+pub fn model_names(geo_dir: &Path, map_id: u32) -> Result<HashSet<String>> {
+    let path = geo_dir.join(format!("{map_id}.geo"));
+    if !path.is_file() {
+        return Ok(HashSet::new());
+    }
+    placed_names(&read(&path)?, &path)
+}
+
+fn placed_names(data: &[u8], path: &Path) -> Result<HashSet<String>> {
+    let mut names = HashSet::new();
+    let mut c = Cursor::new(data, path);
+    while c.has_remaining() {
+        names.insert(c.name()?);
+        for _ in 0..c.u16()? {
+            // where and how it is turned, then the scale unless it is 1, the id and the town level
+            c.take(12 * 4)?;
+            let scale = if c.u8()? & UNIT_SCALE != 0 { 0 } else { 3 * 4 };
+            c.take(scale + 3)?;
+        }
+    }
+    Ok(names)
 }
 
 fn grid_cell(x: f32, y: f32) -> (i32, i32) {
@@ -607,6 +658,10 @@ mod tests {
         assert_eq!(a.meshes[0].vertices[1], [1.0, 0.0, 0.0]);
         assert_eq!(a.meshes[0].triangles, vec![[0, 1, 2]]);
         assert_eq!(a.meshes[0].intentions, intention::PHYSICAL);
+        // only some of them
+        let some = |n: &str| Models::parse_some(&d, Path::new("test"), |m| m == n).unwrap().by_name.into_keys().collect::<Vec<_>>();
+        assert_eq!(some("b.cgf"), ["b.cgf"]);
+        assert!(some("c.cgf").is_empty());
     }
 
     #[test]
@@ -650,6 +705,7 @@ mod tests {
         assert_eq!(map.instances[0].bounds.max, [11.0, 21.0, 31.0]);
         assert_eq!((map.doors.len(), map.doors[0].id, map.doors[0].open_state), (1, 9, true));
         assert_eq!(map.doors[0].points, [[1.0, 2.0, 3.0], [3.0, 4.0, 5.0]]);
+        assert_eq!(placed_names(&d, Path::new("test")).unwrap(), HashSet::from(["a.cgf".to_string()]));
         // a cut-off file is an error, not a map with less on it
         assert!(GeoMap::default().parse_instances(&d[..d.len() - 1], Path::new("test"), &models).is_err());
     }

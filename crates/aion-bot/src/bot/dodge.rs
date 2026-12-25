@@ -3,16 +3,20 @@
 //! The server picks who is hit when the cast ends, around where the first target (or the caster)
 //! is then, by the position in our last CM_MOVE (`TargetRangeProperty`). So whoever is out by then
 //! isn't hit; only the first target always is. We run when there is time to get out, else take
-//! shelter (a defensive buff) and fight on.
+//! shelter (a defensive buff that works against it) and fight on.
+//!
+//! Melee bots at the target of a boss can't get out of its big areas. They save their defensive
+//! buffs for those (`save_shelters`), and step out when they wouldn't survive two (`stance`).
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use aion_client::combat::{Blow, ShelterKind};
 use aion_client::movement::{Mover, MIN_UPDATE_INTERVAL, RUN_SPEED, UPDATE_INTERVAL};
 use aion_client::world::EnemyCast;
 use aion_client::{ClientError, Session};
-use aion_data::skills::{AreaShape, Centre, HitKind};
+use aion_data::skills::{AreaShape, Attack, Centre, HitKind};
 use aion_proto::game::cm;
 use aion_proto::game::types::Position;
 use tracing::debug;
@@ -48,6 +52,20 @@ const LOOK_AGAIN: Duration = Duration::from_millis(300);
 const MOVED: f32 = 1.0;
 /// A defensive buff goes out at most this long before the hit.
 const SHELTER_WITHIN: Duration = Duration::from_secs(3);
+/// One on us already is counted on for a hit only this shortly before it: a normal hit can use it up.
+const SURE_OF_IT: Duration = Duration::from_millis(500);
+/// A buff that is to go out soon: no other skill until this long after its time.
+const QUIET_AFTER: Duration = Duration::from_millis(300);
+/// At the pace of normal hits of the last while, dead within as long again: no buff is saved.
+const DYING: Duration = Duration::from_secs(5);
+/// How far a melee bot stands from the caster.
+const MELEE: f32 = 2.0;
+/// A foe with big areas farther away than this doesn't matter to us (Sulfur's boss casts at 37 m).
+const FOE_NEAR: f32 = 45.0;
+/// Kept clear of the areas while waiting outside: their centre moves about with its target.
+const WAIT_CLEAR: f32 = 1.5;
+/// How far a way out to wait at may be longer than the area is wide.
+const WAIT_WAY: f32 = 12.0;
 /// Casts farther from us than this aren't logged.
 const LOG_WITHIN: f32 = 30.0;
 /// The server turns creatures in steps of 3 degrees: cones are taken this much wider.
@@ -60,6 +78,32 @@ const HELD: u64 = 1 << 2 | 1 << 3 | 1 << 4 | 1 << 6 | 1 << 9 | 1 << 11 | 1 << 12
 static TAKEN: LazyLock<Mutex<HashMap<(u32, u16), f32>>> = LazyLock::new(Default::default);
 /// NPC template -> HP its hits took.
 static NORMAL_HITS: LazyLock<Mutex<HashMap<u32, f32>>> = LazyLock::new(Default::default);
+
+/// NPC template -> the areas we saw it cast that nobody gets out of from next to its target, by
+/// skill, all bots together: one cast is enough for everyone to be ready for the next.
+static AREAS: LazyLock<Mutex<HashMap<u32, HashMap<u16, KnownArea>>>> = LazyLock::new(Default::default);
+
+#[derive(Debug, Clone, Copy)]
+struct KnownArea {
+    attack: Attack,
+    /// HP it takes, as thought before it hit anyone (`TAKEN` then).
+    hp: f32,
+    /// How far it reaches from its centre.
+    radius: f32,
+}
+
+/// A foe whose areas nobody next to it gets out of, and that cost us a good part of our HP.
+#[derive(Debug, Clone)]
+pub(super) struct AreaFoe {
+    pub(super) id: u32,
+    pub(super) npc: u32,
+    /// Of our max HP, by the worst of them.
+    pub(super) share: f32,
+    /// How far they reach from its target.
+    pub(super) radius: f32,
+    /// What they are, with the HP they take.
+    blows: Vec<(Attack, f32)>,
+}
 
 /// Mean that leans to what came lately.
 fn learn<K: std::hash::Hash + Eq>(map: &Mutex<HashMap<K, f32>>, key: K, seen: f32) {
@@ -129,6 +173,24 @@ impl Area {
 /// How far we get before a cast lands in `left`.
 fn reach(left: Duration, speed: f32) -> f32 {
     left.saturating_sub(LAG).as_secs_f32() * speed
+}
+
+/// How far an area reaches, when it is so wide that nobody next to its target (or the caster, whose
+/// it is) runs out of it during the cast. Cones and lanes are left sideways.
+fn inescapable(shape: &AreaShape, cast: Duration) -> Option<f32> {
+    let around_caster = shape.dist > 0.0;
+    if shape.inner > 0.0 || (around_caster && shape.angle < 300.0) {
+        return None;
+    }
+    let radius = if around_caster { shape.dist } else { shape.radius };
+    let from = if around_caster || shape.centre == Centre::Caster { MELEE } else { 0.0 };
+    (radius + CLEAR - from > reach(cast, RUN_SPEED)).then_some(radius)
+}
+
+/// HP lost to normal hits within `DYING`: `damage` without what came with an area (`landed`).
+fn lost_to_hits(damage: &[(Instant, u32)], landed: &[Instant], now: Instant) -> u32 {
+    let of_area = |at: Instant| landed.iter().any(|l| at + HURT_BEFORE >= *l && at <= *l + HURT_AFTER);
+    damage.iter().filter(|(at, _)| now.saturating_duration_since(*at) < DYING && !of_area(*at)).map(|(_, d)| d).sum()
 }
 
 /// `DIRECTIONS` angles (radians), straight away from `origin` first, then fanning out.
@@ -219,10 +281,12 @@ struct Tracked {
     caster_bound: f32,
     /// HP it takes from us, our max HP being what it is now.
     damage: f32,
+    attack: Attack,
     controls: bool,
     shared: bool,
     /// What we did about it.
     decision: Option<&'static str>,
+    /// A defensive buff is up for it.
     sheltered: bool,
     /// The last look for a way out: when, the area's centre and we then.
     looked: Option<(Instant, Position, Position)>,
@@ -265,6 +329,8 @@ pub(super) struct Dodge {
     hurried: bool,
     /// The last loss of HP looked at (`note_normal_hit`).
     hurt: Option<Instant>,
+    /// When areas we were in landed, the last few seconds.
+    landed: Vec<Instant>,
 }
 
 /// A tracked cast that is a danger to us now.
@@ -277,9 +343,18 @@ struct Danger {
 }
 
 impl Bot<'_> {
-    /// Every step on our feet: gets us out of an area attack that is coming, waits until it has
-    /// landed and goes back. True when it took the turn.
+    /// Every step on our feet: out of the way of area attacks, and away from them altogether while
+    /// we wouldn't survive them (`step_out_tick`). True when it took the turn.
     pub(super) fn dodge_tick(&mut self, s: &Session) -> Result<bool, ClientError> {
+        self.save_shelters();
+        if self.dodge_areas(s)? {
+            return Ok(true);
+        }
+        self.step_out_tick(s)
+    }
+
+    /// Gets us out of an area attack that is coming, waits until it has landed and goes back.
+    fn dodge_areas(&mut self, s: &Session) -> Result<bool, ClientError> {
         self.note_normal_hit();
         if self.world.enemy_casts.is_empty() && self.dodge.tracked.is_empty() && self.dodge.run.is_none() {
             self.hurry(false);
@@ -298,10 +373,15 @@ impl Bot<'_> {
         dangers.sort_by_key(|d| d.lands);
         if !self.free_to_dodge() {
             self.dodge.run = None;
-            if self.world.abnormals & HELD != 0 {
+            if self.world.abnormals & HELD != 0 && !self.world.dead {
                 let here = self.here();
-                for d in dangers.iter().filter(|d| d.on_us || d.area.hits(&here, EDGE)) {
+                dangers.retain(|d| d.on_us || d.area.hits(&here, EDGE));
+                for d in &dangers {
                     self.decide(d.caster, "held, can't move");
+                }
+                // (rooted we can cast, stunned or in the air only Remove Shock)
+                if let Some(d) = dangers.first() {
+                    return self.take_shelter(s, d.caster, now);
                 }
             }
             return Ok(false);
@@ -341,18 +421,102 @@ impl Bot<'_> {
     }
 
     /// We died: what the areas landing just now had to do with it (`dodge_tick` doesn't run any more).
-    pub(super) fn dodge_died(&mut self) {
+    /// The worst of those that hit us (caster, skill).
+    pub(super) fn dodge_died(&mut self) -> Option<(u32, u16)> {
         let now = Instant::now();
-        for t in std::mem::take(&mut self.dodge.tracked) {
-            if t.cast.lands <= now + HURT_BEFORE {
-                self.log_outcome(&t, true);
-            }
+        let tracked = std::mem::take(&mut self.dodge.tracked);
+        let landed = |t: &&Tracked| t.cast.lands <= now + HURT_BEFORE && t.ended.is_none_or(|at| at + HURT_BEFORE >= t.cast.lands);
+        for t in tracked.iter().filter(landed) {
+            self.log_outcome(t, true);
         }
+        let killer = tracked.iter().filter(landed).filter(|t| t.inside).max_by(|a, b| a.damage.total_cmp(&b.damage));
         self.dodge.run = None;
+        self.stance.out = None;
+        killer.map(|t| (t.cast.caster, t.cast.skill_id))
+    }
+
+    /// Whom we fight or are on the way to.
+    pub(super) fn fought(&self) -> Option<u32> {
+        match self.state {
+            State::Attacking { target, .. } | State::Moving { goal: Goal::Attack(target), .. } => Some(target),
+            _ => None,
+        }
+    }
+
+    /// The tough foe near us, in a fight, whose areas cost us the most, if they are of the kind
+    /// nobody next to its target gets out of.
+    pub(super) fn area_foe(&self) -> Option<AreaFoe> {
+        let table = AREAS.lock().unwrap_or_else(|e| e.into_inner());
+        if table.is_empty() {
+            return None;
+        }
+        let here = self.here();
+        let max_hp = self.world.stats.max_hp.max(1) as f32;
+        let fought = self.fought();
+        self.world
+            .npcs
+            .values()
+            .filter(|n| !n.dead && !n.info.player && n.info.is_attackable())
+            .filter_map(|n| {
+                let areas = table.get(&n.info.template_id)?;
+                let (id, npc) = (n.info.object_id, n.info.template_id);
+                if n.position.distance(&here) > FOE_NEAR || !(fought == Some(id) || self.foe_target(id).is_some()) || !self.tough_foe(id) {
+                    return None;
+                }
+                let mut foe = AreaFoe { id, npc, share: 0.0, radius: 0.0, blows: Vec::new() };
+                for (skill, a) in areas {
+                    let share = known(&TAKEN, &(npc, *skill)).unwrap_or(a.hp / max_hp).min(1.0);
+                    if share >= WORTH {
+                        foe.share = foe.share.max(share);
+                        foe.radius = foe.radius.max(a.radius);
+                        foe.blows.push((a.attack, share * max_hp));
+                    }
+                }
+                (!foe.blows.is_empty()).then_some(foe)
+            })
+            .max_by(|a, b| a.share.total_cmp(&b.share))
+    }
+
+    /// Melee bots keep their defensive buffs for the big areas of the foe at hand, unless normal
+    /// hits are about to kill them.
+    fn save_shelters(&mut self) {
+        let melee = !super::ranged_class(self.class_now());
+        let dying = || {
+            let lost = lost_to_hits(&self.world.damage, &self.dodge.landed, Instant::now());
+            lost > 0 && lost >= self.world.stats.hp
+        };
+        let blows = if melee && !dying() { self.area_foe().map(|f| f.blows).unwrap_or_default() } else { Vec::new() };
+        if let Some(book) = self.skills.as_mut() {
+            book.save_for(blows);
+        }
+    }
+
+    /// The circles `foe`'s areas can come down on: around its target, and around itself.
+    fn circles_of(&self, foe: &AreaFoe) -> Vec<Area> {
+        let radius = foe.radius + WAIT_CLEAR;
+        let shape = AreaShape { centre: Centre::Target, radius, altitude: radius, dist: 0.0, angle: 0.0, back: false, inner: 0.0 };
+        let Some(caster) = self.world.position_of(foe.id) else { return Vec::new() };
+        let target = self.foe_target(foe.id).filter(|id| *id != self.world.me).and_then(|id| self.world.position_of(id));
+        let circle = |centre: Position| Area { shape, centre, centre_bound: PLAYER_BOUND, caster, caster_bound: 0.0, facing: 0.0 };
+        target.into_iter().chain([caster]).map(circle).collect()
+    }
+
+    /// Whether `foe`'s areas can hit us where we are, or within `margin` m of it.
+    pub(super) fn in_reach_of_areas(&self, foe: &AreaFoe, margin: f32) -> bool {
+        let here = self.here();
+        self.circles_of(foe).iter().any(|a| a.hits(&here, margin))
+    }
+
+    /// The nearest way to where `foe`'s areas don't reach.
+    pub(super) fn way_clear_of(&mut self, foe: &AreaFoe) -> Option<Vec<[f32; 3]>> {
+        let here = self.here();
+        let areas = self.circles_of(foe);
+        let reach = foe.radius + WAIT_WAY;
+        self.first_walkable(&ways_out(&areas, &here, reach), &areas, here, reach).map(|(_, way)| way)
     }
 
     /// Where we are, on the way too.
-    fn here(&self) -> Position {
+    pub(super) fn here(&self) -> Position {
         match &self.state {
             State::Moving { mover, .. } => mover.position(),
             _ => self.world.position,
@@ -360,7 +524,7 @@ impl Bot<'_> {
     }
 
     /// On our feet, able to walk, and in the middle of nothing a move would spoil.
-    fn free_to_dodge(&self) -> bool {
+    pub(super) fn free_to_dodge(&self) -> bool {
         let w = &self.world;
         !w.dead
             && !w.flying
@@ -407,7 +571,12 @@ impl Bot<'_> {
                 t.inside = t.is_target(self.world.me) || self.area_of(t).is_some_and(|a| a.hits(&here, 0.0));
             } else {
                 // (no result came: when it should have)
-                t.ended = Some(if now < t.cast.lands + AFTER { now } else { t.cast.lands });
+                let ended = if now < t.cast.lands + AFTER { now } else { t.cast.lands };
+                t.ended = Some(ended);
+                if t.inside {
+                    self.dodge.landed.retain(|l| now.saturating_duration_since(*l) < 2 * DYING);
+                    self.dodge.landed.push(ended);
+                }
             }
         }
         for cast in casts {
@@ -445,6 +614,10 @@ impl Bot<'_> {
             let matk = template.and_then(|t| t.matk).map_or(matk, |m| m as f32);
             damage_of(skill.hit, skill.hit_max_hp, own.or_else(seen).unwrap_or(attack), matk, max_hp)
         });
+        if let (Some(attack), Some(radius)) = (skill.attack, inescapable(&shape, cast.lands - cast.started).filter(|_| !info.player && !skill.shared_damage)) {
+            let mut table = AREAS.lock().unwrap_or_else(|e| e.into_inner());
+            table.entry(info.template_id).or_default().entry(cast.skill_id).or_insert(KnownArea { attack, hp: damage, radius });
+        }
         Some(Tracked {
             cast,
             shape,
@@ -452,6 +625,8 @@ impl Bot<'_> {
             npc: info.template_id,
             caster_bound: template.map_or(PLAYER_BOUND, |t| t.bound),
             damage,
+            // (no damage of its own: nothing wards it off for sure)
+            attack: skill.attack.unwrap_or(Attack { sure: true, ..Attack::default() }),
             controls: skill.controls,
             shared: skill.shared_damage,
             decision: None,
@@ -554,7 +729,10 @@ impl Bot<'_> {
             }
         }
         if t.inside && lost > 0 && !t.sheltered {
-            learn(&TAKEN, (t.npc, t.cast.skill_id), (lost as f32 / max_hp as f32).min(1.0));
+            let share = (lost as f32 / max_hp as f32).min(1.0);
+            // (dead: it took what we had left, not what it can)
+            let share = if died { share.max((t.damage / max_hp as f32).min(1.0)) } else { share };
+            learn(&TAKEN, (t.npc, t.cast.skill_id), share);
         }
         if t.inside || t.decision.is_some() {
             // (others hit us too: out of it, only a loss of its size may be its doing)
@@ -679,18 +857,13 @@ impl Bot<'_> {
             }
         }
         self.dodge.run = Some(run);
-        let factor = self.speed_factor();
-        if let State::Moving { mover, .. } = &mut self.state {
-            mover.set_speed(mover.nominal() * factor);
-            self.world.position = mover.position();
-            let (packet, finished) = mover.tick();
-            if finished {
-                self.world.position = mover.destination();
-                self.state = State::Idle { until: run.until };
+        // (it hits us out here too)
+        if let Some(d) = dangers.iter().find(|d| d.on_us) {
+            if self.take_shelter(s, d.caster, now)? {
+                return Ok(true);
             }
-            if let Some(p) = packet {
-                s.send(p)?;
-            }
+        }
+        if self.keep_walking(s, run.until)? {
             return Ok(true);
         }
         self.state = State::Idle { until: run.until };
@@ -704,6 +877,23 @@ impl Bot<'_> {
                 self.face(s, &at)?;
                 self.try_skill(s, Some((id, distance)))?;
             }
+        }
+        Ok(true)
+    }
+
+    /// A step on the way we are on; there, we idle `until`. False when we aren't on one.
+    pub(super) fn keep_walking(&mut self, s: &Session, until: Instant) -> Result<bool, ClientError> {
+        let factor = self.speed_factor();
+        let State::Moving { mover, .. } = &mut self.state else { return Ok(false) };
+        mover.set_speed(mover.nominal() * factor);
+        self.world.position = mover.position();
+        let (packet, finished) = mover.tick();
+        if finished {
+            self.world.position = mover.destination();
+            self.state = State::Idle { until };
+        }
+        if let Some(p) = packet {
+            s.send(p)?;
         }
         Ok(true)
     }
@@ -773,6 +963,13 @@ impl Bot<'_> {
 
     /// Sets out for `run.goal` along `way`, out of whatever we were doing.
     fn run_to(&mut self, s: &Session, run: Run, here: Position, way: &[[f32; 3]]) -> Result<(), ClientError> {
+        self.walk_off(s, here, way, run.until)?;
+        self.dodge.run = Some(run);
+        Ok(())
+    }
+
+    /// Off along `way`, out of whatever we were doing, to wait at its end `until`.
+    pub(super) fn walk_off(&mut self, s: &Session, here: Position, way: &[[f32; 3]], until: Instant) -> Result<(), ClientError> {
         if let Some(book) = self.skills.as_mut().filter(|b| b.cast_left().is_some()) {
             debug!("breaking off our cast to get out of the way");
             book.break_off();
@@ -792,20 +989,47 @@ impl Bot<'_> {
         self.world.position = here;
         self.last_path = Instant::now();
         self.dodge.hurried = true;
-        self.dodge.run = Some(run);
-        self.state = State::Moving { mover, goal: Goal::Dodge { until: run.until } };
+        self.state = State::Moving { mover, goal: Goal::Dodge { until } };
         Ok(())
     }
 
-    /// No way out of a big hit: a defensive buff, once per cast. True if one went out.
+    /// No way out of a big hit: a defensive buff that works against it, once per cast, and late
+    /// enough to last past the next one. True if something went out.
     fn take_shelter(&mut self, s: &Session, caster: u32, now: Instant) -> Result<bool, ClientError> {
-        let big = WORTH * self.world.stats.max_hp as f32;
-        if self.tracked_mut(caster).is_none_or(|t| t.sheltered || t.damage < big || t.cast.lands > now + SHELTER_WITHIN) {
+        // (a good part of our HP, or all we have left)
+        let big = (WORTH * self.world.stats.max_hp as f32).min(self.world.stats.hp as f32);
+        let Some(t) = self.tracked_mut(caster).filter(|t| !t.sheltered && t.damage >= big && t.cast.lands <= now + SHELTER_WITHIN) else { return Ok(false) };
+        let (against, npc) = (t.cast.skill_id, t.npc);
+        let blow = Blow { attack: t.attack, damage: t.damage, left: t.cast.lands.saturating_duration_since(now) };
+        let effects = &self.world.effects;
+        let on_me: Vec<u16> = effects.iter().map(|e| e.skill).collect();
+        let buffs: Vec<(u16, Duration)> = effects.iter().filter(|e| !e.is_debuff()).map(|e| (e.skill, e.left(now).unwrap_or(Duration::MAX))).collect();
+        let Some(book) = self.skills.as_mut() else { return Ok(false) };
+        if book.sheltered_from(&blow, &buffs) {
+            if let Some(t) = self.tracked_mut(caster).filter(|_| blow.left <= SURE_OF_IT) {
+                t.sheltered = true;
+            }
             return Ok(false);
         }
-        let on_me: Vec<u16> = self.world.effects.iter().map(|e| e.skill).collect();
-        let Some(choice) = self.skills.as_ref().and_then(|b| b.choose_shelter(self.world.stats.mp, &on_me, &self.world.inventory)) else { return Ok(false) };
-        debug!(skill = choice.skill_id, name = choice.name, "sheltering from an area attack");
+        let Some(shelter) = book.choose_shelter(&blow, self.world.stats.mp, self.world.abnormals, &on_me, &self.world.inventory) else { return Ok(false) };
+        if !shelter.wait.is_zero() {
+            book.keep_quiet(shelter.wait + QUIET_AFTER);
+            return Ok(false);
+        }
+        let (choice, kind) = (shelter.choice, shelter.kind);
+        debug!(
+            skill = choice.skill_id,
+            name = choice.name,
+            ?kind,
+            against,
+            npc,
+            magical = blow.attack.magical,
+            sure = blow.attack.sure,
+            expected = blow.damage as u32,
+            hp = self.world.stats.hp,
+            left_ms = blow.left.as_millis() as u64,
+            "sheltering from an area attack"
+        );
         self.stand_up(s)?;
         // (it goes to whoever is selected, if they are friendly)
         let me = self.world.me;
@@ -820,7 +1044,8 @@ impl Bot<'_> {
             book.on_sent(&choice);
         }
         Stats::inc(&self.stats.casts);
-        if let Some(t) = self.tracked_mut(caster) {
+        // (free again: the shelter itself comes next)
+        if let Some(t) = self.tracked_mut(caster).filter(|_| kind != ShelterKind::BreakFree) {
             t.sheltered = true;
         }
         Ok(true)
@@ -949,6 +1174,31 @@ mod tests {
         assert!(friends.iter().filter(|f| f.distance(&p) < 7.5).count() == 1 && p.x < 0.0, "{p:?}");
         assert!(steps_away(&at(0.0, 0.0), &[at(20.0, 0.0)], 7.5, 6.2).is_empty(), "nobody in it");
         assert!(steps_away(&at(0.0, 0.0), &[at(1.0, 0.0)], 17.5, 6.2).is_empty(), "nobody gets free");
+    }
+
+    /// The areas nobody next to the target gets out of: those of Sulfur's boss, not a slow small
+    /// one, nor a cone.
+    #[test]
+    fn areas_without_a_way_out() {
+        let ms = Duration::from_millis;
+        assert_eq!(inescapable(&circle(17.0), ms(2500)), Some(17.0));
+        assert_eq!(inescapable(&circle(17.0), ms(1000)), Some(17.0));
+        assert_eq!(inescapable(&circle(7.0), ms(2500)), None, "8 m in 2.2 s");
+        // around the caster: 2 m less to go
+        assert_eq!(inescapable(&AreaShape { centre: Centre::Caster, ..circle(14.0) }, ms(2500)), None);
+        let cone = AreaShape { centre: Centre::Caster, dist: 25.0, angle: 60.0, ..circle(0.0) };
+        assert_eq!(inescapable(&cone, ms(1000)), None);
+        assert_eq!(inescapable(&AreaShape { angle: 360.0, ..cone }, ms(1000)), Some(25.0));
+    }
+
+    /// An area's damage says nothing about the pace of normal hits.
+    #[test]
+    fn dying_of_normal_hits_only() {
+        let t = Instant::now();
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        let damage = [(at(0), 900), (at(4000), 2000), (at(6000), 500), (at(8000), 400)];
+        assert_eq!(lost_to_hits(&damage, &[at(3950)], at(8500)), 900, "the last 5 s, without the area");
+        assert_eq!(lost_to_hits(&damage, &[], at(8500)), 2900);
     }
 
     #[test]
