@@ -377,11 +377,12 @@ impl Bot<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bot::chat_lines::{ABYSS_LOCKED, ABYSS_UNLOCKING, CANT_FOLLOW, QUEST_LOCKED, QUEST_UNLOCKING};
     use rand::rngs::StdRng;
     use rand::SeedableRng;
 
     fn all_lines() -> impl Iterator<Item = &'static str> {
-        [IDLE, DING, DIED, GROUP_HI, MENTIONED, WHISPERED, crate::bot::chat_lines::CANT_FOLLOW, RESSED].into_iter().chain(TOPICS.iter().map(|t| t.replies)).flatten().copied()
+        [IDLE, DING, DIED, GROUP_HI, MENTIONED, WHISPERED, CANT_FOLLOW, ABYSS_LOCKED, ABYSS_UNLOCKING, QUEST_LOCKED, QUEST_UNLOCKING, RESSED].into_iter().chain(TOPICS.iter().map(|t| t.replies)).flatten().copied()
     }
 
     #[test]
@@ -423,6 +424,16 @@ mod tests {
             assert!(!l.contains("{name}"), "{l}");
         }
         assert!(TOPICS.iter().all(|t| !t.replies.is_empty() && !t.triggers.is_empty()));
+    }
+
+    #[test]
+    fn no_line_twice_in_a_pool() {
+        for pool in [IDLE, DING, DIED, GROUP_HI, MENTIONED, WHISPERED, RESSED].into_iter().chain(TOPICS.iter().map(|t| t.replies)) {
+            let mut seen = std::collections::HashSet::new();
+            for l in pool {
+                assert!(seen.insert(l), "twice: {l}");
+            }
+        }
     }
 
     /// Against the server's own filter list, when the server config is around.
