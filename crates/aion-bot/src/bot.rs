@@ -277,6 +277,8 @@ const UNDER_LEADER_WAIT: Duration = Duration::from_secs(2);
 const FP_MARGIN: f32 = 8.0;
 /// Without SM_FLY_TIME yet: the server's base flight time (`gameserver.base.flytime`).
 const BASE_FLY_TIME: u32 = 60;
+/// Points a flight is planned from or to at most (`take_off_point`, `landing_point`).
+const FLY_POINTS_TRIED: u32 = 12;
 /// Flight time to have before flying up to a monster in the air: the way up, the fight and the
 /// way down.
 const AERIAL_FIGHT_FP: u32 = 45;
@@ -940,6 +942,8 @@ struct Bot<'a> {
     fly_then: Option<(Goal, Position)>,
     /// Our flying speed without slows, worked out at the last take-off.
     fly_base: Option<f32>,
+    /// Our ground speed when we asked to take off.
+    ground_before: Option<f32>,
     /// The chain of flights we are on (island hopping).
     air_plan: airways::AirPlan,
     /// Where we last took off (somewhere to fly down to when there is no ground below).
@@ -1128,6 +1132,7 @@ async fn play(
         fly_wait_until: None,
         fly_then: None,
         fly_base: None,
+        ground_before: None,
         air_plan: airways::AirPlan::default(),
         took_off_at: None,
         landing_cache: std::cell::Cell::new(None),
@@ -1842,6 +1847,7 @@ impl Bot<'_> {
 
     fn taking_off(&mut self, s: &Session, corners: Vec<Position>, goal: Goal) -> Result<State, ClientError> {
         self.took_off_at = Some(self.world.position);
+        self.ground_before = self.world.ground_speed;
         debug!(from = ?self.world.position, ?corners, "taking off");
         s.send(cm::emotion(emotion_type::FLY))?;
         self.fly_ready_at = Instant::now() + FLY_REUSE;
@@ -1991,38 +1997,61 @@ impl Bot<'_> {
     }
 
     /// No flight from here reaches `to` (too long for the flight time): the walkable point
-    /// nearest to it from which one does, and the path there. Points are tried on rings around
-    /// the target (nearest first) at heights between ours and its, a few paths at most.
+    /// nearest to it from which one does, and the path there. Of the points we can walk to
+    /// (`fly_points`), a few flights at most are planned.
     /// Under a roof first out into the open: from there a flight, or the first of several, may do.
     fn take_off_point(&self, nav: &NavMap, from: Position, to: Position) -> Option<(Position, Vec<[f32; 3]>)> {
         if let Some(out) = self.out_from_roof(nav, from) {
             return Some(out);
         }
-        let (low, high) = (from.z.min(to.z) - 6.0, from.z.max(to.z));
-        let heights: Vec<f32> = (0..).map(|i| low + i as f32 * 12.0).take_while(|z| *z <= high + 12.0).collect();
-        let mut paths_tried = 0;
-        for r in [10.0f32, 25.0, 45.0, 70.0, 100.0, 140.0, 190.0] {
-            for i in 0..12 {
-                let a = i as f32 * std::f32::consts::PI / 6.0;
-                let (x, y) = (to.x + r * a.cos(), to.y + r * a.sin());
-                for &z in &heights {
-                    let Some([px, py, pz]) = nav.snap([x, y, z]) else { continue };
-                    let p = Position { x: px, y: py, z: pz, heading: 0 };
-                    if self.air_route(p, to).is_none() {
-                        continue;
-                    }
-                    if paths_tried >= 6 {
-                        return None;
-                    }
-                    paths_tried += 1;
-                    if let Some(path) = nav.find_path([from.x, from.y, from.z], [px, py, pz]) {
-                        return Some((p, path));
-                    }
-                    break; // other heights here would mostly be the same ground
-                }
+        // (the path first: between pieces that aren't joined it fails at once. 2026-12-25: 24023's
+        // 204408 is 334 m from the nearest ground in its fly area one can walk to)
+        let mut tried = 0;
+        for p in self.fly_points_near(nav, to, from.z) {
+            let Some(path) = nav.find_path([from.x, from.y, from.z], [p.x, p.y, p.z]) else { continue };
+            if self.air_route(p, to).is_some() {
+                return Some((p, path));
+            }
+            tried += 1;
+            if tried >= FLY_POINTS_TRIED {
+                return None;
             }
         }
         None
+    }
+
+    /// The way back: we stand in a fly area that `to` is outside of, on a piece of navmesh nothing
+    /// leads off. The ground nearest to us with a path to `to`, and the flight there.
+    fn landing_point(&self, nav: &NavMap, from: Position, to: Position) -> Option<(Position, AirRoute)> {
+        if !self.can_fly_at(Position { z: from.z + 1.0, ..from }) {
+            return None;
+        }
+        let mut tried = 0;
+        for p in self.fly_points_near(nav, from, to.z) {
+            if nav.find_path([p.x, p.y, p.z], [to.x, to.y, to.z]).is_none() {
+                continue;
+            }
+            if let Some(route) = self.air_route(from, p) {
+                return Some((p, route));
+            }
+            tried += 1;
+            if tried >= FLY_POINTS_TRIED {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// `fly_points` around `center`, as far as our flight time reaches.
+    fn fly_points_near(&self, nav: &NavMap, center: Position, other_z: f32) -> Vec<Position> {
+        let Some(travel) = self.travel.as_ref() else { return Vec::new() };
+        let t = &travel.data.travel;
+        let max_fp = if self.world.max_fp > 0 { self.world.max_fp } else { BASE_FLY_TIME };
+        // (where one may fly everywhere `air_hop` finds the far ones)
+        let everywhere = t.maps.get(&self.world.world_id).is_some_and(|m| m.fly);
+        let reach = if everywhere { 190.0 } else { (max_fp as f32 - FP_MARGIN) * self.fly_speed() };
+        let heights = (center.z.min(other_z) - 60.0, center.z.max(other_z));
+        fly_points(t, self.world.world_id, center, reach, heights, |p| nav.snap(p))
     }
 
     /// Lands where we are (CM_EMOTION LAND); the server lets us fall to the ground.
@@ -2409,6 +2438,19 @@ impl Bot<'_> {
                                     Stats::inc(&self.stats.moves);
                                     self.state = State::Moving { mover, goal: Goal::TakeOff { quest, to } };
                                     return Ok(());
+                                } else if let Some((p, route)) = self.landing_point(&nav, from, to) {
+                                    match route {
+                                        AirRoute::Go(corners) => {
+                                            info!(quest, at = ?p, ?to, "no path: flying to ground that leads there");
+                                            return self.take_off(s, corners, Goal::FlyTo { quest });
+                                        }
+                                        AirRoute::Wait(wait) => {
+                                            info!(quest, fp = self.world.fp, wait_s = wait.as_secs(), "no path: waiting for flight time to get off here");
+                                            self.state = State::Idle { until: Instant::now() + wait };
+                                            self.fly_wait_until = Some(Instant::now() + wait);
+                                            return Ok(());
+                                        }
+                                    }
                                 }
                                 debug!(quest, fp = self.world.fp, max_fp = self.world.max_fp, ?from, ?to, "no air route, no take-off point");
                             }
@@ -2818,6 +2860,11 @@ impl Bot<'_> {
             ev @ (WorldEvent::Question { code: kisk::KISK_QUESTION, .. } | WorldEvent::KiskBound(_) | WorldEvent::KiskUpdated(_) | WorldEvent::KiskGone(_)) => self.on_kisk_event(s, &ev)?,
             ev @ (WorldEvent::Question { .. } | WorldEvent::BindPointChanged) => self.on_bind_event(s, &ev)?,
             WorldEvent::TookOff => {
+                // (the server sends the flying speed just before FLY, so it was taken for the ground speed:
+                // 2026-12-25, a base of 6.3 at 12.6 m/s, flights planned half as long as they can be)
+                if let Some(v) = self.ground_before.take() {
+                    self.world.ground_speed = Some(v);
+                }
                 // the flying speed without the slows on us now, for planning later flights (only
                 // when we know those slows: soul sickness would pass for our base speed)
                 if let (Some(v), Some(_)) = (self.world.fly_speed.filter(|v| (1.0..=30.0).contains(v)), self.world.ground_speed) {
@@ -5005,6 +5052,37 @@ fn pack_detour(world: &World, nav: &NavMap, from: Position, to: Position, direct
     best.map(|(_, r)| r)
 }
 
+/// Ground in the fly area around `center`, nearest first, up to `reach` metres off, at heights from
+/// `low` to a little above `high`. `snap`: the walkable point near one.
+fn fly_points(t: &aion_data::TravelData, map: u32, center: Position, reach: f32, (low, high): (f32, f32), snap: impl Fn([f32; 3]) -> Option<[f32; 3]>) -> Vec<Position> {
+    let mut rings = vec![10.0f32, 25.0, 45.0, 70.0, 100.0, 140.0, 190.0];
+    while rings[rings.len() - 1] + 30.0 <= reach {
+        rings.push(rings[rings.len() - 1] + 30.0);
+    }
+    let mut out: Vec<Position> = Vec::new();
+    for r in rings {
+        let n = ((std::f32::consts::TAU * r / 30.0).ceil() as usize).max(12);
+        for i in 0..n {
+            let a = i as f32 * std::f32::consts::TAU / n as f32;
+            let (x, y) = (center.x + r * a.cos(), center.y + r * a.sin());
+            let mut z = low;
+            while z <= high + 12.0 {
+                // (`snap` reaches 8 m up and down)
+                if [-7.0, 1.0, 9.0].iter().any(|d| t.can_fly_at(map, x, y, z + d)) {
+                    if let Some([x, y, z]) = snap([x, y, z]).filter(|p| t.can_fly_at(map, p[0], p[1], p[2] + 1.0)) {
+                        let p = Position { x, y, z, heading: 0 };
+                        if out.last().is_none_or(|l| l.distance(&p) > 1.0) {
+                            out.push(p);
+                        }
+                    }
+                }
+                z += 12.0;
+            }
+        }
+    }
+    out
+}
+
 /// A flight from `from` to `to` on `map` that stays inside the fly area all the way (take-off
 /// point, cruise, landing at most `SAFE_DROP` above `to`) and fits the flight time `fp`
 /// (or `max_fp` after waiting on the ground) at `speed`. Going down, a straight line to the
@@ -5337,6 +5415,57 @@ mod tests {
         assert_ne!(plans[0], plans[1]);
         // a single race still cycles every six
         assert_eq!(start_class(ClassChoice::Mixed, RaceChoice::Asmodian, 2), StartClass::Mage);
+    }
+
+    #[test]
+    fn take_off_points_reach_across_the_fly_area() {
+        use aion_data::{Prism, TravelData};
+        let mut t = TravelData::default();
+        t.fly_zones.insert(1, vec![Prism { points: vec![[0.0, 0.0], [500.0, 0.0], [500.0, 200.0], [0.0, 200.0]], bottom: 100.0, top: 220.0 }]);
+        // an island round the goal, and the mainland from x = 420 on
+        let snap = |p: [f32; 3]| {
+            let z = if p[0] <= 100.0 { 200.0 } else if p[0] >= 420.0 { 180.0 } else { return None };
+            ((p[2] - z).abs() <= 8.0).then_some([p[0], p[1], z])
+        };
+        let goal = Position { x: 60.0, y: 100.0, z: 200.0, heading: 0 };
+        let far = |reach| fly_points(&t, 1, goal, reach, (140.0, 200.0), snap).into_iter().filter(|p| p.x >= 420.0).count();
+        assert_eq!(far(190.0), 0);
+        assert!(far(420.0) > 0);
+        assert!(fly_points(&t, 1, goal, 420.0, (140.0, 200.0), snap).iter().all(|p| t.can_fly_at(1, p.x, p.y, p.z + 1.0)));
+    }
+
+    /// Against the server data and Morheim's navmesh: 24023's 204408 stands on a roof only a flight from the
+    /// north rim of its fly area reaches. In and out again, unhasted, and how long the look takes. (No walls:
+    /// those need the geodata.)
+    #[test]
+    fn a_flight_to_the_roof_in_morheim() {
+        const MORHEIM: u32 = 220020000;
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let navdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav");
+        let Ok(file) = aion_nav::NavFile::read(&aion_nav::NavFile::path(&navdir, MORHEIM)) else { return };
+        let nav = NavMap::new(file);
+        nav.load_all();
+        let data = aion_data::GameData::load(std::path::Path::new(&dir)).unwrap();
+        let t = &data.travel;
+        let xyz = |p: Position| [p.x, p.y, p.z];
+        let from = Position { x: 2638.54, y: 1675.39, z: 97.77, heading: 0 };
+        let roof = Position { x: 1728.0, y: 1120.0, z: 207.0, heading: 0 };
+        assert!(nav.find_path(xyz(from), xyz(roof)).is_none());
+        for speed in [6.78f32, 12.6] {
+            let reach = (BASE_FLY_TIME as f32 - FP_MARGIN) * speed;
+            for (name, center, other) in [("in", roof, from), ("out", roof, from)] {
+                let started = Instant::now();
+                let points = fly_points(t, MORHEIM, center, reach, (center.z.min(other.z) - 60.0, center.z.max(other.z)), |p| nav.snap(p));
+                let walkable: Vec<_> = points.iter().copied().filter(|p| nav.find_path(xyz(from), xyz(*p)).is_some()).collect();
+                let looked = started.elapsed();
+                let route = walkable.iter().take(FLY_POINTS_TRIED as usize).find(|&&p| {
+                    let (a, b) = if name == "in" { (p, center) } else { (center, p) };
+                    plan_air_route(t, MORHEIM, a, b, BASE_FLY_TIME, BASE_FLY_TIME, speed).is_some()
+                });
+                eprintln!("{name} at {speed}: {} points, {} we can walk to, {route:?}, {looked:?}", points.len(), walkable.len());
+                assert!(route.is_some(), "{name} at {speed}");
+            }
+        }
     }
 
     #[test]

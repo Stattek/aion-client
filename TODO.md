@@ -1426,3 +1426,17 @@ Bot behaviour still to build, in order.
 59. **Resting with the player who leads** (asked for 2026-12-25). An idle bot in a player's party sits while the leader does, whatever its HP, and gets up when
     they do (`rest_with_leader`, `Friend::resting`); one that is low itself still sits until rested. It gets up to fight, heal, buff or follow as before.
     Built (NOT live-tested). Live check: `the leader rests: so do we`.
+60. **Asmodians stuck in Morheim instead of Beluslan** (logs/aion-bots-20261225-122522.log, 18:25 to 21:40 UTC). None of the 33 of level 29-34 was seen in
+    Beluslan; 549, 567 and 547 (39-40) were mostly in Morheim too. Built (NOT live-tested):
+    1. **24023 "A Blazing Rescue"** went first 286 times, its NPC 204408 never reached on foot (364 `no air route`). A mission shelved for want of a way, or
+       held for a too dangerous one, no longer goes first until the next level or until it moves on (`out_of_reach`); under-geared bots drop it after two
+       such shelvings, or one refusal as too dangerous (more helpers near bring it back).
+    2. **Quests on other maps**: only the nearest map's quest closest to our level was compared, and its trip counted twice. Now the 5 with the most
+       experience of every map are rated (`best_offers`), Beluslan's from level 35 (`DRAWN_FROM`, the user's choice). `fastest: next` logs `maps=`, the best per map.
+    3. **The way to 204408**: a roof in a fly zone, 334 m from the nearest ground one can walk to; take-off points were looked for within 190 m. Now as far
+       as the flight time reaches (`fly_points`), and back again (`landing_point`). A look that finds nothing takes about 0.16 s.
+    4. **Flying speed**: CHANGE_SPEED comes before FLY and was taken for the ground speed, so flights were planned at half the real speed (7 for 12.6 m/s).
+       All flights are now planned with the real one: watch `flight ended by the server`.
+    Live checks: minutes per map, `the campaign fell behind` for 24023, `no path: flying to ground that leads there`, XP per hour and deaths at 29-34 and 35+.
+    Open: 24023's step 2 wants portal 730045 (1686, 1143, 200) into the solo instance 320050000, which nothing handles. The host's geodata doesn't
+    load (`no walls … truncated`, Morheim, Eltnen and Reshanta among them), so flights ignore walls. Hunting looks at our own map only.

@@ -109,6 +109,11 @@ const CAMPAIGN_BEHIND: u8 = 2;
 const CAMPAIGN_WEIGHT: f64 = 2.0;
 /// `fastest`: what we are doing is kept until something else pays this much more.
 const SWITCH_GAIN: f64 = 1.25;
+/// `fastest`: this many quests of each other map are rated, those with the most experience.
+const OFFERS_PER_MAP: usize = 5;
+/// `fastest`: side quests of these maps draw us there only from this level (the user, 2026-12-25: Beluslan's
+/// quests start at 29, but half of its aggressive monsters are 42 or more).
+const DRAWN_FROM: [(u32, u8); 1] = [(220040000, 35)];
 /// The walk counted on another map when we don't know where its hop leaves us (metres).
 const OTHER_MAP_WALK: f32 = 500.0;
 /// `fastest`: a hunting spot is kept at least this long (or until a level-up).
@@ -563,6 +568,13 @@ pub struct Brain {
     grind_deaths: Vec<(Position, Instant)>,
     /// `hold_for_group`: mission → members near us when its way was refused.
     group_holds: HashMap<u32, usize>,
+    /// Quests shelved because we found no way to their NPCs, or none that is safe enough → our level then
+    /// and how often. Until the next level, or until the quest moves on, such a mission doesn't go first
+    /// (2026-12-25: 24023's NPC 204408, out of reach, 286 times first in 3 h), and after
+    /// `GEAR_GIVE_UPS` it is no gear quest for `gear_task` either.
+    out_of_reach: HashMap<u32, (u8, u32)>,
+    /// Our level as of the last `pick_task`.
+    level: u8,
     /// The hunting task `fastest_task` last gave out.
     last_grind: Option<Task>,
     /// Our gear is behind our level (`set_under_geared`): gear quests go first (`gear_task`).
@@ -685,6 +697,8 @@ impl Brain {
             deadly_grind: Vec::new(),
             grind_deaths: Vec::new(),
             group_holds: HashMap::new(),
+            out_of_reach: HashMap::new(),
+            level: 0,
             last_grind: None,
             under_geared: false,
             gear_upgrades: HashSet::new(),
@@ -921,6 +935,8 @@ impl Brain {
 
     /// Ends the `hold_until_level`s we have grown out of.
     fn release_level_holds(&mut self, level: u8) {
+        self.level = level;
+        self.out_of_reach.retain(|_, (at, _)| level <= *at);
         let under_geared = self.under_geared;
         let over: Vec<u32> = self.level_holds.iter().filter(|(_, (at, weak))| level > *at || (*weak && !under_geared)).map(|(q, _)| *q).collect();
         for quest in over {
@@ -1412,6 +1428,7 @@ impl Brain {
     /// there are more of them (`more_helpers`), or for `d`.
     pub fn hold_for_group(&mut self, quest: u32, helpers: usize, d: Duration) {
         self.hold(quest, "the way there is too dangerous", d);
+        self.out_of_reach.insert(quest, (self.level, GEAR_GIVE_UPS));
         self.group_holds.insert(quest, helpers);
     }
 
@@ -1420,6 +1437,7 @@ impl Brain {
         for quest in over {
             debug!(quest, name = self.name(quest), helpers, "more of us now: the dangerous way again");
             self.group_holds.remove(&quest);
+            self.out_of_reach.remove(&quest);
             self.holds.remove(&quest);
             self.shelved.remove(&quest);
         }
@@ -1444,11 +1462,25 @@ impl Brain {
             self.ledger.lock().unwrap().gave_up(quest);
             *self.give_ups.entry(quest).or_default() += 1;
         }
+        if !self.shelved(quest) && self.no_way_lately(quest) {
+            self.out_of_reach.entry(quest).or_insert((self.level, 0)).1 += 1;
+        }
         debug!(quest, name = self.name(quest), why, "shelving quest");
         let until = Instant::now() + d;
         let e = self.shelved.entry(quest).or_insert(until);
         *e = (*e).max(until);
         self.failures.remove(&quest);
+    }
+
+    /// Whether we found no path to one of `quest`'s NPCs or monsters a while ago (`spot_unreachable`).
+    fn no_way_lately(&self, quest: u32) -> bool {
+        let Some(t) = self.data.quests.get(quest) else { return false };
+        let s = &t.script;
+        self.bad_spots.iter().filter(|(_, _, j)| j.at.elapsed() < BAD_SPOT_FOR).any(|(npc, ..)| {
+            [&s.talk_npcs, &s.start_npcs, &s.end_npcs, &s.reward_npcs, &s.kill_npcs, &s.approach_npcs].iter().any(|l| l.contains(npc))
+                || t.kills.iter().any(|k| k.npc_ids.contains(npc))
+                || t.drops.iter().any(|d| d.npc == *npc)
+        })
     }
 
     /// A step went nowhere; shelves the quest after a few.
@@ -1541,6 +1573,7 @@ impl Brain {
         }
         self.failures.remove(&q.quest_id);
         self.shelved.remove(&q.quest_id);
+        self.out_of_reach.remove(&q.quest_id);
     }
 
     /// A talk with `npc` advanced the quest.
@@ -1810,6 +1843,7 @@ impl Brain {
     /// spots, NPCs given up on and shelved quests.
     pub fn forget_unreachable(&mut self) {
         self.bad_spots.clear();
+        self.out_of_reach.clear();
         self.shelved.clear();
         self.failures.clear();
         for a in self.attempts.values_mut() {
@@ -2137,7 +2171,9 @@ impl Brain {
     /// a quest on it is not for us, above our level, shelved, held, or beyond the bot.
     /// `path`: the quests we came from.
     fn steps_to(&self, world: &World, quest: u32, path: &mut Vec<u32>) -> Option<GearWay> {
-        if path.contains(&quest) || self.shelved(quest) || self.held(world, quest) || self.give_ups.get(&quest).is_some_and(|n| *n >= GEAR_GIVE_UPS) {
+        if path.contains(&quest) || self.shelved(quest) || self.held(world, quest) || self.give_ups.get(&quest).is_some_and(|n| *n >= GEAR_GIVE_UPS)
+            || self.out_of_reach.get(&quest).is_some_and(|(_, n)| *n >= GEAR_GIVE_UPS)
+        {
             return None;
         }
         let itself = GearWay { now: vec![quest], quests: 1 };
@@ -2275,7 +2311,8 @@ impl Brain {
         let mut found: Vec<(f64, Estimate, Task)> = Vec::new();
 
         // the campaign's next step
-        let (fit, old): (Vec<_>, Vec<_>) = campaign.into_iter().partition(|(q, _)| self.fits(world, q.quest_id));
+        // (one out of reach waits with the outleveled ones)
+        let (fit, old): (Vec<_>, Vec<_>) = campaign.into_iter().partition(|(q, _)| self.fits(world, q.quest_id) && !self.out_of_reach.contains_key(&q.quest_id));
         let mut mission = self.first_active(world, fit.iter().map(|(q, _)| *q));
         if mission.is_none() {
             let pick = self.pick_up(world, |t| !t.is_campaign(), |t| t.is_campaign());
@@ -2288,16 +2325,17 @@ impl Brain {
             let behind = data.quests.get(task.quest()).map_or(0, |t| level.saturating_sub(t.min_level));
             // (a mission we outleveled altogether, back in a starting zone, isn't worth dropping
             // everything for: it competes like the rest)
-            if (CAMPAIGN_BEHIND..=LEVEL_FIT).contains(&behind) {
+            let blocked = self.out_of_reach.contains_key(&task.quest());
+            if (CAMPAIGN_BEHIND..=LEVEL_FIT).contains(&behind) && !blocked {
                 return Some(self.choose(world, task, None));
             }
             let e = self.estimate(world, &pace, &task, 0.0);
             // (nor counts it more: level 40s spent the night of 2026-12-24 on Morheim's, levels 27-35)
-            let weight = if behind > LEVEL_FIT { 1.0 } else { CAMPAIGN_WEIGHT };
+            let weight = if behind > LEVEL_FIT || blocked { 1.0 } else { CAMPAIGN_WEIGHT };
             found.push((e.per_hour() * weight, e, task));
         }
 
-        // side quests: in progress, offered here, and the best one elsewhere
+        // side quests: in progress, offered here, and the best ones of every other map
         let weight = |b: &Self, quest: u32| if b.campaign_prereqs.contains(&quest) { CAMPAIGN_WEIGHT } else { 1.0 };
         for (q, _) in &side {
             match self.active_task(world, q) {
@@ -2313,9 +2351,20 @@ impl Brain {
             let e = self.estimate(world, &pace, &task, 0.0);
             found.push((e.per_hour() * weight(self, quest), e, task));
         }
-        if let Some((task, _, hops)) = self.world_offer(world, |t| !t.is_campaign()) {
-            let e = self.estimate(world, &pace, &task, hops as f64 * xp::HOP_SECS);
-            found.push((e.per_hour() * weight(self, task.quest()), e, task));
+        // (map → its best quest and what that gives, for the log)
+        let mut maps: HashMap<u32, (u32, f64)> = HashMap::new();
+        if let Some(f) = found.iter().max_by(|a, b| a.0.total_cmp(&b.0)) {
+            maps.insert(world.world_id, (f.2.quest(), f.0));
+        }
+        for (task, map, hops) in self.best_offers(world) {
+            // (`leg` counts two hops for the way to another map already)
+            let e = self.estimate(world, &pace, &task, hops.saturating_sub(2) as f64 * xp::HOP_SECS);
+            let rate = e.per_hour() * weight(self, task.quest());
+            let best = maps.entry(map).or_insert((task.quest(), rate));
+            if rate > best.1 {
+                *best = (task.quest(), rate);
+            }
+            found.push((rate, e, task));
         }
 
         // hunting
@@ -2337,7 +2386,7 @@ impl Brain {
         }
         let i = found.iter().position(|f| f.0 >= best)?;
         let (_, e, task) = found.swap_remove(i);
-        Some(self.choose(world, task, Some((e, found.len()))))
+        Some(self.choose(world, task, Some((e, found.len(), maps))))
     }
 
     /// For `--audit-xp`: at `level` with the pace of a bot nothing was measured for yet, what
@@ -2375,14 +2424,18 @@ impl Brain {
     }
 
     /// Notes `task` as what `fastest` goes for now (`rated`: its estimate and how many others
-    /// it beat; `None` for a mission that had to go first).
-    fn choose(&mut self, world: &World, task: Task, rated: Option<(Estimate, usize)>) -> Task {
+    /// it beat, and each map's best quest with its experience per hour as weighed; `None` for a
+    /// mission that had to go first).
+    fn choose(&mut self, world: &World, task: Task, rated: Option<(Estimate, usize, HashMap<u32, (u32, f64)>)>) -> Task {
         let level = world.stats.level.min(255) as u8;
         let quest = task.quest();
         if self.choice.is_none_or(|(key, _, _)| key != quest) {
             match rated {
-                Some((e, others)) => {
-                    info!(quest, name = self.name(quest), xp = e.xp as u64, secs = e.secs as u64, xp_per_hour = e.per_hour() as u64, others, "fastest: next")
+                Some((e, others, maps)) => {
+                    let mut maps: Vec<_> = maps.into_iter().collect();
+                    maps.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
+                    let maps: Vec<String> = maps.iter().map(|(map, (quest, rate))| format!("{map}: {quest} {:.1}M/h", rate / 1e6)).collect();
+                    info!(quest, name = self.name(quest), xp = e.xp as u64, secs = e.secs as u64, xp_per_hour = e.per_hour() as u64, others, here = world.world_id, maps = maps.join(", "), "fastest: next")
                 }
                 None => info!(quest, name = self.name(quest), "fastest: the campaign fell behind, it goes first"),
             }
@@ -2552,7 +2605,7 @@ impl Brain {
                 secs = measured;
             }
         }
-        if ledger.hopeless(quest) {
+        if ledger.hopeless(quest) || t.is_campaign() && self.out_of_reach.contains_key(&quest) {
             gain *= 0.25;
         }
         Estimate { xp: gain, secs: (way + secs).max(20.0) }
@@ -2585,8 +2638,43 @@ impl Brain {
     /// starter's map and the hops to it.
     fn world_offer(&self, world: &World, allowed: impl Fn(&QuestTemplate) -> bool) -> Option<(Task, u32, u32)> {
         let level = world.stats.level.min(255) as u8;
+        self.world_offers(world, allowed)
+            .into_iter()
+            .min_by_key(|(task, _, hops)| {
+                let gap = self.data.quests.get(task.quest()).map_or(0, |t| level.saturating_sub(t.min_level));
+                (gap > LEVEL_FIT, *hops, gap, task.quest())
+            })
+    }
+
+    /// For `fastest`: of every other map we can get to, the `OFFERS_PER_MAP` side quests with the most
+    /// experience, those that fit our level first. Not of maps far above our level (`leave_task`
+    /// would turn round there), nor of those that draw us only later (`DRAWN_FROM`).
+    fn best_offers(&self, world: &World) -> Vec<(Task, u32, u32)> {
+        let level = world.stats.level.min(255) as u8;
+        let early = |map: u32| {
+            DRAWN_FROM.iter().any(|&(m, from)| m == map && level < from) || self.map_levels.get(&map).is_some_and(|&l| l > level.saturating_add(FAR_ABOVE))
+        };
+        let mut offers = self.world_offers(world, |t| !t.is_campaign());
+        offers.retain(|(_, map, _)| !early(*map));
+        offers.sort_by_key(|(task, map, _)| {
+            let exp = self.data.quests.get(task.quest()).map_or(0, |t| t.reward_exp);
+            (!self.fits(world, task.quest()), std::cmp::Reverse(exp), task.quest(), *map)
+        });
+        let mut taken: HashMap<u32, usize> = HashMap::new();
+        offers.retain(|(_, map, _)| {
+            let n = taken.entry(*map).or_default();
+            *n += 1;
+            *n <= OFFERS_PER_MAP
+        });
+        offers
+    }
+
+    /// Every quest to pick up on another map we can get to, of those `allowed` that we may start and
+    /// can do: the task, the starter's map and the hops to it.
+    fn world_offers(&self, world: &World, allowed: impl Fn(&QuestTemplate) -> bool) -> Vec<(Task, u32, u32)> {
+        let level = world.stats.level.min(255) as u8;
         let mut hops: HashMap<u32, Option<u32>> = HashMap::new();
-        let mut best: Option<((bool, u32, u8, u32), Task, u32)> = None;
+        let mut found = Vec::new();
         let in_log = self.quests_in_log(world);
         for p in &self.pickups {
             if p.min_level > level || (p.max_level != 0 && level > p.max_level) {
@@ -2604,17 +2692,14 @@ impl Brain {
                 continue;
             }
             let tried = self.attempts.get(&id).map(|a| a.skip(world)).unwrap_or_default();
-            let gap = level - p.min_level;
             for &(npc, map) in p.starters.iter().filter(|(n, m)| *m != world.world_id && !tried.contains(n) && !self.not_offered.contains_key(&(id, *m))) {
                 let Some(n) = *hops.entry(map).or_insert_with(|| self.hops_to(world, map)) else { continue };
-                let key = (gap > LEVEL_FIT, n, gap, id);
-                if best.as_ref().is_none_or(|(k, _, _)| key < *k) {
-                    best = Some((key, Task::Talk { quest: id, npc, accept: true }, map));
-                }
+                found.push((Task::Talk { quest: id, npc, accept: true }, map, n));
             }
         }
-        best.map(|((_, n, _, _), task, map)| (task, map, n))
+        found
     }
+
     /// Picks up a quest from the server's list of quests startable on this map: among those
     /// `allowed`, the ones `later` says false for first, then the nearest.
     fn offer(&self, world: &World, later: &impl Fn(&QuestTemplate) -> bool, allowed: &impl Fn(&QuestTemplate) -> bool) -> Option<Task> {
@@ -5398,6 +5483,118 @@ mod tests {
             brain.ledger.lock().unwrap().done(51, 5000);
         }
         assert_eq!(brain.next_task(&world), talk(60, 520));
+    }
+
+    /// A mission behind our level goes first, until there is no way to its NPC: then it competes, until
+    /// the next level or until it moves on.
+    #[test]
+    fn a_mission_out_of_reach_does_not_go_first() {
+        let (mut brain, mut world) = leveling();
+        brain.set_pace(SLOW);
+        world.stats.level = 12;
+        world.quests.insert(60, started(60));
+        let quest = |b: &mut Brain, w: &World| b.next_task(w).map(|t| t.quest());
+        assert_eq!(quest(&mut brain, &world), Some(60));
+        // given up for another reason: first again once it is back
+        brain.shelve(60, "talks lead nowhere");
+        brain.shelved.clear();
+        assert_eq!(quest(&mut brain, &world), Some(60));
+        // no path
+        brain.spot_unreachable(&world, 520, Position { x: 50.0, y: 0.0, z: 0.0, heading: 0 });
+        brain.shelve(60, "no target");
+        brain.bad_spots.clear();
+        brain.shelved.clear();
+        assert_eq!(quest(&mut brain, &world), Some(51));
+        world.stats.level = 13;
+        assert_eq!(quest(&mut brain, &world), Some(60));
+        // the quest moves on
+        brain.out_of_reach.insert(60, (13, 1));
+        assert_eq!(quest(&mut brain, &world), Some(51));
+        brain.progressed(&started(60), None);
+        assert_eq!(quest(&mut brain, &world), Some(60));
+    }
+
+    /// Under-geared: a gear quest without a safe way is out until the next level or more helpers.
+    #[test]
+    fn gear_quests_out_of_reach() {
+        let (mut brain, mut world) = gear_quests_below_us();
+        brain.set_under_geared(true);
+        brain.set_gear_upgrades(HashSet::from([1]));
+        world.quests.insert(81, started(81));
+        let quest = |b: &mut Brain, w: &World| {
+            b.next_task(w);
+            b.gear_task(w).map(|t| t.quest())
+        };
+        assert_eq!(quest(&mut brain, &world), Some(81));
+        let again = |b: &mut Brain| {
+            b.holds.clear();
+            b.shelved.clear();
+        };
+        brain.hold_for_group(81, 1, SHELVE_LONG);
+        again(&mut brain);
+        assert_eq!(quest(&mut brain, &world), None);
+        brain.more_helpers(2);
+        assert_eq!(quest(&mut brain, &world), Some(81));
+        brain.hold_for_group(81, 1, SHELVE_LONG);
+        again(&mut brain);
+        world.stats.level = 11;
+        assert_eq!(quest(&mut brain, &world), Some(81));
+    }
+
+    /// A good quest elsewhere beats a poor one here, not only the one nearest our level; Beluslan's from 35.
+    #[test]
+    fn fastest_compares_the_quests_of_other_maps() {
+        use aion_data::{Point, Spot, TeleLocation, TeleportKind};
+        const BELUSLAN: u32 = 220040000;
+        let (mut brain, mut world) = leveling_with(|data| {
+            // 90: nearest our level but poor, the one `world_offer` takes; 91: what pays
+            for (id, level, exp, npc) in [(90, 34, 10, 590), (91, 33, 500_000, 591)] {
+                let mut t = QuestTemplate::new(id);
+                t.category = "QUEST".into();
+                t.min_level = level;
+                t.reward_exp = exp;
+                t.script.kind = "report_to".into();
+                t.script.start_npcs = vec![npc];
+                t.script.talk_npcs = vec![npc];
+                data.quests.quests.insert(id, t);
+                data.quests.spawns.insert(npc, vec![Spot { map_id: BELUSLAN, x: 10.0, y: 0.0, z: 0.0 }]);
+            }
+            data.quests.spawns.insert(900, vec![Spot { map_id: 1, x: 5.0, y: 0.0, z: 0.0 }]);
+            data.travel.teleporters.insert(900, vec![TeleLocation { loc_id: 1, kind: TeleportKind::Regular, teleport_id: 0, price: 0, required_quest: None }]);
+            data.travel.teleport_locations.insert(1, Point { map_id: BELUSLAN, x: 0.0, y: 0.0, z: 0.0 });
+        });
+        brain.set_pace(SLOW);
+        world.completed.insert(60, 1);
+        world.stats.level = 34;
+        assert_eq!(brain.world_offer(&world, |t| !t.is_campaign()).map(|(t, ..)| t.quest()), Some(90));
+        assert_eq!(brain.next_task(&world).map(|t| t.quest()), Some(51));
+        world.stats.level = 35;
+        assert_eq!(brain.next_task(&world).map(|t| t.quest()), Some(91));
+        // one hop: two `HOP_SECS`, the trip counted once
+        let task = Task::Talk { quest: 91, npc: 591, accept: true };
+        let logged = brain.best_offers(&world).into_iter().find(|(t, ..)| *t == task).unwrap();
+        assert_eq!((logged.1, logged.2), (BELUSLAN, 1));
+        let secs = brain.estimate(&world, &SLOW, &task, 0.0).secs;
+        assert!((2.0 * xp::HOP_SECS..3.0 * xp::HOP_SECS).contains(&secs), "{secs}");
+    }
+
+    /// Against the server data: what a level 34, 35 and 40 Asmodian in Morheim is offered elsewhere, and how
+    /// long the look at all of it takes.
+    #[test]
+    fn offers_from_morheim() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        for (level, beluslan) in [(34, false), (35, true), (40, true)] {
+            let mut brain = Brain::new(data.clone(), QuestFocus::Fastest, Race::Asmodian, 1);
+            let mut world = World::new(1, 220020000, Position { x: 2700.0, y: 1800.0, z: 95.0, heading: 0 });
+            world.stats.level = level;
+            world.inventory.insert(7, (KINAH, 1_000_000));
+            let offers = brain.best_offers(&world);
+            assert_eq!(offers.iter().any(|(_, map, _)| *map == 220040000), beluslan, "{level}: {offers:?}");
+            let started = Instant::now();
+            let task = brain.fastest_task(&world);
+            eprintln!("level {level}: {} offers elsewhere, {task:?} in {:?}", offers.len(), started.elapsed());
+        }
     }
 
     #[test]
