@@ -5,7 +5,6 @@
 
 -include local.mk
 
-CARGO       ?= $(HOME)/.cargo/bin/cargo
 # the deployed server's data if it is on this machine (it matches what the bots play on), else the
 # aion-server submodule's
 SERVER_DATA ?= $(firstword $(wildcard $(HOME)/aion_servers/game-server/data) $(CURDIR)/aion-server/game-server/data)
@@ -94,7 +93,7 @@ BOTCTL = ./target/release/aion-botctl
 export AION_STATIC_DATA = $(STATIC_DATA)
 export AION_GEO = $(SERVER_DATA)/geo
 
-.PHONY: help build test run watch nav maps audit clean-logs
+.PHONY: help build test run watch nav maps audit clean-logs clean
 
 help:
 	@echo "make build       release build of the bot and the viewer"
@@ -105,12 +104,13 @@ help:
 	@echo "make maps        map pictures for the viewer's World tab, missing images downloaded (DOWNLOAD=0: not)"
 	@echo "make audit       quest coverage per race; LEVEL=20: what quests and hunting spots give per hour at that level"
 	@echo "make clean-logs  delete logs/"
+	@echo "make clean       Cleans up build directory."
 
 build:
-	$(CARGO) build --release -p aion-bot -p aion-botctl
+	cargo build --release -p aion-bot -p aion-botctl
 
 test:
-	$(CARGO) test --release --workspace
+	cargo test --release --workspace
 
 run: build
 	@mkdir -p $(LOG_DIR)
@@ -120,17 +120,20 @@ run: build
 		--broker-price-factor $(BROKER_PRICE_FACTOR) --broker-relist-hours $(BROKER_RELIST_HOURS) --broker-relist-percent $(BROKER_RELIST_PERCENT) $(CHAT_FLAG) $(PROFESSION_FLAGS) $(INSTANCE_FLAG) $(PVP_FLAG) $(API_FLAG) --player-loot $(PLAYER_LOOT) $(FIRST_FLAGS) $(EXTRA) 2>&1 | tee "$(LOG_DIR)/$(LOG)"
 
 watch:
-	$(CARGO) build --release -p aion-botctl
+	cargo build --release -p aion-botctl
 	$(BOTCTL) --api $(API) --every-ms $(WATCH_EVERY_MS) --maps $(MAPS)
 
 nav:
-	$(CARGO) run --release -p aion-nav --bin aion-nav-build -- --geo $(SERVER_DATA)/geo --out $(NAV) $(addprefix --map ,$(MAP)) $(if $(filter 1,$(REBUILD)),--rebuild)
+	cargo run --release -p aion-nav --bin aion-nav-build -- --geo $(SERVER_DATA)/geo --out $(NAV) $(addprefix --map ,$(MAP)) $(if $(filter 1,$(REBUILD)),--rebuild)
 
 maps:
-	$(CARGO) run --release -p aion-botctl --bin aion-map-images -- --images $(MAPS)/images --out $(MAPS) $(if $(filter 0,$(DOWNLOAD)),--no-download)
+	cargo run --release -p aion-botctl --bin aion-map-images -- --images $(MAPS)/images --out $(MAPS) $(if $(filter 0,$(DOWNLOAD)),--no-download)
 
 audit: build
 	$(BOT) $(if $(LEVEL),--audit-xp --level $(LEVEL),--audit-quests --nav $(NAV)) --data $(STATIC_DATA)
 
 clean-logs:
 	rm -rf "$(LOG_DIR)"
+
+clean:
+	cargo clean
