@@ -1417,3 +1417,9 @@ Bot behaviour still to build, in order.
     long melee bots are out (`stepping out of its areas`, `going back in`); `the fortress is lost`, deaths after the end; `taking off` with its corners.
     Open: nobody flies out of the hall of 1141 any more: without Return or Escape bots stay there and defend themselves. Trips across Reshanta take longer round
     the rock. Doors and houses don't stop flights. "Last stretch straight" walks aren't checked. Low-level melee have few defensive skills for bosses.
+58. **Bots standing about in Morheim and Altgard for up to an hour** (same log). A leader invited all applicants in the same moment; the server
+    (`PlayerGroupService.createGroup`) made one group per answer, 5 of 23 times, and kept only the last as the leader's. The others stood where they last saw
+    the leader, until `Stalled` (60 min). Built (NOT live-tested): the first applicant is invited alone (`invites_now`), updates about another group
+    are ignored (`world.rs`; they made groups of up to 11), and a member whose leader is in another group or none leaves after 10 s (`LeaderElsewhere`).
+    Live checks: no `leaving the group reason=LeaderElsewhere` to speak of, no `Party { size: 7` or more, one `group leader=true members=[]` per new group.
+    Open: 121 of 122 visits to a broker did nothing (all 10 listings taken, nothing found to buy), after walks of 7 to 13 min in Morheim.

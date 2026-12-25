@@ -479,6 +479,10 @@ const SEPARATED_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// 2026-12-23: with six members taking turns of 4 to 10 min that is before some ever drive. 56 of 63
 /// leaves were for this, and 34 of the 49 deaths without a group came within 10 min of one.)
 const STALLED_LIMIT: Duration = Duration::from_secs(60 * 60);
+/// Our leader, one of our bots, says it is in another group or in none for this long: leave.
+const LEADER_ELSEWHERE: Duration = Duration::from_secs(10);
+/// The first invite has this long to be answered before the next one goes out.
+const FIRST_INVITE: Duration = Duration::from_secs(15);
 /// After leaving a group for one of these reasons, keep out of groups this long …
 const REJOIN_AFTER: Duration = Duration::from_secs(10 * 60);
 /// … but after `Stalled`, where any other group will do, not alone for longer than it takes.
@@ -488,6 +492,7 @@ const REJOIN_STALLED: Duration = Duration::from_secs(2 * 60);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LeaveReason {
     AwayTooLong,
+    LeaderElsewhere,
     Outleveled,
     Separated,
     Stalled,
@@ -496,13 +501,15 @@ enum LeaveReason {
 impl LeaveReason {
     /// How long to keep out of groups afterwards.
     fn rejoin_after(self) -> Duration {
-        if self == Self::Stalled { REJOIN_STALLED } else { REJOIN_AFTER }
+        if matches!(self, Self::Stalled | Self::LeaderElsewhere) { REJOIN_STALLED } else { REJOIN_AFTER }
     }
 }
 
 /// What `leave_reason` looks at.
 #[derive(Debug, Default)]
 struct Standing {
+    /// Our leader has been in another group, or none, for (`Coordinator::elsewhere_for`).
+    leader_elsewhere: Option<Duration>,
     /// Away on a solo quest for.
     away_for: Option<Duration>,
     my_level: i32,
@@ -516,7 +523,21 @@ struct Standing {
     party_run: bool,
 }
 
+/// How many of the applicants to invite now, `size` of us in the group (1: alone). Alone one at a
+/// time: the server makes a new group for each invite answered while we are in none, all led by us, and
+/// only the last one is ours (2026-12-25: 5 of 23 groups; 9 of the bots in them got no experience for 30 to 67 min).
+fn invites_now(size: usize, asked_ago: Option<Duration>) -> usize {
+    match asked_ago {
+        _ if size > 1 => GROUP_SIZE.saturating_sub(size),
+        Some(t) if t < FIRST_INVITE => 0,
+        _ => 1,
+    }
+}
+
 fn leave_reason(st: &Standing) -> Option<LeaveReason> {
+    if st.leader_elsewhere.is_some_and(|d| d > LEADER_ELSEWHERE) {
+        return Some(LeaveReason::LeaderElsewhere);
+    }
     if st.away_for.is_some_and(|d| d > AWAY_LIMIT) {
         return Some(LeaveReason::AwayTooLong);
     }
@@ -1645,6 +1666,7 @@ impl Bot<'_> {
             WorldEvent::GroupChanged => {
                 let size = self.group_size();
                 let leader = self.world.is_leader();
+                COORD.set_party(self.world.me, self.world.group.as_ref().map(|g| g.id));
                 let p = &mut self.group_plan;
                 match &self.world.group {
                     Some(g) => {
@@ -1656,6 +1678,8 @@ impl Bot<'_> {
                             p.wait = GroupWait::default();
                             p.shared.clear();
                             p.joined_at = None;
+                            // (the other applicants were kept waiting: `invites_now`)
+                            p.next_applications = Instant::now() + Duration::from_secs(1);
                         }
                         p.group_id = Some(g.id);
                         // a member stops recruiting; a leader keeps filling up to six, posting
@@ -1754,7 +1778,8 @@ impl Bot<'_> {
                 applicant_fits(a, me, level, map, instance) && !p.invited.contains_key(&a.name)
             })
             .collect();
-        for a in fresh.into_iter().take(GROUP_SIZE.saturating_sub(size)) {
+        let most = invites_now(size, p.invited.values().map(|t| t.elapsed()).min());
+        for a in fresh.into_iter().take(most) {
             info!(name = %BotName(&a.name), level = a.level, "inviting applicant");
             s.send(cm::invite_to_group(&a.name))?;
             p.invited.insert(a.name.clone(), Instant::now());
@@ -2080,6 +2105,7 @@ impl Bot<'_> {
             None
         };
         let st = Standing {
+            leader_elsewhere: COORD.elsewhere_for(g.id, g.leader).filter(|_| g.leader != me),
             away_for,
             my_level: self.world.stats.level as i32,
             leader_level: leader.map(|(level, _)| level),
@@ -3745,9 +3771,20 @@ mod tests {
     }
 
     #[test]
+    fn the_first_member_is_invited_alone() {
+        let secs = |s| Some(Duration::from_secs(s));
+        assert_eq!(invites_now(1, None), 1);
+        assert_eq!(invites_now(1, secs(3)), 0, "they haven't answered yet");
+        assert_eq!(invites_now(1, secs(20)), 1);
+        assert_eq!(invites_now(2, secs(1)), 4);
+        assert_eq!(invites_now(GROUP_SIZE, None), 0);
+    }
+
+    #[test]
     fn leaving() {
         let min = |m: u64| Some(Duration::from_secs(m * 60));
         let st = |away, leader, separated, stalled| Standing {
+            leader_elsewhere: None,
             away_for: away,
             my_level: 10,
             leader_level: leader,
@@ -3768,6 +3805,10 @@ mod tests {
             leave_reason(&st(None, Some(14), None, None)),
             Some(LeaveReason::Outleveled)
         );
+        // the leader isn't in this group: out at once, whatever else is true
+        let lost = |secs| Standing { leader_elsewhere: Some(Duration::from_secs(secs)), party_run: true, ..st(min(5), Some(11), None, None) };
+        assert_eq!(leave_reason(&lost(5)), None, "the news may be on its way");
+        assert_eq!(leave_reason(&lost(11)), Some(LeaveReason::LeaderElsewhere));
         // on an instance run nobody walks off, whatever else is true
         let run = Standing {
             party_run: true,

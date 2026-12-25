@@ -272,6 +272,8 @@ impl HealAsk {
 #[derive(Debug, Default)]
 pub struct Coordinator {
     groups: Mutex<HashMap<u32, GroupCoord>>,
+    /// The group each of our bots says it is in, and since when (`set_party`).
+    parties: Mutex<HashMap<u32, (Option<u32>, Instant)>>,
     /// Character names of this process's bots (everyone else is a player).
     bot_names: Mutex<std::collections::HashSet<String>>,
     /// Character name → bot index (`--bots`), for log lines that name another bot (`BotName`).
@@ -555,6 +557,20 @@ impl Coordinator {
     pub fn is_bot(&self, group: u32, member: u32) -> bool {
         let groups = self.groups.lock().unwrap();
         groups.get(&group).is_some_and(|g| g.wants.get(&member).is_some_and(|(_, t)| t.elapsed() < STALE))
+    }
+
+    /// `me` is in `group` now, or in none.
+    pub fn set_party(&self, me: u32, group: Option<u32>) {
+        let mut parties = self.parties.lock().unwrap();
+        if parties.get(&me).is_none_or(|(g, _)| *g != group) {
+            parties.insert(me, (group, Instant::now()));
+        }
+    }
+
+    /// How long `member`, one of our bots, has been in another group than `group`, or in none.
+    pub fn elsewhere_for(&self, group: u32, member: u32) -> Option<Duration> {
+        let parties = self.parties.lock().unwrap();
+        parties.get(&member).filter(|(g, _)| *g != Some(group)).map(|(_, since)| since.elapsed())
     }
 
     /// Whether `member` is off on a solo quest (its fresh goal is solo).
@@ -892,6 +908,17 @@ mod tests {
         let n = (0..10).filter(|i| b.idle_slot(t + Duration::from_secs(*i))).count();
         assert_eq!(n, CHAT_IDLE_PER_MIN);
         assert!(b.idle_slot(t + Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn a_leader_in_another_group() {
+        let c = Coordinator::default();
+        assert_eq!(c.elsewhere_for(9, 1), None, "a player: we don't know");
+        c.set_party(1, Some(9));
+        assert_eq!(c.elsewhere_for(9, 1), None);
+        assert!(c.elsewhere_for(8, 1).is_some());
+        c.set_party(1, None);
+        assert!(c.elsewhere_for(9, 1).is_some());
     }
 
     #[test]

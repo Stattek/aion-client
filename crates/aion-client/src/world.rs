@@ -693,6 +693,11 @@ impl World {
                 // not in a group: a late update after SM_LEAVE_GROUP_MEMBER must not bring it back
                 // with no leader (joining and logging in start with SM_GROUP_INFO)
                 let g = self.group.as_mut()?;
+                // about another group the server still counts us in (it makes one per invite answered
+                // at the same moment): not our members. (An alliance's carry their sub-group's id.)
+                if !g.alliance && m.group_id != g.id {
+                    return None;
+                }
                 if m.event == group_event::LEAVE {
                     g.members.remove(&m.object_id);
                     self.instance_entries.remove(&m.object_id);
@@ -1884,6 +1889,18 @@ mod tests {
             w.apply(&member(2, event));
             assert!(w.group.is_none());
         }
+    }
+
+    #[test]
+    fn members_of_another_group_arent_ours() {
+        let mut w = World::new(1, 1, Position::default());
+        w.apply(&ServerPacket::GroupInfo { group_id: 8, leader_id: 1, alliance: false });
+        assert!(w.apply(&member(2, group_event::MOVEMENT)).is_none());
+        assert!(w.group.as_ref().unwrap().members.is_empty());
+        // an alliance's members come with the id of their part of it
+        w.apply(&ServerPacket::GroupInfo { group_id: 9, leader_id: 1, alliance: true });
+        w.apply(&member(2, group_event::MOVEMENT));
+        assert!(w.group.as_ref().unwrap().members.contains_key(&2));
     }
 
     #[test]
