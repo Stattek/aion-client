@@ -114,6 +114,8 @@ pub struct Friend {
     pub max_hp: u32,
     pub dead: bool,
     pub flying: bool,
+    /// Sitting down to rest.
+    pub resting: bool,
     /// Its buffs and debuffs (SM_ABNORMAL_EFFECT).
     pub effects: Vec<Effect>,
     pub seen: Instant,
@@ -166,6 +168,11 @@ const TARGET_WINDOW: Duration = Duration::from_secs(10);
 /// `CreatureState`: FLYING, and none of the other stances that share its bit (dead, chair, shop).
 fn is_flying(state: u16) -> bool {
     state & 0b1110 == 0b0010
+}
+
+/// `CreatureState`: RESTING while standing on the ground (not dead, on a chair, or looting).
+fn is_resting(state: u16) -> bool {
+    state & 0b1111 == 0b0101
 }
 
 impl Npc {
@@ -971,6 +978,7 @@ impl World {
                     max_hp,
                     dead: d.dead(),
                     flying: is_flying(d.state),
+                    resting: is_resting(d.state),
                     effects,
                     seen: Instant::now(),
                     last_fight,
@@ -1165,11 +1173,17 @@ impl World {
             ServerPacket::Emotion { sender, emotion: e @ (emotion::FLY | emotion::LAND | emotion::RESURRECT), .. } => {
                 if let Some(f) = self.friends.get_mut(sender) {
                     f.flying = *e == emotion::FLY;
+                    f.resting = false;
                     if *e == emotion::RESURRECT {
                         f.dead = false;
                         // (how much it has comes with its next packet; not 0, that looks dead)
                         f.hp_percent = f.hp_percent.max(1);
                     }
+                }
+            }
+            ServerPacket::Emotion { sender, emotion: e @ (emotion::SIT | emotion::STAND), .. } => {
+                if let Some(f) = self.friends.get_mut(sender) {
+                    f.resting = *e == emotion::SIT;
                 }
             }
             ServerPacket::Prices { prices, modifier, taxes } => {
@@ -1253,6 +1267,7 @@ impl World {
                     f.hp_seen(0);
                     f.dead = true;
                     f.flying = false;
+                    f.resting = false;
                 }
                 if let Some(npc) = self.npcs.get_mut(sender) {
                     npc.dead = true;
@@ -1730,9 +1745,19 @@ mod tests {
         w.apply(&player(50, 0, false, 1));
         assert_eq!(w.friends[&50].effects.iter().map(|e| e.skill).collect::<Vec<_>>(), [20, 11]);
         assert_eq!((w.friends[&50].hp_percent, w.friends[&50].max_hp), (90, 8000));
+        // sitting down to rest: seen happening, or on coming into sight
+        w.apply(&emote(50, emotion::SIT));
+        assert!(w.friends[&50].resting && !w.resting);
+        w.apply(&emote(50, emotion::STAND));
+        assert!(!w.friends[&50].resting);
+        w.apply(&player(50, 0, false, 0b10_0101));
+        assert!(w.friends[&50].resting, "weapon drawn or not");
+        w.apply(&player(50, 0, false, 7));
+        assert!(!w.friends[&50].resting, "dead");
+        w.apply(&player(50, 0, false, 5));
         // flying, dead, alive again
         w.apply(&emote(50, emotion::FLY));
-        assert!(w.friends[&50].flying);
+        assert!(w.friends[&50].flying && !w.friends[&50].resting);
         assert!(w.apply(&emote(50, emotion::DIE)).is_none());
         assert!(w.friends[&50].dead && !w.friends[&50].flying && w.friends[&50].hp_percent == 0);
         w.apply(&emote(50, emotion::RESURRECT));

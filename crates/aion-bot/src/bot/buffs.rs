@@ -264,7 +264,7 @@ struct Calm {
     fight_ahead: bool,
     /// Flying, dead, on a transport.
     away: bool,
-    /// Sitting, or about to.
+    /// Sitting for our own HP or mana (not just along with the leader), or about to.
     resting: bool,
 }
 
@@ -367,7 +367,7 @@ impl Bot<'_> {
             fight_ahead: !matches!(self.state, State::Idle { .. } | State::Moving { .. })
                 || matches!(self.state, State::Moving { goal: Goal::Attack(_) | Goal::Lure(_) | Goal::Flee { .. } | Goal::Dodge { .. }, .. }),
             away: self.world.flying || self.world.dead || self.world.on_transport,
-            resting: self.sitting() || self.wants_rest(),
+            resting: self.resting_for_ourselves() || self.wants_rest(),
         }
     }
 
@@ -665,6 +665,7 @@ mod tests {
             max_hp: 0,
             dead: false,
             flying: false,
+            resting: false,
             effects: Vec::new(),
             seen: start,
             last_fight: None,

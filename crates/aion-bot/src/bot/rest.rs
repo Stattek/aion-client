@@ -9,7 +9,8 @@
 //!
 //! Who sits: a bot resting after a fight (`rest_wanted`: below half its HP, a caster low on
 //! mana; then until nearly full, which sitting makes quick), and a party waiting for a pull
-//! (`pulls`). Never in the air, and never while something attacks us.
+//! (`pulls`), and an idle bot whose leader, a player, sits (`rest_with_leader`: as long as they
+//! do, whatever its HP). Never in the air, and never while something attacks us.
 
 use std::time::Instant;
 
@@ -18,6 +19,7 @@ use aion_proto::game::cm::{self, emotion_type};
 use tracing::debug;
 
 use super::{Bot, ATTACKED_FRESH};
+use crate::coord::BotName;
 
 /// Standing: rest below this much HP (%).
 const REST_BELOW_HP: u32 = 50;
@@ -31,6 +33,8 @@ const RESTED_MP: u32 = 70;
 pub(super) struct RestPlan {
     /// We sat down (SIT sent, no STAND since), when.
     sitting: Option<Instant>,
+    /// We sit only because the player leading us does: up when they get up.
+    with_leader: bool,
     /// This turn asked to stay seated.
     keep: bool,
 }
@@ -50,6 +54,11 @@ impl RestPlan {
         self.sitting.is_some()
     }
 
+    /// Sitting for our own HP or mana (or a pull), not just along with the leader.
+    fn for_ourselves(&self) -> bool {
+        self.sitting() && !self.with_leader
+    }
+
     /// STAND went out.
     pub(super) fn stood_up(&mut self) {
         self.sitting = None;
@@ -59,6 +68,23 @@ impl RestPlan {
 impl Bot<'_> {
     pub(super) fn sitting(&self) -> bool {
         self.rest.sitting()
+    }
+
+    /// Sitting for our own sake: not to be got up for buffs and the like (`RestPlan::with_leader`).
+    pub(super) fn resting_for_ourselves(&self) -> bool {
+        self.rest.for_ourselves()
+    }
+
+    /// Nothing to do in a player's party: sits while the player leading it does.
+    pub(super) fn rest_with_leader(&mut self, s: &Session) -> Result<(), ClientError> {
+        let leader = self.world.group.as_ref().filter(|_| self.player_led()).and_then(|g| self.world.friends.get(&g.leader));
+        let Some(name) = leader.filter(|f| f.resting).map(|f| f.name.clone()) else { return Ok(()) };
+        if !self.sitting() {
+            debug!(leader = %BotName(&name), "the leader rests: so do we");
+        }
+        self.sit_down(s)?;
+        self.rest.with_leader = self.sitting();
+        Ok(())
     }
 
     /// Hit lately, or losing HP all the same (506 sat down twice while it went from 27 to 10 %
@@ -73,6 +99,7 @@ impl Bot<'_> {
             return Ok(());
         }
         self.rest.keep = true;
+        self.rest.with_leader = false;
         if self.rest.sitting.is_none() {
             debug!(hp = self.world.hp_percent(), mp = self.world.stats.mp, "sitting down to rest");
             s.send(cm::emotion(emotion_type::SIT))?;
@@ -126,13 +153,23 @@ impl Bot<'_> {
     pub(super) fn wants_rest(&self) -> bool {
         let caster = self.casts_from_afar();
         let mp = if self.world.stats.max_mp == 0 { 100 } else { self.world.stats.mp * 100 / self.world.stats.max_mp };
-        rest_wanted(self.sitting(), self.world.hp_percent(), mp, caster && self.group_enemy().is_none())
+        rest_wanted(self.resting_for_ourselves(), self.world.hp_percent(), mp, caster && self.group_enemy().is_none())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sitting along with the leader doesn't keep us down until rested once they get up.
+    #[test]
+    fn up_with_the_leader() {
+        let own = RestPlan { sitting: Some(Instant::now()), ..Default::default() };
+        let along = RestPlan { sitting: Some(Instant::now()), with_leader: true, ..Default::default() };
+        assert!(own.sitting() && rest_wanted(own.for_ourselves(), 70, 100, false));
+        assert!(along.sitting() && !rest_wanted(along.for_ourselves(), 70, 100, false));
+        assert!(rest_wanted(along.for_ourselves(), 49, 100, false), "low: for ourselves");
+    }
 
     #[test]
     fn when_to_rest() {

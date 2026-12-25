@@ -1536,6 +1536,7 @@ impl Bot<'_> {
                 if want_near {
                     GroupTurn::Drive
                 } else {
+                    self.rest_with_leader(s)?;
                     self.state = State::Idle {
                         until: Instant::now() + Duration::from_millis(800),
                     };
@@ -1560,6 +1561,7 @@ impl Bot<'_> {
                     self.tell_leader(super::chat_lines::CANT_FOLLOW, true);
                 }
                 self.set_unlock(Vec::new());
+                self.rest_with_leader(s)?;
                 self.state = State::Idle {
                     until: Instant::now() + Duration::from_secs(2),
                 };
@@ -2992,7 +2994,7 @@ impl Bot<'_> {
     /// A Bard's mana song: for itself, else for the healer of the group (its members' mana is all
     /// we know) with the least.
     fn mana_song(&mut self, s: &Session, now: Instant) -> Result<bool, ClientError> {
-        if !matches!(self.class_now(), 15 | 16) || self.sitting() {
+        if !matches!(self.class_now(), 15 | 16) || self.resting_for_ourselves() {
             return Ok(false);
         }
         let w = &self.world;

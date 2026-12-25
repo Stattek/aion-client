@@ -1423,3 +1423,6 @@ Bot behaviour still to build, in order.
     are ignored (`world.rs`; they made groups of up to 11), and a member whose leader is in another group or none leaves after 10 s (`LeaderElsewhere`).
     Live checks: no `leaving the group reason=LeaderElsewhere` to speak of, no `Party { size: 7` or more, one `group leader=true members=[]` per new group.
     Open: 121 of 122 visits to a broker did nothing (all 10 listings taken, nothing found to buy), after walks of 7 to 13 min in Morheim.
+59. **Resting with the player who leads** (asked for 2026-12-25). An idle bot in a player's party sits while the leader does, whatever its HP, and gets up when
+    they do (`rest_with_leader`, `Friend::resting`); one that is low itself still sits until rested. It gets up to fight, heal, buff or follow as before.
+    Built (NOT live-tested). Live check: `the leader rests: so do we`.
