@@ -586,6 +586,13 @@ fn outside(p: Position, gate: Position, boss: Position) -> bool {
     (p.x - gate.x) * (gate.x - boss.x) + (p.y - gate.y) * (gate.y - boss.y) > 0.0
 }
 
+/// Whether we are at a gate and it keeps us out. (Not from within: the hall of 1141 is 52 m from its gate 0. Bots
+/// that came in by gate 1 took that for the gate their race had left, and flew out to the other one, again and
+/// again, 2026-12-25.)
+fn at_gate(me: Position, gate: Position, boss: Position) -> bool {
+    gate.distance(&me) <= GATE_AREA && outside(me, gate, boss)
+}
+
 /// Whether the sky over a spot on the ground is open: no deadly shield above it.
 pub(super) fn open_sky(shields: &[&aion_nav::Shield], g: &[f32; 3]) -> bool {
     shields.iter().all(|s| !s.crossed_by([g[0], g[1], g[2] + 1.0], [g[0], g[1], g[2] + 300.0]))
@@ -838,7 +845,7 @@ impl Bot<'_> {
         Ok(())
     }
 
-    /// The gate we stand at while it is nearly whole.
+    /// The gate we stand outside of while it is nearly whole.
     fn holding_gate(&self, loc: u32) -> Option<usize> {
         if self.siege.joined.as_ref().is_none_or(|j| j.early.is_some()) || self.world.world_id != self.siege_goes_on()? {
             return None;
@@ -846,9 +853,10 @@ impl Bot<'_> {
         let (_, set) = self.fortress(loc)?;
         let me = self.world.position;
         let seen = self.siege_npcs(&set);
+        let boss = set.bosses.first().map(|b| Position { x: b.x, y: b.y, z: b.z, heading: 0 })?;
         set.gates.iter().position(|g| {
             let at = Position { x: g.x, y: g.y, z: g.z, heading: 0 };
-            at.distance(&me) <= GATE_AREA
+            at_gate(me, at, boss)
                 && seen.iter().any(|(id, r, p)| *r == Role::Gate && p.distance(&at) <= GATE_NEAR && self.world.npcs.get(id).is_some_and(|n| n.hp_percent >= GATE_WHOLE))
         })
     }
@@ -1002,6 +1010,14 @@ impl Bot<'_> {
         let a = Approach { gate, spot, made: Instant::now() };
         known.insert(key, a);
         Some(a)
+    }
+
+    /// Whether a short walk leads to the boss from here with no gate in the way.
+    fn inside_fortress(&self, set: &SiegeSet) -> bool {
+        let me = self.world.position;
+        let from = [me.x, me.y, me.z];
+        let way = set.bosses.first().zip(self.nav_map()).and_then(|(b, nav)| nav.find_path(from, [b.x, b.y, b.z]));
+        way.is_some_and(|w| path_len(from, &w) <= GATHER_WALK && gate_in_way(&self.siege_npcs(set), me, Some(&w)).is_none() && !self.shield_on(me, &w))
     }
 
     /// The walk from here to a gate, if there is one of at most `GATE_WALK` m.
@@ -1326,6 +1342,8 @@ impl Bot<'_> {
                     }
                 }
             }
+            // (in the fortress already: never back out, through its walls at that)
+            Leg::Land if self.inside_fortress(set) => {}
             Leg::Land => {
                 debug!(loc, gate, ?spot, "siege: going to the fortress");
                 self.move_to(s, spot, 0.0, Goal::Siege { loc, on_foot: false })?;
@@ -1751,6 +1769,15 @@ mod tests {
         assert!(!goes_in(Some(s(60)), false, 12, 40, 30, s(100)));
         assert!(goes_in(Some(s(60)), false, 30, 40, 30, s(100)) && goes_in(Some(s(60)), false, 8, 8, 10, s(1)), "enough, or all there are");
         assert!(goes_in(Some(s(60)), false, 2, 40, 30, s(300)), "five minutes at most");
+    }
+
+    /// 1141: in the hall, where the drop lands, we are at no gate; outside gate 0 we are.
+    #[test]
+    fn at_the_gate_only_from_outside() {
+        let (gate, boss) = (p(1333.0459, 1155.453, 1513.0509), p(1393.338, 1180.984, 1468.866));
+        let hall = p(1381.6161, 1176.825, 1507.6);
+        assert!(hall.distance(&gate) <= GATE_AREA && !at_gate(hall, gate, boss));
+        assert!(at_gate(p(1300.0, 1150.0, 1510.0), gate, boss) && !at_gate(p(1230.0, 1130.0, 1510.0), gate, boss));
     }
 
     /// Ten deaths at a gate in five minutes: not that one any more. (A fortress id no other test uses.)

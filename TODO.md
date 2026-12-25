@@ -1366,3 +1366,7 @@ Bot behaviour still to build, in order.
     Live checks: `siege: our race goes for this fortress` once per race; `attacking` with `role=Boss` per minute; the boss's lowest `hp=` in the death lines;
     `siege: for the boss together` (`here`, `waited_s`); `too many of us die at this gate`; `siege: no kisk left`; no `leap refused` at (1382, 1175, 1514).
     Still open: bots lived 14 s at Eastern's boss and need 2 min to come back; a carrier places a successor only when nothing is at it.
+    7. **Out of the hall again** (first live run, logs/aion-bots-20261224-212123.log, 1141): the Asmodians left gate 0 after 10 deaths and broke gate 1. In the
+       hall they were within 60 m of gate 0, took themselves for standing at the gate they had left, and flew to gate 1, through the walls,
+       every 30 s (28 of them, about 300 drops in 8 min). Only from outside is one at a gate now (`at_gate`), and who is inside doesn't go
+       back out for the landing place (`inside_fortress`). Flights know shields, but still not walls.
