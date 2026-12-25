@@ -296,6 +296,9 @@ mod tests {
     fn reach_from_the_template() {
         assert_eq!(aggro_reach(None), DEFAULT_REACH);
         let mut t = NpcTemplate {
+            bound: 0.25,
+            attack: None,
+            matk: None,
             name: String::new(),
             ai: String::new(),
             level: 1,

@@ -5031,6 +5031,9 @@ mod tests {
         data.quests.npcs.insert(
             700,
             NpcTemplate {
+                bound: 0.25,
+                attack: None,
+                matk: None,
                 name: "monster".into(),
                 ai: "general".into(),
                 level: 10,

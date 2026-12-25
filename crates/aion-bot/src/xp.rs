@@ -260,6 +260,9 @@ mod tests {
 
     fn monster(level: u8, max_hp: u32, ai: &str) -> NpcTemplate {
         NpcTemplate {
+            bound: 0.25,
+            attack: None,
+            matk: None,
             name: String::new(),
             ai: ai.into(),
             level,

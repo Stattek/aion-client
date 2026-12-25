@@ -107,7 +107,7 @@ mod tests {
             rating: rating.into(),
             rank,
             max_hp,
-            monster: true, aggro_range: 10, aggro_angle: 240, attack_range: 2,
+            monster: true, aggro_range: 10, aggro_angle: 240, attack_range: 2, bound: 0.25, attack: None, matk: None,
         }
     }
 

@@ -61,7 +61,7 @@ pub enum Refusal {
     Obstacle,
     /// 1300013: target dead, wrong relation, …
     InvalidTarget,
-    /// 1300022
+    /// 1300022, 1402920 (the first target's range, `FirstTargetRangeProperty`)
     TooFar,
     /// 1300015
     NotEnoughMp,
@@ -75,20 +75,24 @@ pub enum Refusal {
     Interrupted,
     /// 1300018 `STR_SKILL_NOT_ENOUGH_ITEM`: an item the skill uses up is missing.
     NotEnoughItem,
+    /// 1300107: a follow-up without the skill it follows. Went unmapped until 2026-12-25: each one
+    /// cost 3 s of waiting, a fifth of the healers' time at Sulfur's boss.
+    NoChain,
 }
 
 impl Refusal {
     pub fn from_msg_id(id: u32) -> Option<Self> {
         Some(match id {
             1300030 => Refusal::Obstacle,
-            1300013 => Refusal::InvalidTarget,
-            1300022 => Refusal::TooFar,
+            1300013 | 1300024 | 1300089 | 1300011 => Refusal::InvalidTarget,
+            1300022 | 1402920 => Refusal::TooFar,
             1300015 => Refusal::NotEnoughMp,
             1300021 => Refusal::NotReady,
             1300026 | 1300006 => Refusal::CantCast,
             1300066 => Refusal::Abnormal,
             1300023 => Refusal::Interrupted,
             1300018 => Refusal::NotEnoughItem,
+            1300107 => Refusal::NoChain,
             _ => return None,
         })
     }
@@ -137,6 +141,48 @@ pub enum SkillTarget {
     /// enemy again once the cast is out.
     Other(u32),
 }
+
+/// How we want the target to feel about us (tanks hold elites and bosses, the others don't take
+/// them from the tank).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Hate {
+    #[default]
+    Any,
+    /// It should be on us and isn't: taunts first.
+    Take,
+    /// A tank has it: no taunts.
+    Leave,
+    /// It is on us and a tank is near: skills that lower its hate first, no taunts.
+    Shed,
+}
+
+/// Someone to heal (`SkillBook::choose_heal`).
+#[derive(Debug, Clone, Copy)]
+pub struct Wound<'a> {
+    pub distance: f32,
+    pub hp: u32,
+    pub max_hp: u32,
+    pub me: bool,
+    /// In our group: party-only heals work.
+    pub same_team: bool,
+    /// Close to dying: the biggest heal that lands in time.
+    pub urgent: bool,
+    /// The next big hit is due then: a heal should be out by it.
+    pub lands_within: Option<Duration>,
+    /// The skills whose effects are on it: no second heal over time.
+    pub effects: &'a [u16],
+    /// How many of our group within `PARTY_HEAL_RANGE` (we included) are hurt.
+    pub team_hurt: usize,
+}
+
+/// Party heals start from us and reach this far.
+pub const PARTY_HEAL_RANGE: f32 = 20.0;
+/// So many hurt at once: a party heal, when no one is about to die.
+pub const PARTY_HEAL_FROM: usize = 3;
+/// Heals with a longer cooldown (100 ms units) are kept for the urgent.
+pub const EMERGENCY_COOLDOWN: u32 = 300;
+/// Above this HP percent a heal over time is enough of a heal to go out.
+const HEAL_SLOWLY_FROM: u32 = 60;
 
 /// A monster on us besides the target.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -208,6 +254,9 @@ pub struct Context<'a> {
     pub abnormals: u64,
     /// The target's `AbnormalState` bits: some attacks need it stunned, stumbled or airborne.
     pub target_abnormals: u64,
+    /// The skills whose effects are on us: a buff that a stronger one of them keeps off isn't cast.
+    pub on_me: &'a [u16],
+    pub hate: Hate,
 }
 
 /// A long buff is cast again once it has less than this left.
@@ -265,6 +314,8 @@ pub struct SkillBook {
     buff_sent: Option<Instant>,
     /// The monsters we hold, by object id.
     held: HashMap<u32, Held>,
+    /// The cast we broke off ourselves (`break_off`): its cancel doesn't hold the skill back.
+    broken_off: Option<u16>,
 }
 
 impl SkillBook {
@@ -290,6 +341,7 @@ impl SkillBook {
             mount_sent: None,
             buff_sent: None,
             held: HashMap::new(),
+            broken_off: None,
         }
     }
 
@@ -346,7 +398,7 @@ impl SkillBook {
         t.activation == Activation::Active
             && t.unsupported_condition.is_none()
             && t.weapons.as_ref().is_none_or(|w| w.iter().any(|g| g == weapon_group))
-            && (t.is_offensive() || t.is_self_heal() || t.is_self_buff() || t.is_friend_heal() || t.is_spirit_command() || t.is_pet_heal() || t.is_pet_buff())
+            && (t.is_offensive() || t.is_self_heal() || t.is_self_buff() || t.is_friend_heal() || t.is_mana_song() || t.is_spirit_command() || t.is_pet_heal() || t.is_pet_buff())
             // (giving the spirit up for an effect, or using it up: never; summons have their own
             // way, `summon_choice`)
             && !t.unsummons
@@ -365,7 +417,7 @@ impl SkillBook {
             SkillUse::Attack
         } else if t.is_self_heal() {
             SkillUse::SelfHeal
-        } else if t.is_friend_heal() {
+        } else if t.is_friend_heal() || t.is_mana_song() {
             SkillUse::FriendHeal
         } else {
             SkillUse::Buff
@@ -451,6 +503,36 @@ impl SkillBook {
         self.pending.as_ref().is_some_and(|p| p.sent.elapsed() < Duration::from_millis(p.cast_ms as u64))
     }
 
+    /// How long our cast still takes, if one is under way.
+    pub fn cast_left(&self) -> Option<Duration> {
+        let p = self.pending.as_ref()?;
+        Duration::from_millis(p.cast_ms as u64).checked_sub(p.sent.elapsed()).filter(|d| !d.is_zero())
+    }
+
+    /// We are about to move out of our own cast: the server cancels it. The skill may go out again
+    /// at once, unlike one a hit interrupted.
+    pub fn break_off(&mut self) {
+        if let Some(p) = self.pending.take_if(|p| p.cast_ms > 0) {
+            self.broken_off = Some(p.skill_id);
+            self.next_skill_at = Instant::now() + Duration::from_millis(300);
+        }
+    }
+
+    /// From how far to go on fighting a target `distance` away: `distance` itself while an attack
+    /// that reaches it is ready within `wait`, else the reach of the longest one that is; `None`
+    /// when there is none but the weapon.
+    pub fn next_range(&self, distance: f32, mp: u32, wait: Duration) -> Option<f32> {
+        let by = Instant::now() + wait;
+        let reach = self
+            .known()
+            .filter(|t| t.is_offensive() && !t.is_hold() && t.mp_cost <= mp && t.dp_cost == 0 && t.target_status == 0 && t.counter.is_none())
+            .filter(|t| t.chain.as_ref().is_none_or(|c| c.precategory.is_none()) && self.mech_ok(t) && self.ready(t, by))
+            .filter_map(|t| t.range)
+            .filter(|&r| r >= 10.0)
+            .reduce(f32::max)?;
+        Some(if reach + 1.0 >= distance { distance } else { reach })
+    }
+
     /// Longest range among usable offensive skills, if the class fights at range (not the holds,
     /// which never go at the target: a Gladiator's Ankle Snare reaches 25 m).
     pub fn preferred_range(&self) -> Option<f32> {
@@ -474,7 +556,10 @@ impl SkillBook {
     }
 
     fn chain_ok(&self, t: &SkillTemplate, now: Instant) -> bool {
-        match t.chain.as_ref().and_then(|c| c.precategory.as_ref().map(|p| (p, c.time_ms))) {
+        // (the server gives 1.5 s more than the data says, and 3 s where it says nothing,
+        // `ChainCondition.getActivationWindow`; less some for the way there)
+        let window = |ms: u32| if ms == 0 { 2500 } else { ms + 1000 };
+        match t.chain.as_ref().and_then(|c| c.precategory.as_ref().map(|p| (p, window(c.time_ms)))) {
             None => true,
             Some((pre, window)) => self
                 .last_chain
@@ -589,7 +674,7 @@ impl SkillBook {
         // several on us those that keep damage off go first
         let buff_turn = !ctx.in_fight || self.buff_sent.is_none_or(|at| now.duration_since(at) >= BUFF_PAUSE);
         let several = !ctx.others.is_empty();
-        let due = |t: &&&SkillTemplate| t.target_status == 0 && buff_due(t, (ctx.buff_left)(t.id), self.since_buff(t.id, now), ctx.in_fight);
+        let due = |t: &&&SkillTemplate| t.target_status == 0 && !self.buff_wasted(t, ctx.on_me) && buff_due(t, (ctx.buff_left)(t.id), self.since_buff(t.id, now), ctx.in_fight);
         if let Some(t) = candidates.iter().filter(|t| buff_turn && t.is_self_buff()).filter(due).min_by_key(|t| several && !t.defensive) {
             return Some(make(t, SkillTarget::Me, 0.0));
         }
@@ -613,7 +698,20 @@ impl SkillBook {
         // no holds at the one we fight (the next hit ends them), no area skills while we hold
         // another (they would wake it)
         let holding = self.held.values().any(|h| now < h.until);
-        let attack = |t: &SkillTemplate| (t.is_offensive() && !t.is_hold() && !(t.area && holding)) || (t.is_spirit_command() && ctx.summon_hp.is_some());
+        // a tank takes the target, the others leave it to the tank
+        let sheds = |t: &SkillTemplate| t.threat < 0 && !t.damages;
+        let hate_ok = |t: &SkillTemplate| match ctx.hate {
+            Hate::Any => !sheds(t),
+            Hate::Take => !(t.threat < 0),
+            Hate::Leave => !t.taunt && !sheds(t),
+            Hate::Shed => !(t.threat > 0),
+        };
+        let wanted = |t: &SkillTemplate| match ctx.hate {
+            Hate::Take => t.threat > 0,
+            Hate::Shed => t.threat < 0,
+            _ => false,
+        };
+        let attack = |t: &SkillTemplate| (t.is_offensive() && !t.is_hold() && !(t.area && holding) && hate_ok(t)) || (t.is_spirit_command() && ctx.summon_hp.is_some());
         // chain follow-ups first (they expire), then, while something hits us, short casts before
         // long ones, then the skill with the longest cooldown
         // (an attack that needs the target stunned, stumbled, … only then, and at once, it doesn't
@@ -622,8 +720,76 @@ impl SkillBook {
         let state_ok = |t: &SkillTemplate| t.target_status == 0 || t.target_status & ctx.target_abnormals != 0;
         let offensive = candidates.iter().filter(|t| attack(t) && in_range(t) && state_ok(t));
         let short = |t: &SkillTemplate| !ctx.hit_lately || t.cast_ms <= SHORT_CAST_MS;
-        let best = offensive.max_by_key(|t| (t.target_status != 0 || t.chain.as_ref().is_some_and(|c| c.precategory.is_some()), short(t), t.cooldown, t.id))?;
+        let best = offensive.max_by_key(|t| (wanted(t), t.target_status != 0 || t.chain.as_ref().is_some_and(|c| c.precategory.is_some()), short(t), t.cooldown, t.id))?;
         Some(make(best, SkillTarget::Enemy, ctx.target_max_distance.unwrap_or(dist).max(dist)))
+    }
+
+    /// Whether a buff would be lost on someone with the skills `on` in effect, or take the place of
+    /// a better one of ours: only one of those that share an effect stays, the stronger (the server
+    /// refuses the weaker without a word), and of two with one cooldown the newer (2026-12-24:
+    /// Chanters cast both their blessings in turn, Sorcerers both their robes).
+    fn buff_wasted(&self, t: &SkillTemplate, on: &[u16]) -> bool {
+        if on.iter().filter(|&&id| id != t.id).filter_map(|&id| self.data.skills.get(id)).any(|o| t.beaten_by(o)) {
+            return true;
+        }
+        t.is_long_buff()
+            && self.known().any(|k| {
+                k.id != t.id && k.is_long_buff() && k.is_self_buff() && k.dp_cost == 0 && (t.beaten_by(k) || (k.replaces(t) && t.replaces(k) && (k.level, k.id) > (t.level, t.id)))
+            })
+    }
+
+    /// A short buff that keeps damage off, at once: a big hit is coming and there is no getting out
+    /// of its way.
+    pub fn choose_shelter(&self, mp: u32, on_me: &[u16], inventory: &HashMap<u32, (u32, u64)>) -> Option<Choice> {
+        let now = Instant::now();
+        if self.busy() || now < self.unable_until {
+            return None;
+        }
+        let t = self
+            .known()
+            .filter(|t| t.is_self_buff() && t.defensive && !t.is_long_buff() && t.cast_ms == 0 && t.target_status == 0)
+            .filter(|t| self.ready(t, now) && self.mech_ok(t) && self.chain_ok(t, now) && self.counter_ok(t, now))
+            .filter(|t| t.mp_cost <= mp && t.dp_cost == 0 && has_items(t, inventory) && !on_me.contains(&t.id) && !self.buff_wasted(t, on_me))
+            .min_by_key(|t| (t.cooldown, t.id))?;
+        Some(self.choice_of(t, SkillTarget::Me, 0.0))
+    }
+
+    /// The long buffs we can cast on others.
+    pub fn friend_buffs(&self) -> impl Iterator<Item = &SkillTemplate> {
+        self.known().filter(|t| t.is_friend_buff())
+    }
+
+    /// A long buff for another player `distance` away that has `on` (skill, how long it still runs)
+    /// in effect: one it lacks, that nothing on it keeps off, leaving us `keep_mp`.
+    pub fn choose_friend_buff(&self, mp: u32, keep_mp: u32, distance: f32, on: &[(u16, Duration)], inventory: &HashMap<u32, (u32, u64)>) -> Option<Choice> {
+        let now = Instant::now();
+        if self.busy() || now < self.unable_until {
+            return None;
+        }
+        // (one that would only take the place of an equal or weaker one still running waits too,
+        // unless it is the stronger)
+        let has = |t: &SkillTemplate| {
+            on.iter().filter(|(_, left)| *left > BUFF_REFRESH).filter_map(|(id, _)| self.data.skills.get(*id)).any(|o| o.id == t.id || t.beaten_by(o) || (t.replaces(o) && !o.beaten_by(t)))
+        };
+        let t = self
+            .friend_buffs()
+            .filter(|t| self.ready(t, now) && self.mech_ok(t) && self.chain_ok(t, now) && t.dp_cost == 0 && mp >= t.mp_cost + keep_mp && has_items(t, inventory))
+            .filter(|t| distance <= t.range.unwrap_or(15.0) && !has(t) && !self.friend_buffs().any(|k| k.id != t.id && t.beaten_by(k)))
+            .max_by_key(|t| (t.level, t.id))?;
+        Some(self.choice_of(t, SkillTarget::Friend, distance))
+    }
+
+    fn choice_of(&self, t: &SkillTemplate, target: SkillTarget, distance: f32) -> Choice {
+        let (hit, _) = self.data.skill_hit_times(t, self.body, self.weapon_key, 1.0, distance).unwrap_or((0, 0));
+        Choice {
+            skill_id: t.id,
+            level: self.known.iter().find(|&&(id, _)| id == t.id).map(|&(_, l)| l).unwrap_or(1),
+            name: t.name.clone(),
+            target,
+            hit_time_ms: hit.min(u16::MAX as u32) as u16,
+            cast_ms: t.cast_ms,
+            range: t.range.unwrap_or(25.0),
+        }
     }
 
     fn since_buff(&self, id: u16, now: Instant) -> Option<Duration> {
@@ -666,29 +832,75 @@ impl SkillBook {
         self.known().any(|t| t.is_friend_heal())
     }
 
-    /// A heal for a group member `distance` meters away (`Friend`), or for ourselves (`Me`, at
-    /// distance 0): instant ones first, then the strongest (longest cooldown).
-    pub fn choose_heal(&self, mp: u32, distance: f32, me: bool, inventory: &HashMap<u32, (u32, u64)>) -> Option<Choice> {
-        if self.busy() || Instant::now() < self.unable_until {
+    /// A heal for `w`: someone else (`Friend`) or ourselves (`Me`; also a party heal, which starts
+    /// from us). Someone about to die gets the biggest instant one, else the most HP for its time;
+    /// the others what fits the wound, and never one of the big ones with a long cooldown.
+    /// (Until 2026-12-25 the shortest cast went first, whatever it healed: slow heals over time on
+    /// members at 30 %, and the Bards' mana songs.)
+    pub fn choose_heal(&self, mp: u32, w: &Wound, inventory: &HashMap<u32, (u32, u64)>) -> Option<Choice> {
+        let now = Instant::now();
+        if self.busy() || now < self.unable_until {
             return None;
         }
+        let missing = w.max_hp.saturating_sub(w.hp).max(1);
+        let percent = w.hp * 100 / w.max_hp.max(1);
+        let at_once = |t: &SkillTemplate| t.heal_now + t.heal_percent * w.max_hp / 100;
+        let slowly = |t: &SkillTemplate| t.heal_over_time.as_ref().map_or(0, |h| h.amount * (h.for_ms / h.every_ms.max(1)));
+        // (0.8 s: the animation and the way there)
+        let secs = |t: &SkillTemplate| t.cast_ms as f32 / 1000.0 + 0.8;
+        let party = |t: &SkillTemplate| t.first_target == "ME" && t.target_relation == "MYPARTY";
+        let usable: Vec<&SkillTemplate> = self
+            .known()
+            .filter(|t| self.ready(t, now) && self.mech_ok(t) && self.chain_ok(t, now) && t.mp_cost <= mp && t.dp_cost == 0 && has_items(t, inventory))
+            .filter(|t| {
+                if party(t) {
+                    return (w.me || (w.same_team && w.distance <= PARTY_HEAL_RANGE)) && (w.team_hurt >= PARTY_HEAL_FROM && !w.urgent);
+                }
+                let mine = w.me && t.is_self_heal();
+                let theirs = t.is_friend_heal() && (w.me || w.same_team || t.target_relation != "MYPARTY");
+                (mine || theirs) && w.distance <= t.range.unwrap_or(25.0)
+            })
+            .filter(|t| at_once(t) > 0 || !w.effects.contains(&t.id))
+            .collect();
+        let aim = |t: &SkillTemplate| if w.me || party(t) { SkillTarget::Me } else { SkillTarget::Friend };
+        let pick = if w.urgent {
+            let big = usable.iter().filter(|t| t.cast_ms == 0 && at_once(t) >= w.max_hp * 15 / 100).max_by_key(|t| (at_once(t).min(missing), std::cmp::Reverse(t.cooldown)));
+            let in_time = |t: &&&SkillTemplate| w.lands_within.is_none_or(|d| Duration::from_millis(t.cast_ms as u64 + 300) <= d);
+            let rate = |a: &&&SkillTemplate, b: &&&SkillTemplate| {
+                let r = |t: &SkillTemplate| at_once(t).min(missing) as f32 / secs(t);
+                r(a).total_cmp(&r(b))
+            };
+            big.or_else(|| usable.iter().filter(|t| at_once(t) > 0).filter(in_time).max_by(rate))
+                .or_else(|| usable.iter().filter(|t| at_once(t) > 0).max_by(rate))
+                .or_else(|| usable.first())
+        } else {
+            let score = |t: &SkillTemplate| {
+                let many = if party(t) { w.team_hurt as f32 } else { 1.0 };
+                let now_hp = at_once(t).min(missing);
+                let later = slowly(t).min(missing - now_hp) as f32 * 0.5;
+                many * (now_hp as f32 + later) / secs(t) / (t.mp_cost.max(40) as f32).sqrt()
+            };
+            usable
+                .iter()
+                .filter(|t| t.cooldown < EMERGENCY_COOLDOWN && (at_once(t) > 0 || percent >= HEAL_SLOWLY_FROM))
+                // (Word of Revival heals a little at once and the rest slowly: no use twice)
+                .filter(|t| !(slowly(t) > at_once(t) && w.effects.contains(&t.id)))
+                .max_by(|a, b| score(a).total_cmp(&score(b)))
+        }?;
+        Some(self.choice_of(pick, aim(pick), w.distance))
+    }
+
+    /// A Bard's song that gives mana (it costs none): for someone low on it, `me` or not.
+    pub fn choose_mana_song(&self, distance: f32, me: bool) -> Option<Choice> {
         let now = Instant::now();
+        if self.busy() || now < self.unable_until {
+            return None;
+        }
         let t = self
             .known()
-            .filter(|t| t.is_friend_heal() || (me && t.is_self_heal()))
-            .filter(|t| self.ready(t, now) && self.mech_ok(t) && t.mp_cost <= mp && t.dp_cost == 0 && has_items(t, inventory) && distance <= t.range.unwrap_or(25.0))
-            .min_by_key(|t| (t.cast_ms, u32::MAX - t.cooldown))?;
-        let (hit, _) = self.data.skill_hit_times(t, self.body, self.weapon_key, 1.0, distance).unwrap_or((0, 0));
-        let level = self.known.iter().find(|&&(id, _)| id == t.id).map(|&(_, l)| l).unwrap_or(1);
-        Some(Choice {
-            skill_id: t.id,
-            level,
-            name: t.name.clone(),
-            target: if me { SkillTarget::Me } else { SkillTarget::Friend },
-            hit_time_ms: hit.min(u16::MAX as u32) as u16,
-            cast_ms: t.cast_ms,
-            range: t.range.unwrap_or(25.0),
-        })
+            .filter(|t| t.is_mana_song() && self.ready(t, now) && self.chain_ok(t, now) && t.dp_cost == 0 && distance <= t.range.unwrap_or(25.0))
+            .max_by_key(|t| (t.mana_now, t.id))?;
+        Some(self.choice_of(t, if me { SkillTarget::Me } else { SkillTarget::Friend }, distance))
     }
 
     /// Call right after sending the CM_CASTSPELL for `choice`.
@@ -703,7 +915,8 @@ impl SkillBook {
             self.buff_sent = None;
         }
         if let Some(t) = self.data.skills.get(choice.skill_id) {
-            if t.is_self_buff() || t.is_pet_buff() {
+            // (one for someone else says nothing about ours)
+            if (t.is_self_buff() || t.is_pet_buff()) && choice.target != SkillTarget::Friend {
                 self.last_buff.insert(t.id, now);
                 self.buff_sent = Some(now);
             }
@@ -730,9 +943,12 @@ impl SkillBook {
         self.cooldown_until.insert(t.cooldown_key(), now + Duration::from_millis(cd as u64 * 100));
         let last_hit = self.data.skill_hit_times(t, self.body, self.weapon_key, 1.0, 0.0).map(|(_, l)| l).unwrap_or(500);
         self.next_skill_at = now + Duration::from_millis(last_hit as u64 + 150);
-        match &t.chain {
-            Some(c) if chain_success || c.precategory.is_none() => self.last_chain = Some((c.category.clone(), now)),
-            _ => {}
+        // like the server (`Skill.endCast`): what landed is the new chain, a skill without a
+        // category ends the one before; a follow-up used it up either way
+        if chain_success {
+            self.last_chain = t.chain.as_ref().map(|c| (c.category.clone(), now));
+        } else if t.chain.as_ref().is_some_and(|c| c.precategory.is_some()) {
+            self.last_chain = None;
         }
     }
 
@@ -744,6 +960,9 @@ impl SkillBook {
         // (also for an auto-attack, which has no cast pending)
         if reason == Refusal::Abnormal {
             self.unable_until = Instant::now() + ABNORMAL_WAIT;
+        }
+        if reason == Refusal::Interrupted && self.pending.is_none() && self.broken_off.is_some() {
+            return None; // the cast we moved out of ourselves
         }
         let p = self.pending.take()?;
         debug!(skill = p.skill_id, ?reason, "cast refused");
@@ -761,6 +980,7 @@ impl SkillBook {
             Refusal::NotEnoughItem => {
                 self.disabled_until.insert(p.skill_id, Instant::now() + Duration::from_secs(60));
             }
+            Refusal::NoChain => self.last_chain = None,
             _ => {}
         }
         // a hold on another monster: says nothing about the target the caller fights, only that
@@ -777,6 +997,9 @@ impl SkillBook {
     /// Own SM_SKILL_CANCEL (interrupted cast, e.g. by a hit): that skill waits a while, so a
     /// heal isn't restarted under every blow.
     pub fn on_cancel(&mut self, skill_id: u16) {
+        if self.broken_off.take_if(|id| *id == skill_id).is_some() {
+            return;
+        }
         if self.pending.as_ref().is_some_and(|p| p.skill_id == skill_id) {
             self.pending = None;
             self.next_skill_at = Instant::now() + Duration::from_millis(500);
@@ -864,15 +1087,15 @@ mod tests {
         let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
         let mut book = SkillBook::new(data, true, false, 11);
         book.learn(&[(1838, 1), (1839, 1), (1840, 1), (1841, 1), (1842, 1), (1685, 1), (1686, 1), (1687, 1)]);
-        let heal = book.choose_heal(10_000, 10.0, false, &HashMap::new()).expect("a heal");
+        let heal = book.choose_heal(10_000, &wound(500, 10.0), &HashMap::new()).expect("a heal");
         assert_eq!((heal.skill_id, heal.name.as_str()), (1842, "Healing Light"));
-        let me = book.choose_heal(10_000, 0.0, true, &HashMap::new()).expect("a heal");
+        let me = book.choose_heal(10_000, &Wound { me: true, ..wound(500, 0.0) }, &HashMap::new()).expect("a heal");
         assert_eq!(me.skill_id, 1842);
         let ids: Vec<u16> = book.known().map(|t| t.id).collect();
         assert!(ids.contains(&1687) && !ids.contains(&1686) && !ids.contains(&1685) && !ids.contains(&1838), "{ids:?}");
         // a rank learned later (a level up) replaces the one before
         book.learn(&[(1843, 1)]);
-        assert_eq!(book.choose_heal(10_000, 10.0, false, &HashMap::new()).map(|c| c.skill_id), Some(1843));
+        assert_eq!(book.choose_heal(10_000, &wound(500, 10.0), &HashMap::new()).map(|c| c.skill_id), Some(1843));
     }
 
     /// Against the server data (TODO 32): a long buff (Stone Skin, 5 min) is kept up, in fights
@@ -927,6 +1150,8 @@ mod tests {
             hit_lately: false,
             abnormals: 0,
             target_abnormals: 0,
+            on_me: &[],
+            hate: Hate::Any,
         };
         assert!(book.choose(&ctx(None)).is_none_or(|c| c.skill_id != 3643));
         assert_eq!(book.choose(&ctx(Some(100))).map(|c| c.skill_id), Some(3643));
@@ -935,6 +1160,100 @@ mod tests {
         assert_eq!(book.spirits(), vec![Spirit::Earth, Spirit::Fire]);
         assert_eq!(book.summon_choice(Spirit::Fire, 10_000).map(|c| c.skill_id), Some(3709));
         assert!(book.summon_choice(Spirit::Water, 10_000).is_none());
+    }
+
+    /// A group member with `hp` of 2000 HP.
+    fn wound(hp: u32, distance: f32) -> Wound<'static> {
+        Wound { distance, hp, max_hp: 2000, me: false, same_team: true, urgent: false, lands_within: None, effects: &[], team_hurt: 1 }
+    }
+
+    /// Against the server data: a Bard heals with Soothing Melody, its follow-up only after one that
+    /// landed, and never with the mana songs; Hymn of Rejuvenation is kept for the urgent.
+    #[test]
+    fn bards_heal_with_heals() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let mut book = SkillBook::new(data, true, false, 16);
+        // Resonating Melody, Resonant Counterpoint, Soothing Melody, Soothing Counterpoint, the Hymn
+        book.learn(&[(4375, 1), (4567, 1), (4343, 1), (4354, 1), (4531, 1)]);
+        let inv = HashMap::new();
+        let pick = |book: &SkillBook, w: &Wound| book.choose_heal(10_000, w, &inv).map(|c| c.skill_id);
+        assert_eq!(pick(&book, &wound(1000, 10.0)), Some(4343));
+        assert_eq!(pick(&book, &Wound { urgent: true, ..wound(400, 10.0) }), Some(4531));
+        assert_eq!(book.choose_mana_song(10.0, false).map(|c| c.skill_id), Some(4375));
+        book.on_result(4343, 0, false);
+        book.next_skill_at = Instant::now();
+        assert_ne!(pick(&book, &wound(1000, 10.0)), Some(4354), "it didn't land");
+        book.on_result(4343, 0, true);
+        book.next_skill_at = Instant::now();
+        assert_eq!(pick(&book, &wound(1000, 10.0)), Some(4354));
+        let c = book.choose_heal(10_000, &wound(1000, 10.0), &inv).unwrap();
+        book.on_sent(&c);
+        assert_eq!(book.on_system_message(1300107), Some(Refusal::NoChain));
+        book.next_skill_at = Instant::now();
+        assert_ne!(pick(&book, &wound(1000, 10.0)), Some(4354), "the chain is over");
+    }
+
+    /// Against the server data: a Cleric's Flash of Recovery is for the urgent, a heal over time
+    /// for small wounds and not twice.
+    #[test]
+    fn clerics_keep_the_big_heal() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let mut book = SkillBook::new(data, true, false, 10);
+        // Flash of Recovery, Healing Light, Light of Rejuvenation
+        book.learn(&[(3951, 1), (1843, 1), (3942, 1)]);
+        let inv = HashMap::new();
+        let pick = |w: &Wound| book.choose_heal(10_000, w, &inv).map(|c| c.skill_id);
+        assert_eq!(pick(&Wound { urgent: true, ..wound(500, 10.0) }), Some(3951));
+        assert_eq!(pick(&wound(900, 10.0)), Some(1843));
+        assert_eq!(pick(&Wound { effects: &[3942], ..wound(1400, 10.0) }), Some(1843));
+        assert_eq!(pick(&Wound { me: true, urgent: true, ..wound(500, 0.0) }), Some(3951));
+    }
+
+    /// Against the server data: of our own blessings only the strongest goes out, on others too, and
+    /// none on someone who has a stronger one.
+    #[test]
+    fn one_blessing_each() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let mut book = SkillBook::new(data, true, false, 11);
+        // Blessing of Guardianship, Protectorate's Prayer V
+        book.learn(&[(1684, 1), (1689, 1)]);
+        let inv = HashMap::new();
+        let none = |_: u16| None;
+        let calm = Context { in_fight: false, target_distance: None, ..fight(&inv, &none, &[]) };
+        assert_eq!(book.choose(&calm).map(|c| c.skill_id), Some(1689));
+        assert!(book.choose(&Context { on_me: &[1756], ..calm }).is_none(), "Blessing of Rock is stronger");
+        let hour = Duration::from_secs(3600);
+        let on = |on: &[(u16, Duration)]| book.choose_friend_buff(1000, 600, 10.0, on, &inv).map(|c| c.skill_id);
+        assert_eq!(on(&[]), Some(1689));
+        assert_eq!(on(&[(1684, hour)]), Some(1689), "weaker: replaced");
+        assert_eq!(on(&[(1689, hour)]), None);
+        assert_eq!(on(&[(1689, Duration::from_secs(5))]), Some(1689), "nearly out");
+        assert_eq!(on(&[(1756, hour)]), None);
+        assert!(book.choose_friend_buff(620, 600, 10.0, &[], &inv).is_none(), "mana kept");
+    }
+
+    /// A cast we moved out of ourselves may go out again; one a hit cancelled waits.
+    #[test]
+    fn a_cast_broken_off_is_not_held_back() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let mut book = SkillBook::new(data, false, false, 7);
+        book.learn(&[(1425, 1)]);
+        let inv = HashMap::new();
+        let none = |_: u16| None;
+        let c = book.choose(&fight(&inv, &none, &[])).unwrap();
+        book.on_sent(&c);
+        assert!(book.cast_left().is_some());
+        book.break_off();
+        assert_eq!(book.on_system_message(1300023), None);
+        book.on_cancel(1425);
+        assert!(book.ready_to_cast(1425) && !book.is_casting());
+        book.on_sent(&c);
+        book.on_cancel(1425);
+        assert!(!book.ready_to_cast(1425));
     }
 
     /// A fight at 10 m from the target, full HP, all the MP and nothing else going on.
@@ -954,6 +1273,8 @@ mod tests {
             hit_lately: false,
             abnormals: 0,
             target_abnormals: 0,
+            on_me: &[],
+            hate: Hate::Any,
         }
     }
 

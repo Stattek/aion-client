@@ -1370,3 +1370,29 @@ Bot behaviour still to build, in order.
        hall they were within 60 m of gate 0, took themselves for standing at the gate they had left, and flew to gate 1, through the walls,
        every 30 s (28 of them, about 300 drops in 8 min). Only from outside is one at a gate now (`at_gate`), and who is inside doesn't go
        back out for the landing place (`inside_fortress`). Flights know shields, but still not walls.
+    8. **The open gate** (second live run, logs/aion-bots-20261224-215804.log): gate 1 of 1141 was broken, the Elyos went in, and the Asmodians hit gate 0 for
+       minutes. Which gates are broken is shared by all bots now, of both races (`watch_gates`: 5 s within 50 m of its place without seeing it),
+       and an open one goes before all others; who is at another one leaves it, unless it has 20 % or less left. No walk to a gate leads
+       through one that stands. Live check: `siege: a gate is open` (`open=true`), then no `role=Gate` elsewhere.
+56. **Area attacks, tanks, healers and buffs** (logs/aion-bots-20261224-215804.log, Sulfur's boss, 03:58 to 04:32). 209 to 228 deaths there by two counts; the boss
+    never fell below about 69 %. Most died of its normal hits (every 2.1 s, up to 37 m away, 1,000 to 1,500 on one bot at a time); area hits show in about a
+    quarter of the deaths. Healers died with 87 % (Clerics) and 94 % (Bards) of their mana. Built (NOT live-tested):
+    1. **Dodging** (`bot/dodge.rs`): whoever an enemy's area cast will hit, its target or not, runs out when there is time, else takes a defensive buff. The
+       server picks who is hit when the cast ends, around its target then; the target itself is always hit. Our position goes out every 200 ms
+       meanwhile, not every second. Sulfur's (17553: 17 m, 2.5 s) can be left from 5.3 m from its target on; the guards' (7 m, 1.5 s) from 1.5 m.
+       What a skill takes is learned from the hits, shared by all bots.
+    2. **The edge of the range** (`engage_range`): 2 m inside the longest attack, not 15 m at most; closer only for a shorter skill when nothing that
+       reaches is ready within 2.5 s. No line of sight: closer in steps (`close_in_for_sight`).
+    3. **Tanks first** (`bot/stance.rs`), at elites, bosses, and siege guards and bosses: tanks taunt until one has it, the others hold back up to 4 s, use no taunts, and
+       stand 6 m apart (melee 2.5 m).
+    4. **Skills** (`combat.rs`): Bards cast mana songs as heals (41 % of the Asmodian ones); follow-ups went out without the skill before them (76 of 81
+       Soothing Counterpoints) and each refusal (1300107) cost 3 s. Heals are chosen by what they give; big instant ones wait for those about to die.
+       Of blessings that replace each other only the strongest is cast.
+    5. **Healing** (`group.rs`, `coord.rs`): Bards are healers; in sieges and by tough foes everyone of our race is healed, players too; one healer per target, more
+       for the worst (`claim_heal`). A healer close to dying heals itself first (35 %, 45 % when something is on it), then others about to
+       die, whoever the foe is on, healers, the lowest. A refused heal no longer drops the enemy.
+    6. **Buffs for others** (`bot/buffs.rs`): out of a fight, long buffs for anyone of our race in reach who lacks them, 60 % mana kept (40 % while a siege gathers
+       for its boss, which waits up to 20 s for them).
+    Live checks: `enemy area attack` with its `decision`, `area attack landed` (`hit`, `lost_percent`, `died`); no 1300107 after Soothing Counterpoint; `group heal` with
+    `in_group=false`; `buff for another player`, and few `didn't show`; how long bots live at the boss (22 to 27 s then) and its lowest HP.
+    Open: whether tanks hold it (its 37 m reach hits everyone); casters standing idle with nothing ready; the HP we assume for players outside our group.

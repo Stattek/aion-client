@@ -664,6 +664,9 @@ mod tests {
 
     fn monster(level: u8, rating: &str, tribe: &str) -> NpcTemplate {
         NpcTemplate {
+            bound: 0.25,
+            attack: None,
+            matk: None,
             name: String::new(),
             ai: "aggressive".into(),
             level,

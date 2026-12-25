@@ -41,6 +41,7 @@ fn goal_activity(goal: &Goal) -> Option<Activity> {
         Goal::Train { .. } => Activity::Train,
         Goal::Siege { .. } => Activity::Siege,
         Goal::Flee { .. } => Activity::Flee,
+        Goal::Dodge { .. } => return None,
         Goal::Follow | Goal::Rally => Activity::FollowGroup,
         Goal::Gather { quest: 0, .. } => Activity::Gather,
         Goal::Craft { quest: 0, .. } => Activity::WorkOrder,
@@ -52,7 +53,7 @@ fn goal_activity(goal: &Goal) -> Option<Activity> {
 fn motion_of(state: &State, flying: bool) -> Motion {
     match state {
         State::Idle { .. } => Motion::Idle,
-        State::Moving { goal: Goal::Attack(_), .. } | State::Attacking { .. } => Motion::Fighting,
+        State::Moving { goal: Goal::Attack(_) | Goal::Dodge { .. }, .. } | State::Attacking { .. } => Motion::Fighting,
         State::Moving { .. } if flying => Motion::Flying,
         State::Moving { goal: Goal::Loot(_), .. } => Motion::Looting,
         State::Moving { .. } => Motion::Walking,
@@ -220,6 +221,7 @@ impl Bot<'_> {
             Goal::Warehouse { object_id } => format!("to the warehouse{}", if *object_id == 0 { String::new() } else { format!(" {}", self.object_label(*object_id)) }),
             Goal::Broker { object_id } => format!("to the broker{}", if *object_id == 0 { String::new() } else { format!(" {}", self.object_label(*object_id)) }),
             Goal::Siege { loc, .. } => format!("to the siege of fortress {loc}"),
+            Goal::Dodge { .. } => "out of an area attack".into(),
             Goal::Flee { from } => format!("running from {}", self.object_label(*from)),
         }
     }

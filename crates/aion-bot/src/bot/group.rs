@@ -44,7 +44,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use aion_client::combat::SkillTarget;
+use aion_client::combat::{Choice, Refusal, SkillTarget, Wound, PARTY_HEAL_RANGE};
 use aion_client::{ClientError, Session, WorldEvent};
 use aion_proto::game::cm::{self, find_group};
 use aion_proto::game::sm::{Application, Recruitment};
@@ -55,7 +55,7 @@ use tracing::{debug, info, warn};
 
 use super::ways::Trip;
 use super::{AirRoute, Bot, Goal, State};
-use crate::coord::{Aside, BotName, QuestView, Want, COORD, MEET_MOST};
+use crate::coord::{Aside, BotName, HealAsk, QuestView, Want, COORD, MEET_MOST};
 use crate::quests::{Brain, Location, Task};
 use crate::Behavior;
 
@@ -151,7 +151,6 @@ const CHASE_FLY_FOR: Duration = Duration::from_secs(2 * 60);
 const CHASE_FLY_AGAIN: Duration = Duration::from_secs(10 * 60);
 /// How often `group_tick` looks at the chase.
 const CHASE_EVERY: Duration = Duration::from_secs(1);
-/// Members under this HP % get healed; under `HEAL_URGENT` the lowest goes first.
 /// A quest shared before isn't shared again within this, even for a member who joined since.
 const RESHARE_AFTER: Duration = Duration::from_secs(5 * 60);
 /// The server shares a quest only with members this close (`gameserver.playergroup.maxdistance`
@@ -161,7 +160,43 @@ const SHARE_RANGE: f32 = 90.0;
 const QUEST_PUBLISH_EVERY: Duration = Duration::from_secs(10);
 /// Between two leave requests for the same group (`group_tick`).
 const LEAVE_RETRY: Duration = Duration::from_secs(10);
+/// Whoever is under this HP % gets healed; the tank and healers have their own.
 const HEAL_BELOW: u32 = 75;
+const HEAL_TANK_BELOW: u32 = 80;
+const HEAL_HEALER_BELOW: u32 = 70;
+/// About to die under this (%) …
+const HEAL_URGENT: u32 = 35;
+/// … with a tough foe on them under this (its normal hits took 29 % each, 2.1 s apart, at Sulfur's
+/// boss), and a healer hit by one or by a player heals itself under `HEAL_SELF_HIT`.
+const HEAL_URGENT_HIT: u32 = 50;
+const HEAL_SELF_HIT: u32 = 45;
+/// What an area attack about to land may cost (%): it could kill whoever has no more than
+/// `AREA_KILLS`, and the others are healed as if it had hit them already.
+const AREA_COSTS: u32 = 30;
+const AREA_KILLS: u32 = 40;
+/// Nobody above this (%) needs a heal, whatever is about to land.
+const HEAL_WELL: u32 = 90;
+/// How far members and other players of our race are looked at (heals reach 25 m).
+const HEAL_REACH: f32 = 40.0;
+const HEAL_REACH_OTHERS: f32 = 30.0;
+/// A tough foe this near: everyone of our race is healed.
+const HEAL_ALL_NEAR: f32 = 40.0;
+/// The next hit of a tough foe on its target comes within this.
+const NEXT_HIT: Duration = Duration::from_millis(2000);
+/// The server refused a heal (no line of sight, too far): that target waits this long.
+const HEAL_REFUSED_SKIP: Duration = Duration::from_secs(3);
+/// No answer to a cast this long after it should have landed: there won't be one (`SkillBook::tick`).
+const HEAL_ANSWER: Duration = Duration::from_millis(3500);
+/// Too far for a heal: this near next time.
+const HEAL_STEP_TO: f32 = 18.0;
+/// Bards sing for mana under this (%), their own first.
+const SONG_BELOW_MP: u32 = 60;
+/// Healers sit down in a long fight under this mana (%), up to that much or for so long …
+const FIGHT_REST_MP: u32 = 25;
+const FIGHT_RESTED_MP: u32 = 50;
+const FIGHT_REST_MOST: Duration = Duration::from_secs(40);
+/// … and not again for this long.
+const FIGHT_REST_AGAIN: Duration = Duration::from_secs(60);
 /// `Bot::heals_wasted`: this many heals over this long without the HP rising this many points
 /// leave the target for `HEAL_SKIP`; a watch older than `HEAL_WATCH_RESET` starts over.
 const HEAL_WASTED_CASTS: u32 = 5;
@@ -170,7 +205,7 @@ const HEAL_RISE: u32 = 5;
 const HEAL_SKIP: Duration = Duration::from_secs(60);
 const HEAL_WATCH_RESET: Duration = Duration::from_secs(120);
 
-/// Counts a heal on `target` at `hp` % (`Bot::heals_wasted`); the watch, taken out, when the
+/// Counts a heal that landed on `target`, cast at `hp` % (`Bot::heals_wasted`); the watch, taken out, when the
 /// heals so far are wasted.
 fn heal_watch_step(watch: &mut HashMap<u32, HealWatch>, target: u32, hp: u32, now: Instant) -> Option<HealWatch> {
     let w = watch.entry(target).or_insert(HealWatch { since: now, start_hp: hp, casts: 0 });
@@ -191,7 +226,114 @@ pub(super) struct HealWatch {
     start_hp: u32,
     casts: u32,
 }
-const HEAL_URGENT: u32 = 35;
+
+/// The last heal (or mana song) we cast, until we know what became of it.
+#[derive(Debug, Clone, Copy)]
+struct SentHeal {
+    target: u32,
+    /// The target's HP % then.
+    hp: u32,
+    sent: Instant,
+    cast: Duration,
+    urgent: bool,
+    /// Counts for `heals_wasted` when it lands.
+    counts: bool,
+}
+
+#[derive(Debug, Default)]
+struct HealPlan {
+    last: Option<SentHeal>,
+    /// Someone about to die whom our heal didn't reach: closer to them, to within so many metres.
+    closer: Option<(u32, f32, Instant)>,
+    /// Sitting in a fight for mana, since; and when we last got up from that.
+    resting: Option<Instant>,
+    rested: Option<Instant>,
+}
+
+/// Someone who may need a heal (`Bot::patients`).
+#[derive(Debug, Clone, Default)]
+struct Patient {
+    id: u32,
+    me: bool,
+    /// In our group (we too).
+    member: bool,
+    hp: u32,
+    max_hp: u32,
+    /// HP lost lately.
+    damage: u32,
+    distance: f32,
+    at: Position,
+    /// Hit lately by a player of the other race.
+    by_player: bool,
+    /// A tough foe is on it.
+    foe: bool,
+    /// Holds the monsters: the party's puller, or a tank losing HP.
+    tank: bool,
+    healer: bool,
+    /// A dangerous area attack lands on it then, if it stays where it is.
+    area: Option<Duration>,
+}
+
+impl Patient {
+    /// About to die: heal it at once.
+    fn dying(&self) -> bool {
+        let limit = match (self.me, self.foe, self.by_player) {
+            (true, true, _) | (true, _, true) => HEAL_SELF_HIT,
+            (false, true, _) => HEAL_URGENT_HIT,
+            _ => HEAL_URGENT,
+        };
+        self.hp < limit || (self.area.is_some() && self.hp <= AREA_KILLS)
+    }
+
+    /// Its turn, lowest first: ourselves close to dying (a dead healer heals nobody), others about to
+    /// die, whoever a player attacks, whoever holds the monsters, healers, the rest. `None`: well enough.
+    fn turn(&self) -> Option<u8> {
+        let hp = if self.area.is_some() { self.hp.saturating_sub(AREA_COSTS) } else { self.hp };
+        if self.dying() {
+            Some(if self.me { 0 } else { 1 })
+        } else if self.by_player && hp < HEAL_BELOW {
+            Some(2)
+        } else if (self.foe || self.tank) && hp < HEAL_TANK_BELOW {
+            Some(3)
+        } else if self.healer && hp < HEAL_HEALER_BELOW {
+            Some(4)
+        } else if hp < HEAL_BELOW {
+            Some(5)
+        } else {
+            None
+        }
+    }
+
+    /// When the next big hit on it is due.
+    fn next_hit(&self) -> Option<Duration> {
+        let hit = self.foe.then_some(NEXT_HIT);
+        match (hit, self.area) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+/// Those who need a heal, in the order they get it: by `Patient::turn`, among tanks whoever a tough
+/// foe is on, then the lowest.
+fn heal_order(patients: Vec<Patient>) -> Vec<Patient> {
+    let mut turns: Vec<(u8, Patient)> = patients.into_iter().filter_map(|p| p.turn().map(|t| (t, p))).collect();
+    turns.sort_by_key(|(turn, p)| (*turn, *turn == 3 && !p.foe, p.hp, p.id));
+    turns.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Max HP of a player whose real one we don't know (4 300 was usual at level 45).
+fn assumed_max_hp(level: u8) -> u32 {
+    (level as u32 * 100).max(300)
+}
+
+/// Whether a healer sits down for mana in a long fight, or stays down (`since`).
+fn fight_rest(since: Option<Instant>, rested: Option<Instant>, mp: u32, now: Instant) -> bool {
+    match since {
+        Some(t) => mp < FIGHT_RESTED_MP && now.duration_since(t) < FIGHT_REST_MOST,
+        None => mp < FIGHT_REST_MP && rested.is_none_or(|t| now.duration_since(t) >= FIGHT_REST_AGAIN),
+    }
+}
 /// A member's target or attacker counts for this long.
 const FIGHT_FRESH: Duration = Duration::from_secs(8);
 /// A member that lost HP this recently is hurt (`group_enemy`)…
@@ -341,9 +483,9 @@ pub(super) enum FollowerTurn {
     LeaderOutOfReach,
 }
 
-/// Whether a class heals others: priest, cleric, chanter (`quests::class_name`'s order).
+/// Whether a class heals others: priest, cleric, chanter, artist, bard (`quests::class_name`'s order).
 fn heals(class_id: u32) -> bool {
-    matches!(class_id, 9..=11)
+    matches!(class_id, 9..=11 | 15 | 16)
 }
 
 /// A member the driver waits for: its object id, and what is left until it is with us and well
@@ -619,6 +761,8 @@ pub(super) struct GroupPlan {
     leader_flight: Option<LeaderFlight>,
     /// Leave requests sent: (group id, when the last went out, how many).
     leaving: Option<(u32, Instant, u8)>,
+    /// Healing, in a group or not (`Bot::try_heal_group`).
+    heal: HealPlan,
 }
 
 /// What to whisper the player leading us when a quest of ours shuts the way to them (`opens`,
@@ -727,6 +871,7 @@ impl GroupPlan {
             wanted_party: false,
             leader_flight: None,
             leaving: None,
+            heal: HealPlan::default(),
             name,
         }
     }
@@ -795,17 +940,6 @@ fn best<'a>(rs: impl Iterator<Item = &'a Recruitment>) -> Option<&'a Recruitment
 /// the instance we recruit for.
 fn applicant_fits(a: &Application, me: u32, level: i32, map: u32, instance: Option<u32>) -> bool {
     a.player != me && level_fits(a.level as i32, level) && text_fits(&a.message, map, instance)
-}
-
-/// Whom to heal among `(object id, hp %, recent damage, distance, hit by a player)`: the
-/// lowest below `HEAL_URGENT` first; else a member a player of the other race attacks; else
-/// the tank, whoever lost the most HP lately (the party's puller among equals).
-fn pick_wounded(wounded: &[(u32, u32, u32, f32, bool)], puller: Option<u32>) -> Option<&(u32, u32, u32, f32, bool)> {
-    if wounded.iter().any(|w| w.1 < HEAL_URGENT) {
-        wounded.iter().min_by_key(|w| w.1)
-    } else {
-        wounded.iter().max_by_key(|w| (w.4, w.2, puller == Some(w.0), 100 - w.1))
-    }
 }
 
 impl Bot<'_> {
@@ -2230,17 +2364,16 @@ impl Bot<'_> {
         }
     }
 
-    /// Heals the member taking the most damage (or anyone in danger), ourselves included.
-    /// Returns true if a heal went out.
-    /// Counts a heal about to go out on `target` at `hp` %. True when `HEAL_WASTED_CASTS` heals
-    /// over `HEAL_WASTED_AFTER` haven't raised its HP by `HEAL_RISE` points: the target is then
-    /// left for `HEAL_SKIP` (and we say so once, with what we saw).
-    fn heals_wasted(&mut self, target: u32, hp: u32, now: Instant) -> bool {
+    /// Counts a heal that landed on `target`, cast at `hp` %. When `HEAL_WASTED_CASTS` heals over
+    /// `HEAL_WASTED_AFTER` haven't raised its HP by `HEAL_RISE` points, the target is left for
+    /// `HEAL_SKIP` (and we say so once, with what we saw).
+    fn heals_wasted(&mut self, target: u32, hp: u32, now: Instant) {
         let Some(w) = heal_watch_step(&mut self.heal_watch, target, hp, now) else {
-            return false;
+            return;
         };
-        tracing::warn!(
+        warn!(
             target,
+            name = %BotName(self.name_of(target)),
             me = target == self.world.me,
             casts = w.casts,
             start_hp = w.start_hp,
@@ -2250,78 +2383,322 @@ impl Bot<'_> {
             "heals don't raise its HP: leaving it a while"
         );
         self.heal_skip.insert(target, now + HEAL_SKIP);
+    }
+
+    /// The name of a player of our race (ours, a member's, or one in sight).
+    fn name_of(&self, id: u32) -> &str {
+        if id == self.world.me {
+            return &self.group_plan.name;
+        }
+        let member = || self.world.group.as_ref()?.members.get(&id)?.info.name.as_deref();
+        self.world.friends.get(&id).map(|f| f.name.as_str()).or_else(member).unwrap_or("?")
+    }
+
+    /// The cast is over and nobody told us otherwise (`heal_refused`, `heal_broken_off`): it landed.
+    fn settle_heal(&mut self, now: Instant) {
+        let Some(h) = self.group_plan.heal.last.take() else { return };
+        if h.counts {
+            self.heals_wasted(h.target, h.hp, now);
+        }
+    }
+
+    /// The server refused our last cast: whether that was a heal or a mana song, which says nothing
+    /// about the enemy we fight. Its target waits a little, and we go closer to one about to die.
+    pub(super) fn heal_refused(&mut self, reason: Refusal) -> bool {
+        let Some(h) = self.group_plan.heal.last.take().filter(|h| h.sent.elapsed() < h.cast + HEAL_ANSWER) else {
+            return false;
+        };
+        COORD.release_heal(self.world.me);
+        debug!(target = h.target, name = %BotName(self.name_of(h.target)), ?reason, urgent = h.urgent, "heal refused");
+        if h.target == self.world.me || !matches!(reason, Refusal::Obstacle | Refusal::TooFar | Refusal::InvalidTarget) {
+            return true;
+        }
+        self.skip_heals_for(h.target);
+        if h.urgent && reason != Refusal::InvalidTarget {
+            let away = self.world.friends.get(&h.target).map_or(HEAL_STEP_TO, |f| f.position.distance(&self.world.position));
+            let stop = if reason == Refusal::TooFar { HEAL_STEP_TO.min(away * 0.8) } else { away * 0.5 };
+            self.group_plan.heal.closer = Some((h.target, stop, Instant::now()));
+        }
         true
     }
 
-    pub(super) fn try_heal_group(&mut self, s: &Session) -> Result<bool, ClientError> {
-        let Some(g) = &self.world.group else {
-            return Ok(false);
-        };
-        let Some(book) = self.skills.as_ref() else {
-            return Ok(false);
-        };
-        if book.busy() || !book.has_friend_heal() {
-            return Ok(false);
+    /// The server never answered our last cast (`SkillBook::tick`): whether that was a heal.
+    pub(super) fn heal_unanswered(&mut self) -> bool {
+        let Some(h) = self.group_plan.heal.last.take() else { return false };
+        COORD.release_heal(self.world.me);
+        if h.target != self.world.me {
+            self.skip_heals_for(h.target);
         }
+        true
+    }
+
+    /// Our cast was broken off (a hit, a dodge, our death): if it was a heal, it won't land.
+    pub(super) fn heal_broken_off(&mut self) {
+        if self.group_plan.heal.last.take().is_some() {
+            COORD.release_heal(self.world.me);
+        }
+    }
+
+    fn skip_heals_for(&mut self, target: u32) {
+        let until = Instant::now() + HEAL_REFUSED_SKIP;
+        let entry = self.heal_skip.entry(target).or_insert(until);
+        *entry = until.max(*entry);
+    }
+
+    /// Whether to heal everyone of our race, not only our group: in a siege, by a tough foe, or when
+    /// one is on any of `others`.
+    fn heals_everyone(&self, others: &[u32], victims: &[u32]) -> bool {
         let here = self.world.position;
-        // hit by a player of the other race lately: healed before the tank
+        others.iter().any(|id| victims.contains(id))
+            || self.siege_goes_on() == Some(self.world.world_id)
+            || self.world.npcs.iter().any(|(id, n)| !n.dead && n.position.distance(&here) <= HEAL_ALL_NEAR && self.tough_foe(*id))
+    }
+
+    /// Whoever of us may need a heal: ourselves, our group, and the other players of our race where
+    /// `heals_everyone`. The few that are hurt first, all the rest is looked up for them only.
+    fn patients(&self) -> Vec<Patient> {
+        let w = &self.world;
+        let here = w.position;
         let by_player = |hit: &Option<(u32, Instant)>| {
-            hit.is_some_and(|(id, at)| at.elapsed() < FIGHT_FRESH && self.world.npcs.get(&id).is_some_and(|n| n.info.is_enemy_player()))
+            hit.is_some_and(|(id, at)| at.elapsed() < FIGHT_FRESH && w.npcs.get(&id).is_some_and(|n| n.info.is_enemy_player()))
         };
-        // (object id, hp %, recent damage, distance, hit by a player)
-        let mut wounded: Vec<(u32, u32, u32, f32, bool)> = g
-            .members
-            .values()
-            .filter(|m| {
-                m.online
-                    && m.info.hp > 0
-                    && m.info.map_id == self.world.world_id
-                    && m.hp_percent() < HEAL_BELOW
-            })
-            .map(|m| {
-                (
-                    m.info.object_id,
-                    m.hp_percent(),
-                    m.recent_damage(),
-                    m.info.position.distance(&here),
-                    by_player(&m.attacked_by),
-                )
-            })
-            .filter(|w| w.3 < 40.0)
-            .collect();
-        if self.world.hp_percent() < HEAL_BELOW && !self.world.dead {
-            wounded.push((
-                self.world.me,
-                self.world.hp_percent(),
-                self.world.recent_damage(),
-                0.0,
-                by_player(&self.world.attacked_by),
-            ));
+        let mut hurt: Vec<Patient> = Vec::new();
+        if !w.dead && w.hp_percent() <= HEAL_WELL {
+            hurt.push(Patient {
+                id: w.me,
+                me: true,
+                member: true,
+                hp: w.hp_percent(),
+                max_hp: w.stats.max_hp,
+                damage: w.recent_damage(),
+                at: here,
+                by_player: by_player(&w.attacked_by),
+                healer: heals(self.class_now()),
+                ..Default::default()
+            });
         }
-        // heals that don't raise a target's HP (a chanter healed itself 2 646 times at 52-74 %
-        // in 2 h, 2026-11-22): leave that target a while
-        let now = Instant::now();
-        self.heal_skip.retain(|_, until| now < *until);
-        wounded.retain(|w| !self.heal_skip.contains_key(&w.0));
-        let puller = self.puller();
-        // the most needy one our heals reach: one out of range (heals reach 25 m, members count
-        // to 40 m) no longer stops every heal, ours included (TODO 34.8)
-        let (target, hp, damage, me, choice) = loop {
-            let Some(&(target, hp, damage, distance, _)) = pick_wounded(&wounded, puller) else {
-                return Ok(false);
-            };
-            let me = target == self.world.me;
-            if let Some(choice) = book.choose_heal(self.world.stats.mp, distance, me, &self.world.inventory) {
-                break (target, hp, damage, me, choice);
+        let members = w.group.as_ref().map(|g| &g.members);
+        for m in members.into_iter().flat_map(|m| m.values()) {
+            if !m.online || m.info.hp == 0 || m.info.map_id != w.world_id || m.hp_percent() > HEAL_WELL {
+                continue;
             }
-            wounded.retain(|w| w.0 != target);
+            let id = m.info.object_id;
+            // (in sight we know better where it is)
+            let at = w.friends.get(&id).map_or(m.info.position, |f| f.position);
+            let distance = at.distance(&here);
+            if distance >= HEAL_REACH {
+                continue;
+            }
+            hurt.push(Patient {
+                id,
+                member: true,
+                hp: m.hp_percent(),
+                max_hp: m.info.max_hp,
+                damage: m.recent_damage(),
+                distance,
+                at,
+                by_player: by_player(&m.attacked_by),
+                healer: heals(m.info.class_id as u32),
+                ..Default::default()
+            });
+        }
+        for f in w.friends.values() {
+            if f.dead || f.hp_percent > HEAL_WELL || members.is_some_and(|m| m.contains_key(&f.object_id)) {
+                continue;
+            }
+            let distance = f.position.distance(&here);
+            if distance >= HEAL_REACH_OTHERS {
+                continue;
+            }
+            let max_hp = if f.max_hp > 0 { f.max_hp } else { assumed_max_hp(if f.level > 0 { f.level } else { self.my_level() }) };
+            hurt.push(Patient {
+                id: f.object_id,
+                hp: f.hp_percent,
+                max_hp,
+                damage: f.recent_damage() * max_hp / 100,
+                distance,
+                at: f.position,
+                by_player: by_player(&f.attacked_by),
+                healer: heals(f.class_id),
+                ..Default::default()
+            });
+        }
+        if hurt.is_empty() {
+            return hurt;
+        }
+        // whom tough foes are on
+        let victims: Vec<u32> = w
+            .npcs
+            .iter()
+            .filter(|(_, n)| !n.dead)
+            .filter_map(|(id, _)| self.foe_target(*id).filter(|t| hurt.iter().any(|p| p.id == *t)).filter(|_| self.tough_foe(*id)))
+            .collect();
+        let others: Vec<u32> = hurt.iter().filter(|p| !p.member).map(|p| p.id).collect();
+        if !others.is_empty() && !self.heals_everyone(&others, &victims) {
+            hurt.retain(|p| p.member);
+        }
+        let puller = self.puller();
+        for p in &mut hurt {
+            p.foe = victims.contains(&p.id);
+            p.tank = puller.is_some_and(|t| t == p.id && members.is_some_and(|m| !m.is_empty())) || ((p.damage > 0 || p.foe) && self.is_tank(p.id));
+            p.area = self.area_hits_soon(p.id);
+        }
+        hurt
+    }
+
+    /// What a heal gives a target with `max_hp`, now and over time.
+    fn heal_amount(&self, skill: u16, max_hp: u32) -> u32 {
+        let Some(t) = self.skills.as_ref().and_then(|b| b.known().find(|t| t.id == skill)) else { return 0 };
+        let slowly = t.heal_over_time.as_ref().map_or(0, |h| h.amount * (h.for_ms / h.every_ms.max(1)));
+        t.heal_now + t.heal_percent * max_hp / 100 + slowly
+    }
+
+    /// Heals whoever needs it most (`heal_order`), ourselves included, in a group or not; with nobody
+    /// to heal a mana song, or a rest in a long fight. Returns true if it took the turn.
+    pub(super) fn try_heal_group(&mut self, s: &Session) -> Result<bool, ClientError> {
+        let now = Instant::now();
+        if !self.skills.as_ref().is_some_and(|b| !b.busy() && b.has_friend_heal()) {
+            return Ok(false);
+        }
+        self.settle_heal(now);
+        // heals that don't raise a target's HP (a chanter healed itself 2 646 times at 52-74 %
+        // in 2 h, 2026-11-22), or that were refused: leave that target a while
+        self.heal_skip.retain(|_, until| now < *until);
+        let mut turns = heal_order(self.patients());
+        let urgent = turns.iter().any(|p| p.dying());
+        if self.step_closer(s, &turns, now)? {
+            return Ok(true);
+        }
+        turns.retain(|p| !self.heal_skip.contains_key(&p.id));
+        // (sitting in a fight: up only for someone about to die)
+        if self.group_plan.heal.resting.is_some() {
+            turns.retain(|p| p.dying());
+        }
+        // the most needy one our heals reach and nobody else is healing: one out of range (heals
+        // reach 25 m, members count to 40 m) doesn't stop every heal, ours included (TODO 34.8)
+        let Some((p, choice, amount)) = self.next_heal(&turns) else {
+            if urgent {
+                self.end_fight_rest(now);
+                return Ok(false);
+            }
+            return Ok(self.mana_song(s, now)? || self.fight_rest_step(s, now)?);
         };
+        self.end_fight_rest(now);
         // (not a member who is being hit: 2026-11-27 Chanter 549 left its Assassin under 9081 for
         // that, and the Assassin died; nor ourselves while something attacks us)
         let attacked = self.world.attacked_by.is_some_and(|(_, at)| at.elapsed() < FIGHT_FRESH);
-        if heal_guard_applies(me, attacked, damage) && self.heals_wasted(target, hp, now) {
+        let sent = SentHeal {
+            target: p.id,
+            hp: p.hp,
+            sent: now,
+            cast: Duration::from_millis(choice.cast_ms as u64),
+            urgent: p.dying(),
+            counts: heal_guard_applies(p.me, attacked, p.damage),
+        };
+        debug!(
+            skill = choice.skill_id,
+            name = choice.name,
+            target = p.id,
+            who = %BotName(self.name_of(p.id)),
+            hp = p.hp,
+            damage = p.damage,
+            mp = self.mp_percent(),
+            distance = p.distance,
+            amount,
+            urgent = sent.urgent,
+            in_group = p.member,
+            "group heal"
+        );
+        self.cast_on_friend(s, &choice, sent)?;
+        Ok(true)
+    }
+
+    /// The first of `turns` we have a heal for that `COORD` lets us cast, with what it gives.
+    fn next_heal(&self, turns: &[Patient]) -> Option<(Patient, Choice, u32)> {
+        let book = self.skills.as_ref()?;
+        let hurt = |hp: u32, d: f32| hp > 0 && hp < HEAL_BELOW && d <= PARTY_HEAL_RANGE;
+        let team_hurt = hurt(self.world.hp_percent(), 0.0) as usize
+            + self.world.group.as_ref().map_or(0, |g| {
+                g.members.values().filter(|m| m.online && m.info.map_id == self.world.world_id && hurt(m.hp_percent(), m.info.position.distance(&self.world.position))).count()
+            });
+        turns.iter().find_map(|p| {
+            let on = if p.me { Some(&self.world.effects) } else { self.world.friends.get(&p.id).map(|f| &f.effects) };
+            let effects: Vec<u16> = on.into_iter().flatten().map(|e| e.skill).collect();
+            let wound = Wound {
+                distance: p.distance,
+                hp: p.max_hp * p.hp / 100,
+                max_hp: p.max_hp,
+                me: p.me,
+                same_team: p.member,
+                urgent: p.dying(),
+                lands_within: p.next_hit(),
+                effects: &effects,
+                team_hurt,
+            };
+            let choice = book.choose_heal(self.world.stats.mp, &wound, &self.world.inventory)?;
+            let amount = self.heal_amount(choice.skill_id, p.max_hp);
+            let coming = if p.area.is_some() { AREA_COSTS } else { 0 };
+            let ask = HealAsk {
+                healer: self.world.me,
+                target: p.id,
+                amount,
+                missing: p.max_hp * (100 - p.hp.min(100) + coming) / 100,
+                hp: p.hp,
+                tank: p.tank,
+                urgent: p.dying(),
+                cast: Duration::from_millis(choice.cast_ms as u64),
+            };
+            COORD.claim_heal(&ask).then(|| (p.clone(), choice, amount))
+        })
+    }
+
+    /// Our last heal didn't reach someone about to die: closer to them, unless we are close to dying too.
+    fn step_closer(&mut self, s: &Session, turns: &[Patient], now: Instant) -> Result<bool, ClientError> {
+        let Some((id, stop, at)) = self.group_plan.heal.closer.take() else { return Ok(false) };
+        if now.duration_since(at) > HEAL_REFUSED_SKIP || self.world.flying || turns.iter().any(|p| p.me && p.dying()) {
             return Ok(false);
         }
+        let Some(p) = turns.iter().find(|p| p.id == id && p.dying()) else { return Ok(false) };
+        debug!(target = id, name = %BotName(self.name_of(id)), distance = p.distance, stop, "closer, to heal it");
+        self.group_plan.to_meeting = false;
+        self.move_to(s, p.at, stop, Goal::Rally)?;
+        Ok(self.on_the_way())
+    }
+
+    /// A Bard's mana song: for itself, else for the healer of the group (its members' mana is all
+    /// we know) with the least.
+    fn mana_song(&mut self, s: &Session, now: Instant) -> Result<bool, ClientError> {
+        if !matches!(self.class_now(), 15 | 16) || self.sitting() {
+            return Ok(false);
+        }
+        let w = &self.world;
+        let mine = self.mp_percent();
+        let (target, mp, hp, distance) = if mine < SONG_BELOW_MP {
+            (w.me, mine, w.hp_percent(), 0.0)
+        } else {
+            let low = w
+                .group
+                .iter()
+                .flat_map(|g| g.members.values())
+                .filter(|m| m.online && m.info.hp > 0 && m.info.map_id == w.world_id && m.info.max_mp > 0 && heals(m.info.class_id as u32))
+                .filter(|m| !self.heal_skip.contains_key(&m.info.object_id))
+                .map(|m| (m.info.object_id, m.info.mp * 100 / m.info.max_mp, m.hp_percent(), m.info.position.distance(&w.position)))
+                .filter(|(_, mp, _, d)| *mp < SONG_BELOW_MP && *d <= HEAL_REACH_OTHERS)
+                .min_by_key(|(_, mp, ..)| *mp);
+            let Some(low) = low else { return Ok(false) };
+            low
+        };
+        let Some(choice) = self.skills.as_ref().and_then(|b| b.choose_mana_song(distance, target == w.me)) else {
+            return Ok(false);
+        };
+        debug!(skill = choice.skill_id, name = choice.name, target, who = %BotName(self.name_of(target)), its_mp = mp, mp = mine, distance, "mana song");
+        let sent = SentHeal { target, hp, sent: now, cast: Duration::from_millis(choice.cast_ms as u64), urgent: false, counts: false };
+        self.cast_on_friend(s, &choice, sent)?;
+        Ok(true)
+    }
+
+    /// Casts a heal or mana song.
+    fn cast_on_friend(&mut self, s: &Session, choice: &Choice, sent: SentHeal) -> Result<(), ClientError> {
         if choice.cast_ms > 0 {
             // moving cancels a cast
             self.stop_moving(s)?;
@@ -2331,11 +2708,7 @@ impl Bot<'_> {
                 };
             }
         }
-        let target_id = if choice.target == SkillTarget::Me {
-            self.world.me
-        } else {
-            target
-        };
+        let target_id = if choice.target == SkillTarget::Me { self.world.me } else { sent.target };
         // the server casts at our selected target, not the id in CM_CASTSPELL (`useSkill` uses
         // `player.getTarget()`; TARGETORME falls back to us on an enemy): select the member first,
         // and the enemy again after the heal
@@ -2351,14 +2724,6 @@ impl Bot<'_> {
             self.world.target = Some(target_id);
         }
         self.retarget = enemy.filter(|e| *e != target_id);
-        debug!(
-            skill = choice.skill_id,
-            name = choice.name,
-            target = target_id,
-            hp,
-            damage,
-            "group heal"
-        );
         self.stand_up(s)?;
         s.send(cm::cast_spell(
             choice.skill_id,
@@ -2367,10 +2732,50 @@ impl Bot<'_> {
             choice.hit_time_ms,
         ))?;
         if let Some(book) = self.skills.as_mut() {
-            book.on_sent(&choice);
+            book.on_sent(choice);
         }
+        self.group_plan.heal.last = Some(sent);
         crate::stats::Stats::inc(&self.stats.casts);
+        Ok(())
+    }
+
+    /// Sits down for mana in the middle of a fight with a tough foe that isn't on us, when enough
+    /// other healers stay up (`Coordinator::rest_healer`). Only with nobody about to die.
+    fn fight_rest_step(&mut self, s: &Session, now: Instant) -> Result<bool, ClientError> {
+        let plan = &self.group_plan.heal;
+        let wants = fight_rest(plan.resting, plan.rested, self.mp_percent(), now) && heals(self.class_now()) && !self.world.flying;
+        let me = self.world.me;
+        let quiet = wants
+            && matches!(self.state, State::Attacking { target, .. } if self.tough_foe(target) && self.foe_target(target) != Some(me))
+            && !self.world.attacked_by.is_some_and(|(_, at)| at.elapsed() < FIGHT_FRESH)
+            && !self.world.damaged_within(FIGHT_FRESH)
+            && self.area_hits_soon(me).is_none();
+        let here = self.world.position;
+        let healers = || -> Vec<u32> {
+            self.world.friends.values().filter(|f| !f.dead && heals(f.class_id) && f.position.distance(&here) <= HEAL_ALL_NEAR).map(|f| f.object_id).collect()
+        };
+        if !quiet || !COORD.rest_healer(me, &healers()) {
+            self.end_fight_rest(now);
+            return Ok(false);
+        }
+        self.sit_down(s)?;
+        if self.group_plan.heal.resting.is_none() {
+            debug!(mp = self.mp_percent(), "a healer's turn to rest");
+            self.group_plan.heal.resting = Some(now);
+        }
+        // (the target isn't given up for this)
+        if let State::Attacking { since, .. } = &mut self.state {
+            *since = now;
+        }
         Ok(true)
+    }
+
+    /// Back to work (`stand_up` comes with the next cast or attack).
+    fn end_fight_rest(&mut self, now: Instant) {
+        if self.group_plan.heal.resting.take().is_some() {
+            self.group_plan.heal.rested = Some(now);
+            COORD.healer_up(self.world.me);
+        }
     }
 
     /// An NPC a member fights or is hit by (the leader's target first), alive and in reach.
@@ -2790,7 +3195,7 @@ mod tests {
         assert!(early_rest(&mut since, true, at(0)) && early_rest(&mut since, true, at(44)));
         assert!(!early_rest(&mut since, true, at(45)) && !early_rest(&mut since, true, at(500)));
         assert!(!early_rest(&mut since, false, at(501)) && early_rest(&mut since, true, at(502)));
-        assert!(heals(9) && heals(10) && heals(11) && !heals(8) && !heals(12));
+        assert!(heals(9) && heals(10) && heals(11) && heals(15) && heals(16) && !heals(8) && !heals(12) && !heals(14));
     }
 
     #[test]
@@ -2828,17 +3233,78 @@ mod tests {
         assert!(level_allows(&t, 30) && !level_allows(&t, 31));
     }
 
+    fn patient(id: u32, hp: u32) -> Patient {
+        Patient { id, hp, max_hp: 4000, member: true, ..Default::default() }
+    }
+
+    fn order(patients: &[Patient]) -> Vec<u32> {
+        heal_order(patients.to_vec()).iter().map(|p| p.id).collect()
+    }
+
     #[test]
     fn a_member_a_player_attacks_is_healed_before_the_tank() {
-        // the tank (puller 1) lost more HP to a monster; member 2 is hit by a player
-        let wounded = [(1, 60, 900, 5.0, false), (2, 70, 300, 8.0, true)];
-        assert_eq!(pick_wounded(&wounded, Some(1)).map(|w| w.0), Some(2));
+        // the tank (1) holds a monster; member 2 is hit by a player
+        let tank = Patient { tank: true, damage: 900, ..patient(1, 60) };
+        let hunted = Patient { by_player: true, damage: 300, ..patient(2, 70) };
+        assert_eq!(order(&[tank.clone(), hunted.clone()]), [2, 1]);
         // without a player in it: the tank
-        let wounded = [(1, 60, 900, 5.0, false), (2, 70, 300, 8.0, false)];
-        assert_eq!(pick_wounded(&wounded, Some(1)).map(|w| w.0), Some(1));
+        assert_eq!(order(&[tank.clone(), patient(2, 50)]), [1, 2]);
         // anyone about to die comes first all the same
-        let wounded = [(1, 20, 900, 5.0, false), (2, 70, 300, 8.0, true)];
-        assert_eq!(pick_wounded(&wounded, Some(1)).map(|w| w.0), Some(1));
+        assert_eq!(order(&[hunted, Patient { hp: 20, ..tank }]), [1, 2]);
+    }
+
+    #[test]
+    fn who_is_healed_first() {
+        let me = Patient { me: true, healer: true, ..patient(1, 34) };
+        let victim = Patient { foe: true, ..patient(2, 49) };
+        let tank = Patient { tank: true, ..patient(3, 79) };
+        let healer = Patient { healer: true, ..patient(4, 69) };
+        let all = [patient(6, 40), patient(5, 74), healer.clone(), tank.clone(), victim.clone(), me.clone()];
+        assert_eq!(order(&all), [1, 2, 3, 4, 6, 5]);
+        // whoever the boss is on before the other tanks, however they are
+        assert_eq!(order(&[tank, Patient { hp: 78, ..victim }]), [2, 3]);
+        // well enough
+        let tank = Patient { tank: true, ..patient(3, 80) };
+        assert!(order(&[patient(5, 75), tank, Patient { hp: 75, ..healer }]).is_empty());
+    }
+
+    /// Healers died with 87 to 94 % mana left at Sulfur's boss (2026-12-25).
+    #[test]
+    fn healers_save_themselves_first() {
+        let dying = patient(2, 5);
+        let me = |hp: u32| Patient { me: true, healer: true, ..patient(1, hp) };
+        assert_eq!(order(&[dying.clone(), me(34)]), [1, 2]);
+        assert_eq!(order(&[dying.clone(), me(35)]), [2, 1], "nothing on us: the others about to die first");
+        // hit by a boss or a player
+        assert_eq!(order(&[dying.clone(), Patient { foe: true, ..me(44) }]), [1, 2]);
+        assert_eq!(order(&[dying.clone(), Patient { by_player: true, ..me(44) }]), [1, 2]);
+        assert_eq!(order(&[dying.clone(), Patient { foe: true, ..me(45) }]), [2, 1]);
+        // an area attack that could kill us
+        let area = Some(Duration::from_secs(1));
+        assert_eq!(order(&[dying.clone(), Patient { area, ..me(40) }]), [1, 2]);
+        assert_eq!(order(&[dying, Patient { area, ..me(41) }]), [2, 1]);
+    }
+
+    #[test]
+    fn healed_before_the_area_lands() {
+        let area = Some(Duration::from_millis(1200));
+        assert!(order(&[patient(1, 90)]).is_empty());
+        assert_eq!(order(&[Patient { area, ..patient(1, 90) }]), [1]);
+        assert!(!Patient { area, ..patient(1, 60) }.dying() && Patient { area, ..patient(1, 40) }.dying());
+        assert_eq!(Patient { area, foe: true, ..patient(1, 60) }.next_hit(), area);
+        assert_eq!(Patient { foe: true, ..patient(1, 60) }.next_hit(), Some(NEXT_HIT));
+        assert_eq!(patient(1, 60).next_hit(), None);
+    }
+
+    #[test]
+    fn healers_sit_down_in_long_fights() {
+        let t0 = Instant::now();
+        assert!(fight_rest(None, None, 24, t0) && !fight_rest(None, None, 25, t0));
+        // down: until half full, but not for ever
+        assert!(fight_rest(Some(t0), None, 49, t0) && !fight_rest(Some(t0), None, 50, t0));
+        assert!(!fight_rest(Some(t0), None, 30, t0 + FIGHT_REST_MOST));
+        assert!(!fight_rest(None, Some(t0), 10, t0 + Duration::from_secs(59)));
+        assert!(fight_rest(None, Some(t0), 10, t0 + FIGHT_REST_AGAIN));
     }
 
     #[test]

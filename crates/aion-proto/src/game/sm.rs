@@ -194,7 +194,7 @@ pub struct AbnormalEffect {
     pub level: u8,
     /// `SkillTargetSlot` ordinal: 0 BUFF, 1 DEBUFF, 2 CHANT, 3 SPEC, 4 SPEC2 (soul sickness), 5 BOOST, 6 NOSHOW, 7 NONE.
     pub slot: u8,
-    /// Time left in ms (0: no end shown, like toggles and auras).
+    /// Time left in ms (0 or -1, `u32::MAX`: no end shown, like toggles and auras).
     pub remaining_ms: u32,
 }
 
@@ -401,8 +401,12 @@ pub enum ServerPacket {
     /// `abnormals`: the `AbnormalState` bit set (stun, root, sleep, …).
     AbnormalState { abnormals: u64, slots: u8, effects: Vec<AbnormalEffect> },
     /// SM_ABNORMAL_EFFECT (50): the `AbnormalState` bits of a creature in sight (sent whenever one
-    /// of its effects starts or ends). Its list of effects isn't read.
-    CreatureState { object_id: u32, abnormals: u32 },
+    /// of its effects starts or ends), and its effects, by slot as in `AbnormalState`. Who cast
+    /// them (`effector`) is only there for players, 0 otherwise.
+    CreatureState { object_id: u32, abnormals: u32, slots: u8, effects: Vec<AbnormalEffect> },
+    /// SM_FORCED_MOVE (195): `target` is moved to `position` at once (pulled, knocked back or down, or
+    /// put back by the server's movement checks), by `caster`. The packet has no heading (0).
+    ForcedMove { caster: u32, target: u32, position: Position },
     /// SM_SUMMON_PANEL (153, S_ADD_PET): our summon is out (`SM_SUMMON_PANEL.writeImpl`: u32 obj,
     /// u16 level, 2 × u32 0, u32 hp, u32 max hp, …; client handler 0x10377b40).
     SummonPanel { object_id: u32, level: u16, hp: u32, max_hp: u32 },
@@ -706,8 +710,23 @@ impl ServerPacket {
             }
             sm::ABNORMAL_EFFECT => {
                 let object_id = r.u32()?;
-                r.skip(1 + 4)?; // 1 = NPC, 2 = player; u32 0
-                ServerPacket::CreatureState { object_id, abnormals: r.u32()? }
+                let player = r.u8()? == 2; // (1: anything else)
+                r.skip(4)?;
+                let abnormals = r.u32()?;
+                r.skip(4)?;
+                let slots = r.u8()?;
+                let n = r.i16()?.max(0) as usize;
+                let mut effects = Vec::with_capacity(n.min(64));
+                for _ in 0..n {
+                    let effector = if player { r.u32()? } else { 0 };
+                    effects.push(AbnormalEffect { effector, skill: r.u16()?, level: r.u8()?, slot: r.u8()?, remaining_ms: r.u32()? });
+                }
+                ServerPacket::CreatureState { object_id, abnormals, slots, effects }
+            }
+            sm::FORCED_MOVE => {
+                let (caster, target) = (r.u32()?, r.u32()?);
+                r.skip(1)?; // 16
+                ServerPacket::ForcedMove { caster, target, position: Position { x: r.f32()?, y: r.f32()?, z: r.f32()?, heading: 0 } }
             }
             sm::SIEGE_LOCATION_INFO => {
                 let update = r.u8()? == 1;
@@ -1531,7 +1550,31 @@ mod tests {
         w.u32(77).u8(1).u32(0).u32(0x1000).u32(0).u8(127).u16(1);
         w.u16(1500).u8(3).u8(1).u32(2_000);
         let p = ServerPacket::decode(sm::ABNORMAL_EFFECT, &w.into_inner()).unwrap();
-        assert!(matches!(p, ServerPacket::CreatureState { object_id: 77, abnormals: 0x1000 }), "{p:?}");
+        let ServerPacket::CreatureState { object_id: 77, abnormals: 0x1000, slots: 127, effects } = p else { panic!("{p:?}") };
+        assert_eq!(effects, vec![AbnormalEffect { effector: 0, skill: 1500, level: 3, slot: effect_slot::DEBUFF, remaining_ms: 2_000 }]);
+        // a player (type 2): D effector in front of each; -1 = no end
+        let mut w = Writer::new();
+        w.u32(78).u8(2).u32(0).u32(0).u32(0).u8(1).u16(2);
+        w.u32(100).u16(1756).u8(1).u8(0).u32(1_800_000);
+        w.u32(78).u16(1300).u8(5).u8(0).u32(u32::MAX);
+        let p = ServerPacket::decode(sm::ABNORMAL_EFFECT, &w.into_inner()).unwrap();
+        let ServerPacket::CreatureState { object_id: 78, abnormals: 0, slots: 1, effects } = p else { panic!("{p:?}") };
+        assert_eq!(effects.iter().map(|e| (e.effector, e.skill, e.level, e.remaining_ms)).collect::<Vec<_>>(), [(100, 1756, 1, 1_800_000), (78, 1300, 5, u32::MAX)]);
+        // its last effect ended
+        let mut w = Writer::new();
+        w.u32(78).u8(2).u32(0).u32(0).u32(0).u8(127).u16(0);
+        let p = ServerPacket::decode(sm::ABNORMAL_EFFECT, &w.into_inner()).unwrap();
+        assert!(matches!(&p, ServerPacket::CreatureState { slots: 127, effects, .. } if effects.is_empty()), "{p:?}");
+    }
+
+    #[test]
+    fn forced_move() {
+        // SM_FORCED_MOVE.writeImpl: D caster, D target, C 16, F x, F y, F z
+        let mut w = Writer::new();
+        w.u32(70).u32(77).u8(16).f32(1.0).f32(2.0).f32(3.0);
+        let p = ServerPacket::decode(sm::FORCED_MOVE, &w.into_inner()).unwrap();
+        let at = Position { x: 1.0, y: 2.0, z: 3.0, heading: 0 };
+        assert!(matches!(p, ServerPacket::ForcedMove { caster: 70, target: 77, position } if position == at), "{p:?}");
     }
 
     #[test]

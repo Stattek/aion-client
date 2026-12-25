@@ -35,7 +35,7 @@ pub use doors::{DoorData, DoorTemplate, Unlock};
 pub use recipes::{Recipe, RecipeData, WorkOrder};
 pub use items::{group_gear, is_magical_class, mask, slot, Buff, Consumable, Gear, ItemData, ItemTemplate, StigmaInfo, WeaponStats};
 pub use xp::XpTable;
-pub use skills::{Activation, Chain, Counter, Mastery, SkillData, SkillMotion, SkillTemplate, Spirit, LONG_BUFF_MS};
+pub use skills::{Activation, AreaShape, Centre, Chain, Counter, HealOverTime, HitKind, Mastery, SkillData, SkillMotion, SkillTemplate, Spirit, LONG_BUFF_MS};
 
 #[cfg(test)]
 mod tests {

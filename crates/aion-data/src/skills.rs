@@ -1,9 +1,9 @@
 //! `skills/skill_templates.xml`: the fields a client needs to decide when and how to use a skill.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use quick_xml::events::Event;
+use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 
 use crate::motion::attr;
@@ -119,7 +119,118 @@ pub struct SkillTemplate {
     /// do): Remove Shock wants us stunned, knocked back, … The server drops the cast without a
     /// word otherwise (`TargetStatusProperty`).
     pub target_status: u64,
+    /// Where it hits, for `target_type="AREA"`.
+    pub shape: Option<AreaShape>,
+    /// HP it gives at once, before the caster's heal boost; 0 for one that only heals over time, whose
+    /// first tick comes after `every_ms`. (Saving Grace's `caseheal` heals at once only at half HP or
+    /// less, else when the target gets there.)
+    pub heal_now: u32,
+    pub heal_over_time: Option<HealOverTime>,
+    /// Percent of the target's max HP it gives at once (0 = none); a tick's for one that gives a
+    /// percentage over time (Acquittal).
+    pub heal_percent: u32,
+    /// MP it gives its target in all, at once and over time (0 = none, or only a percentage).
+    pub mana_now: u32,
+    /// `(effectid, basiclvl)` of its effects: one with an id that is already on the target stays off
+    /// under a higher level and takes the place of one no higher (`EffectController.searchConflict`).
+    pub conflicts: Vec<(u32, u16)>,
+    /// `<hostileup>`: 1 raises the target's hate of us, -1 lowers it, 0 has none.
+    pub threat: i32,
+    /// Only there to raise hate: Taunt, Incite Rage, …
+    pub taunt: bool,
+    /// What its instant damage is counted from.
+    pub hit: HitKind,
+    /// Percent of the target's max HP it takes (`<noreducespellatk percent="true">`; 0 = none), besides `hit`.
+    pub hit_max_hp: u32,
+    /// `shared="true"`: its damage is divided among all it hits.
+    pub shared_damage: bool,
+    /// Takes its target out of action or holds it (stun, stumble, sleep, fear, root, pull, …), itself
+    /// or by a `<subeffect>`.
+    pub controls: bool,
+    /// `tslot`: only effects in the same slot get in each other's way.
+    slot: String,
+    /// A shield, protection or reflector: these conflict across slots (`Effects.CONFLICT_TYPES`).
+    ward: bool,
+    /// `skilltype="PHYSICAL"`.
+    physical: bool,
+    /// `<subeffect skill_id>`.
+    subeffects: Vec<u16>,
 }
+
+/// Whom an area skill's circle is around.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Centre {
+    Caster,
+    Target,
+}
+
+/// What an area skill hits (`TargetRangeProperty`), in metres and degrees. Distances are between
+/// the bound radii, not the centres.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AreaShape {
+    /// Of the circle, and what `altitude` is counted from.
+    pub centre: Centre,
+    pub radius: f32,
+    /// How far above or below the centre it still hits (1 when the data has none).
+    pub altitude: f32,
+    /// Not 0: no circle but from the caster on: a cone of `angle` this long, or without an angle a lane
+    /// this long, `radius` wide in all.
+    pub dist: f32,
+    /// The whole angle of the cone (360: all around).
+    pub angle: f32,
+    /// The cone or lane is behind the caster.
+    pub back: bool,
+    /// Whoever is this near the centre isn't hit (0 = everyone is).
+    pub inner: f32,
+}
+
+/// `<heal>`: `amount` every `every_ms`, the first time after `every_ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HealOverTime {
+    pub amount: u32,
+    pub every_ms: u32,
+    pub for_ms: u32,
+}
+
+/// How a skill's instant damage is counted (`AttackUtil.calculateSkillResult`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HitKind {
+    /// No instant damage.
+    #[default]
+    None,
+    /// A full weapon hit, plus `percent` of the physical attack, plus `flat`.
+    Weapon { percent: u32, flat: u32 },
+    /// `percent` of the magical attack plus `flat`, no weapon hit.
+    Magic { percent: u32, flat: u32 },
+}
+
+impl HitKind {
+    /// Two damaging effects of one skill together.
+    fn and(self, other: Self) -> Self {
+        use HitKind::*;
+        match (self, other) {
+            (None, o) | (o, None) => o,
+            // (the second weapon hit)
+            (Weapon { percent: p, flat: f }, Weapon { percent, flat }) => Weapon { percent: p + percent + 100, flat: f + flat },
+            (Magic { percent: p, flat: f }, Magic { percent, flat }) => Magic { percent: p + percent, flat: f + flat },
+            (Weapon { percent, flat: f }, Magic { flat, .. }) | (Magic { flat, .. }, Weapon { percent, flat: f }) => Weapon { percent, flat: f + flat },
+        }
+    }
+}
+
+/// Effects that take their target out of action or hold it where it is.
+const CONTROLS: &[&[u8]] =
+    &[b"stun", b"stumble", b"stagger", b"paralyze", b"sleep", b"fear", b"root", b"simpleroot", b"pulled", b"spin", b"openaerial", b"confuse", b"petrification"];
+
+/// Effects that do damage at once (the server's `DamageEffect`s).
+const INSTANT_DAMAGE: &[&[u8]] = &[
+    b"skillatk", b"skillatkdraininstant", b"spellatkinstant", b"spellatkdraininstant", b"noreducespellatk", b"procatk_instant", b"delaydamage", b"carvesignet", b"signetburst",
+    b"dash", b"backdash", b"movebehind", b"deathblow", b"dispelbuffcounteratk",
+];
+
+/// Cooldown ids that don't make effects replace each other (`EffectController.checkEffectCooldownId`:
+/// 1 never, 6 only from the tenth on).
+const SHARED_COOLDOWNS: [u16; 2] = [1, 6];
 
 /// The server's `AbnormalState` bits that `target_status` names.
 fn abnormal_bit(name: &str) -> u64 {
@@ -225,7 +336,83 @@ impl SkillTemplate {
             damages: false,
             defensive: false,
             target_status: 0,
+            shape: None,
+            heal_now: 0,
+            heal_over_time: None,
+            heal_percent: 0,
+            mana_now: 0,
+            conflicts: Vec::new(),
+            threat: 0,
+            taunt: false,
+            hit: HitKind::None,
+            hit_max_hp: 0,
+            shared_damage: false,
+            controls: false,
+            slot: String::new(),
+            ward: false,
+            physical: false,
+            subeffects: Vec::new(),
         }
+    }
+
+    /// One effect of `<effects>` (`e`: its position, which every effect has and nothing inside one).
+    fn read_effect(&mut self, tag: &[u8], e: &BytesStart, dot: &mut bool) {
+        let num = |key: &[u8]| attr(e, key).and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+        let is = |key: &[u8]| attr(e, key).as_deref() == Some("true");
+        // `EffectTemplate.calculateBaseValue`
+        let level = self.level as i32;
+        let value = num(b"value").saturating_add(num(b"delta").saturating_mul(level));
+        let amount = value.max(0) as u32;
+        let percent = is(b"percent");
+        let id = num(b"effectid");
+        if id > 0 {
+            self.conflicts.push((id as u32, num(b"basiclvl").clamp(0, u16::MAX as i32) as u16));
+        }
+        self.shared_damage |= is(b"shared");
+        self.controls |= CONTROLS.contains(&tag);
+        self.ward |= matches!(tag, b"shield" | b"protect" | b"reflector" | b"mpshield");
+        if INSTANT_DAMAGE.contains(&tag) {
+            // (`dispelbuffcounteratk`: `value` is how many buffs it takes off)
+            let amount = if tag == b"dispelbuffcounteratk" { num(b"hitvalue").max(0) as u32 } else { amount };
+            if tag == b"noreducespellatk" && percent {
+                self.hit_max_hp += amount;
+            } else {
+                let (percent, flat) = if attr(e, b"mode").as_deref() == Some("PERCENT") { (amount, 0) } else { (0, amount) };
+                let weapon = self.physical && tag != b"noreducespellatk" && attr(e, b"element").is_none_or(|v| v == "NONE");
+                self.hit = self.hit.and(if weapon { HitKind::Weapon { percent, flat } } else { HitKind::Magic { percent, flat } });
+            }
+        }
+        match tag {
+            b"spellatk" | b"spellatkdrain" | b"poison" | b"bleed" => *dot = true,
+            b"healinstant" | b"prochealinstant" if percent => self.heal_percent += amount,
+            b"healinstant" | b"prochealinstant" => self.heal_now += amount,
+            b"caseheal" => match (attr(e, b"type").as_deref(), percent) {
+                (Some("HP"), true) => self.heal_percent += amount,
+                (Some("HP"), false) => self.heal_now += amount,
+                (Some("MP"), false) => self.mana_now += amount,
+                _ => {}
+            },
+            // (`heal_over_time` has no percentages)
+            b"heal" if percent => self.heal_percent = self.heal_percent.max(amount),
+            b"heal" => {
+                let (every_ms, for_ms) = (num(b"checktime").max(0) as u32, num(b"duration2").max(0) as u32);
+                if amount > 0 && every_ms > 0 {
+                    let more = self.heal_over_time.filter(|h| (h.every_ms, h.for_ms) == (every_ms, for_ms)).map_or(0, |h| h.amount);
+                    self.heal_over_time = Some(HealOverTime { amount: amount + more, every_ms, for_ms });
+                }
+            }
+            b"mphealinstant" | b"procmphealinstant" if !percent => self.mana_now += amount,
+            b"mpheal" if !percent => self.mana_now += amount * (num(b"duration2").max(0) / num(b"checktime").max(1)) as u32,
+            // (Taunt: `value="1"`, the hate is in `hopb`)
+            b"hostileup" => self.threat = if value < 0 { -1 } else { 1 },
+            _ => {}
+        }
+    }
+
+    /// The whole template is read.
+    fn finish(&mut self, dot: bool) {
+        let harmless = self.hit == HitKind::None && self.hit_max_hp == 0 && !dot && !self.damages;
+        self.taunt = self.target_relation == "ENEMY" && self.threat > 0 && harmless && self.sub_type != "ATTACK";
     }
 
     pub fn is_offensive(&self) -> bool {
@@ -259,13 +446,58 @@ impl SkillTemplate {
         self.buff_ms >= LONG_BUFF_MS
     }
 
+    /// Gives HP, at once or over time.
+    fn heals(&self) -> bool {
+        (self.heal_now > 0 || self.heal_percent > 0 || self.heal_over_time.is_some()) && self.target_relation != "ENEMY"
+    }
+
+    /// Can be cast on another player (a group member).
+    fn for_friends(&self) -> bool {
+        matches!(self.first_target.as_str(), "TARGET" | "TARGETORME") && matches!(self.target_relation.as_str(), "FRIEND" | "MYPARTY" | "ALL")
+    }
+
+    /// A heal for ourselves, whatever its subtype (Healing Burst has none, Second Wind is a BUFF).
     pub fn is_self_heal(&self) -> bool {
-        self.sub_type == "HEAL" && matches!(self.first_target.as_str(), "ME" | "TARGETORME")
+        self.heals() && matches!(self.first_target.as_str(), "ME" | "TARGETORME")
     }
 
     /// A heal that can be cast on another player (a group member).
     pub fn is_friend_heal(&self) -> bool {
-        self.sub_type == "HEAL" && matches!(self.first_target.as_str(), "TARGET" | "TARGETORME") && matches!(self.target_relation.as_str(), "FRIEND" | "MYPARTY" | "ALL")
+        self.heals() && self.for_friends()
+    }
+
+    /// Gives another player mana and no HP (the Bards' Resonating Melody).
+    pub fn is_mana_song(&self) -> bool {
+        self.mana_now > 0 && !self.heals() && self.for_friends()
+    }
+
+    /// A long buff that can be cast on another player, in the group or not.
+    pub fn is_friend_buff(&self) -> bool {
+        self.sub_type == "BUFF" && self.for_friends() && self.target_relation != "MYPARTY" && self.is_long_buff() && !self.area && self.unsupported_condition.is_none()
+    }
+
+    /// Its effects and those of `on` with the same id, as (our level, its level).
+    fn shared_effects<'a>(&'a self, on: &'a SkillTemplate) -> impl Iterator<Item = (u16, u16)> + 'a {
+        let meet = self.slot == on.slot || (self.ward && on.ward);
+        self.conflicts.iter().filter(move |_| meet).flat_map(|&(id, lvl)| on.conflicts.iter().filter(move |(i, _)| *i == id).map(move |&(_, l)| (lvl, l)))
+    }
+
+    /// The server refuses it while `on` is on the target (`EffectController.isConflicting`).
+    pub fn beaten_by(&self, on: &SkillTemplate) -> bool {
+        self.shared_effects(on).any(|(ours, its)| its > ours)
+    }
+
+    /// It ends `on`, when `on` is on the target: the same effect no higher, or two buffs with one
+    /// cooldown (Robe of Flame and Robe of Cold, `EffectController.checkEffectCooldownId`).
+    pub fn replaces(&self, on: &SkillTemplate) -> bool {
+        let same_cooldown = || {
+            self.sub_type == "BUFF"
+                && on.sub_type == "BUFF"
+                && self.slot == on.slot
+                && self.slot != "NOSHOW"
+                && self.cooldown_id.is_some_and(|c| !SHARED_COOLDOWNS.contains(&c) && on.cooldown_id == Some(c))
+        };
+        !self.beaten_by(on) && (self.shared_effects(on).next().is_some() || same_cooldown())
     }
 
     pub fn is_self_buff(&self) -> bool {
@@ -309,6 +541,8 @@ impl SkillData {
         let mut section: Vec<u8> = Vec::new();
         // Protective Shell: the server casts it whatever our state (`TargetStatusProperty`)
         let mut any_status = false;
+        // it does damage over time
+        let mut dot = false;
         loop {
             let ev = reader.read_event().map_err(|e| DataError::Xml { path: path.into(), message: e.to_string() })?;
             let is_start = matches!(ev, Event::Start(_));
@@ -331,6 +565,9 @@ impl SkillData {
                             _ => Activation::Other,
                         };
                         s.sub_type = attr(&e, b"skillsubtype").unwrap_or_default();
+                        s.slot = attr(&e, b"tslot").unwrap_or_default();
+                        s.physical = attr(&e, b"skilltype").as_deref() == Some("PHYSICAL");
+                        dot = false;
                         s.cooldown = attr(&e, b"cooldown").and_then(|v| v.parse().ok()).unwrap_or(0);
                         s.cooldown_id = attr(&e, b"cooldownId").and_then(|v| v.parse().ok());
                         s.cast_ms = attr(&e, b"duration").and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -348,6 +585,11 @@ impl SkillData {
                     // how long the effects last (`duration`: buffs and debuffs; `duration2`: the
                     // shield of Stone Skin and the like)
                     if section == b"effects" {
+                        if attr(&e, b"e").is_some() {
+                            s.read_effect(&tag, &e, &mut dot);
+                        } else if tag == b"subeffect" {
+                            s.subeffects.extend(attr(&e, b"skill_id").and_then(|v| v.parse::<u16>().ok()));
+                        }
                         for key in [&b"duration"[..], b"duration2"] {
                             if let Some(ms) = attr(&e, key).and_then(|v| v.parse::<u32>().ok()) {
                                 s.buff_ms = s.buff_ms.max(ms);
@@ -375,6 +617,16 @@ impl SkillData {
                             s.target_relation = attr(&e, b"target_relation").unwrap_or_default();
                             s.range = attr(&e, b"first_target_range").and_then(|v| v.parse().ok());
                             s.area = attr(&e, b"target_type").as_deref() == Some("AREA");
+                            let metres = |key: &[u8]| attr(&e, key).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+                            s.shape = s.area.then(|| AreaShape {
+                                centre: if s.first_target == "ME" { Centre::Caster } else { Centre::Target },
+                                radius: metres(b"effective_range"),
+                                altitude: Some(metres(b"effective_altitude")).filter(|a| *a > 0.0).unwrap_or(1.0),
+                                dist: metres(b"effective_dist"),
+                                angle: metres(b"effective_angle"),
+                                back: attr(&e, b"direction").as_deref() == Some("BACK"),
+                                inner: metres(b"ineffective_range"),
+                            });
                             if !any_status {
                                 s.target_status = attr(&e, b"target_status").map_or(0, |v| v.split_whitespace().map(abnormal_bit).fold(0, |a, b| a | b));
                             }
@@ -453,7 +705,8 @@ impl SkillData {
                 }
                 Event::End(e) => match e.name().as_ref() {
                     b"skill_template" => {
-                        if let Some(s) = cur.take() {
+                        if let Some(mut s) = cur.take() {
+                            s.finish(dot);
                             data.skills.insert(s.id, s);
                         }
                     }
@@ -463,6 +716,11 @@ impl SkillData {
                 Event::Eof => break,
                 _ => {}
             }
+        }
+        // (a subeffect's own subeffects aren't followed: none of them controls)
+        let controlling: HashSet<u16> = data.skills.values().filter(|s| s.controls).map(|s| s.id).collect();
+        for s in data.skills.values_mut() {
+            s.controls |= s.subeffects.iter().any(|id| controlling.contains(id));
         }
         for s in data.skills.values() {
             if !s.group.is_empty() {
@@ -499,5 +757,113 @@ impl SkillData {
 
     pub fn is_empty(&self) -> bool {
         self.skills.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data() -> Option<SkillData> {
+        let dir = std::env::var_os("AION_STATIC_DATA")?;
+        Some(SkillData::load(&Path::new(&dir).join("skills/skill_templates.xml")).unwrap())
+    }
+
+    #[test]
+    fn heals_and_mana() {
+        let Some(data) = data() else { return };
+        let s = |id| data.get(id).unwrap();
+        for (id, now) in [(1843, 594), (3951, 1353), (1852, 2709), (3925, 1917)] {
+            let t = s(id);
+            assert_eq!((t.heal_now, t.heal_percent, t.heal_over_time, t.mana_now), (now, 0, None, 0), "{}", t.name);
+            assert!(t.is_friend_heal() && t.is_self_heal() && !t.is_mana_song(), "{}", t.name);
+        }
+        // Recovery Spell: at once, then every 2 s
+        assert_eq!((s(1858).heal_now, s(1858).heal_over_time), (771, Some(HealOverTime { amount: 771, every_ms: 2000, for_ms: 6000 })));
+        // Light of Rejuvenation heals over time only
+        assert!(s(3939).is_friend_heal());
+        assert_eq!((s(3939).heal_now, s(3939).heal_over_time), (0, Some(HealOverTime { amount: 30, every_ms: 2000, for_ms: 30_000 })));
+        // Word of Life, for the group: `value` + `delta` × level
+        assert_eq!(s(1729).heal_over_time.map(|h| h.amount), Some(315 + 14 * 3));
+        assert!(s(1729).is_self_heal() && !s(1729).is_friend_heal());
+        // Second Wind, a BUFF: 35 % of max HP
+        assert_eq!((s(648).heal_now, s(648).heal_percent, s(648).is_self_heal()), (0, 35, true));
+        // Acquittal, 20 % every 2 s
+        assert_eq!((s(4220).heal_percent, s(4220).is_self_heal()), (20, true));
+        for id in (4375..=4380).chain(4567..=4568) {
+            let t = s(id);
+            assert!(t.is_mana_song() && !t.is_friend_heal() && !t.is_self_heal() && t.heal_now == 0, "{id} {}", t.name);
+        }
+        assert_eq!((s(4375).mana_now, s(4567).mana_now), (765 + 15 * 240, 1086));
+        // Reverse Condition swaps HP and MP; Gain Mana is for oneself
+        assert!(!s(3904).is_self_heal() && !s(3904).is_friend_heal() && !s(3904).is_mana_song());
+        assert!(!s(1192).is_self_heal() && !s(1192).is_mana_song() && s(1192).mana_now > 0);
+    }
+
+    #[test]
+    fn buffs_in_each_others_way() {
+        let Some(data) = data() else { return };
+        let s = |id| data.get(id).unwrap();
+        // Blessing of Rock, Protectorate's Prayer, Blessing of Guardianship, Etude: strongest first
+        let line = [1756, 1689, 1684, 4449].map(s);
+        for (i, strong) in line.iter().enumerate() {
+            assert!(strong.is_friend_buff(), "{}", strong.name);
+            assert!(strong.conflicts.iter().any(|(id, _)| *id == 916601));
+            assert!(strong.replaces(strong) && !strong.beaten_by(strong), "cast again");
+            for weak in &line[i + 1..] {
+                assert!(weak.beaten_by(strong) && !weak.replaces(strong), "{} under {}", weak.name, strong.name);
+                assert!(strong.replaces(weak) && !strong.beaten_by(weak), "{} over {}", strong.name, weak.name);
+            }
+        }
+        // Robe of Flame and Robe of Cold: one cooldown, one robe
+        let (flame, cold) = (s(1296), s(1238));
+        assert!(flame.replaces(cold) && cold.replaces(flame) && !flame.beaten_by(cold) && !cold.beaten_by(flame));
+        assert!(!flame.is_friend_buff(), "only for oneself");
+        assert!(!flame.replaces(line[0]) && !line[0].replaces(flame));
+    }
+
+    #[test]
+    fn hate() {
+        let Some(data) = data() else { return };
+        let s = |id| data.get(id).unwrap();
+        assert!(s(2981).taunt && s(2981).threat == 1, "Taunt");
+        assert!(s(2945).taunt && s(2945).threat == 1, "Incite Rage");
+        assert!(!s(517).taunt && s(517).threat == 1, "Mocking Blast hits too");
+        assert!(!s(1477).taunt && s(1477).threat == -1, "Boon of Peace");
+        assert_eq!(s(2864).threat, 0);
+    }
+
+    #[test]
+    fn what_boss_skills_do() {
+        let Some(data) = data() else { return };
+        let s = |id| data.get(id).unwrap();
+        // Wide Area Wrathful Strike II: stumbles by its subeffect 8218
+        let t = s(17553);
+        assert_eq!(t.shape, Some(AreaShape { centre: Centre::Target, radius: 17.0, altitude: 17.0, dist: 0.0, angle: 0.0, back: false, inner: 0.0 }));
+        assert_eq!((t.hit, t.controls), (HitKind::Weapon { percent: 60, flat: 0 }, true));
+        // Wrath of Deity General: one target
+        assert_eq!((s(18009).shape, s(18009).hit, s(18009).controls), (None, HitKind::Weapon { percent: 0, flat: 100_000 }, false));
+        // Decrease Attack, Ranged Blindness
+        for id in [17387, 17576] {
+            assert!(s(id).shape.is_some() && s(id).hit == HitKind::None && !s(id).controls, "{id}");
+        }
+        assert!(matches!(s(1282).hit, HitKind::Magic { .. }), "Flame Bolt");
+        // Brandish Tail: the half circle behind; Flame Trap: not right at it
+        let tail = s(19563).shape.unwrap();
+        assert!(tail.back && (tail.dist, tail.angle) == (15.0, 180.0));
+        assert_eq!(s(20970).shape.map(|a| (a.centre, a.inner, a.radius)), Some((Centre::Caster, 28.0, 45.0)));
+        assert!(s(20898).shared_damage && !s(17553).shared_damage, "Absolute Pain");
+        assert_eq!((s(20430).hit, s(20430).hit_max_hp), (HitKind::None, 90), "Fatal Fury");
+        // no area without a shape, and none with a height of 0
+        assert!(data.iter().all(|t| t.area == t.shape.is_some() && t.shape.is_none_or(|a| a.altitude > 0.0)));
+    }
+
+    #[test]
+    fn hits_add_up() {
+        let (w, m) = (|percent, flat| HitKind::Weapon { percent, flat }, |percent, flat| HitKind::Magic { percent, flat });
+        assert_eq!(HitKind::None.and(m(10, 5)), m(10, 5));
+        assert_eq!(w(60, 0).and(w(0, 50)), w(160, 50), "two weapon hits");
+        assert_eq!(m(0, 616).and(m(0, 183)), m(0, 799));
+        assert_eq!(m(0, 100).and(w(20, 5)), w(20, 105));
     }
 }

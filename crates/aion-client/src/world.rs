@@ -58,6 +58,21 @@ impl Member {
         }
     }
 
+    /// Its HP percent from a packet about a fight, which comes before the next SM_GROUP_MEMBER_INFO.
+    fn hp_seen(&mut self, percent: u32) {
+        // (rounded down: what we know stands when it rounds to the same)
+        if self.info.max_hp == 0 || self.hp_percent() == percent {
+            return;
+        }
+        // (0 % may be a little: that it died comes with SM_GROUP_MEMBER_INFO)
+        let hp = ((self.info.max_hp as u64 * percent as u64 / 100) as u32).max(1);
+        if hp < self.info.hp {
+            self.damage.retain(|(t, _)| t.elapsed() < DAMAGE_WINDOW);
+            self.damage.push((Instant::now(), self.info.hp - hp));
+        }
+        self.info.hp = hp;
+    }
+
     /// HP lost in the last 10 s.
     pub fn recent_damage(&self) -> u32 {
         self.damage.iter().filter(|(t, _)| t.elapsed() < DAMAGE_WINDOW).map(|(_, d)| d).sum()
@@ -78,7 +93,79 @@ pub struct Npc {
     pub lootable: bool,
     /// Its `AbnormalState` bits (SM_ABNORMAL_EFFECT): stunned, stumbled, airborne, …
     pub abnormals: u32,
+    /// Whom it is on and when we last saw that: SM_LOOKATOBJECT (`None` when it looks at nothing) and
+    /// its attacks.
+    pub target: Option<(u32, Instant)>,
     pub seen: Instant,
+}
+
+/// A player of our race in sight whom we can't attack (group members included, not us).
+#[derive(Debug, Clone)]
+pub struct Friend {
+    pub object_id: u32,
+    pub name: String,
+    pub race: u8,
+    pub class_id: u32,
+    /// 0 when SM_PLAYER_INFO didn't tell.
+    pub level: u8,
+    pub position: Position,
+    pub hp_percent: u32,
+    /// Known once we select it, and for group members; 0 before.
+    pub max_hp: u32,
+    pub dead: bool,
+    pub flying: bool,
+    /// Its buffs and debuffs (SM_ABNORMAL_EFFECT).
+    pub effects: Vec<Effect>,
+    pub seen: Instant,
+    /// When it last hit an NPC (or enemy player) or was hit by one.
+    pub last_fight: Option<Instant>,
+    /// The NPC that last hit it, and when.
+    pub attacked_by: Option<(u32, Instant)>,
+    /// HP lost recently `(when, percent)`.
+    pub damage: Vec<(Instant, u32)>,
+}
+
+impl Friend {
+    /// HP lost in the last 10 s, in percent.
+    pub fn recent_damage(&self) -> u32 {
+        self.damage.iter().filter(|(t, _)| t.elapsed() < DAMAGE_WINDOW).map(|(_, d)| d).sum()
+    }
+
+    fn hp_seen(&mut self, percent: u32) {
+        if percent < self.hp_percent {
+            self.damage.retain(|(t, _)| t.elapsed() < DAMAGE_WINDOW);
+            self.damage.push((Instant::now(), self.hp_percent - percent));
+        }
+        self.hp_percent = percent;
+        // (0 is no proof of death, the percent is rounded down: SM_EMOTION DIE tells)
+        if percent > 0 {
+            self.dead = false;
+        }
+    }
+}
+
+/// A cast that is under way (SM_CASTSPELL) by someone who isn't on our side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnemyCast {
+    pub caster: u32,
+    pub skill_id: u16,
+    pub level: u8,
+    /// `None`: at a point on the ground.
+    pub target: Option<u32>,
+    pub started: Instant,
+    pub lands: Instant,
+}
+
+/// A cast can end without any packet (the caster is stunned): forgotten this long after it should
+/// have landed.
+const CAST_OVERDUE: Duration = Duration::from_millis(500);
+
+/// How long what an NPC was last seen on counts for `World::foes_of`.
+const TARGET_WINDOW: Duration = Duration::from_secs(10);
+
+/// `CreatureState`: FLYING, and none of the other stances that share its bit (dead, chair, shop).
+fn is_flying(state: u16) -> bool {
+    state & 0b1110 == 0b0010
 }
 
 impl Npc {
@@ -113,6 +200,13 @@ pub struct World {
     pub exp_gained: u64,
     pub dead: bool,
     pub npcs: HashMap<u32, Npc>,
+    /// Our race (0 Elyos, 1 Asmodians), from the SM_PLAYER_INFO about us.
+    race: Option<u8>,
+    /// Players of our race in sight, but for those we may attack (they are in `npcs`).
+    pub friends: HashMap<u32, Friend>,
+    /// Casts under way by others than our side, by caster; ask `enemy_casts_now`, a cast that was
+    /// broken off can still be in here.
+    pub enemy_casts: HashMap<u32, EnemyCast>,
     pub target: Option<u32>,
     /// Corpse whose drop list is open, with the items still to take (those that need no
     /// confirmation).
@@ -295,7 +389,7 @@ fn apply_effects(effects: &mut Vec<Effect>, slots: u8, new: &[AbnormalEffect], n
         level: e.level,
         effector: e.effector,
         slot: e.slot,
-        ends: (e.remaining_ms > 0).then(|| now + Duration::from_millis(e.remaining_ms as u64)),
+        ends: (e.remaining_ms as i32 > 0).then(|| now + Duration::from_millis(e.remaining_ms as u64)),
     }));
 }
 
@@ -422,6 +516,57 @@ impl World {
             .filter(|n| !n.dead && n.hp_percent > 0)
     }
 
+    /// How many living NPCs are on `id`, as far as we saw within 10 s.
+    pub fn foes_of(&self, id: u32) -> usize {
+        self.npcs.values().filter(|n| !n.dead && n.hp_percent > 0 && n.target.is_some_and(|(t, at)| t == id && at.elapsed() < TARGET_WINDOW)).count()
+    }
+
+    /// Where someone is: we, an NPC, a friend, or a group member on this map.
+    pub fn position_of(&self, id: u32) -> Option<Position> {
+        if id == self.me {
+            return Some(self.position);
+        }
+        self.npcs.get(&id).map(|n| n.position).or_else(|| self.friends.get(&id).map(|f| f.position)).or_else(|| {
+            let m = self.group.as_ref()?.members.get(&id)?;
+            (m.online && m.info.map_id == self.world_id).then_some(m.info.position)
+        })
+    }
+
+    /// `enemy_casts` that haven't landed yet, or should have only just now.
+    pub fn enemy_casts_now(&self) -> impl Iterator<Item = &EnemyCast> + '_ {
+        let now = Instant::now();
+        self.enemy_casts.values().filter(move |c| now < c.lands + CAST_OVERDUE)
+    }
+
+    /// We, our group, a friend, or something one of us summoned.
+    fn on_our_side(&self, id: u32) -> bool {
+        let player = |id: u32| id == self.me || self.friends.contains_key(&id) || self.group.as_ref().is_some_and(|g| g.members.contains_key(&id));
+        player(id) || self.summon.is_some_and(|s| s.object_id == id) || self.npcs.get(&id).is_some_and(|n| n.info.creator != 0 && player(n.info.creator))
+    }
+
+    /// Everything the server doesn't take back itself when it moves us.
+    fn forget_sight(&mut self) {
+        self.npcs.clear();
+        self.friends.clear();
+        self.enemy_casts.clear();
+        self.gatherables.clear();
+        self.targeted_by.clear();
+    }
+
+    /// Someone's HP percent (not ours) from a packet about a fight.
+    fn hp_seen(&mut self, id: u32, percent: u8) {
+        if let Some(npc) = self.npcs.get_mut(&id) {
+            npc.hp_percent = percent;
+            return;
+        }
+        if let Some(f) = self.friends.get_mut(&id) {
+            f.hp_seen(percent as u32);
+        }
+        if let Some(m) = self.group.as_mut().and_then(|g| g.members.get_mut(&id)) {
+            m.hp_seen(percent as u32);
+        }
+    }
+
     pub fn hp_percent(&self) -> u32 {
         if self.stats.max_hp == 0 {
             100
@@ -509,6 +654,17 @@ impl World {
         if attacker_is_npc && target == self.me {
             self.attacked_by = Some((attacker, now));
         }
+        if target_is_npc {
+            if let Some(f) = self.friends.get_mut(&attacker) {
+                f.last_fight = Some(now);
+            }
+        }
+        if attacker_is_npc {
+            if let Some(f) = self.friends.get_mut(&target) {
+                f.last_fight = Some(now);
+                f.attacked_by = Some((attacker, now));
+            }
+        }
         let Some(g) = self.group.as_mut() else { return };
         if target_is_npc {
             if let Some(m) = g.members.get_mut(&attacker) {
@@ -560,6 +716,10 @@ impl World {
                     entry.info.name = name;
                 }
                 entry.online = m.event != group_event::DISCONNECTED;
+                if let Some(f) = self.friends.get_mut(&m.object_id).filter(|_| m.max_hp > 0) {
+                    f.max_hp = m.max_hp;
+                    f.hp_seen((m.hp as u64 * 100 / m.max_hp as u64) as u32);
+                }
                 new.then_some(WorldEvent::GroupChanged)
             }
             ServerPacket::LeftGroup => {
@@ -746,6 +906,10 @@ impl World {
                 return Some(WorldEvent::ItemUse { item_id: *item_id, cast_ms: *cast_ms });
             }
             ServerPacket::PlayerInfo { object_id, position, details } if *object_id == self.me => {
+                if let Some(d) = details {
+                    self.race = Some(d.race);
+                    self.friends.retain(|_, f| f.race == d.race);
+                }
                 // the answer to CM_LEVEL_READY after a spawn, where the spawn put us: not a move
                 if self.spawn_info_due.take().is_some_and(|at| at.distance(position) < 2.0) {
                     self.position = Position { heading: self.position.heading, ..*position };
@@ -757,9 +921,7 @@ impl World {
                 // kept, a guard that died meanwhile looked alive for good (2026-12-24, 1132 and 1141).
                 // (in place, as for a class change, nothing is sent again)
                 if self.position.distance(position) > MOVED_AWAY {
-                    self.npcs.clear();
-                    self.gatherables.clear();
-                    self.targeted_by.clear();
+                    self.forget_sight();
                 }
                 self.position = Position { heading: self.position.heading, ..*position };
                 // (a dead player can be moved too: `teleportDeadTo`, TODO 34.20)
@@ -776,13 +938,41 @@ impl World {
             // level is 0 when the packet's tail didn't check out
             ServerPacket::PlayerInfo { object_id, position, details: Some(d) } => {
                 if d.enemy {
+                    self.friends.remove(object_id);
                     let info = NpcInfo { object_id: *object_id, template_id: 0, creature_type: 0, state: d.state, position: *position, hp_percent: d.hp_percent, max_hp: 0, level: d.level, player: true, creator: 0, speed: 0.0, attack_speed: 0 };
                     let dead = d.dead() || d.hp_percent == 0;
-                    self.npcs.insert(*object_id, Npc { info, position: *position, destination: None, hp_percent: d.hp_percent, dead, lootable: false, abnormals: 0, seen: Instant::now() });
-                } else if self.npcs.get(object_id).is_some_and(|n| n.info.player) {
+                    self.npcs.insert(*object_id, Npc { info, position: *position, destination: None, hp_percent: d.hp_percent, dead, lootable: false, abnormals: 0, target: None, seen: Instant::now() });
+                    return None;
+                }
+                if self.npcs.get(object_id).is_some_and(|n| n.info.player) {
                     // (no longer an enemy: a duel over, a zone left)
                     self.npcs.remove(object_id);
                 }
+                if self.race.is_some_and(|r| r != d.race) {
+                    return None;
+                }
+                // sent again for one we know (a class change, a new look): the rest stays, its
+                // effects above all, which don't come again
+                let old = self.friends.remove(object_id);
+                let (max_hp, effects, last_fight, attacked_by, damage) = old.map_or_else(Default::default, |f| (f.max_hp, f.effects, f.last_fight, f.attacked_by, f.damage));
+                let friend = Friend {
+                    object_id: *object_id,
+                    name: d.name.clone(),
+                    race: d.race,
+                    class_id: d.class_id as u32,
+                    level: d.level,
+                    position: *position,
+                    hp_percent: d.hp_percent as u32,
+                    max_hp,
+                    dead: d.dead(),
+                    flying: is_flying(d.state),
+                    effects,
+                    seen: Instant::now(),
+                    last_fight,
+                    attacked_by,
+                    damage,
+                };
+                self.friends.insert(*object_id, friend);
             }
             ServerPacket::NpcInfo(info) => {
                 if info.creator == self.me && self.me != 0 {
@@ -800,12 +990,15 @@ impl World {
                         dead: info.hp_percent == 0,
                         lootable: false,
                         abnormals: 0,
+                        target: None,
                         seen: Instant::now(),
                     },
                 );
             }
             ServerPacket::Delete { object_id, .. } => {
                 self.npcs.remove(object_id);
+                self.friends.remove(object_id);
+                self.enemy_casts.remove(object_id);
                 self.gatherables.remove(object_id);
                 if self.target == Some(*object_id) {
                     self.target = None;
@@ -816,6 +1009,37 @@ impl World {
                 if let Some(npc) = self.npcs.get_mut(object_id) {
                     npc.position = *position;
                     npc.destination = *destination;
+                } else if let Some(f) = self.friends.get_mut(object_id) {
+                    f.position = *position;
+                }
+            }
+            // (pulled, knocked down or back; ours too: the server has us there now)
+            ServerPacket::ForcedMove { target, position, .. } => {
+                let moved = |old: Position| Position { heading: old.heading, ..*position };
+                if *target == self.me {
+                    self.position = moved(self.position);
+                } else if let Some(npc) = self.npcs.get_mut(target) {
+                    npc.position = moved(npc.position);
+                    npc.destination = None;
+                } else {
+                    if let Some(f) = self.friends.get_mut(target) {
+                        f.position = moved(f.position);
+                    }
+                    if let Some(m) = self.group.as_mut().and_then(|g| g.members.get_mut(target)) {
+                        m.info.position = moved(m.info.position);
+                    }
+                }
+            }
+            ServerPacket::CastSpell { effector, skill_id, level, target, cast_ms } if *cast_ms > 0 && !self.on_our_side(*effector) => {
+                let started = Instant::now();
+                self.enemy_casts.retain(|_, c| started < c.lands + CAST_OVERDUE);
+                let lands = started + Duration::from_millis(*cast_ms as u64);
+                self.enemy_casts.insert(*effector, EnemyCast { caster: *effector, skill_id: *skill_id, level: *level, target: *target, started, lands });
+            }
+            // (another skill's result isn't the end of it: a counter that went off meanwhile)
+            ServerPacket::CastSpellResult { effector, skill_id, .. } | ServerPacket::SkillCancel { effector, skill_id } => {
+                if self.enemy_casts.get(effector).is_some_and(|c| c.skill_id == *skill_id) {
+                    self.enemy_casts.remove(effector);
                 }
             }
             ServerPacket::StatsInfo(stats) if stats.object_id == self.me || self.me == 0 => {
@@ -865,9 +1089,11 @@ impl World {
                 self.abnormals = *abnormals;
                 apply_effects(&mut self.effects, *slots, effects, Instant::now());
             }
-            ServerPacket::CreatureState { object_id, abnormals } => {
+            ServerPacket::CreatureState { object_id, abnormals, slots, effects } => {
                 if let Some(n) = self.npcs.get_mut(object_id) {
                     n.abnormals = *abnormals;
+                } else if let Some(f) = self.friends.get_mut(object_id) {
+                    apply_effects(&mut f.effects, *slots, effects, Instant::now());
                 }
             }
             ServerPacket::SummonPanel { object_id, level, hp, max_hp } => {
@@ -931,6 +1157,16 @@ impl World {
                     self.ground_speed = Some(*speed);
                 }
             }
+            ServerPacket::Emotion { sender, emotion: e @ (emotion::FLY | emotion::LAND | emotion::RESURRECT), .. } => {
+                if let Some(f) = self.friends.get_mut(sender) {
+                    f.flying = *e == emotion::FLY;
+                    if *e == emotion::RESURRECT {
+                        f.dead = false;
+                        // (how much it has comes with its next packet; not 0, that looks dead)
+                        f.hp_percent = f.hp_percent.max(1);
+                    }
+                }
+            }
             ServerPacket::Prices { prices, modifier, taxes } => {
                 tracing::debug!(prices, modifier, taxes, "service prices");
                 self.prices = Some((*prices, *modifier, *taxes));
@@ -963,24 +1199,22 @@ impl World {
                     }
                     return Some(WorldEvent::HpChanged);
                 }
-                if let Some(npc) = self.npcs.get_mut(object_id) {
-                    // HP-type statuses carry the HP percentage, MP ones (19..=23) the MP percentage
-                    if !matches!(kind, 19..=23) {
-                        npc.hp_percent = *percent;
-                    }
+                // HP-type statuses carry the HP percentage, MP ones (19..=23) the MP percentage
+                if !matches!(kind, 19..=23) {
+                    self.hp_seen(*object_id, *percent);
                 }
             }
             ServerPacket::Attack { target, target_hp_percent, attacker, attacker_hp_percent, .. } => {
-                if let Some(npc) = self.npcs.get_mut(target) {
-                    npc.hp_percent = *target_hp_percent;
-                }
+                self.hp_seen(*target, *target_hp_percent);
+                self.hp_seen(*attacker, *attacker_hp_percent);
                 if let Some(npc) = self.npcs.get_mut(attacker) {
-                    npc.hp_percent = *attacker_hp_percent;
+                    npc.target = Some((*target, Instant::now()));
                 }
             }
             ServerPacket::LookAt { object_id, target, heading } => {
                 if let Some(npc) = self.npcs.get_mut(object_id) {
                     npc.position.heading = *heading;
+                    npc.target = (*target != 0).then(|| (*target, Instant::now()));
                 }
                 self.targeted_by.retain(|_, at| at.elapsed() < Duration::from_secs(60));
                 if *target == self.me && self.me != 0 {
@@ -997,6 +1231,9 @@ impl World {
                     if *max_hp > 0 {
                         npc.hp_percent = (*hp as u64 * 100 / *max_hp as u64) as u8;
                     }
+                } else if let Some(f) = self.friends.get_mut(object_id).filter(|_| *max_hp > 0) {
+                    f.max_hp = *max_hp;
+                    f.hp_seen((*hp as u64 * 100 / *max_hp as u64) as u32);
                 }
             }
             ServerPacket::Resurrect { name, .. } if self.dead => return Some(WorldEvent::ResurrectOffered { by: name.clone() }),
@@ -1005,6 +1242,12 @@ impl World {
                     self.dead = true;
                     self.resting = false;
                     return Some(WorldEvent::IDied);
+                }
+                self.enemy_casts.remove(sender);
+                if let Some(f) = self.friends.get_mut(sender) {
+                    f.hp_seen(0);
+                    f.dead = true;
+                    f.flying = false;
                 }
                 if let Some(npc) = self.npcs.get_mut(sender) {
                     npc.dead = true;
@@ -1084,7 +1327,7 @@ impl World {
                 }
                 self.world_id = *world_id;
                 self.client_world_id = *client_world_id;
-                self.gatherables.clear();
+                self.forget_sight();
                 self.doors.clear();
                 self.position = *position;
                 self.spawn_info_due = Some(*position);
@@ -1093,9 +1336,7 @@ impl World {
                 // the old place's fight is over (TODO 34.20)
                 self.attacked_by = None;
                 self.damage.clear();
-                self.targeted_by.clear();
                 self.on_transport = false;
-                self.npcs.clear();
                 self.target = None;
                 self.open_loot = None;
                 self.dialog = None;
@@ -1186,7 +1427,7 @@ mod tests {
     fn monsters_turning_on_us() {
         let mut w = World::new(1, 1, Position::default());
         let info = NpcInfo { object_id: 70, template_id: 0, creature_type: 8, state: 0, position: Position::default(), hp_percent: 100, max_hp: 0, level: 20, player: false, creator: 0, speed: 0.0, attack_speed: 0 };
-        w.npcs.insert(70, Npc { info, position: Position::default(), destination: None, hp_percent: 100, dead: false, lootable: false, abnormals: 0, seen: Instant::now() });
+        w.npcs.insert(70, Npc { info, position: Position::default(), destination: None, hp_percent: 100, dead: false, lootable: false, abnormals: 0, target: None, seen: Instant::now() });
         let look = |target| ServerPacket::LookAt { object_id: 70, target, heading: 45 };
         assert!(matches!(w.apply(&look(1)), Some(WorldEvent::TargetedBy(70))));
         assert!(w.apply(&look(1)).is_none(), "once");
@@ -1440,6 +1681,172 @@ mod tests {
         assert!(w.npcs[&61].dead);
         w.apply(&ServerPacket::Delete { object_id: 61, animation: 0 });
         assert!(w.npcs.is_empty());
+    }
+
+    fn player(object_id: u32, race: u8, enemy: bool, state: u16) -> ServerPacket {
+        use aion_proto::game::sm::PlayerDetails;
+        let details = PlayerDetails { enemy, race, class_id: 10, state, name: "Pal".into(), hp_percent: 90, level: 50, abyss_rank: 1, target: 0 };
+        ServerPacket::PlayerInfo { object_id, position: Position { x: 5.0, ..Position::default() }, details: Some(details) }
+    }
+
+    fn npc(object_id: u32, creator: u32) -> ServerPacket {
+        ServerPacket::NpcInfo(NpcInfo { object_id, template_id: 9, creature_type: 8, state: 0, position: Position::default(), hp_percent: 100, max_hp: 0, level: 50, player: false, creator, speed: 0.0, attack_speed: 0 })
+    }
+
+    fn emote(sender: u32, emotion: u8) -> ServerPacket {
+        ServerPacket::Emotion { sender, emotion, speed: 6.0, target: None }
+    }
+
+    #[test]
+    fn friends_in_sight() {
+        let mut w = World::new(1, 1, Position::default());
+        // before we know our race everyone we can't attack is one; then only our race
+        w.apply(&player(50, 0, false, 1));
+        w.apply(&player(51, 1, false, 1));
+        assert_eq!(w.friends.len(), 2);
+        w.apply(&player(1, 0, false, 1));
+        assert!(w.friends.len() == 1 && w.friends.contains_key(&50));
+        w.apply(&player(51, 1, false, 1));
+        w.apply(&player(52, 1, true, 1));
+        assert!(w.friends.len() == 1 && w.friends.contains_key(&50) && w.npcs.len() == 1);
+        // its HP, but not its mana
+        let status = |kind, percent| ServerPacket::AttackStatus { object_id: 50, percent, kind, value: 1 };
+        w.apply(&status(0, 60));
+        w.apply(&status(20, 10));
+        assert_eq!((w.friends[&50].hp_percent, w.friends[&50].recent_damage()), (60, 30));
+        w.apply(&ServerPacket::TargetSelected { object_id: 50, level: 50, max_hp: 8000, hp: 4000 });
+        assert_eq!((w.friends[&50].hp_percent, w.friends[&50].max_hp), (50, 8000));
+        // its effects, by slot; the packet for a class change has none and takes none
+        let e = |skill, slot, remaining_ms| AbnormalEffect { effector: 9, skill, level: 1, slot, remaining_ms };
+        let state = |slots, effects| ServerPacket::CreatureState { object_id: 50, abnormals: 0, slots, effects };
+        w.apply(&state(127, vec![e(10, effect_slot::BUFF, 60_000), e(20, effect_slot::DEBUFF, u32::MAX)]));
+        assert!(w.friends[&50].effects[1].ends.is_none(), "-1: no end");
+        w.apply(&state(1, vec![e(11, effect_slot::BUFF, 60_000)]));
+        w.apply(&player(50, 0, false, 1));
+        assert_eq!(w.friends[&50].effects.iter().map(|e| e.skill).collect::<Vec<_>>(), [20, 11]);
+        assert_eq!((w.friends[&50].hp_percent, w.friends[&50].max_hp), (90, 8000));
+        // flying, dead, alive again
+        w.apply(&emote(50, emotion::FLY));
+        assert!(w.friends[&50].flying);
+        assert!(w.apply(&emote(50, emotion::DIE)).is_none());
+        assert!(w.friends[&50].dead && !w.friends[&50].flying && w.friends[&50].hp_percent == 0);
+        w.apply(&emote(50, emotion::RESURRECT));
+        assert!(!w.friends[&50].dead && w.friends[&50].hp_percent > 0);
+        w.apply(&emote(50, emotion::DIE));
+        w.apply(&status(0, 25));
+        assert!(!w.friends[&50].dead, "HP again");
+        w.apply(&player(50, 0, false, 7));
+        assert!(w.friends[&50].dead && !w.friends[&50].flying, "seen dead");
+        // a duel makes it an enemy, its end a friend again
+        w.apply(&player(50, 0, true, 1));
+        assert!(w.friends.is_empty() && w.npcs.contains_key(&50));
+        w.apply(&player(50, 0, false, 1));
+        assert!(w.friends.contains_key(&50) && !w.npcs.contains_key(&50));
+        w.apply(&ServerPacket::Delete { object_id: 50, animation: 0 });
+        assert!(w.friends.is_empty());
+        w.apply(&player(50, 0, false, 1));
+        w.apply(&ServerPacket::PlayerSpawn { client_world_id: 2, world_id: 2, position: Position::default() });
+        assert!(w.friends.is_empty());
+    }
+
+    #[test]
+    fn who_fights_whom() {
+        let hit = |attacker, target| ServerPacket::Attack { attacker, target, target_hp_percent: 80, attacker_hp_percent: 100, counter: 0 };
+        let look = |object_id, target| ServerPacket::LookAt { object_id, target, heading: 0 };
+        let mut w = World::new(1, 1, Position::default());
+        w.apply(&npc(70, 0));
+        w.apply(&npc(71, 0));
+        w.apply(&player(50, 0, false, 1));
+        w.apply(&look(70, 50));
+        assert_eq!((w.foes_of(50), w.foes_of(1)), (1, 0));
+        w.apply(&hit(71, 50));
+        assert_eq!(w.foes_of(50), 2);
+        let f = &w.friends[&50];
+        assert!(f.attacked_by.is_some_and(|(id, _)| id == 71) && f.last_fight.is_some() && f.hp_percent == 80);
+        w.apply(&look(71, 1));
+        w.apply(&look(70, 0));
+        assert_eq!((w.foes_of(50), w.foes_of(1), w.npcs[&70].target), (0, 1, None));
+        w.apply(&emote(71, emotion::DIE));
+        assert_eq!(w.foes_of(1), 0, "dead");
+        if let Some(old) = Instant::now().checked_sub(Duration::from_secs(11)) {
+            w.npcs.get_mut(&70).unwrap().target = Some((1, old));
+            assert_eq!(w.foes_of(1), 0, "long ago");
+        }
+    }
+
+    #[test]
+    fn members_hp_between_updates() {
+        let mut w = World::new(1, 1, Position::default());
+        w.apply(&ServerPacket::GroupInfo { group_id: 7, leader_id: 2, alliance: false });
+        w.apply(&member(2, group_event::MOVEMENT));
+        let hp = |w: &World| (w.group.as_ref().unwrap().members[&2].info.hp, w.group.as_ref().unwrap().members[&2].recent_damage());
+        w.apply(&ServerPacket::AttackStatus { object_id: 2, percent: 40, kind: 0, value: -60 });
+        assert_eq!(hp(&w), (40, 60));
+        w.apply(&ServerPacket::AttackStatus { object_id: 2, percent: 5, kind: 19, value: -60 });
+        assert_eq!(hp(&w), (40, 60), "mana");
+        w.apply(&ServerPacket::AttackStatus { object_id: 2, percent: 0, kind: 0, value: -40 });
+        assert_eq!(hp(&w), (1, 99), "not dead yet");
+        // in sight it is a friend as well, and the next update sets both
+        w.apply(&player(2, 0, false, 1));
+        w.apply(&member(2, group_event::MOVEMENT));
+        assert_eq!((hp(&w), w.friends[&2].hp_percent, w.friends[&2].max_hp), ((100, 99), 100, 100));
+    }
+
+    #[test]
+    fn enemy_casts_come_and_go() {
+        let cast = |effector, cast_ms| ServerPacket::CastSpell { effector, skill_id: 17553, level: 1, target: Some(1), cast_ms };
+        let result = |effector, skill_id| ServerPacket::CastSpellResult { effector, target: Some(1), skill_id, level: 1, cooldown: 0, hit_time: 0, chain_success: false };
+        let mut w = World::new(1, 1, Position::default());
+        w.apply(&npc(70, 0));
+        w.apply(&npc(71, 50));
+        w.apply(&player(50, 0, false, 1));
+        // not ours, a friend's or a friend's summon's, and none without a cast time
+        for (id, ms) in [(1, 2000), (50, 2000), (71, 2000), (70, 0)] {
+            w.apply(&cast(id, ms));
+        }
+        assert!(w.enemy_casts.is_empty());
+        w.apply(&cast(70, 2500));
+        let c = *w.enemy_casts_now().next().unwrap();
+        assert_eq!((c.caster, c.skill_id, c.target, c.lands - c.started), (70, 17553, Some(1), Duration::from_millis(2500)));
+        w.apply(&result(70, 8690));
+        assert_eq!(w.enemy_casts.len(), 1, "another skill's result");
+        w.apply(&result(70, 17553));
+        assert!(w.enemy_casts.is_empty());
+        w.apply(&cast(70, 2500));
+        w.apply(&ServerPacket::SkillCancel { effector: 70, skill_id: 17553 });
+        assert!(w.enemy_casts.is_empty());
+        w.apply(&cast(70, 2500));
+        w.apply(&emote(70, emotion::DIE));
+        assert!(w.enemy_casts.is_empty());
+        // ended without a packet
+        w.apply(&cast(70, 2500));
+        if let Some(old) = Instant::now().checked_sub(Duration::from_millis(600)) {
+            w.enemy_casts.get_mut(&70).unwrap().lands = old;
+            assert_eq!(w.enemy_casts_now().count(), 0);
+            w.apply(&cast(72, 1000));
+            assert!(!w.enemy_casts.contains_key(&70), "swept");
+        }
+    }
+
+    #[test]
+    fn forced_moves_and_positions() {
+        let at = |x| Position { x, y: 1.0, z: 2.0, heading: 0 };
+        let mut w = World::new(1, 1, Position { heading: 30, ..Position::default() });
+        w.apply(&npc(70, 0));
+        w.apply(&player(50, 0, false, 1));
+        w.apply(&ServerPacket::GroupInfo { group_id: 7, leader_id: 2, alliance: false });
+        w.apply(&member(2, group_event::MOVEMENT));
+        w.npcs.get_mut(&70).unwrap().destination = Some(at(90.0));
+        for (i, id) in [1, 70, 50, 2].into_iter().enumerate() {
+            w.apply(&ServerPacket::ForcedMove { caster: 70, target: id, position: at(10.0 + i as f32) });
+            assert_eq!(w.position_of(id).map(|p| (p.x, p.z)), Some((10.0 + i as f32, 2.0)), "{id}");
+        }
+        assert!(w.position.heading == 30 && w.npcs[&70].destination.is_none());
+        w.apply(&ServerPacket::Move { object_id: 50, position: at(40.0), move_type: 0, destination: None });
+        assert_eq!(w.position_of(50).unwrap().x, 40.0);
+        assert!(w.position_of(99).is_none());
+        w.world_id = 5;
+        assert!(w.position_of(2).is_none(), "a member on another map");
     }
 
     fn member(object_id: u32, event: u8) -> ServerPacket {

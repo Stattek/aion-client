@@ -27,7 +27,7 @@
 //! A pack is one pull: the monster and the aggressive ones standing with it (`pack_of`) come
 //! together, so the toughest of them decides, and each tough one asks for one more member.
 //!
-//! Healers (priests, clerics) stay `HEALER_RANGE` back in a tough fight and keep their mana
+//! Healers (priests, clerics, artists, bards) stay `HEALER_RANGE` back in a tough fight and keep their mana
 //! for heals below `HEALER_MANA` %. Waiting members sit (`rest`), and so do the others of the
 //! party who are there when a pull is called, until they are rested.
 //!
@@ -101,7 +101,7 @@ pub(super) enum Role {
 pub(super) fn role_of(class_id: u32) -> Role {
     match class_id {
         0..=2 => Role::Tank,
-        9 | 10 => Role::Healer,
+        9 | 10 | 15 | 16 => Role::Healer,
         _ => Role::Other,
     }
 }
@@ -117,9 +117,8 @@ pub(super) fn pull_rank(class_id: u32) -> u8 {
         4 | 3 => 4,       // assassin, scout
         13 => 5,          // aethertech
         5 | 14 | 12 => 6, // ranger, gunner, engineer
-        16 | 15 => 7,     // bard, artist
         7 | 8 | 6 => 8,   // sorcerer, spiritmaster, mage
-        _ => 9,           // cleric, priest
+        _ => 9,           // cleric, priest, bard, artist
     }
 }
 
@@ -237,7 +236,7 @@ impl PullPlan {
 }
 
 impl Bot<'_> {
-    fn toughness_of(&self, id: u32) -> Toughness {
+    pub(super) fn toughness_of(&self, id: u32) -> Toughness {
         let Some(npc) = self.world.npcs.get(&id) else { return Toughness::Normal };
         let Some(t) = self.travel.as_ref().and_then(|t| t.data.quests.npc(npc.info.template_id)) else { return Toughness::Normal };
         if !t.abyss_type.is_empty() {
@@ -308,7 +307,7 @@ impl Bot<'_> {
         if self.world.group.is_none() || role_of(self.class_now()) != Role::Healer || !self.skills.as_ref().is_some_and(|b| b.has_friend_heal()) {
             return None;
         }
-        if self.pack_toughness(&pack_of(&self.world, id)).0 == Toughness::Normal {
+        if !self.siege_fighter(id) && self.pack_toughness(&pack_of(&self.world, id)).0 == Toughness::Normal {
             return None;
         }
         Some(healer_stance(self.skills.as_ref().and_then(|b| b.preferred_range()), self.engage_range(), self.mp_percent()))
@@ -570,7 +569,7 @@ mod tests {
         assert_eq!(pick_puller(&[(8, 1), (6, 1)]), Some(6));
         assert_eq!(pick_puller(&[(6, 1), (8, 1)]), Some(6));
         assert_eq!(pick_puller(&[]), None);
-        assert_eq!((role_of(2), role_of(10), role_of(9), role_of(11), role_of(7)), (Role::Tank, Role::Healer, Role::Healer, Role::Other, Role::Other));
+        assert_eq!((role_of(2), role_of(10), role_of(16), role_of(11), role_of(7)), (Role::Tank, Role::Healer, Role::Healer, Role::Other, Role::Other));
     }
 
     #[test]
@@ -604,7 +603,7 @@ mod tests {
         let mut add = |id: u32, x: f32, aggressive: bool| {
             let position = Position { x, y: 0.0, z: 0.0, heading: 0 };
             let info = NpcInfo { object_id: id, template_id: 1, creature_type: if aggressive { 8 } else { 2 }, state: 0, position, hp_percent: 100, max_hp: 100, level: 10, player: false, creator: 0, speed: 0.0, attack_speed: 0 };
-            world.npcs.insert(id, aion_client::world::Npc { info, position, destination: None, hp_percent: 100, dead: false, lootable: false, abnormals: 0, seen: Instant::now() });
+            world.npcs.insert(id, aion_client::world::Npc { info, position, destination: None, target: None, hp_percent: 100, dead: false, lootable: false, abnormals: 0, seen: Instant::now() });
         };
         add(1, 0.0, true);
         add(2, 6.0, true);

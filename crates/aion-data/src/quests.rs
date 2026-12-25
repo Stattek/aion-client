@@ -457,7 +457,7 @@ pub struct Spot {
     pub z: f32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NpcTemplate {
     pub name: String,
     /// AI name: `aggressive`, `general`, `quest_use_item` (objects used for quests), `useitem`, …
@@ -485,6 +485,13 @@ pub struct NpcTemplate {
     pub aggro_angle: u16,
     /// `arange`: how far it hits from, metres (spirits 2: melee).
     pub attack_range: u16,
+    /// `<bound_radius>`: the larger of `front` and `side`, metres. Skill ranges and areas are counted
+    /// from it, not from the centre.
+    pub bound: f32,
+    /// `<stats attack>`, `<stats matk>`: its physical and magical attack where the template has its own,
+    /// else the server works them out from its level and rank.
+    pub attack: Option<u32>,
+    pub matk: Option<u32>,
 }
 
 impl NpcTemplate {
@@ -1484,6 +1491,9 @@ fn load_gather_sources(path: &Path) -> Result<(HashMap<u32, Vec<u32>>, HashMap<u
 /// The server's `NpcRank`, in ordinal order.
 const RANKS: [&str; 6] = ["NOVICE", "DISCIPLINED", "SEASONED", "EXPERT", "VETERAN", "MASTER"];
 
+/// `BoundRadius.DEFAULT`.
+const DEFAULT_BOUND: f32 = 0.25;
+
 fn load_npcs(path: &Path) -> Result<HashMap<u32, NpcTemplate>> {
     let text = read(path)?;
     let mut reader = Reader::from_str(&text);
@@ -1512,13 +1522,24 @@ fn load_npcs(path: &Path) -> Result<HashMap<u32, NpcTemplate>> {
                             // (`NpcTemplate.aggroAngle` is 360 where the template has none)
                             aggro_angle: attr(&e, b"sangle").and_then(|v| v.parse().ok()).unwrap_or(360),
                             attack_range: attr(&e, b"arange").and_then(|v| v.parse().ok()).unwrap_or(0),
+                            bound: DEFAULT_BOUND,
+                            attack: None,
+                            matk: None,
                         },
                     );
                 }
             }
             Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"stats" => {
-                if let (Some(t), Some(hp)) = (current.and_then(|id| npcs.get_mut(&id)), attr(&e, b"maxHp").and_then(|v| v.parse().ok())) {
-                    t.max_hp = hp;
+                if let Some(t) = current.and_then(|id| npcs.get_mut(&id)) {
+                    let stat = |key: &[u8]| attr(&e, key).and_then(|v| v.parse::<u32>().ok()).filter(|v| *v > 0);
+                    t.max_hp = stat(b"maxHp").unwrap_or(0);
+                    (t.attack, t.matk) = (stat(b"attack"), stat(b"matk"));
+                }
+            }
+            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"bound_radius" => {
+                if let Some(t) = current.and_then(|id| npcs.get_mut(&id)) {
+                    let radius = |key: &[u8]| attr(&e, key).and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_BOUND);
+                    t.bound = radius(b"front").max(radius(b"side"));
                 }
             }
             Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"talk_info" => {
@@ -1755,5 +1776,21 @@ public class _1002RequestoftheElim extends AbstractQuestHandler {
         assert_eq!(s.npc_vars, vec![(203076, vec![0]), (730007, vec![1, 2])]);
         assert_eq!(s.pre_quests, vec![1100, 1001, 1005]);
         assert!(s.starts_on_enter);
+    }
+
+    #[test]
+    fn npc_size_and_attack() {
+        let path = std::env::temp_dir().join(format!("aion-npcs-{}.xml", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"<npc_templates><npc_template npc_id="1"><stats maxHp="100" attack="250" matk="0"/><bound_radius front="0.6" side="1.728" upper="3"/></npc_template>
+            <npc_template npc_id="2"><stats maxHp="100"/></npc_template></npc_templates>"#,
+        )
+        .unwrap();
+        let npcs = load_npcs(&path);
+        let _ = std::fs::remove_file(&path);
+        let npcs = npcs.unwrap();
+        assert_eq!((npcs[&1].bound, npcs[&1].attack, npcs[&1].matk, npcs[&1].max_hp), (1.728, Some(250), None, 100));
+        assert_eq!((npcs[&2].bound, npcs[&2].attack), (0.25, None));
     }
 }

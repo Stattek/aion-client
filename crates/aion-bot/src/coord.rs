@@ -224,6 +224,51 @@ const RALLY_STALE: Duration = Duration::from_secs(30);
 /// How long the end of an instance run is news to the other members.
 const RUN_ENDED_FOR: Duration = Duration::from_secs(5 * 60);
 
+/// A heal claim lasts this long past its cast (the way there, and the HP update back), and at least
+/// `HEAL_CLAIM_LEAST`.
+const HEAL_CLAIM_AFTER: Duration = Duration::from_millis(700);
+const HEAL_CLAIM_LEAST: Duration = Duration::from_secs(1);
+/// Someone about to die: a claimed heal that lands this much after ours doesn't count.
+const HEAL_CLAIM_LATER: Duration = Duration::from_millis(500);
+/// A healer resting in a fight that didn't say so again for this long is up.
+const HEALER_REST_STALE: Duration = Duration::from_secs(3);
+
+/// A heal under way: 128 of 535 at Sulfur's boss (2026-12-25) overlapped within 1.5 s.
+#[derive(Debug, Clone, Copy)]
+struct HealClaim {
+    healer: u32,
+    amount: u32,
+    lands: Instant,
+    until: Instant,
+}
+
+/// A healer about to heal `target` (`Coordinator::claim_heal`).
+#[derive(Debug, Clone, Copy)]
+pub struct HealAsk {
+    pub healer: u32,
+    pub target: u32,
+    /// What the heal gives, and what the target lacks (or is about to).
+    pub amount: u32,
+    pub missing: u32,
+    /// The target's HP %.
+    pub hp: u32,
+    pub tank: bool,
+    /// About to die.
+    pub urgent: bool,
+    pub cast: Duration,
+}
+
+impl HealAsk {
+    /// How many may heal the target at once.
+    fn healers(&self) -> usize {
+        match self.hp {
+            0..=34 if self.tank => 3,
+            0..=50 => 2,
+            _ => 1,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Coordinator {
     groups: Mutex<HashMap<u32, GroupCoord>>,
@@ -236,6 +281,10 @@ pub struct Coordinator {
     grind: Mutex<HashMap<(u32, i32, i32), HashMap<u32, Instant>>>,
     /// Each bot's quests by character name (`publish_quests`), for quest sharing.
     quest_views: Mutex<HashMap<String, QuestView>>,
+    /// Heals under way, by target (object id).
+    heals: Mutex<HashMap<u32, Vec<HealClaim>>>,
+    /// Healers sitting for mana in a fight, and when they last said so.
+    healers_resting: Mutex<HashMap<u32, Instant>>,
 }
 
 /// A character name in a log line: one of our bots shows its index too (`Bottt(n=513)`, as
@@ -388,6 +437,66 @@ impl Coordinator {
     pub fn grind_users(&self, map: u32, x: f32, y: f32, me: u32) -> usize {
         let spots = self.grind.lock().unwrap();
         spots.get(&grind_key(map, x, y)).map_or(0, |users| users.iter().filter(|(bot, at)| **bot != me && at.elapsed() < GRIND_CLAIM).count())
+    }
+
+    /// Whether to cast this heal: not when those under way are enough, or enough healers are at it.
+    /// Recorded when so, in place of the healer's last one. One for ourselves always goes.
+    pub fn claim_heal(&self, ask: &HealAsk) -> bool {
+        self.claim_heal_at(ask, Instant::now())
+    }
+
+    fn claim_heal_at(&self, ask: &HealAsk, now: Instant) -> bool {
+        let lands = now + ask.cast;
+        let mut heals = self.heals.lock().unwrap();
+        heals.retain(|_, claims| {
+            claims.retain(|c| now < c.until);
+            !claims.is_empty()
+        });
+        if ask.healer != ask.target {
+            let others = || heals.get(&ask.target).into_iter().flatten().filter(|c| c.healer != ask.healer);
+            let coming: u32 = others().filter(|c| !ask.urgent || c.lands <= lands + HEAL_CLAIM_LATER).map(|c| c.amount).sum();
+            if coming >= ask.missing || others().count() >= ask.healers() {
+                return false;
+            }
+        }
+        for claims in heals.values_mut() {
+            claims.retain(|c| c.healer != ask.healer);
+        }
+        let until = now + (ask.cast + HEAL_CLAIM_AFTER).max(HEAL_CLAIM_LEAST);
+        heals.entry(ask.target).or_default().push(HealClaim { healer: ask.healer, amount: ask.amount, lands, until });
+        true
+    }
+
+    /// `healer`'s heal won't land (refused, broken off, dead).
+    pub fn release_heal(&self, healer: u32) {
+        let mut heals = self.heals.lock().unwrap();
+        for claims in heals.values_mut() {
+            claims.retain(|c| c.healer != healer);
+        }
+        heals.retain(|_, claims| !claims.is_empty());
+    }
+
+    /// `me` wants to sit (or stay down) for mana in a fight: at most a third of the healers there
+    /// at once (`near`: the others).
+    pub fn rest_healer(&self, me: u32, near: &[u32]) -> bool {
+        self.rest_healer_at(me, near, Instant::now())
+    }
+
+    fn rest_healer_at(&self, me: u32, near: &[u32], now: Instant) -> bool {
+        let mut resting = self.healers_resting.lock().unwrap();
+        resting.retain(|_, at| now.duration_since(*at) < HEALER_REST_STALE);
+        let down = near.iter().filter(|id| **id != me && resting.contains_key(id)).count();
+        if down >= (near.len() + 1) / 3 {
+            resting.remove(&me);
+            return false;
+        }
+        resting.insert(me, now);
+        true
+    }
+
+    /// Up again.
+    pub fn healer_up(&self, me: u32) {
+        self.healers_resting.lock().unwrap().remove(&me);
     }
 
     /// Our quests as they are now, for the others' quest sharing.
@@ -1060,5 +1169,82 @@ mod tests {
         assert!(c.call_pull(7, 300, 300, 2, at).is_none());
         assert!(c.call_pull(7, 301, 301, 2, at).is_some());
         assert!(c.call_pull_at(7, 300, 300, 2, at, Instant::now() + PULL_SKIPPED_FOR).is_some());
+    }
+
+    fn heal(healer: u32, target: u32, hp: u32) -> HealAsk {
+        HealAsk { healer, target, amount: 1000, missing: (100 - hp) * 40, hp, tank: false, urgent: false, cast: Duration::from_secs(1) }
+    }
+
+    #[test]
+    fn heals_dont_overlap() {
+        let c = Coordinator::default();
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        // 70 %: one healer, though it gives less than is missing
+        assert!(c.claim_heal_at(&heal(1, 9, 70), t0));
+        assert!(!c.claim_heal_at(&heal(2, 9, 70), t0 + ms(100)));
+        // the same healer may cast again, and everyone may heal themselves
+        assert!(c.claim_heal_at(&heal(1, 9, 70), t0 + ms(200)));
+        assert!(c.claim_heal_at(&heal(9, 9, 70), t0 + ms(200)));
+        // over with the cast and the HP update (200 + 1000 + 700)
+        assert!(!c.claim_heal_at(&heal(2, 9, 70), t0 + ms(1899)));
+        assert!(c.claim_heal_at(&heal(2, 9, 70), t0 + ms(1900)));
+        // an instant one holds for a second
+        assert!(c.claim_heal_at(&HealAsk { cast: ms(0), ..heal(3, 8, 70) }, t0));
+        assert!(!c.claim_heal_at(&heal(4, 8, 70), t0 + ms(999)) && c.claim_heal_at(&heal(4, 8, 70), t0 + ms(1000)));
+    }
+
+    #[test]
+    fn more_healers_for_the_worst() {
+        let t0 = Instant::now();
+        let granted = |ask: HealAsk| {
+            let c = Coordinator::default();
+            (1..=5).filter(|h| c.claim_heal_at(&HealAsk { healer: *h, ..ask }, t0)).count()
+        };
+        assert_eq!(granted(heal(0, 9, 51)), 1);
+        assert_eq!(granted(heal(0, 9, 50)), 2);
+        assert_eq!(granted(heal(0, 9, 20)), 2);
+        assert_eq!(granted(HealAsk { amount: 500, tank: true, ..heal(0, 9, 34) }), 3);
+        assert_eq!(granted(HealAsk { tank: true, ..heal(0, 9, 35) }), 2);
+        // the first heal is all it takes
+        assert_eq!(granted(HealAsk { amount: 3000, tank: true, ..heal(0, 9, 30) }), 1);
+    }
+
+    #[test]
+    fn a_slow_heal_doesnt_save_the_dying() {
+        let c = Coordinator::default();
+        let t0 = Instant::now();
+        let slow = HealAsk { amount: 5000, cast: Duration::from_secs(3), ..heal(1, 9, 30) };
+        let quick = HealAsk { cast: Duration::ZERO, ..heal(2, 9, 30) };
+        assert!(c.claim_heal_at(&slow, t0));
+        assert!(!c.claim_heal_at(&quick, t0));
+        assert!(c.claim_heal_at(&HealAsk { urgent: true, ..quick }, t0));
+    }
+
+    #[test]
+    fn heal_claims_are_given_back() {
+        let c = Coordinator::default();
+        let t0 = Instant::now();
+        assert!(c.claim_heal_at(&heal(1, 9, 70), t0) && !c.claim_heal_at(&heal(2, 9, 70), t0));
+        c.release_heal(1);
+        assert!(c.claim_heal_at(&heal(2, 9, 70), t0));
+        // a new choice frees the last one; being turned down doesn't
+        assert!(c.claim_heal_at(&heal(3, 8, 70), t0) && !c.claim_heal_at(&heal(3, 9, 70), t0));
+        assert!(!c.claim_heal_at(&heal(4, 8, 70), t0));
+        assert!(c.claim_heal_at(&heal(3, 7, 70), t0) && c.claim_heal_at(&heal(4, 8, 70), t0));
+    }
+
+    #[test]
+    fn healers_rest_in_turns() {
+        let c = Coordinator::default();
+        let t0 = Instant::now();
+        // one of two never sits, one of three at a time
+        assert!(!c.rest_healer_at(1, &[2], t0));
+        assert!(c.rest_healer_at(1, &[2, 3], t0) && !c.rest_healer_at(2, &[1, 3], t0));
+        assert!(c.rest_healer_at(1, &[2, 3], t0 + Duration::from_secs(2)), "it stays down");
+        c.healer_up(1);
+        assert!(c.rest_healer_at(2, &[1, 3], t0 + Duration::from_secs(2)));
+        // gone without a word
+        assert!(c.rest_healer_at(3, &[1, 2], t0 + Duration::from_secs(2) + HEALER_REST_STALE));
     }
 }

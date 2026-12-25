@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use aion_client::combat::{auto_attack_hit_ms, Context, Other, Refusal, SkillBook, SkillTarget};
+use aion_client::combat::{auto_attack_hit_ms, Context, Other, Refusal, SkillBook, SkillTarget, Hate};
 use aion_client::movement::{approach_point, Mover, RUN_SPEED};
 use aion_client::world::Dialog;
 use aion_client::{ClientError, Identity, Session, World, WorldEvent};
@@ -35,6 +35,7 @@ mod aggro;
 mod airways;
 mod bags;
 mod bind;
+mod buffs;
 mod chat;
 mod chat_lines;
 mod coins;
@@ -42,11 +43,13 @@ mod commands;
 mod consumables;
 mod crafting;
 mod danger;
+mod dodge;
 mod doors;
 mod escape;
 mod gathering;
 mod siege;
 mod soul_heal;
+mod stance;
 mod gear;
 mod market;
 mod stigma;
@@ -205,6 +208,8 @@ const QUEST_TARGET_RETRY: Duration = Duration::from_secs(15);
 const QUEST_TARGET_RETRIES: u8 = 3;
 /// How close we walk up to a target after a cast at it was refused for no line of sight.
 const SIGHT_CLOSE_IN: f32 = 2.0;
+/// Ranged classes fight from this much inside their longest attack's range.
+const EDGE_MARGIN: f32 = 2.0;
 /// How far a kill task looks for its targets in a solo instance: all of it.
 const SOLO_INSTANCE_RADIUS: f32 = 1000.0;
 /// Run time before a bot gives up waiting for the server to answer a revive.
@@ -630,6 +635,8 @@ enum Goal {
     Siege { loc: u32, on_foot: bool },
     /// Running from a player (`pvp`): to guards, the group, or away.
     Flee { from: u32 },
+    /// Out of the way of an area attack (`dodge`), to wait there `until` it has landed.
+    Dodge { until: Instant },
 }
 
 /// What flying can do for a walk the navmesh can't make.
@@ -671,7 +678,7 @@ impl Goal {
     /// Walking on the ground (not fighting, looting or flying), where monsters on the way matter.
     fn on_foot(&self) -> bool {
         // (running from a player: no stopping for monsters, no detours round packs)
-        !matches!(self, Goal::Attack(_) | Goal::Lure(_) | Goal::Loot(_) | Goal::FlyTo { .. } | Goal::Rings { .. } | Goal::WindEntry { .. } | Goal::Flee { .. })
+        !matches!(self, Goal::Attack(_) | Goal::Lure(_) | Goal::Loot(_) | Goal::FlyTo { .. } | Goal::Rings { .. } | Goal::WindEntry { .. } | Goal::Flee { .. } | Goal::Dodge { .. })
     }
 
     /// The quest a walk is for, when flying may replace it (also teleporters/portals out of reach).
@@ -844,10 +851,16 @@ struct Bot<'a> {
     quest_target_retries: HashMap<u32, u8>,
     /// Targets we walked up to after a cast was refused for no line of sight, and when
     /// (`close_in_for_sight`).
-    sight_tries: HashMap<u32, Instant>,
+    sight_tries: HashMap<u32, (Instant, u8)>,
     /// A monster hitting us that we have no path to, fought from where we stand
     /// (`start_attacking` from the no-path branch): no walking up to it while it is in reach.
     holding_ground: Option<u32>,
+    /// Area attacks to get out of (`dodge`).
+    dodge: dodge::Dodge,
+    /// Long buffs for others (`buffs`).
+    buffs: buffs::BuffPlan,
+    /// Where and when to fight tough foes from (`stance`).
+    stance: stance::Stance,
     /// Quest targets seen alive in the solo instance we are in, by object id: map, where, and
     /// whether we went looking there already (`go_to_spawns` does before calling it cleared).
     seen_targets: HashMap<u32, (u32, Position, bool)>,
@@ -1054,6 +1067,9 @@ async fn play(
         quest_target_retries: HashMap::new(),
         sight_tries: HashMap::new(),
         holding_ground: None,
+        dodge: Default::default(),
+        buffs: Default::default(),
+        stance: Default::default(),
         seen_targets: HashMap::new(),
         cant_gather: Default::default(),
         bad_flights: HashMap::new(),
@@ -1231,8 +1247,9 @@ impl Bot<'_> {
     fn engage_range(&self) -> f32 {
         let melee = self.attack_range() * 0.7;
         match self.skills.as_ref().and_then(|b| b.preferred_range()) {
-            // closer than the skill range: fewer casts lost to terrain blocking line of sight
-            Some(r) if self.world.stats.mp >= 20 => (r - 3.0).min(15.0).max(melee),
+            // at the edge of it, to get away from area attacks (15 m at most until 2026-12-25: inside
+            // the 17 m ones of the fortress bosses)
+            Some(r) if self.world.stats.mp >= 20 => (r - EDGE_MARGIN).max(melee),
             _ => melee,
         }
     }
@@ -1301,6 +1318,10 @@ impl Bot<'_> {
 
     fn on_skill_packet(&mut self, packet: &ServerPacket) {
         let me = self.world.me;
+        // pulled or knocked away: the walk under way started somewhere else
+        if matches!(packet, ServerPacket::ForcedMove { target, .. } if *target == me) && matches!(self.state, State::Moving { goal: Goal::Attack(_) | Goal::Dodge { .. } | Goal::Siege { .. }, .. }) {
+            self.state = State::Idle { until: Instant::now() };
+        }
         let Some(book) = self.skills.as_mut() else { return };
         // a hit ends a hold on a monster
         match packet {
@@ -1317,7 +1338,10 @@ impl Bot<'_> {
                 Stats::inc(&self.stats.skill_hits);
                 book.on_result(*skill_id, *cooldown, *chain_success);
             }
-            ServerPacket::SkillCancel { effector, skill_id } if *effector == me => book.on_cancel(*skill_id),
+            ServerPacket::SkillCancel { effector, skill_id } if *effector == me => {
+                book.on_cancel(*skill_id);
+                self.heal_broken_off();
+            }
             ServerPacket::RideRobot { object_id, robot_id } if *object_id == me => {
                 info!(robot = robot_id, "mech: {}", if *robot_id != 0 { "in" } else { "out" });
                 book.set_riding(*robot_id != 0);
@@ -1390,6 +1414,8 @@ impl Bot<'_> {
             .collect();
         let now = Instant::now();
         let effects = &self.world.effects;
+        let on_me: Vec<u16> = effects.iter().map(|e| e.skill).collect();
+        let hate = target.map_or(Hate::Any, |(id, _)| self.hate_for(id));
         let buff_left = |skill: u16| effects.iter().find(|e| e.skill == skill && !e.is_debuff()).map(|e| e.left(now).unwrap_or(Duration::MAX));
         let ctx = Context {
             hp_percent: self.world.hp_percent(),
@@ -1406,9 +1432,12 @@ impl Bot<'_> {
             hit_lately: self.world.attacked_by.is_some_and(|(_, t)| t.elapsed() < HIT_LATELY),
             abnormals: self.world.abnormals,
             target_abnormals: target.and_then(|(id, _)| self.world.npcs.get(&id)).map_or(0, |n| n.abnormals as u64),
+            on_me: &on_me,
+            hate,
         };
         let Some(book) = self.skills.as_mut() else { return Ok(false) };
         let Some(choice) = book.choose(&ctx) else { return Ok(false) };
+        let me = self.world.me;
         let target_id = match choice.target {
             SkillTarget::Me => self.world.me,
             SkillTarget::Enemy => target.map(|(id, _)| id).unwrap_or(self.world.me),
@@ -1426,6 +1455,12 @@ impl Bot<'_> {
             debug!(id, skill = choice.name, "holding another monster");
             s.send(cm::target_select(id, false))?;
             self.world.target = Some(id);
+            self.retarget = target.map(|(t, _)| t);
+        }
+        // a blessing for us goes to whoever is selected, if they are friendly: us then
+        if choice.target == SkillTarget::Me && self.world.target.is_some_and(|t| t != me && self.world.npcs.get(&t).is_none_or(|n| !n.info.is_attackable() && !n.info.is_enemy_player())) {
+            s.send(cm::target_select(me, false))?;
+            self.world.target = Some(me);
             self.retarget = target.map(|(t, _)| t);
         }
         s.send(cm::cast_spell(choice.skill_id, choice.level, target_id, choice.hit_time_ms))?;
@@ -1559,14 +1594,19 @@ impl Bot<'_> {
     /// walk up to it instead of giving it up. The walk goes through the doorway and opens the
     /// door on the way (`door_step`); 2026-11-28 the three spirits behind the Triniel arena's
     /// door 1 were given up at once, every try, and 2947 never got its 10 kills.
-    fn close_in_for_sight(&mut self, target: u32) -> bool {
+    /// From far off it first comes only part of the way: how close, `None` when it has tried both.
+    fn close_in_for_sight(&mut self, target: u32) -> Option<f32> {
         let now = Instant::now();
-        self.sight_tries.retain(|_, t| t.elapsed() < BLACKLIST_FOR);
-        if self.sight_tries.contains_key(&target) {
-            return false;
-        }
-        self.sight_tries.insert(target, now);
-        true
+        self.sight_tries.retain(|_, (t, _)| t.elapsed() < BLACKLIST_FOR);
+        let away = self.world.npcs.get(&target)?.position.distance(&self.world.position);
+        let tries = self.sight_tries.get(&target).map_or(0, |(_, n)| *n);
+        let short = match tries {
+            0 | 1 if away > 12.0 => away * 0.6,
+            0..=2 => SIGHT_CLOSE_IN,
+            _ => return None,
+        };
+        self.sight_tries.insert(target, (now, if short == SIGHT_CLOSE_IN { 3 } else { tries + 1 }));
+        Some(short)
     }
 
     fn nav_map(&self) -> Option<Arc<NavMap>> {
@@ -2489,7 +2529,7 @@ impl Bot<'_> {
                                 b.npc_useless(&self.world, quest, npc);
                             }
                         }
-                        Goal::Follow | Goal::Bind { .. } | Goal::SoulHeal { .. } | Goal::Rally | Goal::Flee { .. } => {}
+                        Goal::Follow | Goal::Bind { .. } | Goal::SoulHeal { .. } | Goal::Rally | Goal::Flee { .. } | Goal::Dodge { .. } => {}
                         Goal::Sell { .. } => self.merchant_failed(),
                         Goal::Broker { .. } => self.broker_failed(),
                         Goal::Warehouse { .. } => self.warehouse_failed(),
@@ -2611,6 +2651,8 @@ impl Bot<'_> {
                     return Ok(()); // SM_DIE after the death emotion
                 }
                 self.stop_moving(s)?;
+                self.dodge_died();
+                self.heal_broken_off();
                 self.weapon_drawn = false;
                 // an identify or soul bind dies with us
                 self.gear.cancel();
@@ -3152,7 +3194,17 @@ impl Bot<'_> {
                     self.move_to(s, pos, engage, Goal::Attack(id))?;
                 }
             }
-            None => self.move_to(s, pos, engage, Goal::Attack(id))?,
+            // (a tough one: beside the others, not on top of them)
+            None => match self.spread_spot(id, pos, engage) {
+                Some(at) => {
+                    self.move_to(s, at, 0.5, Goal::Attack(id))?;
+                    if matches!(self.state, State::Idle { .. }) {
+                        self.blacklist.remove(&id);
+                        self.move_to(s, pos, engage, Goal::Attack(id))?;
+                    }
+                }
+                None => self.move_to(s, pos, engage, Goal::Attack(id))?,
+            },
         }
         if !matches!(self.state, State::Moving { goal: Goal::Attack(_), .. }) {
             return Ok(()); // unreachable
@@ -3681,8 +3733,9 @@ impl Bot<'_> {
             return self.descend(s);
         }
         // time out unanswered casts in every state, not only while fighting
-        let refused = self.refusal.take();
-        let unanswered = self.skills.as_mut().is_some_and(|b| b.tick().is_some());
+        // (a heal's refusal says nothing about the enemy we fight)
+        let refused = self.refusal.take().filter(|r| !self.heal_refused(*r));
+        let unanswered = self.skills.as_mut().is_some_and(|b| b.tick().is_some()) && !self.heal_unanswered();
         let bad_target = matches!(refused, Some(Refusal::Obstacle | Refusal::InvalidTarget));
         let range = self.attack_range();
         let engage = self.engage_range();
@@ -3722,7 +3775,15 @@ impl Bot<'_> {
         if self.kisk_casting() && !matches!(self.state, State::Dead { .. }) {
             return Ok(());
         }
+        // an area attack about to land on us: out of its way before anything else
+        if !matches!(self.state, State::Dead { .. }) && self.dodge_tick(s)? {
+            return Ok(());
+        }
         if matches!(self.state, State::Idle { .. } | State::Moving { .. } | State::Attacking { .. } | State::Looting { .. }) && self.try_heal_group(s)? {
+            return Ok(());
+        }
+        // long buffs for whoever of our race is near without them
+        if matches!(self.state, State::Idle { .. } | State::Moving { .. }) && self.buff_others_step(s)? {
             return Ok(());
         }
         // potions and scrolls in a fight (instant: the fight goes on this step)
@@ -4000,6 +4061,7 @@ impl Bot<'_> {
                         }
                         Goal::Follow => State::Idle { until: now + Duration::from_millis(500) },
                         Goal::Rally => State::Idle { until: now + Duration::from_millis(300) },
+                        Goal::Dodge { until } => State::Idle { until: until.max(now) },
                         // (`pvp_tick` decides what comes next)
                         Goal::Flee { from } => {
                             debug!(player = from, "ran to a refuge");
@@ -4096,13 +4158,13 @@ impl Bot<'_> {
                 // unmet skill condition: the skill book backs off that skill): fight on, since
                 // walking off to another monster brings both
                 let fighting = self.fighting_us(target) || self.world.npcs.get(&target).is_some_and(|n| n.hp_percent < 100);
-                // no line of sight: a door or a corner between us; walk up to it once first
-                if refused == Some(Refusal::Obstacle) && self.close_in_for_sight(target) {
+                // no line of sight: a door or a corner between us; come closer first
+                if let Some(short) = (refused == Some(Refusal::Obstacle)).then(|| self.close_in_for_sight(target)).flatten() {
                     if let Some(to) = self.world.npcs.get(&target).filter(|n| !n.dead).map(|n| n.position) {
-                        debug!(target, "no line of sight: closing in");
-                        // (right up to it: a Bard's or Gunner's "melee" range is 10 m and more, and
-                        // they stayed where they were, 2026-11-28, 244 refusals again within 1.5 s)
-                        return self.move_to(s, to, (range * 0.7).min(SIGHT_CLOSE_IN), Goal::Attack(target));
+                        debug!(target, short, "no line of sight: closing in");
+                        // (in the end right up to it: a Bard's or Gunner's "melee" range is 10 m and more,
+                        // and they stayed where they were, 2026-11-28, 244 refusals again within 1.5 s)
+                        return self.move_to(s, to, short, Goal::Attack(target));
                     }
                 }
                 if refused == Some(Refusal::InvalidTarget) && !self.fighting_us(target) {
@@ -4143,6 +4205,10 @@ impl Bot<'_> {
                 self.face(s, &npc.position)?;
                 // safety net (e.g. the draw was skipped while a buff was casting)
                 self.draw_weapon(s, false)?;
+                // a tough one: the tank first
+                if self.leave_it_to_the_tank(target) {
+                    return Ok(());
+                }
                 if stance.is_none_or(|(_, attack)| attack) && self.try_skill(s, Some((target, dist)))? {
                     return Ok(());
                 }
@@ -4154,8 +4220,16 @@ impl Bot<'_> {
                         return Ok(());
                     }
                     if dist > range + 1.0 {
-                        // ranged class out of usable skills: close in for auto-attack
                         let to = npc.position;
+                        // a ranged class: from here as long as something that reaches is nearly ready,
+                        // closer for a shorter skill, right up to it only without any
+                        match self.skills.as_ref().and_then(|b| b.next_range(dist, self.world.stats.mp, stance::WAIT_FOR_RANGED)) {
+                            Some(r) if r >= dist => return Ok(()),
+                            Some(r) => return self.move_to(s, to, (r - 1.0).max(range * 0.7), Goal::Attack(target)),
+                            // (against a tough one a caster has nothing to gain from up close)
+                            None if self.skills.as_ref().is_some_and(|b| b.preferred_range().is_some()) && self.world.stats.mp >= 20 && self.tough_foe(target) => return Ok(()),
+                            None => {}
+                        }
                         return self.move_to(s, to, range * 0.7, Goal::Attack(target));
                     }
                     let speed = self.world.stats.attack_speed.clamp(500, 5000);
@@ -5275,6 +5349,7 @@ mod tests {
         use aion_proto::game::sm::NpcInfo;
         let p = |x: f32, y: f32| Position { x, y, z: 0.0, heading: 0 };
         let npc = |id: u32, at: Position, creature_type: u8, level: u8| Npc {
+            target: None,
             info: NpcInfo { object_id: id, template_id: 1, creature_type, state: 0, position: at, hp_percent: 100, max_hp: 100, level, player: false, creator: 0, speed: 0.0, attack_speed: 0 },
             position: at,
             destination: None,

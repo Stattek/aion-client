@@ -10,8 +10,10 @@ use aion_proto::game::types::Position;
 
 /// Default player run speed in m/s (server base movement speed).
 pub const RUN_SPEED: f32 = 6.0;
-/// Minimum gap between CM_MOVE updates (`Player_UpdateMovement` coalesces to 150 ms).
+/// Usual gap between CM_MOVE updates (`Player_UpdateMovement` coalesces to 150 ms).
 pub const UPDATE_INTERVAL: Duration = Duration::from_millis(1000);
+/// The shortest gap between them (`Player_UpdateMovement`).
+pub const MIN_UPDATE_INTERVAL: Duration = Duration::from_millis(150);
 /// Spacing of the ground-height samples between corners.
 const SAMPLE_STEP: f32 = 2.0;
 
@@ -31,6 +33,8 @@ pub struct Mover {
     /// When walking at `speed` from the start would have got us where we are now.
     started: Instant,
     last_update: Instant,
+    /// Gap between position updates.
+    update_every: Duration,
     /// Moving our summon, not ourselves: CM_SUMMON_MOVE with its object id instead of CM_MOVE.
     summon: Option<u32>,
 }
@@ -87,7 +91,7 @@ impl Mover {
         }
         let now = Instant::now();
         let speed = speed.max(0.5);
-        let mut mover = Self { points, along, corners: corner_idx, leg: 0, nominal: speed, speed, started: now, last_update: now, summon };
+        let mut mover = Self { points, along, corners: corner_idx, leg: 0, nominal: speed, speed, started: now, last_update: now, update_every: UPDATE_INTERVAL, summon };
         let packet = mover.leg_packet(from);
         (mover, packet)
     }
@@ -134,6 +138,12 @@ impl Mover {
         self.speed = speed;
         let now = Instant::now();
         self.started = now.checked_sub(Duration::from_secs_f32(d / speed)).unwrap_or(now);
+    }
+
+    /// Tells the server where we are this often (not under `MIN_UPDATE_INTERVAL`): it knows only
+    /// our last CM_MOVE, up to 6 m behind us at the usual gap.
+    pub fn set_update_interval(&mut self, every: Duration) {
+        self.update_every = every.max(MIN_UPDATE_INTERVAL);
     }
 
     fn total(&self) -> f32 {
@@ -190,7 +200,7 @@ impl Mover {
             let here = self.position_at(d);
             return (Some(self.leg_packet(here)), false);
         }
-        if self.last_update.elapsed() >= UPDATE_INTERVAL {
+        if self.last_update.elapsed() >= self.update_every {
             self.last_update = Instant::now();
             return (Some(self.packet(&self.position(), move_type::UPDATE_TO_POINT, None)), false);
         }
@@ -289,6 +299,19 @@ mod tests {
         assert!((m.position().x - before).abs() < 0.05, "{} vs {before}", m.position().x);
         assert_eq!(m.nominal(), 6.0);
         assert_eq!(m.speed(), 3.0);
+    }
+
+    #[test]
+    fn updates_as_often_as_asked() {
+        let from = Position { x: 0.0, y: 0.0, z: 0.0, heading: 0 };
+        let to = Position { x: 100.0, y: 0.0, z: 0.0, heading: 0 };
+        let (mut m, _) = Mover::start(from, to, 6.0);
+        m.last_update -= Duration::from_millis(200);
+        assert!(m.tick().0.is_none(), "once a second");
+        m.set_update_interval(Duration::from_millis(1));
+        assert_eq!(m.update_every, MIN_UPDATE_INTERVAL);
+        assert!(m.tick().0.is_some());
+        assert!(m.tick().0.is_none(), "not twice within the gap");
     }
 
     #[test]
