@@ -1432,7 +1432,7 @@ Bot behaviour still to build, in order.
        held for a too dangerous one, no longer goes first until the next level or until it moves on (`out_of_reach`); under-geared bots drop it after two
        such shelvings, or one refusal as too dangerous (more helpers near bring it back).
     2. **Quests on other maps**: only the nearest map's quest closest to our level was compared, and its trip counted twice. Now the 5 with the most
-       experience of every map are rated (`best_offers`), Beluslan's from level 35 (`DRAWN_FROM`, the user's choice). `fastest: next` logs `maps=`, the best per map.
+       experience of every map are rated (`best_offers`), Beluslan's from level 35 (`DRAWN_FROM`; taken out again on 2026-12-26: the user wants no map tied to a level). `fastest: next` logs `maps=`, the best per map.
     3. **The way to 204408**: a roof in a fly zone, 334 m from the nearest ground one can walk to; take-off points were looked for within 190 m. Now as far
        as the flight time reaches (`fly_points`), and back again (`landing_point`). A look that finds nothing takes about 0.16 s.
     4. **Flying speed**: CHANGE_SPEED comes before FLY and was taken for the ground speed, so flights were planned at half the real speed (7 for 12.6 m/s).

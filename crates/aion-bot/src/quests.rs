@@ -180,14 +180,6 @@ const LOG_TIDY: usize = 30;
 const TALK_ROUNDS: u32 = 3;
 /// `fastest`: this many quests of each other map are rated, those with the most experience.
 const OFFERS_PER_MAP: usize = 12;
-/// `fastest`: side quests of these maps draw us there only from this level (the user, 2026-12-25: Beluslan's
-/// quests start at 29, but half of its aggressive monsters are 42 or more).
-const DRAWN_FROM: [(u32, u8); 1] = [(220040000, 35)];
-
-/// Whether `map` draws us only later (`DRAWN_FROM`).
-fn drawn_later(map: u32, level: u8) -> bool {
-    DRAWN_FROM.iter().any(|&(m, from)| m == map && level < from)
-}
 
 /// The walk counted on another map when we don't know where its hop leaves us (metres).
 const OTHER_MAP_WALK: f32 = 500.0;
@@ -2285,10 +2277,10 @@ impl Brain {
         Some(Task::Travel { quest: 0, npc, hop })
     }
 
-    /// Our open maps with something to hunt at `level`, but for those that draw us only later (`DRAWN_FROM`).
+    /// Our open maps with something to hunt at `level`.
     fn hunting_maps(&mut self, level: u8) -> Vec<u32> {
         if self.hunting_maps.as_ref().is_none_or(|(l, _)| *l != level) {
-            let maps = self.map_levels.keys().copied().filter(|m| !drawn_later(*m, level) && !xp::grind_spots(&self.data, *m, level, false).is_empty()).collect();
+            let maps = self.map_levels.keys().copied().filter(|m| !xp::grind_spots(&self.data, *m, level, false).is_empty()).collect();
             self.hunting_maps = Some((level, maps));
         }
         self.hunting_maps.as_ref().map(|(_, m)| m.clone()).unwrap_or_default()
@@ -3036,9 +3028,7 @@ impl Brain {
     /// would turn round there), nor of those that draw us only later (`DRAWN_FROM`).
     fn best_offers(&self, world: &World) -> Vec<(Task, u32, u32)> {
         let level = world.stats.level.min(255) as u8;
-        let early = |map: u32| {
-            drawn_later(map, level) || self.map_levels.get(&map).is_some_and(|&l| l > level.saturating_add(FAR_ABOVE))
-        };
+        let early = |map: u32| self.map_levels.get(&map).is_some_and(|&l| l > level.saturating_add(FAR_ABOVE));
         let mut offers = self.world_offers(world, |t| !t.is_campaign() && !self.outgrown(world, t));
         offers.retain(|(_, map, _)| !early(*map));
         offers.sort_by_key(|(task, map, _)| {
@@ -6150,9 +6140,10 @@ mod tests {
         world.completed.insert(60, 1);
         world.stats.level = 34;
         assert_eq!(brain.world_offer(&world, |t| !t.is_campaign()).map(|(t, ..)| t.quest()), Some(90));
-        // (51, level 10, is far below us)
+        // no level of its own for any map, but one whose monsters are far above us doesn't draw us
+        brain.map_levels.insert(BELUSLAN, 34 + FAR_ABOVE + 1);
         assert_eq!(brain.next_task(&world), None);
-        world.stats.level = 35;
+        brain.map_levels.insert(BELUSLAN, 34 + FAR_ABOVE);
         assert_eq!(brain.next_task(&world).map(|t| t.quest()), Some(91));
         // one hop: two `HOP_SECS`, the trip counted once
         let task = Task::Talk { quest: 91, npc: 591, accept: true };
@@ -6162,19 +6153,22 @@ mod tests {
         assert!((2.0 * xp::HOP_SECS..3.5 * xp::HOP_SECS).contains(&secs), "{secs}");
     }
 
-    /// Against the server data: what a level 34, 35 and 40 Asmodian in Morheim is offered elsewhere, and how
+    /// Against the server data: what Asmodians of level 28 to 40 in Morheim are offered elsewhere, and how
     /// long the look at all of it takes.
     #[test]
     fn offers_from_morheim() {
         let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
         let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
-        for (level, beluslan) in [(34, false), (35, true), (40, true)] {
+        for level in [28, 29, 30, 31, 32, 33, 34, 35, 40] {
             let mut brain = Brain::new(data.clone(), QuestFocus::Fastest, Race::Asmodian, 1);
             let mut world = World::new(1, 220020000, Position { x: 2700.0, y: 1800.0, z: 95.0, heading: 0 });
             world.stats.level = level;
             world.inventory.insert(7, (KINAH, 1_000_000));
             let offers = brain.best_offers(&world);
+            // (Beluslan: as soon as a quarter of its aggressive monsters are no more than `FAR_ABOVE` above us)
+            let beluslan = brain.map_levels[&220040000] <= level as u8 + FAR_ABOVE;
             assert_eq!(offers.iter().any(|(_, map, _)| *map == 220040000), beluslan, "{level}: {offers:?}");
+            eprintln!("Beluslan {}, open {beluslan}: {:?}", brain.map_levels[&220040000], offers.iter().filter(|o| o.1 == 220040000).map(|o| o.0.quest()).collect::<Vec<_>>());
             let started = Instant::now();
             let task = brain.fastest_task(&world);
             eprintln!("level {level}: {} offers elsewhere, {task:?} in {:?}", offers.len(), started.elapsed());
