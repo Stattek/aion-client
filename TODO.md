@@ -1482,3 +1482,25 @@ Bot behaviour still to build, in order.
       684,888 at level 40: 83 min sat out.
     - **1735**: the purchase is tried again after 1400353 (purchase limit exceeded), 12 times by 574.
     - **Thrown away**: a design worth 960,000 for a drop, two minutes before selling (539); elixirs. A full cube should break off a walk to the broker (112 stacks).
+63. **Quests: maps, levels, ratings** (logs/aion-bots-20261225-195108.log up to 17:52 UTC, 87 bots, 16 h; times are upper bounds).
+    Built (NOT live-tested):
+    1. **To and fro between maps** (3,607 picks on another map, most replaced within 2 min): "no path to this NPC" counts from other maps too, for
+       20 min, then 1, 3 and 4 h; `leg` rates a trip from the map it imagines us on; a pick on another map is kept until the quest moves on, 30 min
+       at most (not after a death or a level-up), and taken up again after a "stay" for the group. Dropped on arrival: left alone 20 min and longer.
+    2. **Level rule** (`outgrown`): no side quest 5+ levels below, taken or in the log, but for what a mission or a fitting quest needs first,
+       `ABYSS_ENTRY`, and gear steps while under-geared. A quest ready to hand in is still handed in. With nothing to do or hunt here: to a map with hunting spots.
+    3. **Full logs**: pickups stopped at 38, giving up began at 39, so logs stayed full of old quests. Outgrown ones are given up from 30 on, any from 38 on.
+    4. **Ratings** (`Ledger::cost`): measured times below what the talks and kills need, or below a quarter of the median, are ignored; time lost on
+       quests given up counts (`lost=` in xp-ledger.txt); drops use the data's chance; hunting counts 0.55 of the estimate. New times only from quests
+       taken and moved on as the bot's own task, without work orders.
+    5. **Repeatable quests** with something to kill or bring (180 Elyos, 171 Asmodian): taken, and again while the server allows it. Not faction dailies or exchanges.
+    6. **Wrong class**: Clerics went for the Chanters' 4929 and Chanters for the Clerics' 4928. Only the exact class counts now.
+    7. **Stuck**: 1393's flight is a round trip (7,223 flights), now on foot to the bastion; 14052 and 24052 give their items in an older handler form; 2989 talked in circles
+       (needs 4,000 divine power), now left alone after 3 rounds; 24024 at 2 goes to the altar in Morheim, not to 278004 in Reshanta; quests that
+       start from an item are no longer fetched from an NPC; [Gather] quests beyond our skill are skipped.
+    8. **On hold** (`NOT_YET`): 24022 from step 4, 2951, 1352, 2373, 18602 and 28602 with their repeats 18605-18607 and 28605-28607, 24046 until 44, 24051 until 39.
+       Givers in Sanctum's upper hall are left out (`NO_WAY_TO`).
+    Live checks: `came here for it and got nowhere`, `talks go round in circles`, `a round trip`, `leaving it`; hand-ins on other maps; quests given up for room;
+    XP per hour at 30-34; repeatables taken again; quests in the log after an hour.
+    Open: starting quests from an item in the bag; a way to Sanctum's upper hall; what groups cost (at 30-34 solo 0.87M XP/h, driving 0.42M, following 0.31M, not
+    looked into); hunting looks at our own map only; `leave_task` picks a map for its hunting, not its quests.

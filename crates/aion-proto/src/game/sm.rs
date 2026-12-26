@@ -469,7 +469,8 @@ pub enum ServerPacket {
     /// All quests in progress (sent on entering the world).
     QuestList { quests: Vec<QuestEntry> },
     /// Completed quests `(id, completion count)`; `replace` = the list is complete, else additions.
-    QuestCompletedList { replace: bool, quests: Vec<(u32, u8)> },
+    /// `(quest, times completed, can be taken again now)`.
+    QuestCompletedList { replace: bool, quests: Vec<(u32, u8, bool)> },
     /// SM_QUEST_ACTION: 1 ADD / 2 UPDATE carry the state, 3 ABANDON removes the quest.
     QuestAction { kind: u8, quest: QuestEntry },
     /// SM_QUEST_ACTION type 5: a group (or alliance) member shares a quest
@@ -1044,8 +1045,8 @@ impl ServerPacket {
                 for _ in 0..n {
                     let id = r.u32()?;
                     let count = r.u8()?;
-                    r.skip(1)?;
-                    quests.push((id, count));
+                    // (1: not repeatable now)
+                    quests.push((id, count, r.u8()? == 0));
                 }
                 ServerPacket::QuestCompletedList { replace, quests }
             }

@@ -113,6 +113,8 @@ pub struct QuestDrop {
     pub npc: u32,
     pub item: u32,
     pub step: Option<u8>,
+    /// Percent of kills that drop it (`chance`; without one the server always drops it).
+    pub chance: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,6 +241,10 @@ pub struct QuestScript {
     /// 24023 at 2, into 320050000), and no NPC does. Steps back for leaving an instance (14047) aren't
     /// in it, nor any map of a handler with `private_instances`: there an NPC's button takes us in.
     pub enter_vars: Vec<(u32, u8)>,
+    /// The quest starts from an item in the bag (`item_order`, `start_item_id`, or a handler whose
+    /// `onItemUseEvent` opens the start page and that has no start NPC): no NPC gives it
+    /// (2026-12-26: 1355, 2670 and 2846 were fetched from NPCs that only talk later).
+    pub item_start: bool,
     /// Every other event the handler registers (`OnEnterWindStream`, `OnKillRanked`, `OnQuestTimerEnd`, …).
     pub events: Vec<String>,
 }
@@ -256,6 +262,11 @@ pub struct QuestTemplate {
     /// Permitted classes (`WARRIOR`, `GLADIATOR`, …); empty = all.
     pub classes: Vec<String>,
     pub max_repeat: u32,
+    /// Days until a repeatable quest can be taken again (`repeat_cycle`: 1 for `ALL`, 7 for named
+    /// weekdays, both from 09:00 server time); 0: at once.
+    pub repeat_days: u8,
+    /// `npcfaction_id`: a daily of an NPC faction, for its members only.
+    pub faction: bool,
     /// Can be handed in from the quest journal (`SELECTED_QUEST_AUTO_REWARD`).
     pub can_report: bool,
     /// Crafting quest.
@@ -328,6 +339,8 @@ impl QuestTemplate {
             max_level: 0,
             classes: Vec::new(),
             max_repeat: 1,
+            repeat_days: 0,
+            faction: false,
             can_report: false,
             crafting: false,
             combine_skill: None,
@@ -686,6 +699,8 @@ fn load_templates(path: &Path) -> Result<HashMap<u32, QuestTemplate>> {
                 q.min_level = attr(&e, b"minlevel_permitted").and_then(|v| v.parse().ok()).unwrap_or(1);
                 q.max_level = attr(&e, b"maxlevel_permitted").and_then(|v| v.parse().ok()).unwrap_or(0);
                 q.max_repeat = attr(&e, b"max_repeat_count").and_then(|v| v.parse().ok()).unwrap_or(1);
+                q.repeat_days = attr(&e, b"repeat_cycle").map_or(0, |v| if v.trim() == "ALL" { 1 } else { 7 });
+                q.faction = attr(&e, b"npcfaction_id").is_some_and(|v| v != "0");
                 q.can_report = attr(&e, b"can_report").as_deref() == Some("true");
                 q.combine_skill = attr(&e, b"combineskill").and_then(|v| v.parse().ok());
                 q.combine_skillpoint = attr(&e, b"combine_skillpoint").and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -746,7 +761,8 @@ fn load_templates(path: &Path) -> Result<HashMap<u32, QuestTemplate>> {
                             (attr(&e, b"npc_id").and_then(|v| v.parse().ok()), attr(&e, b"item_id").and_then(|v| v.parse().ok()))
                         {
                             let step = attr(&e, b"collecting_step").and_then(|v| v.parse().ok());
-                            q.drops.push(QuestDrop { npc, item, step });
+                            let chance = attr(&e, b"chance").and_then(|v| v.parse::<f32>().ok()).map_or(100, |c| c.clamp(1.0, 100.0) as u8);
+                            q.drops.push(QuestDrop { npc, item, step, chance });
                         }
                     }
                     b"quest_work_item" => q.work_items.extend(attr(&e, b"item_id").and_then(|v| v.parse::<u32>().ok())),
@@ -870,6 +886,7 @@ fn load_scripts(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result<
                     let talk: Vec<u32> = s.start_npcs.iter().chain(&s.end_npcs).copied().collect();
                     push_unique(&mut s.talk_npcs, talk);
                     push_unique(&mut s.talk_npcs, attr(&e, b"next_npc_id").map(|v| ids(&v)).unwrap_or_default());
+                    s.item_start = s.kind == "item_order" || s.start_npcs.is_empty() && attr(&e, b"start_item_id").is_some();
                     cur = id;
                 }
             } else if depth > 1 {
@@ -1121,7 +1138,6 @@ fn guarded_calls<'a>(code: &'a str, call: &Regex) -> Vec<GuardedCall<'a>> {
         let block = RE_BLOCK.find_at(code, pos);
         let end = block.map_or(code.len(), |b| b.start());
         while let Some((m, name)) = calls.next_if(|(m, _)| m.start() < end) {
-            // (a call inside an `if`'s own condition is none of its statements: passed over)
             if m.start() >= pos {
                 let args = split_args(&code[m.end()..closing_paren(code, m.end())]);
                 let conds = blocks.iter().flatten().chain(&pending).copied().collect();
@@ -1134,6 +1150,17 @@ fn guarded_calls<'a>(code: &'a str, call: &Regex) -> Vec<GuardedCall<'a>> {
             b'/' => {}
             b'i' => {
                 let close = closing_paren(code, pos);
+                // calls in the condition itself, under what stands before them in it (older handlers:
+                // `if (!giveQuestItem(env, 182215340, 1)) return true;`, 2026-12-26: read past, and 14052 and
+                // 24052 had no item buttons on a server with them)
+                while let Some((m, name)) = calls.next_if(|(m, _)| m.start() < close) {
+                    if m.start() < pos {
+                        continue;
+                    }
+                    let args = split_args(&code[m.end()..closing_paren(code, m.end())]);
+                    let conds = blocks.iter().flatten().chain(&pending).copied().chain([&code[pos..m.start()]]).collect();
+                    out.push(GuardedCall { start: m.start(), name, args, conds });
+                }
                 pending.push(&code[pos..close]);
                 pos = (close + 1).min(code.len());
             }
@@ -1394,6 +1421,8 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
                 s.kill_vars.push((from, to));
             }
         }
+        static RE_ITEM_START: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"sendQuestDialog\(\s*env,\s*4\s*\)|\bstartQuest\(").unwrap());
+        s.item_start = s.start_npcs.is_empty() && method_body(&text, "onItemUseEvent").is_some_and(|b| RE_ITEM_START.is_match(b));
         // steps the kill handler takes itself (Ascension: the last raider at 54, the boss after),
         // and var ranges it counts kills in (24011: `if (var > 0 && var < 6)` adds one)
         if let Some(body) = method_body(&text, "onKillEvent") {
@@ -2096,6 +2125,11 @@ public class _1002RequestoftheElim extends AbstractQuestHandler {
     fn buttons_that_give_items() {
         let talk = BTreeSet::from([101, 102, 103]);
         let given = |code: &str| item_buttons(code, &talk, |t| t.parse::<u32>().into_iter().collect());
+        // the older form of 14052 and 24052, the call inside the condition (servers before 2026-12-12)
+        let old = "switch (targetId) { case 101: switch (env.getDialogActionId()) { case SETPRO3: if (var == 2) { \
+                   if (player.getInventory().getItemCountByItemId(9) == 0) { if (!giveQuestItem(env, 9, 1)) return true; } return true; } \
+                   case SELECT1_2: if (var == 0 && giveQuestItem(env, 8, 1)) return sendQuestDialog(env, 1097); } }";
+        assert_eq!(given(old), vec![(101, 10002, 9, vec![2]), (101, 1097, 8, vec![0])]);
         // 24052: a check around it; the SETPRO1 gives nothing
         assert_eq!(
             given("if (targetId == 101) { switch (dialogActionId) { case QUEST_SELECT: if (var == 1) x(); case SELECT1_2: if (var == 0) { giveQuestItem(env, 9, 1); } return false; case SETPRO1: return defaultCloseDialog(env, 0, 1); } }"),

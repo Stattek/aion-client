@@ -230,6 +230,9 @@ pub struct World {
     pub quests: HashMap<u32, QuestEntry>,
     /// Completed quests and how often.
     pub completed: HashMap<u32, u8>,
+    /// Quests the server said can't be repeated yet, and until when at least (`can_take_again`):
+    /// from the list at login (`None`: we don't know), or completed since.
+    pub repeat_wait: HashMap<u32, Option<std::time::Instant>>,
     /// Quests startable on this map `(id, level reached)` (SM_NEARBY_QUESTS).
     pub nearby_quests: Vec<(u32, bool)>,
     /// The map `nearby_quests` was sent for (`None` after a map change until the new list comes).
@@ -591,6 +594,24 @@ impl World {
         self.completed.contains_key(&id)
     }
 
+    /// Whether the server lets us take the completed quest `id` again (`QuestState.canRepeat`): fewer
+    /// than `max_repeat` times done (255: no limit) and, with a cycle of `days`, not since its last
+    /// reset. The offers of this map say so for sure.
+    pub fn can_take_again(&self, id: u32, max_repeat: u32, days: u8) -> bool {
+        let count = self.completed.get(&id).copied().unwrap_or(0) as u32;
+        if max_repeat != 255 && count >= max_repeat {
+            return false;
+        }
+        if days == 0 || self.nearby_quests_map == Some(self.world_id) && self.nearby_quests.contains(&(id, true)) {
+            return true;
+        }
+        match self.repeat_wait.get(&id) {
+            None => true,
+            Some(None) => false,
+            Some(Some(done)) => done.elapsed().as_secs() >= days as u64 * 24 * 3600,
+        }
+    }
+
     /// What the server charges for a service (teleport, flight) of `base` kinah in the data:
     /// SM_PRICES's percentages (sent on entering the world), rounded down after each like the
     /// server does; the data price before it came.
@@ -799,15 +820,24 @@ impl World {
             ServerPacket::QuestCompletedList { replace, quests } => {
                 if *replace {
                     self.completed.clear();
+                    self.repeat_wait.clear();
                 }
-                for &(id, count) in quests {
+                for &(id, count, again) in quests {
                     self.completed.insert(id, count.max(1));
-                    self.quests.remove(&id);
+                    if !again {
+                        self.repeat_wait.insert(id, None);
+                    }
+                    // (a repeat in progress is in both lists)
+                    if !self.quests.get(&id).is_some_and(|q| matches!(q.status, quest_status::START | quest_status::REWARD)) {
+                        self.quests.remove(&id);
+                    }
                 }
             }
             ServerPacket::QuestAction { kind: 1 | 2, quest } => {
                 let before = if quest.status == quest_status::COMPLETE {
-                    *self.completed.entry(quest.quest_id).or_insert(0) += 1;
+                    let count = self.completed.entry(quest.quest_id).or_insert(0);
+                    *count = count.saturating_add(1);
+                    self.repeat_wait.insert(quest.quest_id, Some(std::time::Instant::now()));
                     self.quests.remove(&quest.quest_id)
                 } else {
                     self.quests.insert(quest.quest_id, *quest)
@@ -1499,6 +1529,25 @@ mod tests {
     }
 
     /// The hourly status says which fortresses come under siege, and when.
+    /// Repeatable quests: the server's word at login, the count and the cycle; one under way stays in the log.
+    #[test]
+    fn quests_to_repeat() {
+        let mut w = World::new(1, 1, Position::default());
+        let entry = |status| QuestEntry { quest_id: 7, status, vars: 0 };
+        w.quests.insert(7, entry(quest_status::START));
+        w.apply(&ServerPacket::QuestCompletedList { replace: true, quests: vec![(7, 2, true), (8, 1, false)] });
+        assert!(w.quests.contains_key(&7));
+        assert!(w.can_take_again(7, 3, 1) && w.can_take_again(7, 255, 0) && !w.can_take_again(7, 2, 0));
+        assert!(!w.can_take_again(8, 255, 1));
+        // the offers of this map know better
+        w.apply(&ServerPacket::NearbyQuests { quests: vec![(8, true)] });
+        assert!(w.can_take_again(8, 255, 1));
+        // handed in: tomorrow again
+        w.apply(&ServerPacket::QuestAction { kind: 2, quest: entry(quest_status::COMPLETE) });
+        assert_eq!(w.completed[&7], 3);
+        assert!(!w.can_take_again(7, 255, 1) && w.can_take_again(7, 255, 0));
+    }
+
     #[test]
     fn announced_sieges() {
         let mut w = World::new(1, 400010000, Position::default());

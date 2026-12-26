@@ -2,7 +2,7 @@
 //! the `fastest` quest focus estimates with, `crate::xp`), its experience per hour (logged every
 //! few minutes), and the time each quest took until it was done (the shared `xp::LEDGER`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use aion_proto::game::sm::quest_status;
@@ -36,6 +36,11 @@ pub struct Pace {
     /// The quest of the bot's task, and since when; seconds spent on each quest so far.
     on_quest: Option<(u32, Instant)>,
     quest_secs: HashMap<u32, f32>,
+    /// Quests taken since we entered the world whose every advance came while they were our task: only of those
+    /// do we know the whole time.
+    whole: HashSet<u32>,
+    /// Seconds on a quest already counted as lost (`gave_up`).
+    lost: HashMap<u32, f32>,
 }
 
 impl Default for Pace {
@@ -52,6 +57,8 @@ impl Default for Pace {
             logged: now,
             on_quest: None,
             quest_secs: HashMap::new(),
+            whole: HashSet::new(),
+            lost: HashMap::new(),
         }
     }
 }
@@ -117,13 +124,35 @@ impl Pace {
         self.on_quest = quest.map(|q| (q, now));
     }
 
-    /// `quest` is done: the seconds we spent on it (`None` when it was never our task).
+    /// `quest` was taken (`new`) or moved on.
+    pub fn quest_moved(&mut self, quest: u32, new: bool) {
+        let ours = self.on_quest.is_some_and(|(q, _)| q == quest);
+        if new && ours {
+            self.whole.insert(quest);
+        } else if !ours {
+            // (while we followed another bot's quest, or on the way with ours: 32 of 195 runs under a minute, 2026-12-26)
+            self.whole.remove(&quest);
+        }
+    }
+
+    /// `quest` was given up: the seconds spent on it since the last time it was.
+    pub fn gave_up(&mut self, quest: u32, now: Instant) -> u32 {
+        let running = self.on_quest.filter(|(q, _)| *q == quest).map_or(0.0, |(_, since)| now.duration_since(since).as_secs_f32());
+        let spent = self.quest_secs.get(&quest).copied().unwrap_or(0.0) + running;
+        let counted = self.lost.insert(quest, spent).unwrap_or(0.0);
+        (spent - counted).max(0.0) as u32
+    }
+
+    /// `quest` is done: the seconds we spent on it (`None` when it was never our task, or we don't know
+    /// all of it: 85 of 195 runs under a minute were quests taken before a restart, 2026-12-26).
     pub fn quest_done(&mut self, quest: u32, now: Instant) -> Option<u32> {
+        let whole = self.whole.remove(&quest);
+        self.lost.remove(&quest);
         let mut secs = self.quest_secs.remove(&quest);
         if let Some((_, since)) = self.on_quest.take_if(|(q, _)| *q == quest) {
             secs = Some(secs.unwrap_or(0.0) + now.duration_since(since).as_secs_f32());
         }
-        secs.map(|s| s as u32)
+        secs.filter(|_| whole).map(|s| s as u32)
     }
 }
 
@@ -142,6 +171,10 @@ impl Bot<'_> {
         if gained > self.pace.counted {
             self.stats.xp.fetch_add(gained - self.pace.counted, std::sync::atomic::Ordering::Relaxed);
             self.pace.counted = gained;
+        }
+        for quest in self.brain.as_mut().map(|b| b.take_given_up()).unwrap_or_default() {
+            let secs = self.pace.gave_up(quest, now);
+            LEDGER.lock().unwrap().lost(quest, secs);
         }
         self.pace.on_quest(self.quest_task.as_ref().map(|t| t.quest()).filter(|q| *q != 0), now);
         let (recent, overall) = self.pace.per_hour(gained, now);
@@ -168,9 +201,11 @@ impl Bot<'_> {
         self.pace.killed(target, max_hp, Instant::now());
     }
 
-    /// A quest's status changed: a finished one's time goes into the ledger.
-    pub(super) fn pace_quest(&mut self, quest: u32, status: u8) {
-        if status != quest_status::COMPLETE {
+    /// A quest's status changed (`new`: we didn't have it): a finished one's time goes into the ledger, but
+    /// for work orders, which `fastest` doesn't rate.
+    pub(super) fn pace_quest(&mut self, quest: u32, status: u8, new: bool) {
+        self.pace.quest_moved(quest, new && status == quest_status::START);
+        if status != quest_status::COMPLETE || self.brain.as_ref().and_then(|b| b.data().quests.get(quest)).is_some_and(|t| t.crafting) {
             return;
         }
         if let Some(secs) = self.pace.quest_done(quest, Instant::now()) {
@@ -223,10 +258,38 @@ mod tests {
         let at = |s: u64| t0 + Duration::from_secs(s);
         let mut p = Pace::default();
         p.on_quest(Some(5), at(0));
+        p.quest_moved(5, true);
         p.on_quest(Some(6), at(100));
+        p.quest_moved(6, true);
         p.on_quest(Some(5), at(130));
         assert_eq!(p.quest_done(5, at(150)), Some(120));
         assert_eq!(p.quest_done(6, at(150)), Some(30));
         assert_eq!(p.quest_done(7, at(150)), None);
+    }
+
+    /// Only quests taken and moved on as our task have a time.
+    #[test]
+    fn times_of_whole_runs_only() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut p = Pace::default();
+        // had it before we came in
+        p.on_quest(Some(1), at(0));
+        p.quest_moved(1, false);
+        assert_eq!(p.quest_done(1, at(9)), None);
+        // taken and done
+        p.on_quest(Some(2), at(10));
+        p.quest_moved(2, true);
+        assert_eq!(p.gave_up(2, at(40)), 30);
+        assert_eq!(p.gave_up(2, at(50)), 10);
+        p.quest_moved(2, false);
+        assert_eq!(p.quest_done(2, at(60)), Some(50));
+        // moved on while something else was the task
+        p.on_quest(Some(3), at(60));
+        p.quest_moved(3, true);
+        p.on_quest(Some(4), at(70));
+        p.quest_moved(3, false);
+        p.on_quest(Some(3), at(80));
+        assert_eq!(p.quest_done(3, at(90)), None);
     }
 }

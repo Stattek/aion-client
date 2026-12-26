@@ -137,7 +137,7 @@ fn poeta_quests() {
     assert!(q.get(1762).unwrap().reward_dependent() && !q.get(1761).unwrap().reward_dependent());
     let collect = q.get(1103).unwrap();
     assert_eq!(collect.script.end_npcs, vec![203057]);
-    assert_eq!(collect.drops, vec![aion_data::QuestDrop { npc: 700105, item: 182200201, step: None }]);
+    assert_eq!(collect.drops, vec![aion_data::QuestDrop { npc: 700105, item: 182200201, step: None, chance: 100 }]);
     assert_eq!(m.drops[0].step, Some(7));
     assert!(q.npc(700105).unwrap().is_object());
     assert!(q.spots(203071, 210010000).next().is_some());

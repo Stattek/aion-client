@@ -193,6 +193,8 @@ fn vars_went_back(before: u32, now: u32) -> bool {
 }
 /// `STR_QUEST_ACQUIRE_ERROR_MAX_NORMAL` "You cannot receive any more quests" (the log is full).
 const MSG_QUEST_LOG_FULL: u32 = 1300622;
+/// A flight whose ends are this near to each other (metres) leads nowhere.
+const ROUND_TRIP: f32 = 30.0;
 /// Between two quests given up for room in the log.
 const LOG_DROP_EVERY: Duration = Duration::from_secs(5);
 /// A quest given up for room isn't picked up again for this long.
@@ -1289,6 +1291,17 @@ impl Bot<'_> {
         self.took_flight();
         let template = self.travel.as_ref().and_then(|t| t.data.travel.flypath(*path).cloned());
         info!(id = path, secs = template.as_ref().map(|t| t.seconds), "flight transport");
+        // a sightseeing flight that ends where it began moves nothing on by itself, and the talk that started it
+        // never ends as one that led nowhere (2026-12-26: 1393, 7,223 flights of 40 s): its zone is for walking to
+        let round = template.as_ref().is_some_and(|t| t.start.map_id == t.end.map_id && (t.start.x - t.end.x).hypot(t.start.y - t.end.y) < ROUND_TRIP);
+        let talk = match &self.state {
+            State::Talking(run) => Some((run.quest, run.npc, run.progressed)),
+            _ => None,
+        };
+        if let (true, Some((quest, npc, false)), Some(b)) = (round, talk, self.brain.as_mut()) {
+            debug!(quest, npc, "a round trip: not again for this step");
+            b.npc_useless(&self.world, quest, npc);
+        }
         let now = Instant::now();
         self.state = State::Flying { id: *path, started: now, last_update: now, path: template };
     }
@@ -3127,7 +3140,7 @@ impl Bot<'_> {
                     self.trap.cleared();
                 }
                 Stats::inc(&self.stats.quest_updates);
-                self.pace_quest(q.quest_id, q.status);
+                self.pace_quest(q.quest_id, q.status, before.is_none());
                 if q.status == quest_status::COMPLETE {
                     Stats::inc(&self.stats.quests_done);
                     self.on_quest_done(q.quest_id);
@@ -3203,6 +3216,7 @@ impl Bot<'_> {
                 if let Some(b) = self.brain.as_mut() {
                     if run.progressed {
                         b.talk_advanced(run.quest, run.npc);
+                        b.talk_ended(&self.world, run.quest, run.npc);
                     } else {
                         b.npc_useless(&self.world, run.quest, run.npc);
                     }
