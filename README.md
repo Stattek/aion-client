@@ -9,6 +9,8 @@ play without anyone at the keyboard.
 The protocol behavior (packet order, field values, timers) follows the retail client; byte layouts follow the
 server's `readImpl`/`writeImpl`.
 
+⚠️ THIS IS AN EXPERIMENTAL PROJECT AND SHOULD NOT BE RUN ON UNTRUSTED SERVERS OR WITH UNTRUSTED PLAYERS ⚠️
+
 ## Running the bots
 
 You need Linux, Rust and a Beyond Aion 4.8 server that creates accounts on first login
