@@ -156,6 +156,9 @@ pub struct ItemTemplate {
     /// `<uselimits usedelay usedelayid/>`: items with the same delay id share the cooldown.
     pub use_delay_ms: u32,
     pub use_delay_id: u32,
+    /// `<uselimits usearea>`: name prefix of the zone it works in, as in `QuestScript::use_zones` (2333's
+    /// bucket: `DF2_ITEMUSEAREA_Q2333`); used elsewhere the server refuses it.
+    pub use_area: Option<String>,
     /// `<stigma>`: the skill groups the stigma gives (`Stigma.getGainSkillGroups`).
     pub stigma: Option<StigmaInfo>,
     /// `<inventory id>`: 1 and 2 go to the special (quest) cube, which doesn't take the 27
@@ -365,6 +368,7 @@ impl ItemData {
                             use_skill: None,
                             use_delay_ms: 0,
                             use_delay_id: 0,
+                            use_area: None,
                             stigma: None,
                             extra_inventory: None,
                             coin_price: None,
@@ -399,6 +403,7 @@ impl ItemData {
                         if let Some(t) = cur.as_mut() {
                             t.use_delay_ms = attr(&e, b"usedelay").and_then(|v| v.parse().ok()).unwrap_or(0);
                             t.use_delay_id = attr(&e, b"usedelayid").and_then(|v| v.parse().ok()).unwrap_or(0);
+                            t.use_area = attr(&e, b"usearea").filter(|a| !a.is_empty());
                         }
                     }
                     b"weapon_stats" => {
@@ -482,6 +487,7 @@ mod tests {
             use_skill: None,
             use_delay_ms: 0,
             use_delay_id: 0,
+            use_area: None,
             stigma: None,
             extra_inventory: None,
             coin_price: None,

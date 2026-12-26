@@ -1440,3 +1440,45 @@ Bot behaviour still to build, in order.
     Live checks: minutes per map, `the campaign fell behind` for 24023, `no path: flying to ground that leads there`, XP per hour and deaths at 29-34 and 35+.
     Open: 24023's step 2 wants portal 730045 (1686, 1143, 200) into the solo instance 320050000, which nothing handles. The host's geodata doesn't
     load (`no walls … truncated`, Morheim, Eltnen and Reshanta among them), so flights ignore walls. Hunting looks at our own map only.
+    **Live results** (logs/aion-bots-20261225-162254.log, first 69 min): the flight to 204408 works (15 of 15 from a take-off point landed, none
+    `ended by the server`), so the real flying speed is right. Level 40+ Asmodians: 304 to 517 bot-min in Beluslan. Missions still went first 180 times (61.11).
+61. **Quests that got nowhere** (same log, 87 bots, 53 quests handed in; times are upper bounds, with fights and followers). Built (NOT live-tested):
+    1. **14052** (275 min): its four NPCs hand their items over in a talk; bots went to kill them. `item_buttons` (npc, button, item, vars) from the handlers.
+    2. **24052** (184 min): SETPRO1 was pressed before SELECT1_2, which gives the item of the next step. Such buttons come first now. Bots
+       already past it are held, with `the item of this step is gone: needs a GM`.
+    3. **1470, 1702, 1452** (136 min): no talk to the giver while there are kills to make that we can't get at.
+    4. **1393, 2367** (68 min) and others: page 1003 is also an ordinary page of a started quest, not only "accepted".
+    5. **14047** and 20 more: `npc_ids[2]` in a handler was read as all of them, so every NPC counted for every step.
+    6. **1971** (`report_to_many`): SETPRO at the last NPC leads past the end for good. SELECT_QUEST_REWARD there; those past it give it up and take it again.
+    7. **2333, 24013, 2393, 14014**: items are used in their `usearea`; 2333's bucket is looted first; work items that do nothing aren't "used".
+    8. **Portal 730062** (519 flew up and down for 2.5 min to the end of the log): whether a flight ends up in the air is asked of its end, not of the object.
+    9. **Groups**: the stay on our map survives a rest; members say themselves what they would take (`QuestView::takes`; 242 of 245 shares were
+       declined); a driver on its way to a flight keeps the wheel, 15 min at most; a dangerous way stays refused for 5 min at least, and until more come than last time.
+    10. **Rating**: a quest under way takes at least its measured time for the part ahead (1469: 864 s against 3050).
+    11. **Going first**: a mission stops going first as soon as its step's NPC, or its monsters, have no way (14023 and 24022: 88 times).
+    12. **On hold** (`NOT_YET`), until somebody builds the way; missions after them stay shut:
+        - 24023: from step 2 its items are in three rooms of 320050000, each behind its own door in Morheim (730041, 730043, 730045; out by 730042, 730044,
+          730046). The first can be walked; the second takes a glide 57 m from the landing, the third two in a row, and `find_leap` finds one, within 40 m.
+          The door for a monster is not the one with the nearest landing: hop over the map's spawn points, the longest jump is at most 41 m
+          within a room and at least 188 m between rooms. Drops don't count for `solo_quests` yet.
+        - 14023: no way into the Eracus temple but through an invisible wall (`nowalk_nocamera__08m01.cgf`) and the floor.
+        - 14045, 24045: the agents' islet in Reshanta is 712 m from any other ground. With 76 s of flight there is a way on paper (Elyos 278506 to loc
+          40 or 42, 278515 loc 41 or 278513 loc 43; Asmodians 278006 loc 50, 278014 loc 51; then to (600, 1863, 2709)), but the search runs into `MAX_FLIGHTS`.
+    Live checks: `needs a GM`; 14052 and 24052 moving on; `the campaign fell behind` (180); `can't reach the leader` (300); `shared quest offered` with
+    `take=true` and `in_log`; `no way through the air` with `why`; quests handed in per hour (53 in 69 min).
+    Open, about quests:
+    - 24022 (245 min) needs portal 730052, within Morheim, with title 58 worn: neither is supported. 24046 falls back from step 5 to 3, cause unknown.
+    - Sanctum's upper hall (z 806) has no path: 3910, 3922, 3923, 3927, 1926, 19075, 14047.
+    - Kromede's Trial (18602, 28602): 145 min, 10 bots, 5 deaths inside, never done; under-geared bots are sent there first.
+    - Quests on other maps are chosen and dropped at once to follow the group (4924-4929 26 times).
+    - A bot on its way to a flight accepts a group invite and turns round (17 of 38 trips cut short). 33 waits for members begin within 5 s of a meeting's
+      end; the meeting place is picked without a look for a path.
+    - `env.getTargetId() == X` isn't read for `npc_vars` (92 handlers). 24014 at 6 of 5 needs a GM.
+62. **Other bugs of the same log**, not worked on:
+    - **Walls**: `no walls … truncated` (10 maps) is no bug of ours: the deployed server's geodata is in the old format, `aion-server/game-server/data/geo` in
+      the new one. `AION_GEO` in the Makefile should point there; then look at the flights again.
+    - **Broker**: 120 of 120 visits did nothing, all 10 listings taken: about 586 min. `broker_wanted` (`market.rs`) should wait until something is sold or runs out.
+    - **Deaths**: 57 of 59 with no helper near; 517 (level 40) and 541 (30) died 6 times each on long walks alone. The soul healer costs up to
+      684,888 at level 40: 83 min sat out.
+    - **1735**: the purchase is tried again after 1400353 (purchase limit exceeded), 12 times by 574.
+    - **Thrown away**: a design worth 960,000 for a drop, two minutes before selling (539); elixirs. A full cube should break off a walk to the broker (112 stacks).

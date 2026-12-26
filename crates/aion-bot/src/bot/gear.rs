@@ -722,6 +722,7 @@ mod tests {
             use_skill: None,
             use_delay_ms: 0,
             use_delay_id: 0,
+            use_area: None,
             stigma: None,
             extra_inventory: None,
             coin_price: None,

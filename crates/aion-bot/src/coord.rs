@@ -18,13 +18,14 @@
 //! separations of over 100 m), so one with company goes first, and one that waited `STARVED` for the
 //! wheel before that. A spread-out group meets first (`Meeting`), and members on an errand or
 //! doing their own quests for now (`Aside`) aren't waited for.
+//! A driver on its way to a flight keeps the wheel (`on_trip`): the walk to where it starts often leads away
+//! from the goal, and whoever drives next begins such a trip anew.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use aion_data::{QuestProgress, QuestTemplate};
 use aion_proto::game::types::Position;
 
 /// How long a member drives before the next one gets a turn, unless its quest keeps moving:
@@ -49,6 +50,11 @@ const COMPANY: f32 = 100.0;
 /// A member with a goal that hasn't driven for this long goes first (2026-12-23: 20 of the 56 members
 /// that left their group with stalled quests had never driven).
 const STARVED: Duration = Duration::from_secs(20 * 60);
+/// A driver on its way to a flight, or flying to its goal, keeps the wheel for this long at most (the
+/// longest walks to a take-off point of 2026-12-25 were 4.5 km, 11 min, and monsters on the way) …
+const TRIP_MOST: Duration = Duration::from_secs(15 * 60);
+/// … and as long as it said so within this: it fights and rests on the way.
+const TRIP_STALE: Duration = Duration::from_secs(90);
 /// A meeting takes this long at most …
 pub const MEET_MOST: Duration = Duration::from_secs(4 * 60);
 /// … and the next one is called this much later.
@@ -118,6 +124,8 @@ pub struct Want {
 #[derive(Debug, Default)]
 struct GroupCoord {
     driver: Option<(u32, Instant)>,
+    /// The driver's trip by air this turn (`on_trip`): since when, and when it last said so.
+    trip: Option<(Instant, Instant)>,
     /// The driver's quest progress key, and when it last changed.
     driver_progress: Option<(u32, u64, Instant)>,
     /// The driver's closest approach to its goal (driver, progress key, distance), and when it
@@ -179,6 +187,11 @@ impl GroupCoord {
             Some(waited) => (0, Reverse(waited.as_secs())),
             None => (1, Reverse(0)),
         }
+    }
+
+    /// The driver is on its way to a flight, or flying to its goal.
+    fn on_trip(&self, now: Instant) -> bool {
+        self.trip.is_some_and(|(since, seen)| now.saturating_duration_since(since) < TRIP_MOST && now.saturating_duration_since(seen) < TRIP_STALE)
     }
 
     /// The time of a meeting isn't the driver's: its turn, and the clocks of its goal, stand still.
@@ -311,32 +324,26 @@ impl std::fmt::Debug for BotName<'_> {
 /// A published `QuestView` older than this is no use.
 const QUEST_VIEW_FRESH: Duration = Duration::from_secs(60);
 
-/// One bot's level and quests as the others see them: enough to tell whether it could take a
-/// shared quest (the server's start conditions turned down 2 147 shares on 2026-11-27).
+/// One bot's quests as its group sees them, for quest sharing. It says itself what it would take: the
+/// others don't know its quest log, its skills or what it gave up on (2026-12-25: 242 of 245 shared
+/// quests were declined, picked by level and prerequisites alone).
 #[derive(Debug, Clone)]
 pub struct QuestView {
-    pub level: u8,
-    /// Quests completed or in the quest list (anything missing is `Unknown`).
-    pub quests: HashMap<u32, QuestProgress>,
+    /// Quests under way, which it could share.
+    active: HashSet<u32>,
+    /// Those of the other members' quests it would take (`Brain::would_take`).
+    takes: HashSet<u32>,
     at: Instant,
 }
 
 impl QuestView {
-    pub fn new(level: u8, quests: HashMap<u32, QuestProgress>) -> Self {
-        Self { level, quests, at: Instant::now() }
+    pub fn new(active: HashSet<u32>, takes: HashSet<u32>) -> Self {
+        Self { active, takes, at: Instant::now() }
     }
 
-    pub fn progress(&self, quest: u32) -> QuestProgress {
-        self.quests.get(&quest).copied().unwrap_or(QuestProgress::Unknown)
-    }
-
-    /// Whether this bot could start `t` if it were shared: within its levels, not already taken
-    /// or done, its prerequisites met.
-    pub fn could_take(&self, t: &QuestTemplate) -> bool {
-        t.min_level <= self.level
-            && (t.max_level == 0 || self.level <= t.max_level)
-            && !matches!(self.progress(t.id), QuestProgress::Active | QuestProgress::Complete)
-            && t.start_conditions_met(|q| self.progress(q))
+    /// Whether this bot would start `quest` if it were shared.
+    pub fn takes(&self, quest: u32) -> bool {
+        self.takes.contains(&quest)
     }
 }
 
@@ -511,6 +518,12 @@ impl Coordinator {
         self.quest_views.lock().unwrap().get(name).filter(|v| v.at.elapsed() < QUEST_VIEW_FRESH).cloned()
     }
 
+    /// The quests under way of these bots, as they published them lately: what they could share.
+    pub fn active_quests<'a>(&self, names: impl Iterator<Item = &'a str>) -> HashSet<u32> {
+        let views = self.quest_views.lock().unwrap();
+        names.filter_map(|n| views.get(n)).filter(|v| v.at.elapsed() < QUEST_VIEW_FRESH).flat_map(|v| v.active.iter().copied()).collect()
+    }
+
     /// The index of the bot playing `name` (logged next to the name, `BotName`).
     pub fn note_bot_index(&self, name: &str, index: u32) {
         self.bot_indexes.lock().unwrap().insert(name.to_string(), index);
@@ -651,6 +664,21 @@ impl Coordinator {
         }
     }
 
+    /// `me` is on its way to a flight, or flying to its goal (repeated while it is): the driver keeps the
+    /// wheel meanwhile, up to `TRIP_MOST` in a turn.
+    pub fn on_trip(&self, group: u32, me: u32) {
+        self.on_trip_at(group, me, Instant::now());
+    }
+
+    fn on_trip_at(&self, group: u32, me: u32, now: Instant) {
+        let mut groups = self.groups.lock().unwrap();
+        let Some(g) = groups.get_mut(&group).filter(|g| g.driver.is_some_and(|(d, _)| d == me)) else { return };
+        let since = g.trip.map_or(now, |(since, _)| since);
+        if now.saturating_duration_since(since) < TRIP_MOST {
+            g.trip = Some((since, now));
+        }
+    }
+
     /// The member who drives now (`members`: the whole group, us included), choosing the next
     /// one when the turn is over. `None` when no bot has anything to do.
     pub fn driver(&self, group: u32, members: &[u32]) -> Option<u32> {
@@ -689,8 +717,11 @@ impl Coordinator {
             }
             let fresh = |t: Instant| now.saturating_duration_since(t) < PROGRESS_GRACE;
             let moving = g.driver_progress.is_some_and(|(pd, _, t)| pd == d && fresh(t)) || g.driver_closest.is_some_and(|(pd, _, _, t)| pd == d && fresh(t));
-            let driven = now.saturating_duration_since(since);
-            let turn_left = driven < TURN || (moving && driven < MAX_TURN);
+            // (the time of a trip isn't the turn's: it goes on where the flight ends)
+            let on_trip = g.on_trip(now);
+            let flown = g.trip.map_or(Duration::ZERO, |(from, seen)| seen.saturating_duration_since(from));
+            let driven = now.saturating_duration_since(since).saturating_sub(flown);
+            let turn_left = on_trip || driven < TURN || (moving && driven < MAX_TURN);
             // how long this goal has got nowhere, earlier turns included
             let mut stalled = false;
             if let Some(w) = &goal {
@@ -703,7 +734,7 @@ impl Coordinator {
                 let others = g.wants.iter().any(|(m, (ow, _))| {
                     *m != d && ow.as_ref().is_some_and(|ow| !ow.solo && !(stay && (ow.leaves || !ow.inside)) && !g.is_stalled(ow))
                 });
-                if turn_left && !(stalled && others && driven >= LEAST_TURN) {
+                if turn_left && !(stalled && others && driven >= LEAST_TURN && !on_trip) {
                     return Some(d);
                 }
                 g.idle.insert(id, (idle, now));
@@ -716,6 +747,7 @@ impl Coordinator {
         let from = g.driver.and_then(|(d, _)| g.wants.get(&d)).and_then(|(w, _)| w.clone());
         let next = pick_driver(&g.wants, &g.last_turn, g.driver.map(|(d, _)| d), from.as_ref(), &|w| g.is_stalled(w), &|m, w| g.rank(m, w, now));
         g.driver = next.map(|d| (d, now));
+        g.trip = None;
         g.driver_progress = None;
         g.driver_closest = None;
         next
@@ -814,6 +846,7 @@ impl Coordinator {
             g.aside.remove(&me);
             if g.driver.is_some_and(|(d, _)| d == me) {
                 g.driver = None;
+                g.trip = None;
             }
             if g.wants.is_empty() {
                 groups.remove(&group);
@@ -1068,6 +1101,58 @@ mod tests {
         let c = Coordinator::default();
         drive(&c, t0, 0..700, &|s| vec![(1, want(100, 5, 6000.0 - 6.0 * s as f32)), (2, None)]);
         assert!(!c.groups.lock().unwrap()[&9].is_stalled(&want(100, 5, 0.0).unwrap()));
+    }
+
+    /// The driver keeps the wheel on the way to a flight, though that leads away from its goal, and has
+    /// the rest of its turn where it lands; one that never gets there loses it.
+    #[test]
+    fn a_trip_by_air_keeps_the_wheel() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let goals = |_: u64| vec![(1, want(100, 5, 300.0)), (2, want(200, 5, 900.0))];
+        let trip = |c: &Coordinator, secs: std::ops::Range<u64>, who: u32| -> Vec<u32> {
+            secs.step_by(5)
+                .map(|s| {
+                    let d = drive(c, t0, s..s + 5, &goals)[0].0;
+                    c.on_trip_at(9, who, at(s));
+                    d
+                })
+                .collect()
+        };
+        let c = Coordinator::default();
+        assert_eq!(drive(&c, t0, 0..60, &goals), vec![(1, 60)]);
+        // eleven minutes on the way, a fight of 80 s among them
+        assert!(trip(&c, 60..400, 1).iter().all(|d| *d == 1));
+        assert_eq!(drive(&c, t0, 400..475, &goals), vec![(1, 75)]);
+        assert!(trip(&c, 475..720, 1).iter().all(|d| *d == 1));
+        // there, and the goal is near now: a while longer, then the other's turn
+        let near = |_: u64| vec![(1, want(100, 5, 20.0)), (2, want(200, 5, 900.0))];
+        let after = drive(&c, t0, 720..1500, &near);
+        assert!(after[0].0 == 1 && (120..=300).contains(&after[0].1) && after[1].0 == 2, "{after:?}");
+        // on the way for ever: not longer than `TRIP_MOST`
+        let c = Coordinator::default();
+        drive(&c, t0, 0..5, &goals);
+        let kept = trip(&c, 5..3000, 1).iter().take_while(|d| **d == 1).count() as u64 * 5;
+        assert!((TRIP_MOST.as_secs() - 10..=TRIP_MOST.as_secs() + LEAST_TURN.as_secs() + 10).contains(&kept), "{kept}");
+        // a follower's trip is its own
+        let c = Coordinator::default();
+        drive(&c, t0, 0..5, &goals);
+        assert!(trip(&c, 5..400, 2).contains(&2), "its turn comes as usual");
+        assert!(c.groups.lock().unwrap()[&9].driver.is_some_and(|(d, _)| d == 2));
+    }
+
+    /// A member's own word decides what it is offered, and it is asked about what the others have.
+    #[test]
+    fn members_say_which_quests_they_take() {
+        let c = Coordinator::default();
+        let set = |q: &[u32]| q.iter().copied().collect::<HashSet<u32>>();
+        c.publish_quests("Al", QuestView::new(set(&[10, 11]), set(&[])));
+        c.publish_quests("Bo", QuestView::new(set(&[11, 12]), set(&[10])));
+        assert_eq!(c.active_quests(["Al", "Bo", "SomePlayer"].into_iter()), set(&[10, 11, 12]));
+        assert_eq!(c.active_quests(["Al"].into_iter()), set(&[10, 11]));
+        let bo = c.quest_view("Bo").unwrap();
+        assert!(bo.takes(10) && !bo.takes(11) && !bo.takes(99), "not what it has, nor what it wasn't asked about");
+        assert!(c.quest_view("SomePlayer").is_none());
     }
 
     fn standing(w: Option<Want>, x: f32) -> Option<Want> {

@@ -93,6 +93,23 @@ fn rank(quest: u32) -> u8 {
 const UNLOCK_DEPTH: usize = 8;
 /// Why bot.rs says a kill task failed when nothing to kill was in sight.
 const NO_TARGET: &str = "no target";
+
+/// Started missions we can't finish yet, left alone at every step.
+/// 24023: from step 2 its three items are in three rooms of the Sky Temple (320050000), each behind its own door, and
+/// two of the rooms are crossed only by gliding, one by two glides in a row (TODO 61). The steps before give nothing, and
+/// cost a flight to the roof (840 bot-minutes in 69 min, 2026-12-25).
+/// 14023: its monsters are inside the Eracus temple, and the only way in we found is through an invisible wall and the
+/// floor, as no player could (435 `no air route` in 69 min).
+/// 14045, 24045: the agents 279023 and 279024 stand on an islet in Reshanta, 712 m from any other ground: too far for
+/// the 60 s of flight one starts with, and with 76 s `airways` gives up on the way to that ground (33 trips across the
+/// Abyss for nothing in 69 min).
+const NOT_YET: [u32; 4] = [14023, 24023, 14045, 24045];
+
+/// `Brain::failed`: no way to where the quest's monsters or objects are.
+pub const UNREACHABLE: &str = "unreachable";
+
+/// A mission whose way was refused as too dangerous stays held at least this long (`more_helpers`).
+const GROUP_HOLD_MIN: Duration = Duration::from_secs(300);
 /// Failed attempts (talks that changed nothing, uses without effect) before shelving.
 const MAX_FAILURES: u32 = 6;
 /// A quest this many levels below ours or fewer still fits; older ones give little experience,
@@ -440,6 +457,8 @@ struct Attempts {
     reported: bool,
     visited: Vec<String>,
     used_items: Vec<u32>,
+    /// We held everything to bring: the NPCs who had nothing for us before were asked again.
+    had_all: bool,
     rings: bool,
     windstreams: Vec<u32>,
     skills: Vec<u32>,
@@ -567,7 +586,10 @@ pub struct Brain {
     deadly_grind: Vec<(Position, Instant)>,
     grind_deaths: Vec<(Position, Instant)>,
     /// `hold_for_group`: mission → members near us when its way was refused.
-    group_holds: HashMap<u32, usize>,
+    /// (since when: not before `GROUP_HOLD_MIN`, however many come by)
+    group_holds: HashMap<u32, (usize, Instant)>,
+    /// Quests → when a walk to their monsters or objects last found no way (`failed`, "unreachable").
+    no_way: HashMap<u32, Instant>,
     /// Quests shelved because we found no way to their NPCs, or none that is safe enough → our level then
     /// and how often. Until the next level, or until the quest moves on, such a mission doesn't go first
     /// (2026-12-25: 24023's NPC 204408, out of reach, 286 times first in 3 h), and after
@@ -698,6 +720,7 @@ impl Brain {
             grind_deaths: Vec::new(),
             group_holds: HashMap::new(),
             out_of_reach: HashMap::new(),
+            no_way: HashMap::new(),
             level: 0,
             last_grind: None,
             under_geared: false,
@@ -1429,14 +1452,22 @@ impl Brain {
     pub fn hold_for_group(&mut self, quest: u32, helpers: usize, d: Duration) {
         self.hold(quest, "the way there is too dangerous", d);
         self.out_of_reach.insert(quest, (self.level, GEAR_GIVE_UPS));
-        self.group_holds.insert(quest, helpers);
+        // (one passing by ended the hold 21 s later, and alone again the way was refused again:
+        // 549's 24051, 2026-12-25. As many as that weren't enough either)
+        let most = self.group_holds.get(&quest).map_or(helpers, |(n, _)| helpers.max(*n));
+        self.group_holds.insert(quest, (most, Instant::now()));
     }
 
     pub fn more_helpers(&mut self, helpers: usize) {
-        let over: Vec<u32> = self.group_holds.iter().filter(|(_, n)| helpers > **n).map(|(q, _)| *q).collect();
+        let over: Vec<u32> = self
+            .group_holds
+            .iter()
+            .filter(|(q, (n, since))| helpers > *n && since.elapsed() >= GROUP_HOLD_MIN && self.holds.contains_key(*q))
+            .map(|(q, _)| *q)
+            .collect();
         for quest in over {
             debug!(quest, name = self.name(quest), helpers, "more of us now: the dangerous way again");
-            self.group_holds.remove(&quest);
+            self.group_holds.insert(quest, (helpers, Instant::now()));
             self.out_of_reach.remove(&quest);
             self.holds.remove(&quest);
             self.shelved.remove(&quest);
@@ -1474,6 +1505,11 @@ impl Brain {
 
     /// Whether we found no path to one of `quest`'s NPCs or monsters a while ago (`spot_unreachable`).
     fn no_way_lately(&self, quest: u32) -> bool {
+        // (monsters are walked to without naming one, so there is no bad spot: 14023 and 24022 went
+        // first 88 times in 69 min, 2026-12-25)
+        if self.no_way.get(&quest).is_some_and(|t| t.elapsed() < BAD_SPOT_FOR) {
+            return true;
+        }
         let Some(t) = self.data.quests.get(quest) else { return false };
         let s = &t.script;
         self.bad_spots.iter().filter(|(_, _, j)| j.at.elapsed() < BAD_SPOT_FOR).any(|(npc, ..)| {
@@ -1492,6 +1528,9 @@ impl Brain {
                 self.bad_grind.push((at, Instant::now()));
             }
             return;
+        }
+        if why == UNREACHABLE {
+            self.no_way.insert(quest, Instant::now());
         }
         // its one monster is dead and we stand where it comes back: hunting around here meanwhile
         // (2026-12-23: 24021's Deputy Lamipedon, one spot for 18 bots; two looks at the empty spot
@@ -1559,6 +1598,18 @@ impl Brain {
             .map(|t| t.id)
     }
 
+    /// A started quest of the server's `ReportToMany` past its last step: nobody has anything for it any
+    /// more, but it can be given up and taken again (1971, 2026-12-25: a SETPRO at the last NPC).
+    pub fn quest_past_its_end(&self, world: &World) -> Option<u32> {
+        world
+            .quests
+            .values()
+            .filter(|q| q.status == quest_status::START)
+            .filter_map(|q| self.data.quests.get(q.quest_id).map(|t| (q, t)))
+            .find(|(q, t)| t.script.kind == "report_to_many" && !t.cannot_giveup && t.script.max_step.is_some_and(|last| q.var(0) > last))
+            .map(|(q, _)| q.quest_id)
+    }
+
     /// A quest update, `before` being what we had of the quest until then: progress ends its
     /// shelving and forgets its failures. A step back does neither (2026-12-23: 18602 was shelved in
     /// Kromede's Trial, left, and put back to step 0 by the server for leaving; that counted as
@@ -1574,6 +1625,7 @@ impl Brain {
         self.failures.remove(&q.quest_id);
         self.shelved.remove(&q.quest_id);
         self.out_of_reach.remove(&q.quest_id);
+        self.no_way.remove(&q.quest_id);
     }
 
     /// A talk with `npc` advanced the quest.
@@ -1620,6 +1672,14 @@ impl Brain {
     pub fn npc_useless(&mut self, world: &World, quest: u32, npc: u32) {
         // (no path to its last spot a moment ago: that says nothing about the talk)
         let unreached = self.bad_spots.iter().any(|(n, _, j)| *n == npc && j.at.elapsed() < JUST_NOW && j.holds(world));
+        // (the one this step is about: the mission waits with those out of reach from now on, not only
+        // once it is shelved, 42 min later for 501's 24023, 2026-12-25)
+        let steps_own = self.data.quests.get(quest).zip(world.quest(quest)).is_some_and(|(t, q)| {
+            q.status == quest_status::START && t.script.npc_vars.iter().any(|(n, vars)| *n == npc && vars.iter().any(|&v| q.at_step(v)))
+        });
+        if unreached && steps_own {
+            self.out_of_reach.entry(quest).or_insert((self.level, 0));
+        }
         let a = self.attempts_of(world, quest);
         if unreached {
             a.unreached.retain(|(_, j)| j.at.elapsed() < BAD_SPOT_FOR);
@@ -1843,6 +1903,7 @@ impl Brain {
     /// spots, NPCs given up on and shelved quests.
     pub fn forget_unreachable(&mut self) {
         self.bad_spots.clear();
+        self.no_way.clear();
         self.out_of_reach.clear();
         self.shelved.clear();
         self.failures.clear();
@@ -2600,10 +2661,13 @@ impl Brain {
             secs += self.leg(world, pace, &mut from, end);
         }
         let ledger = self.ledger.lock().unwrap();
-        if entry.is_none() {
-            if let Some(measured) = ledger.secs(quest) {
-                secs = measured;
-            }
+        if let Some(measured) = ledger.secs(quest) {
+            // (under way: the part still ahead, at least; 1469 was rated at 864 s against a median of
+            // 3050 and drove the groups for 262 bot-minutes, 2026-12-25)
+            secs = match entry {
+                None => measured,
+                Some(q) => secs.max(measured * share_left(t, q)),
+            };
         }
         if ledger.hopeless(quest) || t.is_campaign() && self.out_of_reach.contains_key(&quest) {
             gain *= 0.25;
@@ -2765,6 +2829,13 @@ impl Brain {
         let data = self.data.clone();
         let t = data.quests.get(q.quest_id)?;
         let s = &t.script;
+        // (2333's giver, talked to without the filled bucket, wasn't tried again with it)
+        if self.collect_done(world, q.quest_id) {
+            let a = self.attempts(q);
+            if !std::mem::replace(&mut a.had_all, true) {
+                a.tried_npcs.clear();
+            }
+        }
         let (tried, talked, reported, visited, used_items, rings_done, ridden, cast) = {
             let a = self.attempts(q);
             (a.skip(world), a.tried_npcs.clone(), a.reported, a.visited.clone(), a.used_items.clone(), a.rings, a.windstreams.clone(), a.skills.clone())
@@ -2780,7 +2851,8 @@ impl Brain {
                 // one step past: the last check moved it on (`var + 1`), and an NPC whose dialog
                 // checks no step may take it from there, the giver first (2501 at 3, 2026-12-14:
                 // shelved an hour each time with only the hand-in left)
-                if var0 == last + 1 {
+                // (`ReportToMany` answers nobody there: `quest_past_its_end`)
+                if var0 == last + 1 && s.kind != "report_to_many" {
                     let open = |npcs: &[u32]| -> Vec<u32> { npcs.iter().copied().filter(|n| !s.npc_vars.iter().any(|(m, _)| m == n)).collect() };
                     if let Some(npc) = self.nearest_npc(world, &[&open(&s.start_npcs), &open(&s.end_npcs), &open(&s.talk_npcs)], &tried) {
                         return Some(Task::Talk { quest, npc, accept: false });
@@ -2794,6 +2866,26 @@ impl Brain {
                 info!(quest, name = %t.name, "gathering beyond our skill: leaving the quest alone");
                 self.shelve_for(quest, "gathering beyond our skill", SHELVE_LONG, true);
                 return None;
+            }
+        }
+
+        if q.status == quest_status::START && NOT_YET.contains(&quest) {
+            // (not a gear quest either; no give-up: it isn't the quest's fault)
+            self.shelve_for(quest, "we can't finish it yet", SHELVE_LONG, false);
+            self.out_of_reach.insert(quest, (self.level, GEAR_GIVE_UPS));
+            return None;
+        }
+        if q.status == quest_status::START && self.item_lost(world, q, s) {
+            tracing::warn!(quest, name = %t.name, var = var0, "the item of this step is gone: needs a GM (//quest <name> <id> set START <step> 0)");
+            self.shelve_for(quest, "the item of this step is gone", SHELVE_LONG, true);
+            return None;
+        }
+        // the step that only entering a map moves on (14016 and 24016 at 1): there first
+        if q.status == quest_status::START {
+            if let Some(&(map, _)) = s.enter_vars.iter().find(|&&(map, var)| map != world.world_id && q.at_step(var)) {
+                if let Some((npc, hop)) = self.route(world, &[map]) {
+                    return Some(Task::Travel { quest, npc, hop });
+                }
             }
         }
 
@@ -2840,6 +2932,21 @@ impl Brain {
             }
             let mut droppers: Vec<u32> =
                 t.drops.iter().filter(|d| d.item == item && d.step.is_none_or(|st| st == var0)).map(|d| d.npc).collect();
+            // handed over in a talk at this step, whatever the drop list says (14052's four NPCs are in
+            // it: bots went to kill them, 2026-12-25)
+            let givers: Vec<u32> = s
+                .item_buttons
+                .iter()
+                .filter(|(npc, _, i, vars)| *i == item && if vars.is_empty() { droppers.contains(npc) } else { vars.iter().any(|&v| q.at_step(v)) })
+                .map(|(npc, ..)| *npc)
+                .collect();
+            if !givers.is_empty() {
+                objectives_done = false;
+                if let Some(npc) = self.nearest_npc(world, &[&givers], &tried) {
+                    return Some(Task::Talk { quest, npc, accept: false });
+                }
+                continue;
+            }
             let gathered = t.drops.iter().all(|d| d.item != item);
             if gathered {
                 // not a quest drop: gathered (ore, plants) when something yields it, else bought
@@ -2855,6 +2962,16 @@ impl Brain {
                                 Some(task) => return Some(task),
                                 None => continue,
                             }
+                        }
+                        // made by using another item, which a monster drops (2333's bucket)
+                        let tools: Vec<u32> = t
+                            .drops
+                            .iter()
+                            .filter(|d| s.use_items.contains(&d.item) && world.item_count(d.item) == 0 && d.step.is_none_or(|st| st == var0))
+                            .map(|d| d.npc)
+                            .collect();
+                        if self.located(world, &tools) {
+                            return Some(collect_task(&data.quests, quest, tools, false));
                         }
                         continue; // handed out by the quest itself, or a reward of another quest
                     }
@@ -2885,6 +3002,12 @@ impl Brain {
         // (for talks only: the giver may also sell what the quest wants)
         let mut tried = tried;
         tried.extend(self.idle_npcs(world, t, q, &hinted, &talked));
+        // (with everything there, not back to those who only handed it over: 14052's four)
+        if self.collect_done(world, quest) {
+            let gave = |n: u32, b: u16| s.item_buttons.iter().any(|(m, a, item, _)| *m == n && *a == b && t.collect.iter().any(|(i, _)| i == item));
+            let now = |n: u32| s.button_vars.iter().filter(move |(m, _, vars)| *m == n && vars.iter().any(|&v| q.at_step(v)));
+            tried.extend(hinted.iter().copied().filter(|&n| now(n).next().is_some() && now(n).all(|(_, b, _)| gave(n, *b))));
+        }
 
         // NPCs the handler checks at this step; holding all the items to bring, the people come
         // before quest objects (which would only produce the items again)
@@ -2907,13 +3030,16 @@ impl Brain {
             }
         }
         // quest items to use (in their zone, if the handler has one)
-        let usable: Vec<u32> = s.use_items.iter().chain(&t.work_items).copied().filter(|i| world.item_count(*i) > 0 && !used_items.contains(i)).collect();
+        // (a work item only when using it does something: 1971's was "used" 21 times, 2026-12-25)
+        let works = |i: &u32| data.items.get(*i).is_none_or(|t| t.use_skill.is_some() || t.use_area.is_some());
+        let work_items = t.work_items.iter().filter(|i| works(i));
+        let usable: Vec<u32> = s.use_items.iter().chain(work_items).copied().filter(|i| world.item_count(*i) > 0 && !used_items.contains(i)).collect();
         if let Some(&item) = usable.first() {
             if let Some(task) = self.zone_task(world, quest, s, &visited) {
                 return Some(task);
             }
             // the item works only in its zone (`isInsideItemUseZone`): walk in first
-            if let Some((zone, z)) = self.use_zone(world, s) {
+            if let Some((zone, z)) = self.use_zone(world, s, item) {
                 let center = Position { x: z.x, y: z.y, z: z.z, heading: 0 };
                 if world.position.distance_2d(&center) > USE_ZONE_NEAR {
                     return Some(Task::Visit { quest, zone, at: center });
@@ -3001,6 +3127,13 @@ impl Brain {
     /// the Abyss for Dactyl, whom step 2 had already been told to, 19 min each way.
     fn idle_npcs(&self, world: &World, t: &QuestTemplate, q: &QuestEntry, hinted: &[u32], talked: &[u32]) -> Vec<u32> {
         let s = &t.script;
+        let acts = |n: u32| hinted.contains(&n) || s.npc_actions.iter().any(|(m, _)| *m == n);
+        // kills still to make: the giver has nothing to say before (1470's Hannet, 2026-12-25: about 20
+        // bots went back to him again and again, their target Kromede in a temple they had no way into)
+        let to_kill = t.kills.iter().any(|k| k.counts_now(t.data_driven, q.var(0)) && k.left(q.vars) > 0) || s.events.iter().any(|e| e == "OnKillRanked");
+        if s.kind == "java" && to_kill {
+            return s.start_npcs.iter().chain(&s.end_npcs).copied().filter(|&n| !acts(n)).collect();
+        }
         match s.kind.as_str() {
             "report_to" | "monster_hunt" | "item_collecting" if !s.end_npcs.is_empty() => {
                 let to_kill = s.kind == "monster_hunt" && t.kills.iter().any(|k| !(t.data_driven && k.step < q.var(0)) && k.left(q.vars) > 0);
@@ -3013,16 +3146,31 @@ impl Brain {
                 let acts_now = |n: u32| {
                     s.button_vars.iter().any(|(m, _, vars)| *m == n && vars.iter().any(|&step| q.at_step(step))) || s.counter_npcs.iter().any(|&(m, ..)| m == n)
                 };
-                s.talk_npcs.iter().copied().filter(|&n| !hinted.contains(&n) && (checks(n) || s.start_npcs.contains(&n)) && !acts_now(n)).collect()
+                s.talk_npcs.iter().copied().filter(|&n| !hinted.contains(&n) && (checks(n) || s.start_npcs.contains(&n) || s.reward_npcs.contains(&n) && !acts(n)) && !acts_now(n)).collect()
             }
             _ => Vec::new(),
         }
     }
 
+    /// The step wants an item used that an earlier step's button handed over, and we have none (24052: bots
+    /// pressed on without it). Nobody gives it again.
+    fn item_lost(&self, world: &World, q: &QuestEntry, s: &aion_data::QuestScript) -> bool {
+        // (used up already, or the step has more to it than the item: not lost)
+        let used = self.attempts.get(&q.quest_id).is_some_and(|a| a.key == attempts_key(q) && !a.used_items.is_empty());
+        if used || !s.kill_npcs.is_empty() || !s.zones.is_empty() || self.data.quests.get(q.quest_id).is_some_and(|t| !t.kills.is_empty()) {
+            return false;
+        }
+        let step = q.var(0);
+        let held = s.use_items.iter().any(|&i| world.item_count(i) > 0);
+        let named = s.npc_vars.iter().any(|(_, v)| v.iter().any(|&v| q.at_step(v)));
+        !held && !named && s.item_buttons.iter().any(|(_, _, item, vars)| s.use_items.contains(item) && !vars.is_empty() && vars.iter().all(|&v| v + 1 == step))
+    }
+
     /// The zone on this map the quest's items have to be used in, by the name prefix the handler
-    /// gives (`MapRegion.isInsideItemUseZone` matches names starting with it).
-    fn use_zone(&self, world: &World, s: &aion_data::QuestScript) -> Option<(String, aion_data::ZoneCenter)> {
-        s.use_zones.iter().find_map(|prefix| {
+    /// gives (`MapRegion.isInsideItemUseZone` matches names starting with it), or the item itself.
+    fn use_zone(&self, world: &World, s: &aion_data::QuestScript, item: u32) -> Option<(String, aion_data::ZoneCenter)> {
+        let own = self.data.items.get(item).and_then(|t| t.use_area.as_ref());
+        s.use_zones.iter().chain(own).find_map(|prefix| {
             self.data.quests.zones.iter().find(|(name, z)| z.map_id == world.world_id && name.starts_with(prefix.as_str())).map(|(n, z)| (n.clone(), *z))
         })
     }
@@ -3032,6 +3180,19 @@ impl Brain {
             let z = self.data.quests.zones.get(zone).filter(|z| z.map_id == world.world_id)?;
             Some(Task::Visit { quest, zone: zone.clone(), at: Position { x: z.x, y: z.y, z: z.z, heading: 0 } })
         })
+    }
+}
+
+/// How much of a started quest is still ahead (0-1): by its handler's steps, else by its kills.
+fn share_left(t: &QuestTemplate, q: &QuestEntry) -> f64 {
+    if q.status == quest_status::REWARD {
+        return 0.0;
+    }
+    let total: u32 = t.kills.iter().map(|k| k.count as u32).sum();
+    match t.script.max_step {
+        Some(last) if last > 0 => (1.0 - q.var(0) as f64 / (last as f64 + 1.0)).max(0.0),
+        _ if total > 0 => t.kills.iter().map(|k| k.left(q.vars) as u32).sum::<u32>() as f64 / total as f64,
+        _ => 1.0,
     }
 }
 
@@ -3062,11 +3223,6 @@ fn map_levels(data: &GameData) -> HashMap<u32, u8> {
 }
 
 /// What we have of `quest`, for start conditions.
-/// Every quest we have a state for, as start conditions see it (`progress`), for `coord::QuestView`.
-pub fn quest_progress(world: &World) -> HashMap<u32, QuestProgress> {
-    world.completed.keys().chain(world.quests.keys()).map(|&q| (q, progress(world, q))).collect()
-}
-
 fn progress(world: &World, quest: u32) -> QuestProgress {
     if world.is_completed(quest) {
         return QuestProgress::Complete;
@@ -3384,8 +3540,15 @@ fn is_reward_page(page: u16) -> bool {
     matches!(page, 5..=8 | 45..=50)
 }
 
+/// Page 1003: the acknowledgement of an accept, but some handlers also show it to a started quest
+/// as the page of its first step (1393, 2367, …), with that step's buttons on it.
+const ACCEPTED_PAGE: u16 = 1003;
+
 /// Step n of a `SELECTn` page family (SELECT1 = 1011, SELECT1_1 = 1012, …, SELECT10 = 4080).
 fn step_of(page: u16) -> Option<u16> {
+    if page == ACCEPTED_PAGE {
+        return Some(1);
+    }
     (act::SELECT1..act::SELECT1 + 10 * act::SELECT_STEP).contains(&page).then(|| (page - act::SELECT1) / act::SELECT_STEP + 1)
 }
 
@@ -3410,7 +3573,7 @@ fn candidates(page: u16, status: u8) -> Vec<u16> {
     }
     v.extend((0..8).map(|i| act::SETPRO1 + i));
     if step.is_some() {
-        v.push(page + 1); // read on (SELECTn_1)
+        v.push(page.max(act::SELECT1) + 1); // read on (SELECTn_1; from page 1003 too)
     }
     let mut seen = Vec::new();
     v.retain(|a| {
@@ -3455,6 +3618,10 @@ pub struct TalkRun {
     /// Every button the handler takes for this NPC at any var (`QuestScript::npc_actions`): tried
     /// right after the ones for our var, before guesses.
     pub actions: Vec<u16>,
+    /// Buttons that hand over an item we hold none of: before the ones that move the quest on.
+    item_buttons: Vec<u16>,
+    /// The last step of a `report_to_many` quest: no SETPRO.
+    last_step: bool,
 }
 
 /// What a talk needs to know about its quest (the caller works it out from game data and our
@@ -3470,6 +3637,11 @@ pub struct QuestTalk {
     pub reward_index: u16,
     pub avoid: Vec<u16>,
     pub actions: Vec<u16>,
+    /// Buttons of this NPC that hand over an item we hold none of, at the quest's vars now.
+    pub item_buttons: Vec<u16>,
+    /// A `report_to_many` quest at its last NPC: the server takes any SETPRO there past the last
+    /// step, where nothing handles the quest any more (1971).
+    pub last_step: bool,
 }
 
 impl TalkRun {
@@ -3496,6 +3668,8 @@ impl TalkRun {
             reward_index: 0,
             avoid: Vec::new(),
             actions: Vec::new(),
+            item_buttons: Vec::new(),
+            last_step: false,
         };
         (run, cm::show_dialog(object_id))
     }
@@ -3510,6 +3684,8 @@ impl TalkRun {
         self.reward_index = t.reward_index;
         self.avoid = t.avoid;
         self.actions = t.actions;
+        self.item_buttons = t.item_buttons;
+        self.last_step = t.last_step;
     }
 
     /// Whether page `d` is about another of our quests than the one we came for (the NPC shows
@@ -3569,6 +3745,30 @@ impl TalkRun {
             first.extend(rest);
             first.append(&mut last);
             order = first;
+            // an item this NPC hands over before the buttons that move the quest on: they do it
+            // without the item too, and the NPC gives it at this step only (24052: SELECT1_2, then
+            // SETPRO1). The page must offer the button: a sub-page of its own step; a SETPRO known
+            // to be for this var or, with no var known, one next to the page's step
+            let offers = |a: &u16| match step_of(*a) {
+                Some(k) => Some(k) == page_step && !at(a, false),
+                None if (act::SETPRO1..=act::SETPRO1 + 255).contains(a) => {
+                    at(a, true) || (!at(a, false) && page_step.is_none_or(|k| (*a - act::SETPRO1 + 1).abs_diff(k) <= 1))
+                }
+                None => false, // (an item check takes what we were to bring: `has_items` tells when)
+            };
+            let gives: Vec<u16> = self.item_buttons.iter().copied().filter(offers).collect();
+            order.retain(|a| !gives.contains(a));
+            order.splice(0..0, gives);
+            // SETPRO10, 20, 30: ways to choose from. Once one was taken not another too (2303 stays
+            // on a page after it, and SETPRO20 would still swap the reward)
+            const WAYS: [u16; 3] = [act::SETPRO1 + 9, act::SETPRO1 + 19, act::SETPRO1 + 29];
+            if self.progressed && self.sent.iter().any(|a| WAYS.contains(a)) {
+                order.retain(|a| !WAYS.contains(a));
+            }
+            // `ReportToMany` at its last NPC: SETPRO1-12 all step past the end, for good
+            if self.last_step {
+                order.retain(|a| !(act::SETPRO1..act::SETPRO1 + 255).contains(a));
+            }
             // holding everything to bring: the item check before anything else (24014's handler
             // also takes SETPRO3 at that var, into a step nothing handles)
             if self.has_items {
@@ -3593,8 +3793,15 @@ impl TalkRun {
             self.switch_quest(d.quest_id, QuestTalk::default());
         }
         let echo = self.last.is_some_and(|(a, _)| a == d.page);
+        // the page answers "tell me about the quest" (or greeted us with it: 2303), not a button of
+        // the quest such as an accept
+        let opening = self.last.map_or(self.sent.is_empty(), |(a, _)| a == act::QUEST_SELECT);
         self.last = None;
         let st = status(self.quest);
+        debug!(quest = self.quest, npc = self.npc, page = d.page, status = st, "dialog page");
+        // page 1003 at a started quest's step (1393, 2367, …): an ordinary page, if the handler has
+        // buttons for this NPC
+        let step_page = d.page == ACCEPTED_PAGE && opening && st == quest_status::START && !(self.actions.is_empty() && self.buttons.is_empty());
         match d.page {
             0 => TalkStep::Done,
             // quest list / greeting: pick our quest
@@ -3633,7 +3840,7 @@ impl TalkRun {
                 self.send(action, 1)
             }
             // accept/refuse acknowledgements
-            1003 | 1004 => TalkStep::Done,
+            ACCEPTED_PAGE | 1004 if !step_page => TalkStep::Done,
             // QUEST_SELECT echoed: this NPC has nothing for the quest
             p if echo && (p == act::QUEST_SELECT || self.page == 10) => TalkStep::Done,
             _ if echo => self.next(st),
@@ -5165,6 +5372,7 @@ mod tests {
                     use_skill: None,
                     use_delay_ms: 0,
                     use_delay_id: 0,
+                    use_area: None,
                     stigma: None,
                     extra_inventory: None,
                     coin_price: None,
@@ -5533,6 +5741,8 @@ mod tests {
         brain.hold_for_group(81, 1, SHELVE_LONG);
         again(&mut brain);
         assert_eq!(quest(&mut brain, &world), None);
+        brain.hold_for_group(81, 1, SHELVE_LONG);
+        brain.group_holds.get_mut(&81).unwrap().1 -= GROUP_HOLD_MIN;
         brain.more_helpers(2);
         assert_eq!(quest(&mut brain, &world), Some(81));
         brain.hold_for_group(81, 1, SHELVE_LONG);
@@ -5684,14 +5894,113 @@ mod tests {
         assert!(data.quests.quests[&1006].script.lure.is_none());
     }
 
+    /// The quests that got nowhere on 2026-12-25 (TODO 61), at the steps where they were stuck.
+    #[test]
+    fn stuck_steps_with_server_data() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let at = |quest: u32, var: u32| QuestEntry { quest_id: quest, status: quest_status::START, vars: var };
+        let setup = |race: Race, map: u32, near: u32, level: u16| {
+            let brain = Brain::new(data.clone(), QuestFocus::Fastest, race, 1);
+            let spot = *data.quests.spots(near, map).next().unwrap();
+            let mut world = World::new(1, map, Position { x: spot.x, y: spot.y, z: spot.z, heading: 0 });
+            world.stats.level = level;
+            (brain, world)
+        };
+        // 14052: the four hand their items over in a talk, whatever the drop list says; then the one who takes them
+        let (mut brain, mut world) = setup(Race::Elyos, 210040000, 204628, 42);
+        for (k, (npc, item)) in [(204628, 182215340), (204627, 182215341), (204626, 182215342), (204622, 182215343)].into_iter().enumerate() {
+            let task = brain.active_task(&world, &at(14052, 2));
+            assert!(matches!(task, Some(Task::Talk { npc: n, .. }) if n == npc), "{task:?}");
+            world.inventory.insert(k as u32 + 1, (item, 1));
+        }
+        let task = brain.active_task(&world, &at(14052, 2));
+        assert!(matches!(task, Some(Task::Talk { npc: 204625, .. })), "{task:?}");
+        // 1470: Kromede can't be got at (no party for the temple): not to the giver
+        let (mut brain, world) = setup(Race::Elyos, 210020000, 790004, 33);
+        assert_eq!(brain.active_task(&world, &at(1470, 0)), None);
+        // 2333: the bucket from its monster, filled in its zone
+        let (mut brain, mut world) = setup(Race::Asmodian, 220020000, 798084, 30);
+        brain.attempts(&at(2333, 0)).tried_npcs.push(798084);
+        let task = brain.active_task(&world, &at(2333, 0));
+        assert!(matches!(&task, Some(Task::Kill { npcs, .. }) if npcs == &[212420]), "{task:?}");
+        world.inventory.insert(1, (182204130, 1));
+        let task = brain.active_task(&world, &at(2333, 0));
+        assert!(matches!(&task, Some(Task::Visit { zone, .. }) if zone.starts_with("DF2_ITEMUSEAREA_Q2333")), "{task:?}");
+        world.inventory.insert(2, (182204131, 1));
+        let task = brain.active_task(&world, &at(2333, 0));
+        assert!(matches!(task, Some(Task::Talk { npc: 798084, .. })), "{task:?}");
+        // 24016 at 1: into the map that moves it on, not to its NPCs
+        let (mut brain, mut world) = setup(Race::Asmodian, 220030000, 203557, 20);
+        world.quests.insert(24016, at(24016, 1));
+        assert_eq!(brain.data.quests.get(24016).unwrap().script.enter_vars, vec![(320030000, 1)]);
+        let task = brain.active_task(&world, &at(24016, 1));
+        assert!(matches!(task, Some(Task::Travel { quest: 24016, .. })), "{task:?}");
+        // 24023: left alone, but handed in
+        let (mut brain, world) = setup(Race::Asmodian, 220020000, 204372, 32);
+        assert_eq!(brain.active_task(&world, &at(24023, 1)), None);
+        assert!(brain.shelved(24023) && brain.out_of_reach.contains_key(&24023));
+        let done = QuestEntry { status: quest_status::REWARD, ..at(24023, 3) };
+        let task = brain.active_task(&world, &done);
+        assert!(matches!(task, Some(Task::Talk { npc: 204372, .. })), "{task:?}");
+        // 24052 at 1 without the item: held, nobody gives it again
+        let (mut brain, world) = setup(Race::Asmodian, 220040000, 204753, 42);
+        assert_eq!(brain.active_task(&world, &at(24052, 1)), None);
+        assert!(brain.shelved(24052));
+        // 1971 past its last step
+        let (brain, mut world) = setup(Race::Elyos, 110010000, 203812, 33);
+        world.quests.insert(1971, at(1971, 1));
+        assert_eq!(brain.quest_past_its_end(&world), None);
+        world.quests.insert(1971, at(1971, 2));
+        assert_eq!(brain.quest_past_its_end(&world), Some(1971));
+    }
+
+    /// Monsters without a way: the mission stops going first too, though no NPC was named.
+    #[test]
+    fn a_mission_whose_monsters_are_out_of_reach_does_not_go_first() {
+        let (mut brain, mut world) = leveling();
+        brain.set_pace(SLOW);
+        world.stats.level = 12;
+        world.quests.insert(60, started(60));
+        assert_eq!(brain.next_task(&world).map(|t| t.quest()), Some(60));
+        for _ in 0..MAX_FAILURES {
+            brain.failed(60, UNREACHABLE);
+        }
+        brain.shelved.clear();
+        assert_eq!(brain.next_task(&world).map(|t| t.quest()), Some(51));
+    }
+
+    /// A quest under way isn't rated better than what it was measured to take.
+    #[test]
+    fn started_quests_take_their_measured_time() {
+        let mut t = QuestTemplate::new(1);
+        assert_eq!(share_left(&t, &started(1)), 1.0);
+        t.script.max_step = Some(3);
+        let q = |vars, status| QuestEntry { quest_id: 1, status, vars };
+        assert_eq!(share_left(&t, &q(2, quest_status::START)), 0.5);
+        assert_eq!(share_left(&t, &q(2, quest_status::REWARD)), 0.0);
+    }
+
     /// A dangerous mission waits for more members, not for the clock.
     #[test]
     fn dangerous_missions_wait_for_the_group() {
         let (mut brain, _) = leveling();
         brain.hold_for_group(60, 1, SHELVE_LONG);
+        let later = |b: &mut Brain| b.group_holds.get_mut(&60).unwrap().1 -= GROUP_HOLD_MIN;
+        // somebody passing by just then
+        brain.more_helpers(2);
+        assert!(brain.shelved(60));
+        later(&mut brain);
         brain.more_helpers(1);
         assert!(brain.shelved(60));
         brain.more_helpers(2);
+        assert!(!brain.shelved(60));
+        // two weren't enough: refused again, it takes three
+        brain.hold_for_group(60, 0, SHELVE_LONG);
+        later(&mut brain);
+        brain.more_helpers(2);
+        assert!(brain.shelved(60));
+        brain.more_helpers(3);
         assert!(!brain.shelved(60));
     }
 
@@ -5983,5 +6292,107 @@ mod tests {
             let n = data.quests.quests.values().filter(|q| q.script.resets_on_relog()).count();
             assert!((10..=30).contains(&n), "{n} quests reset on a relog");
         }
+    }
+
+    /// Selects `quest` from the NPC's list with what `t` knows, on the way to its first page.
+    fn talk_opened(quest: u32, t: QuestTalk) -> TalkRun {
+        let (mut run, _) = TalkRun::start(7, 1, quest, 0, vec![], 0);
+        run.set_quest_talk(t);
+        let s = run.on_page(Dialog { object_id: 7, page: 10, quest_id: 0 }, &|_| quest_status::START);
+        assert_eq!(action_of(&s), act::QUEST_SELECT);
+        run
+    }
+
+    /// 1393 (New Flight Path) shows page 1003 at its first step: SETPRO1 there starts the flight.
+    #[test]
+    fn page_1003_of_a_started_quest_is_a_step() {
+        let st = |_| quest_status::START;
+        let page = |page, quest_id| Dialog { object_id: 7, page, quest_id };
+        let mut run = talk_opened(1393, QuestTalk { actions: vec![act::SETPRO1], ..Default::default() });
+        assert_eq!(action_of(&run.on_page(page(1003, 1393), &st)), act::SETPRO1);
+        // no button of the handler here: nothing to press
+        let mut run = talk_opened(1393, QuestTalk::default());
+        assert_eq!(run.on_page(page(1003, 1393), &st), TalkStep::Done);
+        // 2367: SELECT1_1 hands over the box, then SETPRO10 takes that way
+        let ways = vec![1012, 1097, act::SETPRO1 + 9, act::SETPRO1 + 19];
+        let mut run = talk_opened(2367, QuestTalk { actions: ways, item_buttons: vec![1012], ..Default::default() });
+        assert_eq!(action_of(&run.on_page(page(1003, 2367), &st)), 1012);
+        // 2303 greets us with the page and stays on another after SETPRO10: never SETPRO20 too
+        let ways = vec![act::SETPRO1 + 9, act::SETPRO1 + 19];
+        let (mut run, _) = TalkRun::start(7, 798082, 2303, 0, vec![], 0);
+        run.set_quest_talk(QuestTalk { actions: ways, ..Default::default() });
+        assert_eq!(action_of(&run.on_page(page(1003, 2303), &st)), act::SETPRO1 + 9);
+        run.on_quest(&QuestEntry { quest_id: 2303, status: quest_status::START, vars: 11 });
+        let mut s = run.on_page(page(1012, 2303), &st);
+        while s != TalkStep::Done {
+            assert_ne!(action_of(&s), act::SETPRO1 + 19);
+            s = run.on_page(page(action_of(&s), 2303), &st);
+        }
+    }
+
+    /// After an accept page 1003 is only the acknowledgement, whatever buttons the NPC has.
+    #[test]
+    fn page_1003_after_an_accept_ends_the_talk() {
+        let page = |page| Dialog { object_id: 7, page, quest_id: 1393 };
+        let (mut run, _) = TalkRun::start(7, 204041, 1393, 0, vec![], 0);
+        run.set_quest_talk(QuestTalk { actions: vec![act::SETPRO1], ..Default::default() });
+        let s = run.on_page(page(1011), &|_| quest_status::NONE);
+        assert_eq!(action_of(&s), act::QUEST_ACCEPT_1);
+        run.on_quest(&QuestEntry { quest_id: 1393, status: quest_status::START, vars: 0 });
+        assert_eq!(run.on_page(page(1003), &|_| quest_status::START), TalkStep::Done);
+    }
+
+    /// 24052 (A Frozen City): SELECT1_2 hands over the item, SETPRO1 moves on without it too.
+    #[test]
+    fn item_button_before_the_step_button() {
+        let st = |_| quest_status::START;
+        let page = |page, quest_id| Dialog { object_id: 7, page, quest_id };
+        let talk = |item_buttons: Vec<u16>| QuestTalk {
+            buttons: vec![(1097, vec![0]), (act::SETPRO1, vec![0])],
+            actions: vec![1012, 1097, act::SETPRO1],
+            item_buttons,
+            ..Default::default()
+        };
+        let mut run = talk_opened(24052, talk(vec![1097]));
+        assert_eq!(action_of(&run.on_page(page(1011, 24052), &st)), 1097);
+        run.on_item();
+        assert_eq!(action_of(&run.on_page(page(1097, 24052), &st)), act::SETPRO1);
+        // we hold it already
+        let mut run = talk_opened(24052, talk(vec![]));
+        assert_eq!(action_of(&run.on_page(page(1011, 24052), &st)), act::SETPRO1);
+        // not from another step's page
+        let mut run = talk_opened(24052, QuestTalk { actions: vec![1097], item_buttons: vec![1097], ..Default::default() });
+        assert_eq!(action_of(&run.on_page(page(1352, 24052), &st)), act::SETPRO1 + 1);
+        // 24023, 204408 at var 1: SETPRO2 gives the item and moves on in one
+        let t = QuestTalk {
+            buttons: vec![(act::CHECK_USER_HAS_QUEST_ITEM, vec![3]), (act::SETPRO1 + 1, vec![1])],
+            var: 1,
+            actions: vec![1354, act::CHECK_USER_HAS_QUEST_ITEM, act::SETPRO1 + 1],
+            item_buttons: vec![act::SETPRO1 + 1],
+            ..Default::default()
+        };
+        let mut run = talk_opened(24023, t);
+        assert_eq!(action_of(&run.on_page(page(1352, 24023), &st)), act::SETPRO1 + 1);
+    }
+
+    /// 1971 (`report_to_many`): a SETPRO at the last NPC steps past the end, where the quest is stuck.
+    #[test]
+    fn last_step_of_report_to_many_takes_no_setpro() {
+        let st = |_| quest_status::START;
+        let page = |page| Dialog { object_id: 7, page, quest_id: 1971 };
+        // (2375, or 10002 for data-driven quests)
+        for last_page in [2375, 10002] {
+            let mut run = talk_opened(1971, QuestTalk { var: 1, last_step: true, ..Default::default() });
+            let mut s = run.on_page(page(last_page), &st);
+            assert_eq!(action_of(&s), act::SELECT_QUEST_REWARD);
+            while s != TalkStep::Done {
+                let a = action_of(&s);
+                assert!(!(act::SETPRO1..act::SETPRO1 + 255).contains(&a), "pressed {a}");
+                s = run.on_page(page(a), &st);
+            }
+        }
+        // an earlier step: its SETPRO as ever
+        let mut run = talk_opened(1971, QuestTalk::default());
+        assert_eq!(action_of(&run.on_page(page(1352), &st)), act::SETPRO1 + 1);
     }
 }

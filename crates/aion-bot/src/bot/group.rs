@@ -41,14 +41,14 @@
 //! and the server starts it (`PlayerController.onDialogSelect`, within 100 m). The group then
 //! has the same quests and the coordinator's driver advances them for everyone.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use aion_client::combat::{Choice, Refusal, SkillTarget, Wound, PARTY_HEAL_RANGE};
 use aion_client::{ClientError, Session, WorldEvent};
 use aion_proto::game::cm::{self, find_group};
-use aion_proto::game::sm::{Application, Recruitment};
-use aion_data::{QuestRace, QuestTemplate};
+use aion_proto::game::sm::{Application, QuestEntry, Recruitment};
+use aion_data::QuestRace;
 use aion_proto::game::types::{Position, Race};
 use rand::Rng;
 use tracing::{debug, info, warn};
@@ -837,7 +837,8 @@ pub(super) struct GroupPlan {
     /// Walking to a take-off point after the player leading us: where the flight goes, and where
     /// they were then.
     take_off_for: Option<(Position, Position)>,
-    /// This turn: our own quests stay on this map (the leader's, out of reach).
+    /// Our own quests stay on this map (the leader's, out of reach): as the last turn that got to
+    /// decide it left it.
     stay: Option<u32>,
     deaths: Vec<Instant>,
     /// Our recruitment is up since (solo), or we keep one up as leader.
@@ -1432,9 +1433,11 @@ impl Bot<'_> {
     }
 
     /// In a group: who drives our quests now, and what we do this turn. (Our own quests stay
-    /// on this map only when this turn says so: `GroupPlan::stay`.)
+    /// on this map as long as the turns that decide it say so: `GroupPlan::stay`.)
     pub(super) fn group_turn(&mut self, s: &Session) -> Result<GroupTurn, ClientError> {
-        self.group_plan.stay = None;
+        // (on another map now: that stay is over)
+        let here = self.world.world_id;
+        self.group_plan.stay = self.group_plan.stay.filter(|m| *m == here);
         let turn = self.group_turn_inner(s);
         self.set_stay(self.group_plan.stay);
         turn
@@ -1449,8 +1452,11 @@ impl Bot<'_> {
             )
         }) else {
             self.guide = None;
+            self.group_plan.stay = None;
             return Ok(GroupTurn::Free);
         };
+        // (a rest decides nothing: the stay goes on. 2026-12-25: every rest ended it, and with it what
+        // was shelved for it, so the next turn chose a quest elsewhere and then one here again)
         if self.early_rest_step(s)? {
             return Ok(GroupTurn::Busy);
         }
@@ -1471,6 +1477,8 @@ impl Bot<'_> {
             want.as_ref().is_some_and(|w| w.solo) || self.in_solo_instance(self.world.world_id);
         self.group_plan.has_goal = want.is_some();
         COORD.post(gid, me, want);
+        // from here on the turn decides (our goal above was still chosen with the last stay)
+        self.group_plan.stay = None;
         // (errands come before the group's turn: whatever we were off for is done, or waits)
         if self.group_plan.chase.own.is_none() {
             COORD.set_aside(gid, me, None);
@@ -1586,8 +1594,9 @@ impl Bot<'_> {
         Ok(turn)
     }
 
-    /// Our own quests anywhere again (`Brain::set_stay`).
+    /// Our own quests on `map` only, or anywhere again (`Brain::set_stay`).
     pub(super) fn set_stay(&mut self, map: Option<u32>) {
+        self.group_plan.stay = map;
         if let Some(brain) = self.brain.as_mut() {
             brain.set_stay(map);
         }
@@ -1742,8 +1751,12 @@ impl Bot<'_> {
                     .as_ref()
                     .map(|b| b.name(quest).to_string())
                     .unwrap_or_default();
-                info!(quest, %name, sharer, take, "shared quest offered");
+                // (a full log declines everything: `Brain::log_has_room`)
+                let in_log = self.brain.as_ref().map_or(0, |b| b.quests_in_log(&self.world));
+                info!(quest, %name, sharer, take, in_log, "shared quest offered");
                 if take {
+                    // (one place less in the log: tell the others soon, when the server has answered)
+                    self.group_plan.next_publish = Instant::now() + Duration::from_secs(1);
                     // retail's "yes": CM_DIALOG_SELECT to the sharer (`Quest_ShowShareInvite`); "no" sends nothing
                     s.send(cm::dialog_select(
                         sharer,
@@ -1863,6 +1876,9 @@ impl Bot<'_> {
             self.share_quests(s, now)?;
             self.chase_tick(s, gid, now)?;
             self.take_off_check(s)?;
+            if self.on_flight_trip() {
+                COORD.on_trip(gid, me);
+            }
             // our quest goal stays posted while we are busy (it is recomputed between tasks)
             if now >= self.group_plan.next_touch {
                 COORD.touch(gid, me);
@@ -2012,11 +2028,16 @@ impl Bot<'_> {
     /// Shares our next active quest with the group (one every 2 s) while another of our bots is
     /// in it; a member joining gets them all offered again.
     fn share_quests(&mut self, s: &Session, now: Instant) -> Result<(), ClientError> {
-        // what we could take, for the bots sharing with us
-        if now >= self.group_plan.next_publish && self.world.group.is_some() && !self.group_plan.name.is_empty() {
-            let view = QuestView::new(self.world.stats.level.min(255) as u8, crate::quests::quest_progress(&self.world));
-            COORD.publish_quests(&self.group_plan.name, view);
-            self.group_plan.next_publish = now + QUEST_PUBLISH_EVERY;
+        // what we have, and what we would take of what the others have, for the bots sharing with us
+        if now >= self.group_plan.next_publish && !self.group_plan.name.is_empty() {
+            if let Some(g) = &self.world.group {
+                let started = |q: &&QuestEntry| q.status == aion_proto::game::sm::quest_status::START;
+                let active: HashSet<u32> = self.world.quests.values().filter(started).map(|q| q.quest_id).collect();
+                let mut takes = COORD.active_quests(g.members.values().filter_map(|m| m.info.name.as_deref()));
+                takes.retain(|q| !active.contains(q) && self.brain.as_ref().is_some_and(|b| b.would_take(&self.world, *q)));
+                COORD.publish_quests(&self.group_plan.name, QuestView::new(active, takes));
+                self.group_plan.next_publish = now + QUEST_PUBLISH_EVERY;
+            }
         }
         // sharing quests is annoying to players
         if self.player_led() {
@@ -2033,13 +2054,12 @@ impl Bot<'_> {
         // the bots the server would share with now: online, on our map, in range (2026-11-27: 1 493
         // of ~2 750 shares answered "no group members to share the quest with")
         let (map, pos) = (self.world.world_id, self.world.position);
-        // (with their published quests: 2 147 shares on 2026-11-27 went to members who had the
-        // quest already or lacked its prerequisites)
-        let near: Vec<(u8, Option<QuestView>)> = g
+        // (with what they say they would take; one that hasn't said so yet will within seconds)
+        let near: Vec<QuestView> = g
             .members
             .values()
             .filter(|m| m.online && m.info.map_id == map && m.info.position.distance(&pos) <= SHARE_RANGE)
-            .filter_map(|m| m.info.name.as_deref().filter(|n| COORD.is_bot_name(n)).map(|n| (m.info.level, COORD.quest_view(n))))
+            .filter_map(|m| m.info.name.as_deref().filter(|n| COORD.is_bot_name(n)).and_then(|n| COORD.quest_view(n)))
             .collect();
         let p = &mut self.group_plan;
         if size > p.members_seen {
@@ -2066,7 +2086,7 @@ impl Bot<'_> {
             .values()
             .filter(|q| q.status == aion_proto::game::sm::quest_status::START && due(q.quest_id))
             .map(|q| q.quest_id)
-            .filter(|&id| data.quests.get(id).is_some_and(|t| !t.cannot_share && near.iter().any(|(l, view)| member_may_take(t, *l, view.as_ref()))) && !data.solo(id) && brain.worth_sharing(&self.world, id))
+            .filter(|&id| data.quests.get(id).is_some_and(|t| !t.cannot_share && near.iter().any(|v| v.takes(id))) && !data.solo(id) && brain.worth_sharing(&self.world, id))
             .min();
         if let Some(quest) = next {
             info!(quest, name = brain.name(quest), "sharing quest");
@@ -2289,6 +2309,16 @@ impl Bot<'_> {
         }
         self.state = State::Idle { until: Instant::now() + Duration::from_secs(1) };
         Ok(true)
+    }
+
+    /// On the way to where a flight for a quest of ours starts, or on that flight (not after a player,
+    /// nor a siege's: quest 0). The driver keeps the wheel meanwhile (`Coordinator::on_trip`).
+    fn on_flight_trip(&self) -> bool {
+        matches!(
+            &self.state,
+            State::Moving { goal: Goal::TakeOff { quest, .. } | Goal::FlyTo { quest }, .. }
+                | State::TakingOff { goal: Goal::TakeOff { quest, .. } | Goal::FlyTo { quest }, .. } if *quest != 0
+        )
     }
 
     /// Off on an errand: walking to it, or at it.
@@ -3319,8 +3349,6 @@ fn goal_nearby(want: &Want, map: u32, here: &Position) -> bool {
     !want.by_hop && want.map == map && want.at.distance(here) <= OWN_GOAL_NEARBY
 }
 
-/// A member of `level` may be offered `t` (its level range: the server's start conditions turn
-/// down others with 1100003 "You failed to share the quest", 1 153 times on 2026-11-27).
 /// Whether the heal guard (`heals_wasted`) may leave a target: a member only while nothing hurts
 /// it, ourselves only while nothing attacks us (heals that can't keep up are needed most then).
 fn heal_guard_applies(me: bool, attacked: bool, damage: u32) -> bool {
@@ -3338,16 +3366,6 @@ fn member_still_fighting(seen: Instant, hurt: Option<Instant>, now: Instant) -> 
     now.duration_since(seen) < window
 }
 
-fn level_allows(t: &QuestTemplate, level: u8) -> bool {
-    t.min_level <= level && (t.max_level == 0 || level <= t.max_level)
-}
-
-/// A member of `level` could take `t` if we shared it: by its published quests when we have them
-/// (`QuestView::could_take`), else by its level alone.
-fn member_may_take(t: &QuestTemplate, level: u8, view: Option<&QuestView>) -> bool {
-    view.map_or_else(|| level_allows(t, level), |v| v.could_take(t))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3360,22 +3378,6 @@ mod tests {
         assert!(!with_leader(Some(RESHANTA), None), "no siege we can join, or it is over");
         assert!(!with_leader(None, Some(RESHANTA)), "offline");
         assert!(!with_leader(None, None));
-    }
-
-    /// A member's published quests decide: one with the quest already, or done with it, or without
-    /// its prerequisite, isn't offered it; without a view only its level counts.
-    #[test]
-    fn shares_only_what_a_member_could_take() {
-        use aion_data::{QuestProgress, StartCondition};
-        let mut t = QuestTemplate::new(30);
-        t.min_level = 20;
-        t.start_conditions.push(StartCondition { finished: vec![29], ..Default::default() });
-        let view = |quests: &[(u32, QuestProgress)]| QuestView::new(25, quests.iter().copied().collect());
-        assert!(member_may_take(&t, 25, Some(&view(&[(29, QuestProgress::Complete)]))));
-        assert!(!member_may_take(&t, 25, Some(&view(&[]))), "prerequisite 29 not done");
-        assert!(!member_may_take(&t, 25, Some(&view(&[(29, QuestProgress::Complete), (30, QuestProgress::Active)]))));
-        assert!(!member_may_take(&t, 25, Some(&view(&[(29, QuestProgress::Complete), (30, QuestProgress::Complete)]))));
-        assert!(member_may_take(&t, 25, None) && !member_may_take(&t, 19, None));
     }
 
     /// The driver waits while someone gets nearer, never for long without that, and not again at once.
@@ -3548,15 +3550,6 @@ mod tests {
         assert!(member_still_fighting(t0, Some(at(16)), at(17)));
         assert!(!member_still_fighting(t0, Some(at(10)), at(17)), "not hurt lately");
         assert!(!member_still_fighting(t0, Some(at(30)), at(31)), "30 s is the most");
-    }
-
-    #[test]
-    fn shares_only_within_the_quest_levels() {
-        let mut t = QuestTemplate::new(1);
-        t.min_level = 20;
-        assert!(!level_allows(&t, 19) && level_allows(&t, 20) && level_allows(&t, 45));
-        t.max_level = 30;
-        assert!(level_allows(&t, 30) && !level_allows(&t, 31));
     }
 
     fn patient(id: u32, hp: u32) -> Patient {

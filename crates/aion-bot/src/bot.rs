@@ -1503,12 +1503,32 @@ impl Bot<'_> {
             reward_index: self.best_reward(quest),
             avoid: Vec::new(),
             actions: b.npc_actions(quest, npc),
+            item_buttons: Vec::new(),
+            last_step: false,
         };
+        // buttons that hand over one of the items to bring
+        let mut brings: Vec<u16> = Vec::new();
+        if let Some(q) = b.data().quests.get(quest) {
+            for (_, action, item, vars) in q.script.item_buttons.iter().filter(|(n, ..)| *n == npc) {
+                let now = vars.is_empty() || vars.iter().any(|&step| at_step(t.vars, step));
+                if !now || self.world.item_count(*item) > 0 {
+                    continue;
+                }
+                if !t.item_buttons.contains(action) {
+                    t.item_buttons.push(*action);
+                }
+                if q.collect.iter().any(|(i, _)| i == item) {
+                    brings.push(*action);
+                }
+            }
+            t.last_step = q.script.kind == "report_to_many" && q.script.max_step.is_some_and(|last| t.var >= last);
+        }
         // the step's items still to loot: its buttons are for after (24014 at 5 takes SETPRO3
-        // without them, into a step nothing handles)
+        // without them, into a step nothing handles), but for one that hands such an item over
+        // (14052's SETPRO3)
         if b.step_items_missing(&self.world, quest) {
             let var = t.var;
-            t.avoid.extend(t.buttons.iter().filter(|(a, v)| (cm::dialog_action::SETPRO1..=cm::dialog_action::SETPRO1 + 255).contains(a) && v.iter().any(|&step| at_step(t.vars, step))).map(|(a, _)| *a));
+            t.avoid.extend(t.buttons.iter().filter(|(a, v)| (cm::dialog_action::SETPRO1..=cm::dialog_action::SETPRO1 + 255).contains(a) && !brings.contains(a) && v.iter().any(|&step| at_step(t.vars, step))).map(|(a, _)| *a));
             debug!(quest, var, avoid = ?t.avoid, "items of this step still to loot");
         }
         if let Some(target) = self.advanced_class {
@@ -1862,7 +1882,32 @@ impl Bot<'_> {
 
     /// Up in the air: no ground within `SAFE_DROP` below (aerial spawns, or where we fly).
     fn in_the_air(&self, p: Position) -> bool {
-        self.ground_below(p).is_none_or(|g| p.z - g.z > SAFE_DROP)
+        up_in_the_air(p.z, self.ground_below(p).map(|g| g.z))
+    }
+
+    /// Whether a flight along `corners` ends up in the air (`Goal::FlyTo` stays up there then): asked of its
+    /// end, not of the object it goes to, which is a little lower. 2026-12-25: bot 519 hovered 0.5 m over portal
+    /// 730062, itself 7.8 m over the ground, came down, and flew up again, for as long as it ran.
+    fn ends_in_the_air(&self, corners: &[Position]) -> bool {
+        corners.last().is_some_and(|end| self.in_the_air(*end))
+    }
+
+    /// Walks along `path` to where the flight to `to` starts, round the dangerous
+    /// spots too: 16 of the 22 deaths on the way to the siege of 2026-12-24 were on such walks, 8 of them
+    /// two bots'. `then`: the object goal to go on with up there.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_to_take_off(&mut self, s: &Session, nav: &NavMap, from: Position, path: Vec<[f32; 3]>, quest: u32, to: Position, then: Option<Goal>) -> Result<(), ClientError> {
+        let Some(path) = self.safe_way(nav, from, path, &Goal::TakeOff { quest, to }) else {
+            self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
+            return Ok(());
+        };
+        let corners: Vec<Position> = path.into_iter().map(|[x, y, z]| Position { x, y, z, heading: 0 }).collect();
+        let (mover, packet) = Mover::start_path(from, &corners, RUN_SPEED, |x, y, z| nav.ground_z(x, y, z));
+        s.send(packet)?;
+        Stats::inc(&self.stats.moves);
+        self.fly_then = then.map(|g| (g, to));
+        self.state = State::Moving { mover, goal: Goal::TakeOff { quest, to } };
+        Ok(())
     }
 
     fn can_fly_at(&self, p: Position) -> bool {
@@ -2004,13 +2049,18 @@ impl Bot<'_> {
         if let Some(out) = self.out_from_roof(nav, from) {
             return Some(out);
         }
+        self.take_off_among(nav, &self.fly_points_near(nav, to, from.z), from, to)
+    }
+
+    /// The first of `points` we can walk to from which a flight reaches `to`, and the path there.
+    fn take_off_among(&self, nav: &NavMap, points: &[Position], from: Position, to: Position) -> Option<(Position, Vec<[f32; 3]>)> {
         // (the path first: between pieces that aren't joined it fails at once. 2026-12-25: 24023's
         // 204408 is 334 m from the nearest ground in its fly area one can walk to)
         let mut tried = 0;
-        for p in self.fly_points_near(nav, to, from.z) {
+        for p in points {
             let Some(path) = nav.find_path([from.x, from.y, from.z], [p.x, p.y, p.z]) else { continue };
-            if self.air_route(p, to).is_some() {
-                return Some((p, path));
+            if self.air_route(*p, to).is_some() {
+                return Some((*p, path));
             }
             tried += 1;
             if tried >= FLY_POINTS_TRIED {
@@ -2050,7 +2100,12 @@ impl Bot<'_> {
         // (where one may fly everywhere `air_hop` finds the far ones)
         let everywhere = t.maps.get(&self.world.world_id).is_some_and(|m| m.fly);
         let reach = if everywhere { 190.0 } else { (max_fp as f32 - FP_MARGIN) * self.fly_speed() };
-        let heights = (center.z.min(other_z) - 60.0, center.z.max(other_z));
+        let heights = if everywhere {
+            (center.z.min(other_z) - 60.0, center.z.max(other_z))
+        } else {
+            let Some(heights) = zone_heights(t, self.world.world_id, center) else { return Vec::new() };
+            heights
+        };
         fly_points(t, self.world.world_id, center, reach, heights, |p| nav.snap(p))
     }
 
@@ -2154,6 +2209,12 @@ impl Bot<'_> {
             return Ok(());
         }
         let Some(b) = self.brain.as_mut() else { return Ok(()) };
+        if let Some(quest) = b.quest_past_its_end(&self.world) {
+            info!(quest, name = b.name(quest), "quest past its last step: giving it up to take it again");
+            s.send(cm::delete_quest(quest))?;
+            self.next_log_drop = now + LOG_DROP_EVERY;
+            return Ok(());
+        }
         let Some(quest) = b.quest_to_drop(&self.world) else { return Ok(()) };
         info!(quest, name = b.name(quest), in_log = b.quests_in_log(&self.world), "quest log full: giving a quest up to make room");
         b.hold(quest, "given up for room in the quest log", LOG_DROP_HOLD);
@@ -2375,7 +2436,7 @@ impl Bot<'_> {
                                 // landed, and walked back to fly again)
                                 // (on the ground the landing and a last walk do; up in the air
                                 // there is nothing to walk on)
-                                self.fly_then = then_goal(&goal).filter(|_| self.in_the_air(to)).map(|g| (g, to));
+                                self.fly_then = then_goal(&goal).filter(|_| self.ends_in_the_air(&corners)).map(|g| (g, to));
                                 // (quest 0: sieges, which plan their own way)
                                 if quest == 0 {
                                     return self.take_off(s, corners, Goal::FlyTo { quest });
@@ -2425,19 +2486,8 @@ impl Bot<'_> {
                                         return Ok(());
                                     }
                                 } else if let Some((p, path)) = self.take_off_point(&nav, from, to) {
-                                    // (round the dangerous spots too: 16 of the 22 deaths on the way to the
-                                    // siege of 2026-12-24 were on such walks, 8 of them two bots')
-                                    let Some(path) = self.safe_way(&nav, from, path, &Goal::TakeOff { quest, to }) else {
-                                        self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
-                                        return Ok(());
-                                    };
                                     info!(quest, at = ?p, ?to, walk_m = path_len([from.x, from.y, from.z], &path) as i32, "no path: walking to a take-off point");
-                                    let corners: Vec<Position> = path.into_iter().map(|[x, y, z]| Position { x, y, z, heading: 0 }).collect();
-                                    let (mover, packet) = Mover::start_path(from, &corners, RUN_SPEED, |x, y, z| nav.ground_z(x, y, z));
-                                    s.send(packet)?;
-                                    Stats::inc(&self.stats.moves);
-                                    self.state = State::Moving { mover, goal: Goal::TakeOff { quest, to } };
-                                    return Ok(());
+                                    return self.walk_to_take_off(s, &nav, from, path, quest, to, then_goal(&goal));
                                 } else if let Some((p, route)) = self.landing_point(&nav, from, to) {
                                     match route {
                                         AirRoute::Go(corners) => {
@@ -2581,7 +2631,7 @@ impl Bot<'_> {
                         | Goal::FlyTo { quest }
                         | Goal::TakeOff { quest, .. } => {
                             if let Some(b) = self.brain.as_mut() {
-                                b.failed(quest, "unreachable");
+                                b.failed(quest, crate::quests::UNREACHABLE);
                             }
                         }
                         Goal::Approach { quest, npc } => {
@@ -4144,6 +4194,10 @@ impl Bot<'_> {
                         Goal::TakeOff { quest, to } => match self.air_route(self.world.position, to) {
                             Some(AirRoute::Go(corners)) => {
                                 info!(quest, ?to, "flying from the take-off point");
+                                // (landing, one walks to the object from there)
+                                if !self.ends_in_the_air(&corners) {
+                                    self.fly_then = None;
+                                }
                                 self.trap.flew(now);
                                 self.taking_off(s, corners, Goal::FlyTo { quest })?
                             }
@@ -5052,6 +5106,21 @@ fn pack_detour(world: &World, nav: &NavMap, from: Position, to: Position, direct
     best.map(|(_, r)| r)
 }
 
+/// The heights for `fly_points` in the fly areas `center` is in (or just under, as `plan_air_route_with`
+/// lands): from the lowest bottom to the highest top. `None` outside of them: no flight ends or starts there.
+/// (Not from where we stand: we may look from much lower down.)
+fn zone_heights(t: &aion_data::TravelData, map: u32, center: Position) -> Option<(f32, f32)> {
+    let around = |z: &&aion_data::Prism| (0..=SAFE_DROP as i32).any(|dz| z.contains(center.x, center.y, center.z + 0.5 + dz as f32));
+    // (`fly_points` looks 12 m over the upper one)
+    t.fly_zones.get(&map)?.iter().filter(around).map(|z| (z.bottom, z.top - 12.0)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+}
+
+/// Whether something at height `z` over `ground` (the navmesh below it) is up in the air: a fall down from
+/// it would hurt.
+fn up_in_the_air(z: f32, ground: Option<f32>) -> bool {
+    ground.is_none_or(|g| z - g > SAFE_DROP)
+}
+
 /// Ground in the fly area around `center`, nearest first, up to `reach` metres off, at heights from
 /// `low` to a little above `high`. `snap`: the walkable point near one.
 fn fly_points(t: &aion_data::TravelData, map: u32, center: Position, reach: f32, (low, high): (f32, f32), snap: impl Fn([f32; 3]) -> Option<[f32; 3]>) -> Vec<Position> {
@@ -5434,6 +5503,33 @@ mod tests {
         assert!(fly_points(&t, 1, goal, 420.0, (140.0, 200.0), snap).iter().all(|p| t.can_fly_at(1, p.x, p.y, p.z + 1.0)));
     }
 
+    #[test]
+    fn heights_of_the_fly_areas_around() {
+        use aion_data::{Prism, TravelData};
+        let square = |to: f32, bottom, top| Prism { points: vec![[0.0, 0.0], [to, 0.0], [to, to], [0.0, to]], bottom, top };
+        let mut t = TravelData::default();
+        t.fly_zones.insert(1, vec![square(100.0, 20.0, 300.0), square(50.0, 280.0, 500.0), square(100.0, 900.0, 990.0)]);
+        let at = |x: f32, z: f32| Position { x, y: 10.0, z, heading: 0 };
+        assert_eq!(zone_heights(&t, 1, at(80.0, 200.0)), Some((20.0, 288.0)));
+        assert_eq!(zone_heights(&t, 1, at(10.0, 290.0)), Some((20.0, 488.0)));
+        // just under one: a flight can end there
+        assert_eq!(zone_heights(&t, 1, at(80.0, 14.0)), Some((20.0, 288.0)));
+        assert_eq!(zone_heights(&t, 1, at(150.0, 200.0)), None);
+        assert_eq!(zone_heights(&t, 2, at(80.0, 200.0)), None);
+    }
+
+    /// 2026-12-25, bot 519: portal 730062 floats 7.8 m over the ground, and a flight to it ends 0.5 m higher.
+    #[test]
+    fn a_flight_to_a_portal_just_over_the_ground() {
+        let (portal, end) = (373.958, 374.458);
+        let ground = portal - 7.76;
+        // one landed under the portal's own height, the other stayed up: so the end of the flight says it
+        assert!(!up_in_the_air(portal, Some(ground)));
+        assert!(up_in_the_air(end, Some(ground)));
+        assert!(!up_in_the_air(ground + 1.5, Some(ground)));
+        assert!(up_in_the_air(portal, None));
+    }
+
     /// Against the server data and Morheim's navmesh: 24023's 204408 stands on a roof only a flight from the
     /// north rim of its fly area reaches. In and out again, unhasted, and how long the look takes. (No walls:
     /// those need the geodata.)
@@ -5453,9 +5549,9 @@ mod tests {
         assert!(nav.find_path(xyz(from), xyz(roof)).is_none());
         for speed in [6.78f32, 12.6] {
             let reach = (BASE_FLY_TIME as f32 - FP_MARGIN) * speed;
-            for (name, center, other) in [("in", roof, from), ("out", roof, from)] {
+            for (name, center) in [("in", roof), ("out", roof)] {
                 let started = Instant::now();
-                let points = fly_points(t, MORHEIM, center, reach, (center.z.min(other.z) - 60.0, center.z.max(other.z)), |p| nav.snap(p));
+                let points = fly_points(t, MORHEIM, center, reach, zone_heights(t, MORHEIM, center).unwrap(), |p| nav.snap(p));
                 let walkable: Vec<_> = points.iter().copied().filter(|p| nav.find_path(xyz(from), xyz(*p)).is_some()).collect();
                 let looked = started.elapsed();
                 let route = walkable.iter().take(FLY_POINTS_TRIED as usize).find(|&&p| {

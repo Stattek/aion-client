@@ -375,6 +375,46 @@ fn item_use_zones() {
     assert_eq!(q.script.use_zones, vec!["LF1_ITEMUSEAREA_Q1006".to_string()]);
     let z = data.quests.zones.get("LF1_ITEMUSEAREA_Q1006_210010000").expect("zone");
     assert_eq!((z.map_id, z.bottom, z.top), (210010000, 95.0, 145.0));
+    // 2333's bucket: its zone is in the item's own limits, its handler names none
+    let area = data.items.items[&182204130].use_area.as_deref();
+    assert_eq!(area, Some("DF2_ITEMUSEAREA_Q2333"));
+    assert_eq!(data.quests.zones["DF2_ITEMUSEAREA_Q2333_220020000"].map_id, 220020000);
+}
+
+/// What the dialogs of the missions the bots got stuck in say (2026-12-25).
+#[test]
+fn mission_steps_and_items() {
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        eprintln!("AION_STATIC_DATA not set, skipping");
+        return;
+    };
+    let q = aion_data::QuestData::load(&dir).unwrap();
+    let script = |id: u32| &q.get(id).unwrap().script;
+    // `npc_ids[N]`: each NPC only its own step
+    let s = script(14047);
+    assert_eq!(s.npc_vars, vec![(203704, vec![0]), (204574, vec![2]), (798154, vec![1]), (802051, vec![3, 6]), (802052, vec![4])]);
+    assert_eq!(s.npc_actions.iter().filter(|(n, _)| *n == 203704).collect::<Vec<_>>(), vec![&(203704, 10000)]);
+    assert_eq!(s.reward_npcs, vec![278500]);
+    // leaving its instance puts it back to 2: no step of ours
+    assert!(s.enter_vars.is_empty());
+    assert_eq!(script(1479).start_npcs.len(), 1);
+
+    let s = script(24023);
+    assert_eq!(s.enter_vars, vec![(320050000, 2)]);
+    assert_eq!(s.item_buttons, vec![(204408, 10001, 182215369, vec![1])]);
+    assert_eq!(script(14016).enter_vars, vec![(310030000, 1)]);
+    assert_eq!(script(24016).enter_vars, vec![(320030000, 1)]);
+    let mut all: Vec<u32> = q.quests.values().filter(|t| !t.script.enter_vars.is_empty()).map(|t| t.id).collect();
+    all.sort();
+    assert_eq!(all, vec![14016, 24016, 24023, 30700, 30750]);
+
+    let ghosts = [(204628, 182215340), (204627, 182215341), (204626, 182215342), (204622, 182215343)];
+    assert_eq!(script(14052).item_buttons, ghosts.map(|(npc, item)| (npc, 10002, item, vec![2])).to_vec());
+    assert_eq!(script(24052).item_buttons, vec![(204753, 1097, 182215378, vec![0])]);
+
+    let s = script(1971);
+    assert_eq!((s.kind.as_str(), s.max_step), ("report_to_many", Some(1)));
+    assert_eq!(s.npc_vars, vec![(203820, vec![0]), (203812, vec![1])]);
 }
 
 #[test]

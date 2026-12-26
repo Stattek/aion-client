@@ -155,7 +155,7 @@ pub struct QuestScript {
     /// matches zone names that start with it, e.g. `LF1_ITEMUSEAREA_Q1006` → `…_210010000`).
     pub use_zones: Vec<String>,
     /// Talk NPC → quest var values the handler checks near that NPC (a hint of which NPC
-    /// handles which step; Java handlers only).
+    /// handles which step; Java handlers), or the steps of a `report_to_many` quest it answers at.
     pub npc_vars: Vec<(u32, Vec<u8>)>,
     /// `(npc, SETPROn action, quest var values)`: the var(s) at which the handler acts on that
     /// button of that NPC (`defaultCloseDialog(env, var, …)`, `var == n`; Java handlers only).
@@ -164,11 +164,18 @@ pub struct QuestScript {
     /// sub-page the handler acts on for that NPC, at any var (24015's `SELECT1_1_1` at Taora, 2493's
     /// `SET_SUCCEED`; Java handlers only).
     pub npc_actions: Vec<(u32, u16)>,
+    /// `(npc, dialog action, item, quest var 0 values)`: the button of that NPC under which the handler
+    /// hands over the item (`giveQuestItem`, or a `defaultCloseDialog` with an item; empty = any var).
+    /// 14052's ghosts give theirs for SETPRO3, 24052's for SELECT1_2 ahead of the SETPRO1 that moves on
+    /// without it. Buttons as in `npc_actions`; items given for accepting, on QUEST_SELECT, on using an
+    /// object or in exchange (`checkQuestItems`) are left out (Java handlers only).
+    pub item_buttons: Vec<(u32, u16, u32, Vec<u8>)>,
     /// The highest quest var step the handler compares a var with or sets anywhere in its file
     /// (`var <= n` counts as n + 1); `None` when it compares none or uses whole-var values past 63.
     /// A started quest further past it than one step has nothing left the handler acts on. One step
     /// past it (`setQuestVarById(0, var + 1)` at the last check) an NPC in no `npc_vars` may still
-    /// take it: 2501's giver does at 3 (Java handlers only).
+    /// take it: 2501's giver does at 3. For a `report_to_many` quest its last step, where the last NPC
+    /// takes it: `ReportToMany` answers nobody past that (1971).
     pub max_step: Option<u8>,
     /// Buttons that pick the advanced class (the Ascension quests: `case SETPROn: … setPlayerClass(…,
     /// PlayerClass.X)`): (action, class name as in `PlayerClass`).
@@ -228,6 +235,10 @@ pub struct QuestScript {
     /// The server starts it when the player enters the map of its NPC (`onEnterWorldEvent` with a
     /// `startQuest`: 24010, 14020, … the missions that open a map's campaign).
     pub starts_on_enter: bool,
+    /// `(map id, quest var 0)`: entering the map at that step moves the quest on (`onEnterWorldEvent`:
+    /// 24023 at 2, into 320050000), and no NPC does. Steps back for leaving an instance (14047) aren't
+    /// in it, nor any map of a handler with `private_instances`: there an NPC's button takes us in.
+    pub enter_vars: Vec<(u32, u8)>,
     /// Every other event the handler registers (`OnEnterWindStream`, `OnKillRanked`, `OnQuestTimerEnd`, …).
     pub events: Vec<String>,
 }
@@ -870,7 +881,21 @@ fn load_scripts(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result<
                             // kill_spawned: using this object spawns the monster
                             push_unique(&mut s.talk_npcs, attr(&e, b"spawner_object_id").map(|v| ids(&v)).unwrap_or_default());
                         }
-                        b"npc_infos" => push_unique(&mut s.talk_npcs, attr(&e, b"npc_ids").map(|v| ids(&v)).unwrap_or_default()),
+                        b"npc_infos" => {
+                            let npcs = attr(&e, b"npc_ids").map(|v| ids(&v)).unwrap_or_default();
+                            // one entry per step, from 0 (`ReportToMany.onDialogEvent`, `getMaxStep`)
+                            if s.kind == "report_to_many" {
+                                let step = s.max_step.map_or(0, |last| last.saturating_add(1));
+                                s.max_step = Some(step);
+                                for &npc in &npcs {
+                                    match s.npc_vars.iter_mut().find(|(n, _)| *n == npc) {
+                                        Some((_, steps)) => steps.push(step),
+                                        None => s.npc_vars.push((npc, vec![step])),
+                                    }
+                                }
+                            }
+                            push_unique(&mut s.talk_npcs, npcs);
+                        }
                         b"on_talk_event" => push_unique(&mut s.talk_npcs, attr(&e, b"ids").map(|v| ids(&v)).unwrap_or_default()),
                         _ => {}
                     }
@@ -890,7 +915,7 @@ static RE_ARRAY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\bint\s*(?:\[\])?\s*(\w+)\s*(?:\[\])?\s*=\s*(?:new\s+int\s*\[\]\s*)?\{([^}]*)\}").unwrap());
 static RE_FOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"for\s*\(\s*(?:final\s+)?(?:int|Integer|String)\s+(\w+)\s*:\s*(\w+)\s*\)").unwrap());
 static RE_NPC_EVENT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"registerQuestNpc\(\s*([\w.]+)\s*\)\s*\.\s*addOn(\w+?)(?:Event)?\(").unwrap());
+    LazyLock::new(|| Regex::new(r"registerQuestNpc\(\s*([\w.]+(?:\[\d+\])?)\s*\)\s*\.\s*addOn(\w+?)(?:Event)?\(").unwrap());
 static RE_ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"registerQuestItem\(\s*([\w.]+)\s*,").unwrap());
 static RE_ITEM_CHECK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"getItemCountByItemId\(\s*(\w+)\s*\)").unwrap());
 static RE_REGISTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"qe\.register(\w+)\(([^;]*)\)\s*;").unwrap());
@@ -946,7 +971,7 @@ static RE_KILL_VARS: LazyLock<Regex> = LazyLock::new(|| {
 /// comparison, an NPC comparison, a var check.
 static RE_BUTTON_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?:case\s+(\w+)\s*:|(?:dialogActionId|getDialogActionId\(\))\s*==\s*(\w+)|(?:targetId|npcId|getNpcId\(\))\s*==\s*(\w+)|\bvar\w*\s*==\s*(\d+)|(?:defaultCloseDialog|checkQuestItems|changeQuestStep|checkItemExistence)\(env,\s*(\d+))",
+        r"(?:case\s+(\w+(?:\[\d+\])?)\s*:|(?:dialogActionId|getDialogActionId\(\))\s*==\s*(\w+)|(?:targetId|npcId|getNpcId\(\))\s*==\s*(\w+(?:\[\d+\])?)|\bvar\w*\s*==\s*(\d+)|(?:defaultCloseDialog|checkQuestItems|changeQuestStep|checkItemExistence)\(env,\s*(\d+))",
     )
     .unwrap()
 });
@@ -1029,16 +1054,217 @@ pub fn select_action(name: &str) -> Option<u16> {
 
 /// An NPC's case in a dialog, or a check of a var other than 0 (`getQuestVarById(4) == 10`).
 static RE_COUNTER_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:case\s+(\w+)\s*:|(?:targetId|npcId|getNpcId\(\))\s*==\s*(\w+)|get(?:Quest)?VarById\(\s*([1-4])\s*\)\s*==\s*(\d+))").unwrap()
+    Regex::new(r"(?:case\s+(\w+(?:\[\d+\])?)\s*:|(?:targetId|npcId|getNpcId\(\))\s*==\s*(\w+(?:\[\d+\])?)|get(?:Quest)?VarById\(\s*([1-4])\s*\)\s*==\s*(\d+))").unwrap()
 });
 static RE_STEP_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:case\s+(\w+)\s*:|(?:targetId|npcId|getNpcId\(\))\s*==\s*(\w+)|(?:\bvar\w*|getQuestVarById\(\s*0\s*\))\s*(?:==|>=|>)\s*(\d+)|(?:defaultCloseDialog|checkQuestItems|changeQuestStep|checkItemExistence|useQuestObject)\(env,\s*(\d+))").unwrap()
+    Regex::new(r"(?:case\s+(\w+(?:\[\d+\])?)\s*:|(?:targetId|npcId|getNpcId\(\))\s*==\s*(\w+(?:\[\d+\])?)|(?:\bvar\w*|getQuestVarById\(\s*0\s*\))\s*(?:==|>=|>)\s*(\d+)|(?:defaultCloseDialog|checkQuestItems|changeQuestStep|checkItemExistence|useQuestObject)\(env,\s*(\d+))").unwrap()
 });
 
+/// A method call in a handler and the conditions of the `if`s around it, the outermost first. (An
+/// `else` branch only adds its own `if`, not that the ones before it failed.)
+struct GuardedCall<'a> {
+    start: usize,
+    name: &'a str,
+    args: Vec<&'a str>,
+    conds: Vec<&'a str>,
+}
+
+/// Where the parenthesis opened just before `from` closes.
+fn closing_paren(code: &str, from: usize) -> usize {
+    let (mut depth, mut quoted) = (1, false);
+    for (i, b) in code.bytes().enumerate().skip(from) {
+        match b {
+            b'"' => quoted = !quoted,
+            b'(' if !quoted => depth += 1,
+            b')' if !quoted => {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+    }
+    code.len()
+}
+
+/// A call's arguments, split at the commas outside of nested parentheses.
+fn split_args(args: &str) -> Vec<&str> {
+    let (mut depth, mut start) = (0, 0);
+    let mut out = Vec::new();
+    for (i, b) in args.bytes().enumerate() {
+        match b {
+            b'(' | b'{' | b'[' => depth += 1,
+            b')' | b'}' | b']' => depth -= 1,
+            b',' if depth == 0 => {
+                out.push(args[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(args[start..].trim());
+    out
+}
+
+/// The calls `call` finds in `code` (its group 1 is the method's name, its match ends with the opening
+/// parenthesis), comments left out.
+fn guarded_calls<'a>(code: &'a str, call: &Regex) -> Vec<GuardedCall<'a>> {
+    static RE_BLOCK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)//[^\n]*|/\*.*?\*/|\bif\s*\(|\bfor\s*\(|[{};]").unwrap());
+    let mut calls = call.captures_iter(code).filter_map(|c| Some((c.get(0)?, c.get(1)?.as_str()))).peekable();
+    let mut out = Vec::new();
+    // the conditions each open brace is under, and those of an `if` whose statement is still to come
+    let mut blocks: Vec<Vec<&'a str>> = Vec::new();
+    let mut pending: Vec<&'a str> = Vec::new();
+    let mut pos = 0;
+    loop {
+        let block = RE_BLOCK.find_at(code, pos);
+        let end = block.map_or(code.len(), |b| b.start());
+        while let Some((m, name)) = calls.next_if(|(m, _)| m.start() < end) {
+            // (a call inside an `if`'s own condition is none of its statements: passed over)
+            if m.start() >= pos {
+                let args = split_args(&code[m.end()..closing_paren(code, m.end())]);
+                let conds = blocks.iter().flatten().chain(&pending).copied().collect();
+                out.push(GuardedCall { start: m.start(), name, args, conds });
+            }
+        }
+        let Some(block) = block else { return out };
+        pos = block.end();
+        match block.as_str().as_bytes()[0] {
+            b'/' => {}
+            b'i' => {
+                let close = closing_paren(code, pos);
+                pending.push(&code[pos..close]);
+                pos = (close + 1).min(code.len());
+            }
+            b'f' => pos = (closing_paren(code, pos) + 1).min(code.len()),
+            b'{' => blocks.push(std::mem::take(&mut pending)),
+            b'}' => {
+                blocks.pop();
+                pending.clear();
+            }
+            _ => pending.clear(),
+        }
+    }
+}
+
+/// The quest var 0 values the innermost condition that looks at it wants (`var == 1 || var == 2`); empty
+/// when none does or it isn't about single values.
+fn var0_values(conds: &[&str]) -> Vec<u8> {
+    static RE_VAR0: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:\bvar0?|getQuestVarById\(\s*0\s*\))\s*([=!<>]=?)\s*(\d+)").unwrap());
+    for cond in conds.iter().rev() {
+        let checks: Vec<(bool, Option<u8>)> = RE_VAR0.captures_iter(cond).map(|c| (&c[1] == "==", c[2].parse().ok())).collect();
+        if !checks.is_empty() {
+            return if checks.iter().all(|(equal, _)| *equal) { checks.into_iter().filter_map(|(_, v)| v).collect() } else { Vec::new() };
+        }
+    }
+    Vec::new()
+}
+
+/// See `QuestScript::enter_vars` (`text`: the handler; `number`: what a constant stands for).
+fn enter_vars(text: &str, number: impl Fn(&str) -> Vec<u32>) -> Vec<(u32, u8)> {
+    static RE_STEP_CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(setQuestVar|setQuestVarById|changeQuestStep)\(").unwrap());
+    static RE_MAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"getWorldId\(\)\s*==\s*([\w.]+)").unwrap());
+    let mut out = Vec::new();
+    let Some(body) = method_body(text, "onEnterWorldEvent") else { return out };
+    for call in guarded_calls(body, &RE_STEP_CALL) {
+        // (with an "or" we can't tell which side holds)
+        if call.conds.iter().any(|c| c.contains("||")) {
+            continue;
+        }
+        let maps: Vec<u32> = call.conds.iter().flat_map(|c| RE_MAP.captures_iter(c)).flat_map(|c| number(&c[1])).collect();
+        let (from, to) = match (call.name, &call.args[..]) {
+            ("setQuestVar", [to]) | ("setQuestVarById", ["0", to]) => (var0_values(&call.conds), to),
+            ("changeQuestStep", [_, from, to, ..]) => (from.parse::<u8>().map_or_else(|_| var0_values(&call.conds), |v| vec![v]), to),
+            _ => continue,
+        };
+        // only a step ahead: the others put the quest back when the player leaves
+        let (&[map], &[from], Ok(to)) = (&maps[..], &from[..], to.parse::<u8>()) else { continue };
+        if to > from && !out.contains(&(map, from)) {
+            out.push((map, from));
+        }
+    }
+    out
+}
+
+/// See `QuestScript::item_buttons` (`code`: the dialog's; `talk`: the quest's talk NPCs; `number`: what a
+/// constant stands for).
+fn item_buttons(code: &str, talk: &BTreeSet<u32>, number: impl Fn(&str) -> Vec<u32>) -> Vec<(u32, u16, u32, Vec<u8>)> {
+    static RE_GIVE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(giveQuestItem|defaultCloseDialog)\(").unwrap());
+    static RE_CASE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:case\s+(\w+(?:\[\d+\])?)\s*:|(?:dialogActionId|getDialogActionId\(\))\s*==\s*(\w+)|(?:targetId|npcId|getNpcId\(\)|getTargetId\(\))\s*==\s*(\w+(?:\[\d+\])?))").unwrap()
+    });
+    // between two cases that share their code: `case A: case B:`, `x == A || x == B`
+    static RE_SHARED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:\s|//[^\n]*|\|\||env\.)*$").unwrap());
+    static RE_STEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"setQuestVar|(?:defaultCloseDialog|changeQuestStep)\(env,\s*(\d+)").unwrap());
+    // each case with the NPCs and buttons its code is for
+    struct Case {
+        start: usize,
+        end: usize,
+        npcs: Vec<u32>,
+        buttons: Vec<u16>,
+        is_npc: bool,
+    }
+    let mut cases: Vec<Case> = Vec::new();
+    for c in RE_CASE.captures_iter(code) {
+        let whole = c.get(0).unwrap();
+        let named = |i: usize| c.get(i).map_or("", |m| m.as_str());
+        let found: Vec<u32> = number(named(1)).into_iter().chain(number(named(3))).filter(|n| talk.contains(n)).collect();
+        let is_npc = !found.is_empty();
+        if !is_npc && c.get(3).is_some() {
+            continue;
+        }
+        let last = cases.last();
+        let shared = last.filter(|l| l.is_npc == is_npc && RE_SHARED.is_match(&code[l.end..whole.start()]));
+        let (npcs, buttons) = if is_npc {
+            (shared.map_or(Vec::new(), |l| l.npcs.clone()).into_iter().chain(found).collect(), Vec::new())
+        } else {
+            let button = dialog_action(named(1)).or_else(|| dialog_action(named(2)));
+            (last.map_or(Vec::new(), |l| l.npcs.clone()), shared.map_or(Vec::new(), |l| l.buttons.clone()).into_iter().chain(button).collect())
+        };
+        cases.push(Case { start: whole.start(), end: whole.end(), npcs, buttons, is_npc });
+    }
+    let mut out = Vec::new();
+    for call in guarded_calls(code, &RE_GIVE) {
+        let after = cases.partition_point(|c| c.start < call.start);
+        let Some(case) = after.checked_sub(1).map(|i| &cases[i]) else { continue };
+        let own = call.name == "defaultCloseDialog";
+        // `(env, item, count)`; `(env, step, next, [reward, sameNpc,] item, count, …)`
+        let item = match (own, call.args.get(3)) {
+            (false, _) => call.args.get(1),
+            (true, Some(&"true" | &"false")) => call.args.get(5),
+            (true, item) => item,
+        };
+        let items: Vec<u32> = item.map_or(Vec::new(), |i| number(i)).into_iter().filter(|&i| i != 0).collect();
+        let mut vars = var0_values(&call.conds);
+        if vars.is_empty() {
+            // no check around it: the step the button goes on from, unless the handler sets the var
+            // itself first (1918: `setQuestVar(1); return defaultCloseDialog(env, 1, 1, …)`)
+            let end = if own { closing_paren(code, call.start + call.name.len() + 1) } else { cases.get(after).map_or(code.len(), |c| c.start) };
+            vars.extend(RE_STEP.captures(&code[case.end..end]).and_then(|c| c.get(1)).and_then(|v| v.as_str().parse::<u8>().ok()));
+        }
+        for &npc in &case.npcs {
+            for &button in &case.buttons {
+                for &item in &items {
+                    if !out.contains(&(npc, button, item, vars.clone())) {
+                        out.push((npc, button, item, vars.clone()));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Values an identifier or literal stands for in a handler: a number, an `int` constant, an
-/// `int[]` or the loop variable over one.
+/// `int[]`, one element of it (`npc_ids[2]`) or the loop variable over one.
 fn resolve(token: &str, consts: &HashMap<String, u32>, arrays: &HashMap<String, Vec<u32>>, loops: &HashMap<String, String>) -> Vec<u32> {
     let token = token.rsplit('.').next().unwrap_or(token);
+    // (2026-12-25: read as the whole array, each NPC of 14047 got every step's vars and buttons)
+    if let Some((name, index)) = token.strip_suffix(']').and_then(|t| t.split_once('[')) {
+        let n = index.parse::<usize>().ok().and_then(|i| arrays.get(name)?.get(i));
+        return n.copied().into_iter().collect();
+    }
     if let Ok(n) = token.parse() {
         return vec![n];
     }
@@ -1232,6 +1458,9 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
                 s.private_instances.push(c[1].to_string());
             }
         }
+        if s.private_instances.is_empty() {
+            s.enter_vars = enter_vars(&text, |t| resolve(t, &consts, &arrays, &loops));
+        }
         if let Some(start) = text.find("onEnterWindStreamEvent") {
             static RE_WS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"teleportId\s*==\s*(\d+)").unwrap());
             push_unique(&mut s.windstreams, RE_WS.captures_iter(&text[start..]).filter_map(|c| c[1].parse().ok()));
@@ -1327,6 +1556,7 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
             }
             s.button_vars = buttons.into_iter().map(|((n, b), v)| (n, b, v.into_iter().collect())).collect();
             s.npc_actions = actions.into_iter().collect();
+            s.item_buttons = item_buttons(dialog_code, &talk, |t| resolve(t, &consts, &arrays, &loops));
 
             // hand-in NPCs: the ones the REWARD branch names (from `== QuestStatus.REWARD` up to
             // the next status check; `setStatus(QuestStatus.REWARD)` in other branches isn't one)
@@ -1776,6 +2006,143 @@ public class _1002RequestoftheElim extends AbstractQuestHandler {
         assert_eq!(s.npc_vars, vec![(203076, vec![0]), (730007, vec![1, 2])]);
         assert_eq!(s.pre_quests, vec![1100, 1001, 1005]);
         assert!(s.starts_on_enter);
+    }
+
+    /// The script of a handler with this body.
+    fn handler(id: u32, body: &str) -> QuestScript {
+        let dir = std::env::temp_dir().join(format!("aion-data-handler-{id}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("_{id}.java")), format!("public class _{id} {{\n\tpublic _{id}() {{ super({id}); }}\n{body}\n}}")).unwrap();
+        let mut quests = HashMap::from([(id, QuestTemplate::new(id))]);
+        load_handlers(&dir, &mut quests).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        quests.remove(&id).unwrap().script
+    }
+
+    /// `npc_ids[N]` is that one NPC (14047), not all of them.
+    #[test]
+    fn indexed_npcs() {
+        let s = handler(
+            91,
+            r#"
+	private final static int[] npc_ids = { 101, 102, 103 };
+	public void register() {
+		qe.registerQuestNpc(npc_ids[0]).addOnQuestStart(questId);
+		for (int npc_id : npc_ids)
+			qe.registerQuestNpc(npc_id).addOnTalkEvent(questId);
+	}
+	public boolean onDialogEvent(QuestEnv env) {
+		if (qs.getStatus() == QuestStatus.START) {
+			if (targetId == npc_ids[0]) {
+				if (dialogActionId == SETPRO1)
+					return defaultCloseDialog(env, 0, 1);
+			} else if (targetId == npc_ids[1]) {
+				switch (dialogActionId) {
+					case SETPRO2:
+						if (var == 1 && qs.getQuestVarById(4) == 10)
+							return defaultCloseDialog(env, 1, 2);
+				}
+			}
+		} else if (qs.getStatus() == QuestStatus.REWARD) {
+			if (targetId == npc_ids[2])
+				return sendQuestEndDialog(env);
+		}
+		return false;
+	}"#,
+        );
+        assert_eq!(s.start_npcs, vec![101]);
+        assert_eq!(s.talk_npcs, vec![101, 102, 103]);
+        assert_eq!(s.npc_vars, vec![(101, vec![0]), (102, vec![1])]);
+        assert_eq!(s.button_vars, vec![(101, 10000, vec![0]), (102, 10001, vec![1])]);
+        assert_eq!(s.npc_actions, vec![(101, 10000), (102, 10001)]);
+        assert_eq!(s.counter_npcs, vec![(102, 4, 10)]);
+        assert_eq!(s.reward_npcs, vec![103]);
+        let arrays = HashMap::from([("npcs".to_string(), vec![7, 8])]);
+        let named = |t: &str| resolve(t, &HashMap::new(), &arrays, &HashMap::new());
+        assert_eq!((named("npcs"), named("npcs[1]"), named("npcs[2]"), named("other[0]")), (vec![7, 8], vec![8], vec![], vec![]));
+    }
+
+    #[test]
+    fn steps_by_entering_a_map() {
+        let vars = |body: &str| enter_vars(&format!("\tpublic boolean onEnterWorldEvent(QuestEnv env) {{\n{body}\n\t}}\n"), |t| if t == "ENTER" { vec![5] } else { t.parse::<u32>().into_iter().collect() });
+        // 24023, 24016, 30700
+        assert_eq!(vars("if (player.getWorldId() == 320050000 && qs.getQuestVarById(0) == 2) { qs.setQuestVar(3); }"), vec![(320050000, 2)]);
+        assert_eq!(
+            vars("if (var >= 2 && player.getWorldId() != 32) { changeQuestStep(env, var, 1); } else if (var == 1 && player.getWorldId() == 32) { changeQuestStep(env, 1, 2); // 2\n }"),
+            vec![(32, 1)]
+        );
+        assert_eq!(vars("if (qs.getQuestVarById(0) == 0 && player.getWorldId() == ENTER) changeQuestStep(env, 0, 1);"), vec![(5, 0)]);
+        // the map checked inside, and the way back (20034)
+        assert_eq!(vars("if (var == 2) { if (player.getWorldId() == 30) { x(); qs.setQuestVar(3); } } else if (var > 2) { if (player.getWorldId() != 30) qs.setQuestVar(2); }"), vec![(30, 2)]);
+        // steps back (14047), no known step (20032), a check that is over (an earlier `if`), an "or"
+        assert!(vars("if (player.getWorldId() != 31) { if (var >= 3 && var <= 6) { changeQuestStep(env, var, 2); } }").is_empty());
+        assert!(vars("if (player.getWorldId() == 31) { if (var == 3) changeQuestStep(env, 3, 2); }").is_empty());
+        assert!(vars("if (player.getWorldId() == 31) { qs.setQuestVar(4); }").is_empty());
+        assert!(vars("if (player.getWorldId() == 31) x(); if (var == 2) qs.setQuestVar(3);").is_empty());
+        assert!(vars("if (player.getWorldId() == 31 || var == 2) qs.setQuestVar(3);").is_empty());
+        assert!(enter_vars("nothing here", |_| Vec::new()).is_empty());
+    }
+
+    /// With a private instance an NPC's button takes us in: there is no map to travel to.
+    #[test]
+    fn no_step_by_entering_a_private_instance() {
+        let enter = "\tpublic boolean onEnterWorldEvent(QuestEnv env) {\n\t\tif (var == 2 && player.getWorldId() == 30)\n\t\t\tqs.setQuestVar(3);\n\t}\n";
+        assert_eq!(handler(92, enter).enter_vars, vec![(30, 2)]);
+        let private = format!("{enter}\tvoid go() {{\n\t\tInstanceService.getNextAvailableInstance(WorldMapType.UDAS_TEMPLE.getId(), player);\n\t}}\n");
+        assert!(handler(93, &private).enter_vars.is_empty());
+    }
+
+    #[test]
+    fn buttons_that_give_items() {
+        let talk = BTreeSet::from([101, 102, 103]);
+        let given = |code: &str| item_buttons(code, &talk, |t| t.parse::<u32>().into_iter().collect());
+        // 24052: a check around it; the SETPRO1 gives nothing
+        assert_eq!(
+            given("if (targetId == 101) { switch (dialogActionId) { case QUEST_SELECT: if (var == 1) x(); case SELECT1_2: if (var == 0) { giveQuestItem(env, 9, 1); } return false; case SETPRO1: return defaultCloseDialog(env, 0, 1); } }"),
+            vec![(101, 1097, 9, vec![0])]
+        );
+        // no check: the step it goes on from, not when the handler sets the var itself (1918)
+        assert_eq!(given("case 102: if (env.getDialogActionId() == SETPRO3) { giveQuestItem(env, 9, 1); return defaultCloseDialog(env, 2, 3); }"), vec![(102, 10002, 9, vec![2])]);
+        assert_eq!(given("case 102: case SETPRO1: giveQuestItem(env, 9, 1); qs.setQuestVar(1); return defaultCloseDialog(env, 1, 1, true, false);"), vec![(102, 10000, 9, vec![])]);
+        // the next button's step isn't this one's (2004)
+        assert_eq!(given("case 102: case SETPRO2: giveQuestItem(env, 9, 1); return x(); case SETPRO3: return defaultCloseDialog(env, 4, 5);"), vec![(102, 10001, 9, vec![])]);
+        // `defaultCloseDialog` with an item to give: both forms; one that only takes an item
+        assert_eq!(given("case 101: case SETPRO1: return defaultCloseDialog(env, 0, 1, 9, 1, 8, 1);"), vec![(101, 10000, 9, vec![0])]);
+        assert_eq!(given("case 101: case SET_SUCCEED: return defaultCloseDialog(env, 3, 3, true, false, 9, 1, 8, 1);"), vec![(101, 10255, 9, vec![3])]);
+        assert!(given("case 101: case SETPRO1: return defaultCloseDialog(env, 0, 1, 0, 0, 8, 1);").is_empty());
+        assert!(given("case 101: case SETPRO1: return defaultCloseDialog(env, 0, 1, true, false);").is_empty());
+        // shared cases: every NPC and button of them
+        assert_eq!(
+            given("case 101: // a\n case 102: switch (x) { case SETPRO1: case SETPRO2: if (var == 1 || var == 2) giveQuestItem(env, 9, 1); }"),
+            vec![(101, 10000, 9, vec![1, 2]), (101, 10001, 9, vec![1, 2]), (102, 10000, 9, vec![1, 2]), (102, 10001, 9, vec![1, 2])]
+        );
+        // `getTargetId()`, and accepting is no button of ours
+        assert_eq!(given("if (env.getTargetId() == 103) { if (dialogActionId == SETPRO1) giveQuestItem(env, 9, 1); }"), vec![(103, 10000, 9, vec![])]);
+        assert!(given("case 101: case QUEST_ACCEPT_1: giveQuestItem(env, 9, 1);").is_empty());
+        // commented out
+        assert!(given("case 101: case SETPRO1: // giveQuestItem(env, 9, 1);\n return x();").is_empty());
+    }
+
+    /// One `npc_infos` per step; the last is `ReportToMany.getMaxStep()`.
+    #[test]
+    fn report_to_many_steps() {
+        let xml = r#"<quest_scripts>
+	<report_to_many id="1" start_npc_ids="11"><npc_infos npc_ids="12 13"/><npc_infos npc_ids="14"/><npc_infos npc_ids="12"/></report_to_many>
+	<report_to id="2" start_npc_ids="11" end_npc_ids="12"/>
+	<report_to_many id="3" start_npc_ids="11"><npc_infos npc_ids="11"/></report_to_many>
+</quest_scripts>"#;
+        let dir = std::env::temp_dir().join(format!("aion-data-scripts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.xml"), xml).unwrap();
+        let mut quests: HashMap<u32, QuestTemplate> = (1..=3).map(|id| (id, QuestTemplate::new(id))).collect();
+        load_scripts(&dir, &mut quests).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let s = |id| &quests[&id].script;
+        assert_eq!(s(1).max_step, Some(2));
+        assert_eq!(s(1).npc_vars, vec![(12, vec![0, 2]), (13, vec![0]), (14, vec![1])]);
+        assert_eq!(s(1).talk_npcs, vec![11, 12, 13, 14]);
+        assert_eq!((s(2).max_step, s(2).npc_vars.len()), (None, 0));
+        assert_eq!((s(3).max_step, s(3).npc_vars.clone()), (Some(0), vec![(11, vec![0])]));
     }
 
     #[test]
