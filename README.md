@@ -20,7 +20,9 @@ You need Linux, Rust and a Beyond Aion 4.8 server that creates accounts on first
 git submodule update --init --recursive
 make nav              # navmeshes, once: all maps, ~20 min on 4 cores, 1.3 GB
 make run BOTS=400-405 # run six bots until ctrl+c
-make watch            # in a second terminal: live view of the bots in a TUI; assumes you're running the bots on the same machine.
+make watch            # in a second terminal: live view of the bots in
+                      # a TUI; assumes you're running the bots on the
+                      # same machine.
 ```
 
 `make run` builds the bots first and logs to `logs/`. Without variables it starts 87 bots that do quests until Ctrl+C.
