@@ -316,6 +316,12 @@ fn has_items(t: &SkillTemplate, inventory: &HashMap<u32, (u32, u64)>) -> bool {
     t.items.iter().all(|&(item, count)| inventory.values().filter(|(tpl, _)| *tpl == item).map(|(_, n)| n).sum::<u64>() >= count as u64)
 }
 
+/// A cast at our spirit refused for where it is: not again for this long, twice as long each time (16 times at
+/// most) …
+const SPIRIT_WAIT: Duration = Duration::from_secs(5);
+/// … and after so many in a row it is out of reach.
+const SPIRIT_REFUSALS: u32 = 3;
+
 #[derive(Debug)]
 struct Pending {
     skill_id: u16,
@@ -323,6 +329,8 @@ struct Pending {
     cast_ms: u32,
     /// A hold on another monster: its id, when it lands after the cast (ms), how long it lasts (ms).
     hold: Option<(u32, u32, u32)>,
+    /// At our spirit.
+    pet: bool,
 }
 
 /// A monster we put to sleep or rooted.
@@ -369,6 +377,8 @@ pub struct SkillBook {
     saving_for: Vec<(Attack, f32)>,
     /// A shelter goes out then: nothing else before it, it would come too late behind the animation.
     quiet_until: Instant,
+    /// Casts at our spirit in a row refused for where it is.
+    spirit_refusals: u32,
 }
 
 impl SkillBook {
@@ -397,6 +407,7 @@ impl SkillBook {
             broken_off: None,
             saving_for: Vec::new(),
             quiet_until: Instant::now(),
+            spirit_refusals: 0,
         }
     }
 
@@ -737,9 +748,9 @@ impl SkillBook {
         if let Some(t) = candidates.iter().filter(|t| buff_turn && t.is_self_buff() && !self.saved(t)).filter(due).min_by_key(|t| several && !t.defensive) {
             return Some(make(t, SkillTarget::Me, 0.0));
         }
-        // the spirit: healed below half, its buffs kept up like ours (no effect list for it: by
-        // the time since the last one)
-        if ctx.summon_hp.is_some_and(|hp| hp < 50) {
+        // the spirit: healed below half (not when we are, it costs our HP), its buffs kept up like ours
+        // (no effect list for it: by the time since the last one)
+        if ctx.hp_percent >= 50 && ctx.summon_hp.is_some_and(|hp| hp < 50) {
             if let Some(t) = candidates.iter().find(|t| t.is_pet_heal()) {
                 return Some(make(t, SkillTarget::Pet, 0.0));
             }
@@ -948,6 +959,13 @@ impl SkillBook {
     pub fn spirit_summoned(&mut self) {
         let data = self.data.clone();
         self.last_buff.retain(|id, _| !data.skills.get(*id).is_some_and(|t| t.is_pet_buff()));
+        self.disabled_until.retain(|id, _| !data.skills.get(*id).is_some_and(|t| t.is_pet_heal()));
+        self.spirit_refusals = 0;
+    }
+
+    /// Our skills don't get to the spirit where it is, time and again.
+    pub fn spirit_out_of_reach(&self) -> bool {
+        self.spirit_refusals >= SPIRIT_REFUSALS
     }
 
     /// Whether we know a heal that can be cast on others.
@@ -1033,7 +1051,7 @@ impl SkillBook {
             SkillTarget::Other(id) => self.data.skills.get(choice.skill_id).map(|t| (id, choice.hit_time_ms as u32, t.sleep_ms.max(t.root_ms))),
             _ => None,
         };
-        self.pending = Some(Pending { skill_id: choice.skill_id, sent: now, cast_ms: choice.cast_ms, hold });
+        self.pending = Some(Pending { skill_id: choice.skill_id, sent: now, cast_ms: choice.cast_ms, hold, pet: choice.target == SkillTarget::Pet });
         if matches!(choice.target, SkillTarget::Enemy | SkillTarget::Other(_)) {
             self.buff_sent = None;
         }
@@ -1053,6 +1071,9 @@ impl SkillBook {
     pub fn on_result(&mut self, skill_id: u16, cooldown_100ms: u32, chain_success: bool) {
         let now = Instant::now();
         if let Some(p) = self.pending.take_if(|p| p.skill_id == skill_id) {
+            if p.pet {
+                self.spirit_refusals = 0;
+            }
             if let Some((id, hit_ms, lasts_ms)) = p.hold {
                 // (300 ms for the way there and back)
                 let lands = now + Duration::from_millis(hit_ms as u64 + 300);
@@ -1105,6 +1126,14 @@ impl SkillBook {
             }
             Refusal::NoChain => self.last_chain = None,
             _ => {}
+        }
+        // the spirit is behind a wall or too far: says nothing about the caller's target either, and at once
+        // again it is refused again (404 did nothing else for 15 h, 67,881 times, 2026-12-26)
+        if p.pet && matches!(reason, Refusal::Obstacle | Refusal::TooFar | Refusal::InvalidTarget) {
+            self.spirit_refusals += 1;
+            let wait = SPIRIT_WAIT * 2u32.pow((self.spirit_refusals - 1).min(4));
+            self.disabled_until.insert(p.skill_id, Instant::now() + wait);
+            return None;
         }
         // a hold on another monster: says nothing about the target the caller fights, only that
         // this one can't be held from here now
@@ -1280,6 +1309,18 @@ mod tests {
         assert_eq!(book.choose(&ctx(Some(100))).map(|c| c.skill_id), Some(3643));
         let heal = book.choose(&ctx(Some(30))).unwrap();
         assert_eq!((heal.skill_id, heal.target), (3630, SkillTarget::Pet));
+        assert_ne!(book.choose(&Context { hp_percent: 40, ..ctx(Some(30)) }).map(|c| c.skill_id), Some(3630), "it costs our HP");
+        // it is behind a wall: something else meanwhile, and nothing about the enemy
+        for n in 1..=3 {
+            book.on_sent(&heal);
+            assert_eq!(book.on_system_message(1300030), None);
+            book.next_skill_at = Instant::now();
+            assert_ne!(book.choose(&ctx(Some(30))).map(|c| c.skill_id), Some(3630));
+            assert_eq!(book.spirit_out_of_reach(), n == 3);
+        }
+        book.spirit_summoned();
+        assert!(!book.spirit_out_of_reach());
+        assert_eq!(book.choose(&ctx(Some(30))).map(|c| c.skill_id), Some(3630), "a new one");
         assert_eq!(book.spirits(), vec![Spirit::Earth, Spirit::Fire]);
         assert_eq!(book.summon_choice(Spirit::Fire, 10_000).map(|c| c.skill_id), Some(3709));
         assert!(book.summon_choice(Spirit::Water, 10_000).is_none());

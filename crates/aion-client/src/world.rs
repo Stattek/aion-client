@@ -565,6 +565,11 @@ impl World {
 
     /// Someone's HP percent (not ours) from a packet about a fight.
     fn hp_seen(&mut self, id: u32, percent: u8) {
+        // (our spirit's heals come only this way, SM_SUMMON_UPDATE when it is hit: 2026-12-26 a Spiritmaster
+        // healed a whole one for half an hour, with its own HP)
+        if let Some(own) = self.summon.as_mut().filter(|s| s.object_id == id && s.hp_percent() != percent as u32) {
+            own.hp = (own.max_hp as u64 * percent as u64 / 100) as u32;
+        }
         if let Some(npc) = self.npcs.get_mut(&id) {
             npc.hp_percent = percent;
             return;
@@ -1869,6 +1874,21 @@ mod tests {
         w.apply(&player(2, 0, false, 1));
         w.apply(&member(2, group_event::MOVEMENT));
         assert_eq!((hp(&w), w.friends[&2].hp_percent, w.friends[&2].max_hp), ((100, 99), 100, 100));
+    }
+
+    #[test]
+    fn heals_of_our_spirit_count() {
+        let mut w = World::new(1, 1, Position::default());
+        w.apply(&ServerPacket::SummonPanel { object_id: 71, level: 33, hp: 4000, max_hp: 4000 });
+        w.apply(&npc(71, 1));
+        w.apply(&ServerPacket::SummonUpdate { level: 33, hp: 1234, max_hp: 4000 });
+        let status = |object_id, percent| ServerPacket::AttackStatus { object_id, percent, kind: 0, value: 1 };
+        w.apply(&status(71, 30));
+        assert_eq!(w.summon.unwrap().hp, 1234, "the same, rounded down");
+        w.apply(&status(70, 10));
+        assert_eq!(w.summon.unwrap().hp, 1234, "another's");
+        w.apply(&status(71, 81));
+        assert_eq!(w.summon.unwrap().hp_percent(), 81);
     }
 
     #[test]

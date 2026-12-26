@@ -1507,3 +1507,8 @@ Bot behaviour still to build, in order.
 64. **Siege of 1132 (Siel's Eastern) in circles** (logs/aion-bots-20261226-142626.log, 22:24 UTC on): in by gate 0, the ramp down to the boss passes 35 m
     under gate 1, which still stood; `at_gate` took the bots for outside of it and sent them back to the open gate, a lap every 56 s. Built (NOT live-tested):
     at a gate only within `GATE_STOREY` of its height. Live check: no `walking to the gate` from a bot that has been `at the gate` and hasn't died.
+65. **Spiritmasters heal their spirit for good** (logs/aion-bots-20261226-163550.log, 22:41 UTC on; all of 20261225-195108): "Replenish Element" refused
+    (1300030, 1402920) was cast again every 0.4 s and took every turn (404: 67,881 times in 15 h), and the group stood behind its driver. Heals didn't count
+    either (they come as SM_ATTACK_STATUS only), so 548 healed a spirit again and again with its own HP. Built (NOT live-tested): 5 s to 80 s between refused
+    tries, the spirit let go after 3 in a row, no such heal below half of our own HP. Live check: `the spirit is out of reach`.
+    Open: a follower waits for a driver that does nothing.

@@ -119,6 +119,13 @@ impl Bot<'_> {
         }
         if self.world.summon.is_some() {
             let out = self.spirit_out();
+            // (stuck behind something: our heals don't get to it, nor does it come)
+            if self.skills.as_ref().is_some_and(|b| b.spirit_out_of_reach()) {
+                info!(out = ?out, at = ?self.summons.pos, me = ?self.world.position, "the spirit is out of reach: letting it go");
+                s.send(cm::summon_command(summon_mode::RELEASE, 0))?;
+                self.summons.releasing = Some(now);
+                return Ok(true);
+            }
             if out.is_none_or(|o| o == want) || self.summons.up_since.is_some_and(|t| t.elapsed() < SWITCH_AFTER) {
                 return Ok(false);
             }
