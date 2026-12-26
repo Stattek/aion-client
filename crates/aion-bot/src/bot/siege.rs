@@ -144,6 +144,8 @@ const REGROUP_AT: std::ops::RangeInclusive<f32> = 40.0..=80.0;
 const GATE_DEATHS_MOST: usize = 10;
 const GATE_DEATHS_IN: Duration = Duration::from_secs(5 * 60);
 const GATE_AREA: f32 = 60.0;
+/// Who is farther than this above or below a gate isn't at it, but on another storey.
+const GATE_STOREY: f32 = 15.0;
 const GATE_WHOLE: u8 = 95;
 /// A gate with less than this left is finished, though another one is open.
 const GATE_NEARLY: u8 = 20;
@@ -718,9 +720,10 @@ fn outside(p: Position, gate: Position, boss: Position) -> bool {
 
 /// Whether we are at a gate and it keeps us out. (Not from within: the hall of 1141 is 52 m from its gate 0. Bots
 /// that came in by gate 1 took that for the gate their race had left, and flew out to the other one, again and
-/// again, 2026-12-25.)
+/// again, 2026-12-25. Nor from below: the ramp down to the hall of 1132 passes 35 m under its gate 1. Bots that came in
+/// by gate 0 were sent back to it from there, round and round, 2026-12-26.)
 fn at_gate(me: Position, gate: Position, boss: Position) -> bool {
-    gate.distance(&me) <= GATE_AREA && outside(me, gate, boss)
+    gate.distance(&me) <= GATE_AREA && (me.z - gate.z).abs() <= GATE_STOREY && outside(me, gate, boss)
 }
 
 /// Whether the sky over a spot on the ground is open: no deadly shield above it.
@@ -2437,6 +2440,33 @@ mod tests {
                         }
                         assert!(super::super::walk_worth_it(len, spot.distance(&to), true));
                     }
+                }
+            }
+        }
+        // once in by one gate, no other one that still stands takes us for outside of it, all the way to the boss
+        // (the spot on the ramp of 1132 the bots were sent back from on 2026-12-26 first)
+        let set = &data.siege.fortresses[&1132].sets[&SiegeRace::Balaur];
+        let (ramp, under) = (p(2600.2131, 2909.617, 1472.474), at(&set.gates[1]));
+        assert!(under.distance(&ramp) <= GATE_AREA && outside(ramp, under, at(&set.bosses[0])) && !at_gate(ramp, under, at(&set.bosses[0])));
+        for fort in [1131u32, 1132, 1141] {
+            for (owner, set) in &data.siege.fortresses[&fort].sets {
+                let boss = at(&set.bosses[0]);
+                let xyz = |p: Position| [p.x, p.y, p.z];
+                let leap = drop_in(&nav, xyz(at(&set.gates[0])), xyz(boss));
+                for (i, gate) in set.gates.iter().enumerate() {
+                    let g = at(gate);
+                    let way = march_way(&nav, xyz(g), xyz(boss), leap).unwrap_or_else(|| panic!("{fort} {owner:?}: no way from gate {i} to the boss"));
+                    let len = path_len(xyz(g), &way.corners);
+                    for m in 0..len as usize {
+                        let Some(&[x, y, z]) = stretch(g, &way.corners, m as f32).last() else { continue };
+                        for (k, other) in set.gates.iter().enumerate().filter(|(k, _)| *k != i) {
+                            assert!(!at_gate(p(x, y, z), at(other), boss), "{fort} {owner:?}: in by gate {i}, {m} m on, taken for outside gate {k}");
+                        }
+                    }
+                    // (and who comes to a gate is at it)
+                    let from = p(g.x + (g.x - boss.x) * 3.0, g.y + (g.y - boss.y) * 3.0, g.z);
+                    let spot = staging_spot(set, from, |q| nav.nearest_ground(q).filter(|q| open_sky(&shields, q))).unwrap();
+                    assert!(at_gate(spot, g, boss), "{fort} {owner:?}: {spot:?} isn't at gate {i}");
                 }
             }
         }

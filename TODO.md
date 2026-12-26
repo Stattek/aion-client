@@ -1504,3 +1504,6 @@ Bot behaviour still to build, in order.
     XP per hour at 30-34; repeatables taken again; quests in the log after an hour.
     Open: starting quests from an item in the bag; a way to Sanctum's upper hall; what groups cost (at 30-34 solo 0.87M XP/h, driving 0.42M, following 0.31M, not
     looked into); hunting looks at our own map only; `leave_task` picks a map for its hunting, not its quests.
+64. **Siege of 1132 (Siel's Eastern) in circles** (logs/aion-bots-20261226-142626.log, 22:24 UTC on): in by gate 0, the ramp down to the boss passes 35 m
+    under gate 1, which still stood; `at_gate` took the bots for outside of it and sent them back to the open gate, a lap every 56 s. Built (NOT live-tested):
+    at a gate only within `GATE_STOREY` of its height. Live check: no `walking to the gate` from a bot that has been `at the gate` and hasn't died.
