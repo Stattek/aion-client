@@ -200,6 +200,8 @@ pub(super) struct MarketPlan {
     lacks: HashMap<u64, Instant>,
     /// Our listings when we last looked.
     own: Vec<OwnListing>,
+    /// We have looked (`own` is empty before that too).
+    own_known: bool,
     /// The server says sold or expired listings wait at the broker (the settle icon).
     settle_waiting: bool,
     /// `--broker-relist-hours` (0: listings stay until they sell or expire) and
@@ -240,6 +242,21 @@ impl MarketPlan {
 
     /// Whether a listing of ours has been up `--broker-relist-hours`: by our own clock when we
     /// listed it this run, else by the server's whole days left (so at least that old).
+    /// How many more listings the broker takes from us; all of them while we don't know: before the
+    /// first visit, or with something sold or expired. (2026-12-27: 1,006 visits in four runs set out
+    /// with a lot to list and all ten places taken.)
+    pub(super) fn free_listings(&self) -> usize {
+        if !self.own_known || self.settle_waiting {
+            return MAX_LISTINGS;
+        }
+        MAX_LISTINGS.saturating_sub(self.own.iter().filter(|l| !self.relist_due(l)).count())
+    }
+
+    /// A trip belongs to the map it was planned on (`Bot::plans_map`).
+    pub(super) fn drop_plan(&mut self) {
+        self.pending = None;
+    }
+
     fn relist_due(&self, l: &OwnListing) -> bool {
         self.relist_hours > 0
             && (self.listed_at.get(&l.id).is_some_and(|t| t.elapsed() >= Duration::from_secs(self.relist_hours as u64 * 3600))
@@ -264,9 +281,10 @@ pub(super) fn broker_worthy(t: &ItemTemplate, own_buffs: &[Buff]) -> bool {
 /// Price per piece for a listing: under the cheapest one listed (`low`, 0 = none), else the
 /// item's price × `factor`. `None` when that, less the broker's fee, isn't more than a merchant
 /// pays (`MERCHANT_PERCENT` of the item's price): selling there is better. An item taken back
-/// to be listed cheaper costs at most `relist`.
-fn price_for(low: u64, npc_price: u64, factor: f32, relist: Option<u64>) -> Option<u64> {
-    let mut price = if low > 0 { low * UNDERCUT_PERCENT / 100 } else { (npc_price as f64 * factor as f64) as u64 };
+/// to be listed cheaper costs at most `relist`. `ours`: the cheapest one is our own, no need to go
+/// under it.
+fn price_for(low: u64, npc_price: u64, factor: f32, relist: Option<u64>, ours: bool) -> Option<u64> {
+    let mut price = if low > 0 { if ours { low } else { low * UNDERCUT_PERCENT / 100 } } else { (npc_price as f64 * factor as f64) as u64 };
     price = price.min(relist.unwrap_or(u64::MAX));
     let merchant = npc_price * MERCHANT_PERCENT / 100;
     (price > 0 && price - price * FEE_PERCENT / 100 > merchant).then_some(price)
@@ -518,7 +536,7 @@ impl Bot<'_> {
                 return Ok(false);
             }
             let here = self.world.position;
-            let stacks = self.broker_stacks().len();
+            let stacks = self.broker_stacks().len().min(self.market.free_listings());
             let free = self.free_slots();
             let settle = self.market.settle_waiting;
             let worth = stacks >= LIST_AT
@@ -743,7 +761,7 @@ impl Bot<'_> {
             return Ok(());
         }
         // listing comes before buying: never put up what this visit bought
-        let listings = self.market.own.len() + self.market.visit.listed;
+        let listings = self.market.own.len();
         if !self.market.visit.searched && !self.market.visit.no_more_listing && listings < MAX_LISTINGS {
             let next = self.broker_stacks().into_iter().find(|r| !self.market.visit.tried.contains(&r.0));
             if let Some((obj, ..)) = next {
@@ -794,7 +812,7 @@ impl Bot<'_> {
         s.send(cm::close_dialog(object_id))?;
         if ok {
             let v = &self.market.visit;
-            info!(listed = v.listed, relisted = v.relisted, merged = v.merged, bought = v.bought, listings = self.market.own.len() + v.listed, kinah = self.kinah_now(), "broker visit over");
+            info!(listed = v.listed, relisted = v.relisted, merged = v.merged, bought = v.bought, listings = self.market.own.len(), kinah = self.kinah_now(), "broker visit over");
             self.market.pending = None;
         } else {
             self.broker_failed();
@@ -924,6 +942,7 @@ impl Bot<'_> {
             (BrokerPacket::Settled { .. } | BrokerPacket::RemoveSettledIcon, MarketStage::Settling) => self.market_next(s)?,
             (BrokerPacket::Registered(list), _) => {
                 self.market.own = list.clone();
+                self.market.own_known = true;
                 if stage == MarketStage::Registered {
                     debug!(listings = list.len(), oldest_days_left = list.iter().map(|l| l.days_left).min(), "our broker listings");
                     let due: Vec<OwnListing> = list.iter().filter(|l| self.market.relist_due(l)).cloned().collect();
@@ -948,6 +967,8 @@ impl Bot<'_> {
                         info!(item = l.item_id, count = l.count, price = l.total_price, "listed on the broker");
                         self.stats.listed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         self.market.visit.listed += 1;
+                        self.market.own.retain(|o| o.id != l.id);
+                        self.market.own.push(l.clone());
                         self.market.listed_at.insert(l.id, Instant::now());
                         self.market.relist_price.remove(&l.item_id);
                     }
@@ -984,7 +1005,8 @@ impl Bot<'_> {
         let Some(&(item_id, count)) = self.world.inventory.get(&object_id) else { return self.market_next(s) };
         let npc_price = self.brain.as_ref().and_then(|b| b.data().items.get(item_id)).map_or(0, |t| t.price);
         let relist = self.market.relist_price.get(&item_id).copied();
-        let Some(unit) = price_for(low, npc_price, self.market.price_factor, relist) else {
+        let ours = self.market.own.iter().any(|l| l.item_id == item_id && l.total_price / l.count.max(1) == low);
+        let Some(unit) = price_for(low, npc_price, self.market.price_factor, relist, ours) else {
             info!(item = item_id, low, npc_price, "not worth the broker: for the merchant");
             self.market.merchant_only.insert(item_id);
             return self.market_next(s);
@@ -1058,18 +1080,19 @@ mod tests {
     #[test]
     fn prices() {
         // under the cheapest listing
-        assert_eq!(price_for(1000, 100, 3.0, None), Some(950));
+        assert_eq!(price_for(1000, 100, 3.0, None, false), Some(950));
+        assert_eq!(price_for(1000, 100, 3.0, None, true), Some(1000), "our own");
         // taken back to be listed cheaper: at most that, and to the merchant once it is too little
-        assert_eq!(price_for(1000, 100, 3.0, Some(400)), Some(400));
-        assert_eq!(price_for(0, 100, 3.0, Some(20)), None);
+        assert_eq!(price_for(1000, 100, 3.0, Some(400), false), Some(400));
+        assert_eq!(price_for(0, 100, 3.0, Some(20), false), None);
         // nobody lists it: the item's price × factor
-        assert_eq!(price_for(0, 100, 3.0, None), Some(300));
-        assert_eq!(price_for(0, 100, 0.5, None), Some(50));
+        assert_eq!(price_for(0, 100, 3.0, None, false), Some(300));
+        assert_eq!(price_for(0, 100, 0.5, None, false), Some(50));
         // a merchant pays a fifth of the price: under that, or just over it before the fee, he gets it
-        assert_eq!(price_for(90, 100, 3.0, None), Some(85));
-        assert_eq!(price_for(21, 100, 3.0, None), None);
-        assert_eq!(price_for(0, 100, 0.2, None), None);
-        assert_eq!(price_for(0, 0, 3.0, None), None);
+        assert_eq!(price_for(90, 100, 3.0, None, false), Some(85));
+        assert_eq!(price_for(21, 100, 3.0, None, false), None);
+        assert_eq!(price_for(0, 100, 0.2, None, false), None);
+        assert_eq!(price_for(0, 0, 3.0, None, false), None);
     }
 
     #[test]

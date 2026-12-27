@@ -362,17 +362,17 @@ fn worn(t: &ItemTemplate, worn_groups: &[String]) -> bool {
     t.stigma.as_ref().is_some_and(|s| s.groups.iter().any(|g| worn_groups.contains(g)))
 }
 
-/// The broker stacks held for the next broker visit: the `BROKER_HOLD` most valuable.
-fn held(stacks: &[Stack]) -> HashSet<u32> {
+/// The broker stacks held for the next broker visit: the `most` most valuable.
+fn held(stacks: &[Stack], most: usize) -> HashSet<u32> {
     let mut rows: Vec<&Stack> = stacks.iter().filter(|s| s.broker && !s.keep).collect();
     rows.sort_by_key(|s| std::cmp::Reverse(s.price * s.count));
-    rows.into_iter().take(BROKER_HOLD).map(|s| s.object_id).collect()
+    rows.into_iter().take(most).map(|s| s.object_id).collect()
 }
 
-/// Rows to sell: what isn't kept or held for the broker and the merchant takes, dearest first
+/// Rows to sell: what isn't kept or among the `hold` stacks held for the broker, and the merchant takes, dearest first
 /// (the server stops at 36).
-fn to_sell(stacks: &[Stack], hold_for_broker: bool) -> Vec<(u32, u64)> {
-    let hold = if hold_for_broker { held(stacks) } else { HashSet::new() };
+fn to_sell(stacks: &[Stack], hold: usize) -> Vec<(u32, u64)> {
+    let hold = held(stacks, hold);
     let mut rows: Vec<&Stack> = stacks.iter().filter(|s| !s.keep && s.sellable && s.price > 0 && !hold.contains(&s.object_id)).collect();
     rows.sort_by_key(|s| std::cmp::Reverse(s.price * s.count));
     rows.into_iter().take(36).map(|s| (s.object_id, s.count)).collect()
@@ -382,7 +382,7 @@ fn to_sell(stacks: &[Stack], hold_for_broker: bool) -> Vec<(u32, u64)> {
 /// is held for the broker, else by `Tier` and then the least valuable first (`Stack::value`: rarity
 /// counts).
 fn discardable(stacks: &[Stack]) -> Vec<&Stack> {
-    let hold = held(stacks);
+    let hold = held(stacks, BROKER_HOLD);
     let mut rows: Vec<&Stack> = stacks.iter().filter(|s| !s.keep && s.breakable).collect();
     rows.sort_by_key(|s| (s.tier == Tier::Gear, hold.contains(&s.object_id), s.tier, s.value));
     rows
@@ -465,11 +465,15 @@ impl Bot<'_> {
         self.bags.server_full.is_some_and(|t| t.elapsed() < SERVER_FULL_FOR)
     }
 
-    /// Whether the merchant leaves the best broker stacks alone: not with the cube full, nor when no
-    /// broker can be reached from here (spare stigmas and rare gear go to the merchant then).
-    fn hold_for_broker(&self) -> bool {
+    /// How many of the best broker stacks the merchant leaves alone: as many as the broker still takes,
+    /// none with the cube full, nor when no broker can be reached from here (spare stigmas and rare gear
+    /// go to the merchant then).
+    fn hold_for_broker(&self) -> usize {
         // (nor when we need the kinah to get off this map at all)
-        !self.server_full() && !self.market.out_of_reach() && self.needs_fare().is_none()
+        if self.server_full() || self.market.out_of_reach() || self.needs_fare().is_some() {
+            return 0;
+        }
+        BROKER_HOLD.min(self.market.free_listings())
     }
 
     /// STR_MSG_FULL_INVENTORY: the cube is full whatever we count.
@@ -1126,9 +1130,9 @@ mod tests {
         let mut stacks: Vec<Stack> = (1..=8).map(|i| Stack { broker: true, ..stack(i, i as u64 * 100, true, true, false) }).collect();
         stacks.push(stack(20, 50, true, true, false));
         // the 6 dearest broker stacks stay; the 2 cheapest go to the merchant with the plain one
-        assert_eq!(to_sell(&stacks, true), vec![(2, 1), (1, 1), (20, 1)]);
+        assert_eq!(to_sell(&stacks, BROKER_HOLD), vec![(2, 1), (1, 1), (20, 1)]);
         // the server says the cube is full: the merchant gets everything
-        assert_eq!(to_sell(&stacks, false).len(), 9);
+        assert_eq!(to_sell(&stacks, 0).len(), 9);
         // thrown away last
         assert_eq!(to_discard(&stacks, 4, true), vec![20, 1, 2, 3]);
     }
@@ -1146,12 +1150,12 @@ mod tests {
             stack(5, 0, true, true, false),
             stack(6, 10, false, false, false),
         ];
-        assert_eq!(to_sell(&stacks, true), vec![(2, 1), (1, 1)]);
+        assert_eq!(to_sell(&stacks, BROKER_HOLD), vec![(2, 1), (1, 1)]);
         // throw away the cheapest breakable ones that aren't kept
         assert_eq!(to_discard(&stacks, 2, true), vec![5, 4]);
         assert_eq!(to_discard(&stacks, 10, true), vec![5, 4, 1, 2]);
         let many: Vec<Stack> = (0..50).map(|i| stack(i, 10, true, true, false)).collect();
-        assert_eq!(to_sell(&many, true).len(), 36);
+        assert_eq!(to_sell(&many, BROKER_HOLD).len(), 36);
     }
 
     /// Two deaths on the way within the window end the trips on that map, for a while.
