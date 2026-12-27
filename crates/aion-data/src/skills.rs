@@ -62,6 +62,8 @@ pub struct SkillTemplate {
     pub target_relation: String,
     /// meters; `None` uses the weapon range.
     pub range: Option<f32>,
+    /// The weapon's range comes on top of `range` (`awr`, most melee skills).
+    pub add_weapon_range: bool,
     pub mp_cost: u32,
     pub hp_cost: u32,
     pub dp_cost: u32,
@@ -378,6 +380,7 @@ impl SkillTemplate {
             first_target: String::new(),
             target_relation: String::new(),
             range: None,
+            add_weapon_range: false,
             mp_cost: 0,
             hp_cost: 0,
             dp_cost: 0,
@@ -772,6 +775,7 @@ impl SkillData {
                             s.first_target = attr(&e, b"first_target").unwrap_or_default();
                             s.target_relation = attr(&e, b"target_relation").unwrap_or_default();
                             s.range = attr(&e, b"first_target_range").and_then(|v| v.parse().ok());
+                            s.add_weapon_range = attr(&e, b"awr").as_deref() == Some("true");
                             s.area = attr(&e, b"target_type").as_deref() == Some("AREA");
                             let metres = |key: &[u8]| attr(&e, key).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
                             s.shape = s.area.then(|| AreaShape {

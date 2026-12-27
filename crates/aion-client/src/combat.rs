@@ -272,6 +272,34 @@ fn shelter_lead(lasts: Duration, delay: Duration) -> Duration {
     lasts.saturating_sub(FOLLOW_UP).max(SHELTER_LATEST + delay)
 }
 
+/// How far from the target a skill can go out, with a weapon that reaches `attack_range`: like the
+/// server (`FirstTargetRangeProperty`), but for the body sizes it adds (1 m for them at most, and
+/// none where the weapon's range comes on top).
+fn skill_reach(t: &SkillTemplate, attack_range: f32) -> f32 {
+    match t.range {
+        Some(r) if t.add_weapon_range => r + attack_range.max(1.0),
+        Some(r) => r + 1.0,
+        None => attack_range + 1.0,
+    }
+}
+
+/// Which attacks may go out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attacks {
+    Any,
+    /// Not the slow ones that are ready again at once (`is_filler`).
+    NoFillers,
+    /// Only what follows up the attack just made.
+    FollowUps,
+}
+
+/// A slow attack that is ready again at once, like Smite (1.5 s, every 2 s): something to throw from
+/// afar all day. With a weapon in reach the time is better spent hitting. Not Sword Storm or the
+/// Aethertechs' big hits: slow too, but strong and rare.
+fn is_filler(t: &SkillTemplate) -> bool {
+    t.cast_ms >= 1000 && t.cooldown < 100
+}
+
 /// Situation the skill choice depends on.
 #[derive(Clone, Copy)]
 pub struct Context<'a> {
@@ -306,6 +334,7 @@ pub struct Context<'a> {
     /// The skills whose effects are on us: a buff that a stronger one of them keeps off isn't cast.
     pub on_me: &'a [u16],
     pub hate: Hate,
+    pub attacks: Attacks,
 }
 
 /// A long buff is cast again once it has less than this left.
@@ -762,7 +791,12 @@ impl SkillBook {
             }
         }
         let dist = ctx.target_distance?;
-        let in_range = |t: &SkillTemplate| dist <= t.range.unwrap_or(ctx.attack_range) + 1.0;
+        let in_range = |t: &SkillTemplate| dist <= skill_reach(t, ctx.attack_range);
+        let allowed = |t: &SkillTemplate| match ctx.attacks {
+            Attacks::Any => true,
+            Attacks::NoFillers => !is_filler(t),
+            Attacks::FollowUps => t.chain.as_ref().is_some_and(|c| c.precategory.is_some()),
+        };
         // spirit commands only with a spirit out: without one the server casts them to no
         // effect (`PetOrderUseUltraSkillEffect`)
         // no holds at the one we fight (the next hit ends them), no area skills while we hold
@@ -788,7 +822,7 @@ impl SkillBook {
         // last: the server drops it without a word otherwise and we waited 3 s; 2026-12-22: Springing
         // Slice 324 of 421 times, Crashing Blow 211 of 315)
         let state_ok = |t: &SkillTemplate| t.target_status == 0 || t.target_status & ctx.target_abnormals != 0;
-        let offensive = candidates.iter().filter(|t| attack(t) && in_range(t) && state_ok(t));
+        let offensive = candidates.iter().filter(|t| attack(t) && in_range(t) && state_ok(t) && allowed(t));
         let short = |t: &SkillTemplate| !ctx.hit_lately || t.cast_ms <= SHORT_CAST_MS;
         let best = offensive.max_by_key(|t| (wanted(t), t.target_status != 0 || t.chain.as_ref().is_some_and(|c| c.precategory.is_some()), short(t), t.cooldown, t.id))?;
         Some(make(best, SkillTarget::Enemy, ctx.target_max_distance.unwrap_or(dist).max(dist)))
@@ -1304,6 +1338,7 @@ mod tests {
             target_abnormals: 0,
             on_me: &[],
             hate: Hate::Any,
+            attacks: Attacks::Any,
         };
         assert!(book.choose(&ctx(None)).is_none_or(|c| c.skill_id != 3643));
         assert_eq!(book.choose(&ctx(Some(100))).map(|c| c.skill_id), Some(3643));
@@ -1439,7 +1474,40 @@ mod tests {
             target_abnormals: 0,
             on_me: &[],
             hate: Hate::Any,
+            attacks: Attacks::Any,
         }
+    }
+
+    /// Against the server data: a Chanter's staff (2 m) comes on top of the 1 m of its melee skills
+    /// (2026-12-26: from 2 to 3 m it cast nothing but Smite), a dagger's 1.5 m too.
+    #[test]
+    fn the_weapon_adds_to_the_reach() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = GameData::load(std::path::Path::new(&dir)).unwrap();
+        // Meteor Strike, Infernal Blaze
+        let (melee, afar) = (data.skills.get(1783).unwrap(), data.skills.get(1819).unwrap());
+        assert_eq!((skill_reach(melee, 2.0), skill_reach(melee, 1.5), skill_reach(afar, 2.0)), (3.0, 2.5, 26.0));
+    }
+
+    /// Against the server data: a melee class's attacks. Smite only when anything goes; after the
+    /// opener only its follow-up.
+    #[test]
+    fn no_fillers_in_melee() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        // Smite and Infernal Blaze; not Sword Storm, slow but strong
+        assert!(is_filler(data.skills.get(4013).unwrap()) && !is_filler(data.skills.get(1819).unwrap()));
+        assert!(!is_filler(data.skills.get(3125).unwrap()));
+        let mut book = SkillBook::new(data, false, false, 11);
+        book.learn(&[(4013, 1)]);
+        let inv = HashMap::new();
+        let none = |_: u16| None;
+        let pick = |book: &SkillBook, attacks| book.choose(&Context { attacks, ..fight(&inv, &none, &[]) }).map(|c| c.skill_id);
+        assert_eq!(pick(&book, Attacks::Any), Some(4013));
+        assert_eq!((pick(&book, Attacks::NoFillers), pick(&book, Attacks::FollowUps)), (None, None));
+        // Infernal Blaze opens, and is no follow-up itself
+        book.learn(&[(1819, 1)]);
+        assert_eq!((pick(&book, Attacks::NoFillers), pick(&book, Attacks::FollowUps)), (Some(1819), None));
     }
 
     /// Lets the next skill go out at once (no animation or answer to wait for).

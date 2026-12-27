@@ -1523,3 +1523,10 @@ Bot behaviour still to build, in order.
     Open: is there a lift in Eltnen's shaft at all (only the open shaft is known)? Other lifts: `--example islands` looked at all cities and the Elyos maps
     up to Cygnea (not Morheim, Altgard, Beluslan, Brusthonin, Gelkmaros, Enshar): the rest it lists there looks like gaps in cliffs. In Pandaemonium no
     part with NPCs needs a lift. The client's `Data/FlightPath` and level files for ids and times.
+67. **Chanters stood off** (logs/aion-bots-20261226-194529.log and -231351.log): 33-44 % of their fights had long-range skills only (Assassins 19-20 %,
+    Gladiators 15-20 %, Templars 7-9 %), 4 of them before the first melee skill (median, 6 s). Melee classes stopped at 15 m to open and stayed while
+    anything reached, and Smite is ready every 2 s. And `awr` in the skill data (the weapon's range on top, 1,473 skills) was ignored: from 2 to 3 m a
+    staff's melee skills counted as out of reach. Built (unit/data-tested, NOT live-tested): `skill_reach` adds the weapon; a melee class opens with one
+    long-range skill and its follow-ups, then goes right up (`attacks_for`; 4 s wait for one pulled out of its pack); no slow attack that is ready again at
+    once (`is_filler`: Smite) unless there is no way there, it flies or it stands aside from an area attack. `cast` lines have `distance`.
+    Live checks: Chanter fights with long-range skills only down to the Templars' share; deaths per hour of Chanters and Assassins; `cast refused` TooFar.

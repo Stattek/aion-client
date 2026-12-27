@@ -315,7 +315,9 @@ impl Bot<'_> {
 
     /// The distance we fight `id` from: `engage_range`, healers farther back from tough monsters.
     pub(super) fn engage_range_for(&self, id: u32) -> f32 {
-        self.healer_stance_at(id).map_or_else(|| self.engage_range(), |(range, _)| range)
+        // (a melee class past its opener: right up to it)
+        let usual = || if self.opened_on(id) { self.attack_range() * 0.7 } else { self.engage_range() };
+        self.healer_stance_at(id).map_or_else(usual, |(range, _)| range)
     }
 
     /// Asked by `engage` before a fight starts.

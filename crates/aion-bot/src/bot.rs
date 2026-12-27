@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use aion_client::combat::{auto_attack_hit_ms, Context, Other, Refusal, SkillBook, SkillTarget, Hate};
+use aion_client::combat::{auto_attack_hit_ms, Attacks, Context, Other, Refusal, SkillBook, SkillTarget, Hate};
 use aion_client::movement::{approach_point, Mover, RUN_SPEED};
 use aion_client::world::Dialog;
 use aion_client::{ClientError, Identity, Session, World, WorldEvent};
@@ -215,6 +215,20 @@ const SIGHT_CLOSE_IN: f32 = 2.0;
 /// and Gunner, Artist and Bard. The others have a long-range skill or two at most.
 fn ranged_class(class_id: u32) -> bool {
     matches!(class_id, 5..=10 | 12 | 14..=16)
+}
+
+/// How long a melee class waits for a monster it has pulled out of its pack before it goes there.
+const PULLED_COMES: Duration = Duration::from_secs(4);
+
+/// What a bot attacks with. A melee class (not `from_afar`) opens with one long-range attack and its
+/// follow-ups, then it is right up to the target (2026-12-26: Chanters stood off for 4 casts and
+/// more, a third of their fights to the end). `stuck_here`: no way to get closer, or it comes to us.
+fn attacks_for(from_afar: bool, stuck_here: bool, in_reach: bool, opened: bool) -> Attacks {
+    match (from_afar || stuck_here, in_reach, opened) {
+        (true, ..) => Attacks::Any,
+        (_, false, true) => Attacks::FollowUps,
+        _ => Attacks::NoFillers,
+    }
 }
 
 /// Ranged classes fight from this much inside their longest attack's range.
@@ -874,6 +888,11 @@ struct Bot<'a> {
     /// A monster hitting us that we have no path to, fought from where we stand
     /// (`start_attacking` from the no-path branch): no walking up to it while it is in reach.
     holding_ground: Option<u32>,
+    /// A melee class: the target we last used something on from afar, and since when. From there
+    /// on it is right up to it (`attacks_at`).
+    opened: Option<(u32, Instant)>,
+    /// The target we fight from a pull point: it comes to us first (`PULLED_COMES`).
+    pulled: Option<u32>,
     /// Area attacks to get out of (`dodge`).
     dodge: dodge::Dodge,
     /// Long buffs for others (`buffs`).
@@ -1092,6 +1111,8 @@ async fn play(
         quest_target_retries: HashMap::new(),
         sight_tries: HashMap::new(),
         holding_ground: None,
+        opened: None,
+        pulled: None,
         dodge: Default::default(),
         buffs: Default::default(),
         stance: Default::default(),
@@ -1272,6 +1293,27 @@ impl Bot<'_> {
         } else {
             1.5
         }
+    }
+
+    /// Whether we are a melee class that has used its opener on `id`.
+    fn opened_on(&self, id: u32) -> bool {
+        self.opened.is_some_and(|(t, _)| t == id) && !ranged_class(self.class_now()) && !self.world.flying
+    }
+
+    /// Waiting for a monster pulled out of its pack to come to us.
+    fn pulled_comes(&self, id: u32) -> bool {
+        self.pulled == Some(id) && self.opened.is_some_and(|(t, at)| t == id && at.elapsed() < PULLED_COMES)
+    }
+
+    /// What we attack `id` with from `dist` away.
+    fn attacks_at(&self, id: u32, dist: f32) -> Attacks {
+        // (not in the fight itself: standing out of the way of an area attack, `dodge`)
+        let aside = !matches!(self.state, State::Attacking { .. });
+        let stuck_here = self.holding_ground == Some(id) || self.world.flying || aside;
+        let in_reach = dist <= self.attack_range() + 1.0;
+        // (one coming to us: whatever is ready, but nothing slow)
+        let opened = self.opened_on(id) && !self.pulled_comes(id);
+        attacks_for(ranged_class(self.class_now()), stuck_here && !in_reach, in_reach, opened)
     }
 
     /// Distance the bot fights from: just inside its best ranged skill, else melee.
@@ -1478,7 +1520,9 @@ impl Bot<'_> {
             target_abnormals: target.and_then(|(id, _)| self.world.npcs.get(&id)).map_or(0, |n| n.abnormals as u64),
             on_me: &on_me,
             hate,
+            attacks: target.map_or(Attacks::Any, |(id, dist)| self.attacks_at(id, dist)),
         };
+        let reach = self.attack_range() + 1.0;
         let Some(book) = self.skills.as_mut() else { return Ok(false) };
         let Some(choice) = book.choose(&ctx) else { return Ok(false) };
         let me = self.world.me;
@@ -1489,7 +1533,7 @@ impl Bot<'_> {
             SkillTarget::Pet => self.world.summon.map_or(self.world.me, |s| s.object_id),
             SkillTarget::Other(id) => id,
         };
-        debug!(skill = choice.skill_id, name = choice.name, hit = choice.hit_time_ms, cast = choice.cast_ms, ?choice.target, mp = self.world.stats.mp, dp = self.world.dp, "cast");
+        debug!(skill = choice.skill_id, name = choice.name, hit = choice.hit_time_ms, cast = choice.cast_ms, ?choice.target, distance = target.map(|(_, d)| d), mp = self.world.stats.mp, dp = self.world.dp, "cast");
         if self.rest.sitting() {
             s.send(cm::emotion(cm::emotion_type::STAND))?;
             self.rest.stood_up();
@@ -1511,6 +1555,9 @@ impl Bot<'_> {
         book.on_sent(&choice);
         if matches!(choice.target, SkillTarget::Enemy | SkillTarget::Other(_)) {
             self.last_fight = Instant::now();
+        }
+        if let Some((id, _)) = target.filter(|(id, dist)| choice.target == SkillTarget::Enemy && *dist > reach && self.opened.is_none_or(|(t, _)| t != *id)) {
+            self.opened = Some((id, Instant::now()));
         }
         Stats::inc(&self.stats.casts);
         Ok(true)
@@ -3315,6 +3362,9 @@ impl Bot<'_> {
         }
         debug!(target = id, "hunting");
         self.holding_ground = None;
+        self.pulled = None;
+        // (the same one again much later is a new fight)
+        self.opened = self.opened.filter(|(t, at)| *t == id && at.elapsed() < TARGET_TIMEOUT);
         if self.world.npcs.get(&id).is_some_and(|n| n.info.player) {
             info!(player = id, hp = self.world.hp_percent(), attacked = self.fighting_us(id), "fighting a player");
             Stats::inc(&self.stats.pvp_fights);
@@ -3333,12 +3383,14 @@ impl Bot<'_> {
         match pull {
             Some(at) => {
                 debug!(target = id, ?at, "pulling it out of its pack from here");
+                self.pulled = Some(id);
                 let listed = self.blacklist.contains_key(&id);
                 self.move_to(s, at, 0.5, Goal::Attack(id))?;
                 // the stand point can be a piece of navmesh of its own (a door frame's foot in the
                 // Triniel arena, 2026-11-28): the plain approach then
                 if matches!(self.state, State::Idle { .. }) {
                     debug!(target = id, ?at, "no way to the pull point: going at it directly");
+                    self.pulled = None;
                     if !listed {
                         self.blacklist.remove(&id);
                     }
@@ -4373,7 +4425,8 @@ impl Bot<'_> {
                 let holding = self.holding_ground == Some(target) && dist <= self.reach() + 1.0;
                 if dist > engage.max(range) + 1.5 && !holding {
                     debug!(dist, engage, me = ?self.world.position, npc = ?npc.position, "re-approach");
-                    return self.move_to(s, npc.position, engage, Goal::Attack(target));
+                    let short = if self.opened_on(target) && stance.is_none() { range * 0.7 } else { engage };
+                    return self.move_to(s, npc.position, short, Goal::Attack(target));
                 }
                 self.face(s, &npc.position)?;
                 // safety net (e.g. the draw was skipped while a buff was casting)
@@ -4390,6 +4443,9 @@ impl Bot<'_> {
                     if dist > range + 1.0 && (stance.is_some() || holding) {
                         // (no closing in for auto-attacks: the heals are what it is here for, or there is no
                         // path to it)
+                        return Ok(());
+                    }
+                    if dist > range + 1.0 && !ranged_class(self.class_now()) && self.pulled_comes(target) {
                         return Ok(());
                     }
                     if dist > range + 1.0 {
@@ -5954,6 +6010,13 @@ mod tests {
     /// Templars, Gladiators, Assassins, Chanters and Aethertechs go right up to it, whatever their pull reaches.
     #[test]
     fn who_fights_from_afar() {
+        // far off: an opener, then only its follow-up; up close no Smite
+        assert_eq!(attacks_for(false, false, false, false), Attacks::NoFillers);
+        assert_eq!(attacks_for(false, false, false, true), Attacks::FollowUps);
+        assert_eq!(attacks_for(false, false, true, true), Attacks::NoFillers);
+        // no way there, or a ranged class: anything
+        assert_eq!(attacks_for(false, true, false, true), Attacks::Any);
+        assert_eq!(attacks_for(true, false, false, true), Attacks::Any);
         assert!([1, 2, 4, 11, 13].iter().all(|c| !ranged_class(*c)));
         assert!([5, 7, 8, 10, 14, 16].iter().all(|c| ranged_class(*c)));
     }
