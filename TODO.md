@@ -1432,8 +1432,7 @@ Bot behaviour still to build, in order.
     Live checks: `check1/gaps.py`'s question (no death over 75 s to the rebirth message); `looting corpse` per kill; Rangers' bow skills and the broker's bows;
     `leaving again the other way` gone; 24012 at var0 3; visits with `listed=0` and 10 listings; `keeps dying in its instance` for 14047;
     `dead, but busy with something else`; `flight ended by the server`; `no ground right below`.
-    8. **Walls** load from the older .geo layout too (`geo.rs` `placements`; all maps of the server's `dev` branch read, half with the same size as the new ones,
-       the rest within a few percent). Most town flights of the logs go through a roof into an office no walk leads to (190 of 193 on five maps blocked, 167 with no
+    8. **Walls**: the older .geo layout isn't read (it was for a day; the old files were only a leftover copy, see 62). Most town flights of the logs go through a roof into an office no walk leads to (190 of 193 on five maps blocked, 167 with no
        other way), so where `m.fly` is off a flight goes through a wall when no take-off point and no landing helps (`air_route_anyhow`). Reshanta stays strict.
     9. **Rare stacks** aren't thrown away while a sale only waits for its turn.
     10. **14047** waits at step 2 until level 43 (`NOT_YET`): its boss is level 45.
@@ -1464,7 +1463,7 @@ Bot behaviour still to build, in order.
        All flights are now planned with the real one: watch `flight ended by the server`.
     Live checks: minutes per map, `the campaign fell behind` for 24023, `no path: flying to ground that leads there`, XP per hour and deaths at 29-34 and 35+.
     Open: 24023's step 2 wants portal 730045 (1686, 1143, 200) into the solo instance 320050000, which nothing handles. The host's geodata didn't
-    load (`no walls … truncated`, Morheim, Eltnen and Reshanta among them), so flights ignored walls (read since 68.8). Hunting looks at our own map only.
+    load (`no walls … truncated`, Morheim, Eltnen and Reshanta among them), so flights ignored walls (an old copy, see 62). Hunting looks at our own map only.
     **Live results** (logs/aion-bots-20261225-162254.log, first 69 min): the flight to 204408 works (15 of 15 from a take-off point landed, none
     `ended by the server`), so the real flying speed is right. Level 40+ Asmodians: 304 to 517 bot-min in Beluslan. Missions still went first 180 times (61.11).
 61. **Quests that got nowhere** (same log, 87 bots, 53 quests handed in; times are upper bounds, with fights and followers). Built (NOT live-tested):
@@ -1501,7 +1500,7 @@ Bot behaviour still to build, in order.
     - `env.getTargetId() == X` isn't read for `npc_vars` (92 handlers). 24014 at 6 of 5 needs a GM.
 62. **Other bugs of the same log**, not worked on:
     - **Walls**: `no walls … truncated` (10 maps) came from an old copy of the server's data in `~/aion_servers` on the bots' machine, which `make` preferred
-      to the submodule's; it said nothing about the live server. `make` uses the submodule's now. Both formats are read since 68.8.
+      to the submodule's; it said nothing about the live server. `make` uses the submodule's now.
     - **Broker**: 120 of 120 visits did nothing, all 10 listings taken: about 586 min. `broker_wanted` (`market.rs`) should wait until something is sold or runs out.
     - **Deaths**: 57 of 59 with no helper near; 517 (level 40) and 541 (30) died 6 times each on long walks alone. The soul healer costs up to
       684,888 at level 40: 83 min sat out.

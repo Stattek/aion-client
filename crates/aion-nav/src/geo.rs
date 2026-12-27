@@ -4,7 +4,6 @@
 //!
 //! Coordinates are Aion's: x/y horizontal, z up.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -100,26 +99,9 @@ impl<'a> Cursor<'a> {
         Ok(f32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn name(&mut self) -> Result<Cow<'a, str>> {
+    fn name(&mut self) -> Result<String> {
         let len = self.u16()? as usize;
-        Ok(String::from_utf8_lossy(self.take(len)?))
-    }
-
-    fn vec3(&mut self) -> Result<[f32; 3]> {
-        Ok([self.f32()?, self.f32()?, self.f32()?])
-    }
-
-    /// Where something is placed and how it is turned.
-    fn place(&mut self) -> Result<([f32; 3], [[f32; 3]; 3])> {
-        Ok((self.vec3()?, [self.vec3()?, self.vec3()?, self.vec3()?]))
-    }
-
-    /// The end of a placement: its id and town level.
-    fn placement(&mut self, name: Cow<'a, str>, t: [f32; 3], r: [[f32; 3]; 3], scale: [f32; 3], kind: u8) -> Result<Placement<'a>> {
-        if kind > 7 {
-            return Err(NavError::Format { path: self.path.to_path_buf(), message: format!("despawnable type {kind} of {name}") });
-        }
-        Ok(Placement { name, t, r, scale, kind, id: self.u16()?, town_level: self.u8()? })
+        Ok(String::from_utf8_lossy(self.take(len)?).into_owned())
     }
 }
 
@@ -273,10 +255,8 @@ impl Instance {
 }
 
 /// Bit 0 of a height marks its cell (the one towards +x/+y) as a hole; the height is the rest
-/// (`TerrainHeightmap.CUTOUT_BIT`, server geodata since 2026-12-22).
+/// (`TerrainHeightmap.CUTOUT_BIT`, server geodata since 2026-12-22; before, a point of 0xFFFF was a hole).
 const CUTOUT_BIT: u16 = 1;
-/// In older geodata a point of this height is a hole itself: no triangle uses it. (No real height is: 2048 m.)
-const HOLE: u16 = 0xFFFF;
 
 /// Terrain heightmap (`TerrainHeightmap`): a grid of points 2 m apart, x index = image row.
 #[derive(Debug, Clone)]
@@ -287,7 +267,7 @@ pub struct Terrain {
 }
 
 impl Terrain {
-    /// z of grid point (xi, yi), `None` outside the grid and in a `HOLE`. Points on the perimeter are always 0,
+    /// z of grid point (xi, yi), `None` outside the grid. Points on the perimeter are always 0,
     /// as the client renders them.
     pub fn z(&self, xi: i64, yi: i64) -> Option<f32> {
         let (xs, ys) = (self.x_size as i64, self.y_size as i64);
@@ -297,7 +277,7 @@ impl Terrain {
         if xi == 0 || yi == 0 || xi == xs || yi == ys {
             return Some(0.0);
         }
-        let h = *self.heights.get((yi + xi * ys) as usize).filter(|h| **h != HOLE)?;
+        let h = *self.heights.get((yi + xi * ys) as usize)?;
         Some((h & !CUTOUT_BIT) as f32 * 2048.0 / 65536.0)
     }
 
@@ -425,32 +405,51 @@ impl GeoMap {
     }
 
     fn parse_instances(&mut self, data: &[u8], path: &Path, models: &Models) -> Result<()> {
-        for Placement { name, t, r, scale, kind, id, .. } in placements(data, path)? {
-            let model = models.by_name.get(name.as_ref());
+        let mut c = Cursor::new(data, path);
+        // placements are grouped by model: its name, how many, then each one
+        while c.has_remaining() {
+            let name = c.name()?;
+            let count = c.u16()?;
+            let model = models.by_name.get(&name);
             let is_shield = model.is_some_and(|m| m.meshes.iter().any(|m| m.material == crate::shields::SHIELD_MATERIAL))
                 && !crate::shields::ignored(self.map_id, &name);
-            let inst = model.map(|m| Instance::new(m.clone(), r, scale, t));
-            if let (true, Some(inst)) = (is_shield, &inst) {
-                let mut triangles = Vec::new();
-                for m in inst.model.meshes.iter().filter(|m| m.material == crate::shields::SHIELD_MATERIAL) {
-                    triangles.extend(m.triangles.iter().map(|t| t.map(|i| inst.apply(m.vertices[i as usize]))));
+            for _ in 0..count {
+                let t = [c.f32()?, c.f32()?, c.f32()?];
+                let mut r = [[0f32; 3]; 3];
+                for v in r.iter_mut().flatten() {
+                    *v = c.f32()?;
                 }
-                if !triangles.is_empty() {
-                    self.shields.push(crate::shields::Shield::new(triangles));
+                let kind_and_flags = c.u8()?;
+                let kind = kind_and_flags & !UNIT_SCALE;
+                let scale = if kind_and_flags & UNIT_SCALE != 0 { [1.0; 3] } else { [c.f32()?, c.f32()?, c.f32()?] };
+                let id = c.u16()?;
+                let _town_level = c.u8()?;
+                if kind > 7 {
+                    return Err(NavError::Format { path: path.to_path_buf(), message: format!("despawnable type {kind} of {name}") });
                 }
-            }
-            if kind > 0 {
-                self.despawnable += 1;
-                match (kind, inst) {
-                    (6 | 7, Some(inst)) => self.doors.push(crate::doors::GeoDoor { id: id as u32, open_state: kind == 7, points: inst.points() }),
-                    (2, Some(inst)) => self.placeables.push((id as u32, inst)),
-                    _ => {}
+                let inst = model.map(|m| Instance::new(m.clone(), r, scale, t));
+                if let (true, Some(inst)) = (is_shield, &inst) {
+                    let mut triangles = Vec::new();
+                    for m in inst.model.meshes.iter().filter(|m| m.material == crate::shields::SHIELD_MATERIAL) {
+                        triangles.extend(m.triangles.iter().map(|t| t.map(|i| inst.apply(m.vertices[i as usize]))));
+                    }
+                    if !triangles.is_empty() {
+                        self.shields.push(crate::shields::Shield::new(triangles));
+                    }
                 }
-                continue;
-            }
-            match inst {
-                Some(inst) => self.instances.push(inst),
-                None => self.missing_models += 1,
+                if kind > 0 {
+                    self.despawnable += 1;
+                    match (kind, inst) {
+                        (6 | 7, Some(inst)) => self.doors.push(crate::doors::GeoDoor { id: id as u32, open_state: kind == 7, points: inst.points() }),
+                        (2, Some(inst)) => self.placeables.push((id as u32, inst)),
+                        _ => {}
+                    }
+                    continue;
+                }
+                match inst {
+                    Some(inst) => self.instances.push(inst),
+                    None => self.missing_models += 1,
+                }
             }
         }
         Ok(())
@@ -549,57 +548,18 @@ pub fn model_names(geo_dir: &Path, map_id: u32) -> Result<HashSet<String>> {
 }
 
 fn placed_names(data: &[u8], path: &Path) -> Result<HashSet<String>> {
-    Ok(placements(data, path)?.into_iter().map(|p| p.name.into_owned()).collect())
-}
-
-/// One model placed on a map, as a `.geo` file has it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Placement<'a> {
-    pub name: Cow<'a, str>,
-    pub t: [f32; 3],
-    pub r: [[f32; 3]; 3],
-    pub scale: [f32; 3],
-    /// `DespawnableType`: 0 for what always stands.
-    pub kind: u8,
-    pub id: u16,
-    pub town_level: u8,
-}
-
-/// What a `.geo` file places. Servers have one of two layouts, which nothing in the file names: grouped by
-/// model (since 2026-12), or before that a record for each. Read as the wrong one a file doesn't come out
-/// even (checked with the 151 files of each).
-pub fn placements<'a>(data: &'a [u8], path: &'a Path) -> Result<Vec<Placement<'a>>> {
-    grouped(data, path).or_else(|e| one_by_one(data, path).map_err(|_| e))
-}
-
-/// By model: its name, how many, then each one, its scale only when it isn't 1.
-fn grouped<'a>(data: &'a [u8], path: &'a Path) -> Result<Vec<Placement<'a>>> {
-    let mut out = Vec::new();
+    let mut names = HashSet::new();
     let mut c = Cursor::new(data, path);
     while c.has_remaining() {
-        let name = c.name()?;
+        names.insert(c.name()?);
         for _ in 0..c.u16()? {
-            let (t, r) = c.place()?;
-            let kind_and_flags = c.u8()?;
-            let scale = if kind_and_flags & UNIT_SCALE != 0 { [1.0; 3] } else { c.vec3()? };
-            out.push(c.placement(name.clone(), t, r, scale, kind_and_flags & !UNIT_SCALE)?);
+            // where and how it is turned, then the scale unless it is 1, the id and the town level
+            c.take(12 * 4)?;
+            let scale = if c.u8()? & UNIT_SCALE != 0 { 0 } else { 3 * 4 };
+            c.take(scale + 3)?;
         }
     }
-    Ok(out)
-}
-
-/// The older layout: the name with every one, and always a scale, before the type.
-fn one_by_one<'a>(data: &'a [u8], path: &'a Path) -> Result<Vec<Placement<'a>>> {
-    let mut out = Vec::new();
-    let mut c = Cursor::new(data, path);
-    while c.has_remaining() {
-        let name = c.name()?;
-        let (t, r) = c.place()?;
-        let scale = c.vec3()?;
-        let kind = c.u8()?;
-        out.push(c.placement(name, t, r, scale, kind)?);
-    }
-    Ok(out)
+    Ok(names)
 }
 
 fn grid_cell(x: f32, y: f32) -> (i32, i32) {
@@ -748,38 +708,6 @@ mod tests {
         assert_eq!(placed_names(&d, Path::new("test")).unwrap(), HashSet::from(["a.cgf".to_string()]));
         // a cut-off file is an error, not a map with less on it
         assert!(GeoMap::default().parse_instances(&d[..d.len() - 1], Path::new("test"), &models).is_err());
-
-        // the same two in the older layout: each with its name and scale
-        let mut old = Vec::new();
-        for (t, scale, kind, id) in [([10.0, 20.0, 30.0], [1.0; 3], 0, 0), ([1.0, 2.0, 3.0], [2.0; 3], 7, 9)] {
-            old.extend(5u16.to_be_bytes());
-            old.extend(b"a.cgf");
-            floats(&mut old, &t);
-            floats(&mut old, &turn);
-            floats(&mut old, &scale);
-            old.extend([kind, 0, id, 0]);
-        }
-        let path = Path::new("test");
-        assert_eq!(placements(&old, path).unwrap(), placements(&d, path).unwrap());
-        assert_eq!(placed_names(&old, path).unwrap(), HashSet::from(["a.cgf".to_string()]));
-        assert!(placements(&old[..old.len() - 1], path).is_err());
-        let kind = old.len() - 4;
-        old[kind] = 8;
-        assert!(placements(&old, path).is_err(), "no such type");
-    }
-
-    /// Geodata from before the cut-out bit: a point of 0xFFFF is a hole, with all the triangles that use it.
-    #[test]
-    fn holes_of_older_terrain() {
-        let mut heights = vec![0x8000u16; 25];
-        heights[2 + 2 * 5] = HOLE;
-        let t = Terrain { x_size: 5, y_size: 5, heights };
-        assert_eq!(t.z(2, 2), None);
-        assert!(t.is_cutout(2, 2));
-        let mut soup = TriSoup::default();
-        t.triangles_in([0.0, 0.0], [10.0, 10.0], &mut soup);
-        assert!(!soup.is_empty());
-        assert!(soup.vertices.iter().all(|p| p[..2] != [4.0, 4.0]));
     }
 
     #[test]
