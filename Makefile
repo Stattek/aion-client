@@ -14,7 +14,8 @@ LOGIN       ?= 127.0.0.1:2106
 NAV         ?= nav
 
 # bot accounts (`bot<index:04>`), e.g. 400-405,500,501
-BOTS        ?= 400-405,500,501,502-580
+# By default we run 10 bots.
+BOTS        ?= 0-9
 BEHAVIOR    ?= quest
 # campaign-first, or fastest: whatever gives the most experience per hour (quests by reward
 # and time, hunting spots; the campaign stays in order)

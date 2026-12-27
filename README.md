@@ -19,13 +19,13 @@ You need Linux, Rust and a Beyond Aion 4.8 server that creates accounts on first
 ```sh
 git submodule update --init --recursive
 make nav              # navmeshes, once: all maps, ~20 min on 4 cores, 1.3 GB
-make run BOTS=400-405 # run six bots until ctrl+c
+make run BOTS=0-5     # run six bots until ctrl+c
 make watch            # in a second terminal: live view of the bots in
                       # a TUI; assumes you're running the bots on the
                       # same machine.
 ```
 
-`make run` builds the bots first and logs to `logs/`. Without variables it starts 87 bots that do quests until Ctrl+C.
+`make run` builds the bots first and logs to `logs/`. Without variables it starts 10 bots that do quests until Ctrl+C.
 `make help` lists the other recipes. Run one bot process at a time.
 
 The variables and their defaults are explained at the top of the [Makefile](Makefile). The ones you are most likely to need:
@@ -33,7 +33,7 @@ The variables and their defaults are explained at the top of the [Makefile](Make
 | Variable | Default | What it does |
 |---|---|---|
 | `LOGIN` | `127.0.0.1:2106` | The login server. Put your own in `local.mk` (not in git): `LOGIN = <address>:2106` |
-| `BOTS` | 87 bots | Which bots, e.g. `400-405,500`. Bot 400 plays on account `bot0400` |
+| `BOTS` | `0-9` | Which bots, e.g. `0-5,20`. Bot 5 plays on account `bot0005`. Keep your own list in `local.mk` too |
 | `DURATION` | `0` | Seconds; 0 = until Ctrl+C |
 | `BEHAVIOR` | `quest` | `quest`, `hunt`, `wander` or `idle` |
 | `QUESTS` | `fastest` | `fastest` (whatever gives the most experience per hour), `campaign-first`, `campaign`, `side` or `all` |
