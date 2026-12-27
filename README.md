@@ -212,7 +212,7 @@ objects that can despawn are left out; the bots open or avoid closed doors as th
 11. Errands, between quests (`bot/jobs.rs`): selling loot and restocking potions at merchants, the broker, coin
     shops, stigmas, the warehouse, and with their flags gathering (`--gather`, `--aethertap`) and crafting (`--craft`).
 12. Also: group instances and `[Group]` quests (`--instances`), fortress sieges, PvP (`--pvp`), small talk (`--chat`), and
-    commands players whisper to a bot (`!help` lists them).
+    commands players whisper to a bot (`\\help` lists them).
 13. Shutdown: CM_MAY_QUIT, wait 11 s, CM_QUIT.
 
 What is planned next is in [TODO.md](TODO.md).

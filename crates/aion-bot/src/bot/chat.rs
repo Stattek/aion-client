@@ -9,7 +9,7 @@
 //! Conversations stay short: the first bot free to answer a line claims it and rolls once
 //! (`ChatBoard::claim`), so each line gets at most one answer however many bots hear it; the chance
 //! halves with every line of a conversation, and a bot answers at most once per `REPLY_EVERY`.
-//! Whispers starting with `!` are commands (`commands`), handled with or without `--chat`.
+//! Whispers starting with `\\` are commands (`commands`), handled with or without `--chat`.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};

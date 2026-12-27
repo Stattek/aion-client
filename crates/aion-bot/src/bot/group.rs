@@ -13,7 +13,7 @@
 //! It leaves after `AWAY_LIMIT`. A member also leaves a group that stopped helping
 //! (`leave_reason`): outleveled, stuck on another map than the leader, or its own quests standing
 //! still. It then keeps out of groups of bots for `REJOIN_AFTER`. Groups led by players are only
-//! left when the player goes offline (or a member whispers `!leaveparty`, see `commands`), and
+//! left when the player goes offline (or a member whispers `\\leaveparty`, see `commands`), and
 //! players' invites are always accepted.
 //!
 //! Parties led by a player: the bot stays with the player. It runs no errands (sieges, broker,

@@ -1,7 +1,7 @@
-//! Commands players whisper to a bot (`!help` lists them), with or without `--chat`. A new one goes
+//! Commands players whisper to a bot (`\\help` lists them), with or without `--chat`. A new one goes
 //! into `Command` and `COMMANDS`.
 //!
-//! `!` isn't a server command prefix (`ChatProcessor` takes `//` and `.`), so the whisper reaches
+//! `\\` isn't a server command prefix (`ChatProcessor` takes `//` and `.`), so the whisper reaches
 //! us like any other (SM_MESSAGE type WHISPER). The packet loop has no session, so a command is
 //! queued there and carried out on the next step. Answers go back by whisper, from level
 //! `WHISPER_LEVEL` on (below it the server refuses our whispers; the command is still carried out,
@@ -18,7 +18,7 @@ use super::Bot;
 /// The server's `gameserver.chat.whisper.level`: below it our whispers are refused
 /// (STR_CANT_WHISPER_LEVEL).
 pub(super) const WHISPER_LEVEL: u8 = 10;
-/// After `!leaveparty`, bots' invites are refused and the group board left alone this long, so the
+/// After `\\leaveparty`, bots' invites are refused and the group board left alone this long, so the
 /// player who asked can invite us.
 const INVITE_WINDOW: Duration = Duration::from_secs(3 * 60);
 /// One answer per this long (a command is carried out either way).
@@ -30,7 +30,7 @@ pub(super) enum Command {
     LeaveParty,
     /// The list of commands.
     Help,
-    /// Any other word after `!`: the list as well, saying so.
+    /// Any other word after `\\`: the list as well, saying so.
     Unknown,
 }
 
@@ -40,16 +40,19 @@ const COMMANDS: &[(Command, &[&str], &str)] = &[
     (Command::LeaveParty, &["leaveparty", "leavegroup", "leave"], "i leave my group so u can inv me"),
 ];
 
-/// The command a whisper is, if any: `!` and a word, any case. What follows the word doesn't matter.
+/// What a command starts with, as we tell it. A single backslash works too.
+const PREFIX: &str = r"\\";
+
+/// The command a whisper is, if any: `PREFIX` and a word, any case. What follows the word doesn't matter.
 pub(super) fn parse(text: &str) -> Option<Command> {
-    let rest = text.trim().strip_prefix('!')?.to_lowercase();
+    let rest = text.trim().strip_prefix('\\')?.trim_start_matches('\\').to_lowercase();
     let word = rest.split_whitespace().next().unwrap_or("");
     Some(COMMANDS.iter().find(|(_, words, _)| words.contains(&word)).map_or(Command::Unknown, |c| c.0))
 }
 
-/// What `!help` answers.
+/// What `\\help` answers.
 fn help() -> String {
-    let list: Vec<String> = COMMANDS.iter().map(|(_, words, what)| format!("!{} ({what})", words[0])).collect();
+    let list: Vec<String> = COMMANDS.iter().map(|(_, words, what)| format!("{PREFIX}{} ({what})", words[0])).collect();
     format!("commands: {}", list.join(", "))
 }
 
@@ -60,7 +63,7 @@ impl Bot<'_> {
     /// Carries out the commands whispered since the last step.
     pub(super) fn command_step(&mut self, s: &Session) -> Result<(), ClientError> {
         // one leave per step: the group is still ours until the server answers, and ten queued
-        // `!leave`s sent ten leave packets at once (TODO 34.28)
+        // `\\leave`s sent ten leave packets at once (TODO 34.28)
         let mut left = false;
         while let Some((from, command)) = self.commands.pop_front() {
             info!(%from, ?command, "whisper command");
@@ -78,7 +81,7 @@ impl Bot<'_> {
         Ok(())
     }
 
-    /// `!leaveparty` from `from`: what we answer.
+    /// `\\leaveparty` from `from`: what we answer.
     fn leave_party_for(&mut self, s: &Session, from: &str) -> Result<String, ClientError> {
         let Some(g) = self.world.group.as_ref() else {
             self.keep_out_of_bot_groups(INVITE_WINDOW);
@@ -119,28 +122,30 @@ mod tests {
 
     #[test]
     fn parsing() {
-        assert_eq!(parse("!leaveparty"), Some(Command::LeaveParty));
-        assert_eq!(parse("  !LeaveParty "), Some(Command::LeaveParty));
-        assert_eq!(parse("!leave"), Some(Command::LeaveParty));
-        assert_eq!(parse("!leavegroup"), Some(Command::LeaveParty));
-        assert_eq!(parse("!leave pls"), Some(Command::LeaveParty));
-        assert_eq!(parse("!help"), Some(Command::Help));
-        assert_eq!(parse(" !HELP me"), Some(Command::Help));
-        assert_eq!(parse("!foo"), Some(Command::Unknown));
-        assert_eq!(parse("!"), Some(Command::Help));
+        assert_eq!(parse(r"\\leaveparty"), Some(Command::LeaveParty));
+        assert_eq!(parse(r"  \\LeaveParty "), Some(Command::LeaveParty));
+        assert_eq!(parse(r"\\leave"), Some(Command::LeaveParty));
+        assert_eq!(parse(r"\\leavegroup"), Some(Command::LeaveParty));
+        assert_eq!(parse(r"\\leave pls"), Some(Command::LeaveParty));
+        assert_eq!(parse(r"\\help"), Some(Command::Help));
+        assert_eq!(parse(r" \\HELP me"), Some(Command::Help));
+        assert_eq!(parse(r"\\foo"), Some(Command::Unknown));
+        assert_eq!(parse(r"\\"), Some(Command::Help));
+        assert_eq!(parse(r"\leave"), Some(Command::LeaveParty));
+        assert_eq!(parse("!leave"), None);
         assert_eq!(parse("leaveparty"), None);
-        assert_eq!(parse("hi !leave"), None);
+        assert_eq!(parse(r"hi \\leave"), None);
         assert_eq!(parse("help"), None);
     }
 
-    /// `!help` names every command, by a word that works, and fits in a chat line.
+    /// `\\help` names every command, by a word that works, and fits in a chat line.
     #[test]
     fn the_list() {
         let list = help();
-        assert_eq!(list, "commands: !help (this list), !leaveparty (i leave my group so u can inv me)");
+        assert_eq!(list, r"commands: \\help (this list), \\leaveparty (i leave my group so u can inv me)");
         for (command, words, _) in COMMANDS {
-            assert!(list.contains(&format!("!{} ", words[0])));
-            assert!(words.iter().all(|w| parse(&format!("!{w}")) == Some(*command)), "{command:?}");
+            assert!(list.contains(&format!("{PREFIX}{} ", words[0])));
+            assert!(words.iter().all(|w| parse(&format!("{PREFIX}{w}")) == Some(*command)), "{command:?}");
         }
         assert!(list.len() < 220, "{}", list.len());
     }
