@@ -112,9 +112,11 @@ const NOTHING_LEFT: &str = "nothing left to try";
 /// Fire Temple's door in Morheim (1591, 975, 141). 18602, 28602 (28): Kromede's Trial puts bots back to step 0 on every death
 /// or exit, 22 bots; its repeats 18605-18607 and 28605-28607 are in there too. 24046 (6): solo instance 320120000,
 /// level 43 monsters, 50 deaths at 33. 24051 (20): the walk through the mine to 700359, 71 deaths at 33-36.
+/// 14047 (5): from step 2 on alone in Azoturan (310100000), its boss 233877 is level 45: 37 deaths at 35-38. Leaving
+/// the instance puts it back to step 2.
 ///
 /// (quest, from this step on, until we are this level; 0: at any)
-const NOT_YET: [(u32, u8, u8); 18] = [
+const NOT_YET: [(u32, u8, u8); 19] = [
     (14023, 0, 0),
     (24023, 0, 0),
     (14045, 0, 0),
@@ -132,6 +134,7 @@ const NOT_YET: [(u32, u8, u8); 18] = [
     (28606, 0, 0),
     (28607, 0, 0),
     (24046, 3, 44),
+    (14047, 2, 43),
     (24051, 5, 39),
 ];
 
@@ -4308,6 +4311,15 @@ fn collect_task(q: &aion_data::QuestData, quest: u32, sources: Vec<u32>, gathere
 mod tests {
     use super::*;
     use aion_proto::codec::Reader;
+
+    /// Held from a step on, until a level: 14047's talks go on before that, and its fight waits.
+    #[test]
+    fn held_until_we_are_up_to_it() {
+        assert!(!not_yet(14047, 1, 35));
+        assert!(not_yet(14047, 2, 42) && not_yet(14047, 5, 42));
+        assert!(!not_yet(14047, 2, 43));
+        assert!(not_yet(24022, 4, 65), "at any level");
+    }
 
     /// The siege of 2026-12-24: bots after a player in Reshanta asked for the Abyss portal in the
     /// air on their map up to 119 times each, with the way by the capital still open.

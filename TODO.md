@@ -1432,10 +1432,16 @@ Bot behaviour still to build, in order.
     Live checks: `check1/gaps.py`'s question (no death over 75 s to the rebirth message); `looting corpse` per kill; Rangers' bow skills and the broker's bows;
     `leaving again the other way` gone; 24012 at var0 3; visits with `listed=0` and 10 listings; `keeps dying in its instance` for 14047;
     `dead, but busy with something else`; `flight ended by the server`; `no ground right below`.
-    Open: **walls** (see 62). Reading the old .geo format is easy (one record per placement, always a scale), but most town flights of the logs go through a
-    roof into an office no walk leads to (190 of 193 on five maps blocked, 167 with no other way): it needs a second plan without walls where `m.fly` is off.
-    Merchants and 55 quest NPCs that stand somewhere only at some hours (`temporary_spawn`, SM_GAME_TIME unread). Rare stacks thrown away while
-    a sale waits. Nobody goes to buy potions. Drivers that lose the lead after a change of map. 14013's bots walk back to 203129 after each kill.
+    8. **Walls** load from the older .geo layout too (`geo.rs` `placements`; all maps of the server's `dev` branch read, half with the same size as the new ones,
+       the rest within a few percent). Most town flights of the logs go through a roof into an office no walk leads to (190 of 193 on five maps blocked, 167 with no
+       other way), so where `m.fly` is off a flight goes through a wall when no take-off point and no landing helps (`air_route_anyhow`). Reshanta stays strict.
+    9. **Rare stacks** aren't thrown away while a sale only waits for its turn.
+    10. **14047** waits at step 2 until level 43 (`NOT_YET`): its boss is level 45.
+    Live checks for these: `walls loaded` and no `no walls … truncated`; `flying through a wall: no other way`, `through_wall=true`; 14010-14012, 24010, 24011 and
+    2501 still handed in; `no air route, no take-off point`; `cube nearly full: throwing away` without rare items; memory (about 150 MB more for 12 maps).
+    Open: leaps have no way through walls (85 of 139 in the logs would be refused, most of them rightly): look for bots stuck where they used to leap.
+    Merchants and 55 quest NPCs that stand somewhere only at some hours (`temporary_spawn`, SM_GAME_TIME unread).
+    Nobody goes to buy potions. Drivers that lose the lead after a change of map. 14013's bots walk back to 203129 after each kill.
 58. **Bots standing about in Morheim and Altgard for up to an hour** (same log). A leader invited all applicants in the same moment; the server
     (`PlayerGroupService.createGroup`) made one group per answer, 5 of 23 times, and kept only the last as the leader's. The others stood where they last saw
     the leader, until `Stalled` (60 min). Built (NOT live-tested): the first applicant is invited alone (`invites_now`), updates about another group
@@ -1457,8 +1463,8 @@ Bot behaviour still to build, in order.
     4. **Flying speed**: CHANGE_SPEED comes before FLY and was taken for the ground speed, so flights were planned at half the real speed (7 for 12.6 m/s).
        All flights are now planned with the real one: watch `flight ended by the server`.
     Live checks: minutes per map, `the campaign fell behind` for 24023, `no path: flying to ground that leads there`, XP per hour and deaths at 29-34 and 35+.
-    Open: 24023's step 2 wants portal 730045 (1686, 1143, 200) into the solo instance 320050000, which nothing handles. The host's geodata doesn't
-    load (`no walls … truncated`, Morheim, Eltnen and Reshanta among them), so flights ignore walls. Hunting looks at our own map only.
+    Open: 24023's step 2 wants portal 730045 (1686, 1143, 200) into the solo instance 320050000, which nothing handles. The host's geodata didn't
+    load (`no walls … truncated`, Morheim, Eltnen and Reshanta among them), so flights ignored walls (read since 68.8). Hunting looks at our own map only.
     **Live results** (logs/aion-bots-20261225-162254.log, first 69 min): the flight to 204408 works (15 of 15 from a take-off point landed, none
     `ended by the server`), so the real flying speed is right. Level 40+ Asmodians: 304 to 517 bot-min in Beluslan. Missions still went first 180 times (61.11).
 61. **Quests that got nowhere** (same log, 87 bots, 53 quests handed in; times are upper bounds, with fights and followers). Built (NOT live-tested):
@@ -1495,7 +1501,7 @@ Bot behaviour still to build, in order.
     - `env.getTargetId() == X` isn't read for `npc_vars` (92 handlers). 24014 at 6 of 5 needs a GM.
 62. **Other bugs of the same log**, not worked on:
     - **Walls**: `no walls … truncated` (10 maps) is no bug of ours: the deployed server's geodata is in the old format, `aion-server/game-server/data/geo` in
-      the new one. `AION_GEO` in the Makefile should point there; then look at the flights again.
+      the new one. Both are read since 68.8.
     - **Broker**: 120 of 120 visits did nothing, all 10 listings taken: about 586 min. `broker_wanted` (`market.rs`) should wait until something is sold or runs out.
     - **Deaths**: 57 of 59 with no helper near; 517 (level 40) and 541 (30) died 6 times each on long walks alone. The soul healer costs up to
       684,888 at level 40: 83 min sat out.
@@ -1517,7 +1523,7 @@ Bot behaviour still to build, in order.
     7. **Stuck**: 1393's flight is a round trip (7,223 flights), now on foot to the bastion; 14052 and 24052 give their items in an older handler form; 2989 talked in circles
        (needs 4,000 divine power), now left alone after 3 rounds; 24024 at 2 goes to the altar in Morheim, not to 278004 in Reshanta; quests that
        start from an item are no longer fetched from an NPC; [Gather] quests beyond our skill are skipped.
-    8. **On hold** (`NOT_YET`): 24022 from step 4, 2951, 1352, 2373, 18602 and 28602 with their repeats 18605-18607 and 28605-28607, 24046 until 44, 24051 until 39.
+    8. **On hold** (`NOT_YET`): 24022 from step 4, 2951, 1352, 2373, 18602 and 28602 with their repeats 18605-18607 and 28605-28607, 24046 until 44, 24051 until 39, 14047 from step 2 until 43.
        Givers in Sanctum's upper hall are left out (`NO_WAY_TO`).
     Live checks: `came here for it and got nowhere`, `talks go round in circles`, `a round trip`, `leaving it`; hand-ins on other maps; quests given up for room;
     XP per hour at 30-34; repeatables taken again; quests in the log after an hour.
