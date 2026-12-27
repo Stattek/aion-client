@@ -142,7 +142,8 @@ fn player_info_tail(tail: &[u8]) -> Option<(u8, u16, u32)> {
 
 impl PlayerDetails {
     pub fn dead(&self) -> bool {
-        self.state & 7 == 7
+        // (8 alone: died flying, FLOATING_CORPSE without ACTIVE)
+        self.state & 7 == 7 || self.state & 0xF == 8
     }
 }
 
@@ -456,7 +457,19 @@ pub enum ServerPacket {
     /// A cast with a cast time started (sent to everyone around the caster).
     CastSpell { effector: u32, skill_id: u16, level: u8, target: Option<u32>, cast_ms: u16 },
     /// A skill went off. `cooldown` is in 100 ms units; `chain_success` enables chain follow-ups.
-    CastSpellResult { effector: u32, target: Option<u32>, skill_id: u16, level: u8, cooldown: u32, hit_time: u16, chain_success: bool },
+    /// `dash`: where the skill took the caster (a dash, Retreating Slash). `moved`: where it put its
+    /// targets (pulled, stumbled, knocked back): for monsters the server says so only here.
+    CastSpellResult {
+        effector: u32,
+        target: Option<u32>,
+        skill_id: u16,
+        level: u8,
+        cooldown: u32,
+        hit_time: u16,
+        chain_success: bool,
+        dash: Option<Position>,
+        moved: Vec<(u32, Position)>,
+    },
     SkillCancel { effector: u32, skill_id: u16 },
     /// SM_RIDE_ROBOT: an Aethertech got into its mech (`robot_id` from the weapon's skin) or out
     /// of it (0). Most Aethertech skills work only inside (`ride_robot`).
@@ -995,7 +1008,10 @@ impl ServerPacket {
                 let hit_time = r.u16()?;
                 r.skip(1)?;
                 let chain_success = r.u8()? & 32 != 0;
-                ServerPacket::CastSpellResult { effector, target, skill_id, level, cooldown, hit_time, chain_success }
+                // (an odd end costs only the places: the cast's result must get through)
+                let (mut dash, mut moved) = (None, Vec::new());
+                let _ = cast_moves(&mut r, &mut dash, &mut moved);
+                ServerPacket::CastSpellResult { effector, target, skill_id, level, cooldown, hit_time, chain_success, dash, moved }
             }
             sm::SKILL_CANCEL => ServerPacket::SkillCancel { effector: r.u32()?, skill_id: r.u16()? },
             sm::RIDE_ROBOT => ServerPacket::RideRobot { object_id: r.u32()?, robot_id: r.u32()? },
@@ -1443,6 +1459,45 @@ fn item_blob(r: &mut Reader) -> Result<ItemBlob> {
 
 /// Target block of SM_CASTSPELL / SM_CASTSPELL_RESULT: u8 type, then an object id (0/3/4) or a
 /// point (1: 3 floats, 2: 11 floats).
+/// The rest of SM_CASTSPELL_RESULT after the chain byte (`writeImpl`): where the caster and the targets
+/// are now.
+fn cast_moves(r: &mut Reader, dash: &mut Option<Position>, moved: &mut Vec<(u32, Position)>) -> Result<()> {
+    // 2: from an item, 4: a penalty skill
+    if r.u8()? == 2 {
+        r.skip(4 + 4 + 1)?;
+    } else if matches!(r.u8()?, 1 | 2 | 3 | 4 | 6) {
+        let heading = r.u8()?;
+        *dash = Some(Position { x: r.f32()?, y: r.f32()?, z: r.f32()?, heading });
+    }
+    for _ in 0..r.u16()? {
+        let id = r.u32()?;
+        // result, the target's and the caster's HP percent
+        r.skip(3)?;
+        let status = r.u8()?;
+        let landed = r.u8()?;
+        r.skip(2 + 1)?;
+        // stumble, knock back, open and close aerial; or a pull or push by the low bits
+        if matches!(status, 1 | 2 | 4 | 8) || (status != 16 && matches!(landed & 0x0F, 2 | 6 | 12)) {
+            let at = Position { x: r.f32()?, y: r.f32()?, z: r.f32()?, heading: 0 };
+            // (zeros when several sub-effects overwrote it)
+            if (at.x, at.y) != (0.0, 0.0) {
+                moved.push((id, at));
+            }
+        } else if status == 16 {
+            r.skip(1)?;
+        }
+        for _ in 0..r.u8()? {
+            r.skip(1 + 4 + 1)?;
+            match r.u8()? {
+                0 | 2 => {}
+                8 | 10 => r.skip(3 * 4)?,
+                _ => r.skip(7 * 4)?,
+            }
+        }
+    }
+    Ok(())
+}
+
 fn cast_target(r: &mut Reader) -> Result<Option<u32>> {
     Ok(match r.u8()? {
         0 | 3 | 4 => Some(r.u32()?),
@@ -1857,6 +1912,48 @@ mod tests {
         assert_eq!(read(mask::VEHICLE | mask::START_TO_POINT, &|w| { w.f32(6.0).f32(0.0).f32(0.0); }), on);
         assert_eq!(read(mask::VEHICLE | mask::GLIDE, &|w| { w.u8(0x80).u8(7); }), on);
         assert_eq!(read(mask::STOP, &|_| ()), None);
+    }
+
+    /// Where a cast put its caster and its targets, after effects of every shape; a packet that ends
+    /// early still brings the result.
+    #[test]
+    fn places_after_a_cast() {
+        let head = |w: &mut Writer| {
+            w.u32(9).u8(0).u32(70).u16(3123).u8(1).u32(600).u16(500).u8(0).u8(32);
+        };
+        let effect = |w: &mut Writer, id: u32, status: u8, landed: u8| {
+            w.u32(id).u8(0).u8(90).u8(100).u8(status).u8(landed).u16(0).u8(0);
+        };
+        let read = |w: Writer| match ServerPacket::decode(sm::CASTSPELL_RESULT, &w.into_inner()).unwrap() {
+            ServerPacket::CastSpellResult { skill_id: 3123, cooldown: 600, chain_success: true, dash, moved, .. } => (dash.map(|p| (p.x, p.heading)), moved.iter().map(|(id, p)| (*id, p.x)).collect::<Vec<_>>()),
+            p => panic!("{p:?}"),
+        };
+        // no dash; one hit through a shield, one pulled, one spun, one stumbled
+        let mut w = Writer::new();
+        head(&mut w);
+        w.u8(0).u8(0).u16(4);
+        effect(&mut w, 70, 0, 16);
+        w.u8(2).u8(0).u32(100).u8(0).u8(0).u8(0).u32(100).u8(0).u8(8).u32(1).u32(2).u32(3);
+        effect(&mut w, 71, 0, 16 + 6);
+        w.f32(10.0).f32(20.0).f32(30.0).u8(1).u8(0).u32(5).u8(0).u8(1);
+        for n in 0..7 {
+            w.u32(n);
+        }
+        effect(&mut w, 72, 16, 16);
+        w.u8(40).u8(0);
+        effect(&mut w, 73, 1, 16);
+        w.f32(11.0).f32(20.0).f32(30.0).u8(0);
+        assert_eq!(read(w), (None, vec![(71, 10.0), (73, 11.0)]));
+        // a dash of ours, then cut short
+        let mut w = Writer::new();
+        head(&mut w);
+        w.u8(0).u8(3).u8(60).f32(1.0).f32(2.0).f32(3.0).u16(2).u32(70);
+        assert_eq!(read(w), (Some((1.0, 60)), vec![]));
+        // from an item: no dash byte
+        let mut w = Writer::new();
+        head(&mut w);
+        w.u8(2).u32(1).u32(2).u8(0).u16(0);
+        assert_eq!(read(w), (None, vec![]));
     }
 
     #[test]

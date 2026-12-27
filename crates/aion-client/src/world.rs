@@ -87,6 +87,8 @@ pub struct Npc {
     /// Where that move takes it: the server walks it there without telling us more, so it is
     /// somewhere between `position` and this.
     pub destination: Option<Position>,
+    /// When `position` and `destination` came.
+    pub moved: Instant,
     pub hp_percent: u8,
     pub dead: bool,
     /// Loot sparkle is on (SM_LOOT_STATUS ENABLE) and nobody looted it yet.
@@ -176,6 +178,19 @@ fn is_resting(state: u16) -> bool {
 }
 
 impl Npc {
+    /// Where it is now, by its speed: `position` is where its current walk began, and the server says
+    /// nothing more until it stops or turns (2026-12-26: 111 casts "too far" at where one had been).
+    pub fn position_now(&self) -> Position {
+        let Some(to) = self.destination.filter(|_| self.info.speed > 0.0) else { return self.position };
+        let way = self.position.distance(&to);
+        let gone = self.info.speed * self.moved.elapsed().as_secs_f32();
+        if gone >= way {
+            return Position { heading: self.position.heading, ..to };
+        }
+        let part = |a: f32, b: f32| a + (b - a) * gone / way;
+        Position { x: part(self.position.x, to.x), y: part(self.position.y, to.y), z: part(self.position.z, to.z), heading: self.position.heading }
+    }
+
     /// The farthest it can be from `from` now: positions along its current move lie between
     /// the last reported one and the destination. For timings the server checks against its
     /// own (exact) position, like projectile flight times.
@@ -554,6 +569,23 @@ impl World {
         player(id) || self.summon.is_some_and(|s| s.object_id == id) || self.npcs.get(&id).is_some_and(|n| n.info.creator != 0 && player(n.info.creator))
     }
 
+    /// A skill took its caster somewhere: the server has them there now, and says so nowhere else.
+    fn dashed(&mut self, id: u32, at: Position) {
+        if id == self.me {
+            self.position = at;
+        } else if let Some(npc) = self.npcs.get_mut(&id) {
+            npc.position = at;
+            npc.destination = None;
+        } else {
+            if let Some(f) = self.friends.get_mut(&id) {
+                f.position = at;
+            }
+            if let Some(m) = self.group.as_mut().and_then(|g| g.members.get_mut(&id)) {
+                m.info.position = at;
+            }
+        }
+    }
+
     /// Everything the server doesn't take back itself when it moves us.
     fn forget_sight(&mut self) {
         self.npcs.clear();
@@ -816,6 +848,15 @@ impl World {
         if let Some(ev) = self.apply_group(packet) {
             return Some(ev);
         }
+        // a monster that starts to walk, run or fight tells its new speed (`position_now`)
+        if let ServerPacket::Emotion { sender, speed, emotion: e, .. } = packet {
+            if let Some(npc) = self.npcs.get_mut(sender).filter(|n| *e != emotion::DIE && *speed > 0.0 && n.info.speed != *speed) {
+                let at = npc.position_now();
+                npc.position = at;
+                npc.moved = Instant::now();
+                npc.info.speed = *speed;
+            }
+        }
         match packet {
             ServerPacket::QuestList { quests } => {
                 for q in quests {
@@ -957,6 +998,10 @@ impl World {
                     self.race = Some(d.race);
                     self.friends.retain(|_, f| f.race == d.race);
                 }
+                // (a dead player can be moved too: `teleportDeadTo`, TODO 34.20)
+                if let Some(d) = details {
+                    self.dead = d.dead();
+                }
                 // the answer to CM_LEVEL_READY after a spawn, where the spawn put us: not a move
                 if self.spawn_info_due.take().is_some_and(|at| at.distance(position) < 2.0) {
                     self.position = Position { heading: self.position.heading, ..*position };
@@ -971,8 +1016,6 @@ impl World {
                     self.forget_sight();
                 }
                 self.position = Position { heading: self.position.heading, ..*position };
-                // (a dead player can be moved too: `teleportDeadTo`, TODO 34.20)
-                self.dead = details.as_ref().is_some_and(|d| d.dead());
                 self.target = None;
                 self.dialog = None;
                 return Some(WorldEvent::Respawned);
@@ -988,7 +1031,7 @@ impl World {
                     self.friends.remove(object_id);
                     let info = NpcInfo { object_id: *object_id, template_id: 0, creature_type: 0, state: d.state, position: *position, hp_percent: d.hp_percent, max_hp: 0, level: d.level, player: true, creator: 0, speed: 0.0, attack_speed: 0 };
                     let dead = d.dead() || d.hp_percent == 0;
-                    self.npcs.insert(*object_id, Npc { info, position: *position, destination: None, hp_percent: d.hp_percent, dead, lootable: false, abnormals: 0, target: None, seen: Instant::now() });
+                    self.npcs.insert(*object_id, Npc { info, position: *position, destination: None, hp_percent: d.hp_percent, dead, lootable: false, abnormals: 0, target: None, moved: Instant::now(), seen: Instant::now() });
                     return None;
                 }
                 if self.npcs.get(object_id).is_some_and(|n| n.info.player) {
@@ -1040,6 +1083,7 @@ impl World {
                         abnormals: 0,
                         target: None,
                         seen: Instant::now(),
+                        moved: Instant::now(),
                     },
                 );
             }
@@ -1055,6 +1099,8 @@ impl World {
             }
             ServerPacket::Move { object_id, position, destination, .. } => {
                 if let Some(npc) = self.npcs.get_mut(object_id) {
+                    // (for `position_now`)
+                    npc.moved = Instant::now();
                     npc.position = *position;
                     npc.destination = *destination;
                 } else if let Some(f) = self.friends.get_mut(object_id) {
@@ -1088,6 +1134,19 @@ impl World {
             ServerPacket::CastSpellResult { effector, skill_id, .. } | ServerPacket::SkillCancel { effector, skill_id } => {
                 if self.enemy_casts.get(effector).is_some_and(|c| c.skill_id == *skill_id) {
                     self.enemy_casts.remove(effector);
+                }
+                if let ServerPacket::CastSpellResult { dash, moved, .. } = packet {
+                    if let Some(at) = dash {
+                        self.dashed(*effector, *at);
+                    }
+                    // (players get SM_FORCED_MOVE when it lands; 2026-12-27: a Templar pulled a monster to
+                    // itself, saw it where it had been, and was "too far" 69 times)
+                    for (id, at) in moved {
+                        if let Some(npc) = self.npcs.get_mut(id).filter(|n| !n.info.player) {
+                            npc.position = Position { heading: npc.position.heading, ..*at };
+                            npc.destination = None;
+                        }
+                    }
                 }
             }
             ServerPacket::StatsInfo(stats) if stats.object_id == self.me || self.me == 0 => {
@@ -1294,6 +1353,9 @@ impl World {
             ServerPacket::Emotion { sender, emotion: emotion::DIE, .. } => {
                 if *sender == self.me {
                     self.dead = true;
+                    // (the server takes us out of flight without a word; still "flying", 9 bots lay dead
+                    // for the server's whole 30 min, 2026-12-25 and 26)
+                    self.flying = false;
                     self.resting = false;
                     return Some(WorldEvent::IDied);
                 }
@@ -1313,6 +1375,7 @@ impl World {
             ServerPacket::Die { kisk_seconds, .. } => {
                 self.kisk_revive = *kisk_seconds;
                 self.dead = true;
+                self.flying = false;
                 self.resting = false;
                 return Some(WorldEvent::IDied);
             }
@@ -1386,7 +1449,6 @@ impl World {
                 self.doors.clear();
                 self.position = *position;
                 self.spawn_info_due = Some(*position);
-                self.dead = false;
                 self.respawned = true;
                 // the old place's fight is over (TODO 34.20)
                 self.attacked_by = None;
@@ -1482,7 +1544,7 @@ mod tests {
     fn monsters_turning_on_us() {
         let mut w = World::new(1, 1, Position::default());
         let info = NpcInfo { object_id: 70, template_id: 0, creature_type: 8, state: 0, position: Position::default(), hp_percent: 100, max_hp: 0, level: 20, player: false, creator: 0, speed: 0.0, attack_speed: 0 };
-        w.npcs.insert(70, Npc { info, position: Position::default(), destination: None, hp_percent: 100, dead: false, lootable: false, abnormals: 0, target: None, seen: Instant::now() });
+        w.npcs.insert(70, Npc { info, position: Position::default(), destination: None, hp_percent: 100, dead: false, lootable: false, abnormals: 0, target: None, moved: Instant::now(), seen: Instant::now() });
         let look = |target| ServerPacket::LookAt { object_id: 70, target, heading: 45 };
         assert!(matches!(w.apply(&look(1)), Some(WorldEvent::TargetedBy(70))));
         assert!(w.apply(&look(1)).is_none(), "once");
@@ -1894,7 +1956,7 @@ mod tests {
     #[test]
     fn enemy_casts_come_and_go() {
         let cast = |effector, cast_ms| ServerPacket::CastSpell { effector, skill_id: 17553, level: 1, target: Some(1), cast_ms };
-        let result = |effector, skill_id| ServerPacket::CastSpellResult { effector, target: Some(1), skill_id, level: 1, cooldown: 0, hit_time: 0, chain_success: false };
+        let result = |effector, skill_id| ServerPacket::CastSpellResult { effector, target: Some(1), skill_id, level: 1, cooldown: 0, hit_time: 0, chain_success: false, dash: None, moved: vec![] };
         let mut w = World::new(1, 1, Position::default());
         w.apply(&npc(70, 0));
         w.apply(&npc(71, 50));
@@ -1925,6 +1987,54 @@ mod tests {
             w.apply(&cast(72, 1000));
             assert!(!w.enemy_casts.contains_key(&70), "swept");
         }
+    }
+
+    /// A walking monster is on its way, not where the walk began.
+    #[test]
+    fn where_a_walking_monster_is() {
+        let at = |x| Position { x, ..Position::default() };
+        let mut w = World::new(1, 1, Position::default());
+        w.apply(&npc(70, 0));
+        w.apply(&ServerPacket::Emotion { sender: 70, emotion: emotion::CHANGE_SPEED, speed: 2.0, target: None });
+        assert!(w.npcs[&70].info.speed == 2.0 && w.ground_speed.is_none());
+        w.apply(&ServerPacket::Move { object_id: 70, position: at(0.0), move_type: 0, destination: Some(at(10.0)), platform: None });
+        let after = |w: &mut World, secs| {
+            let Some(then) = Instant::now().checked_sub(Duration::from_secs(secs)) else { return f32::NAN };
+            w.npcs.get_mut(&70).unwrap().moved = then;
+            w.npcs[&70].position_now().x
+        };
+        assert!((after(&mut w, 3) - 6.0).abs() < 0.2);
+        assert_eq!(after(&mut w, 20), 10.0);
+        w.npcs.get_mut(&70).unwrap().info.speed = 0.0;
+        assert_eq!(after(&mut w, 3), 0.0, "speed not known");
+        w.npcs.get_mut(&70).unwrap().destination = None;
+        assert_eq!(after(&mut w, 3), 0.0);
+    }
+
+    /// Dying in the air ends the flight, and a new map alone doesn't bring us back to life.
+    #[test]
+    fn dead_in_the_air() {
+        let mut w = World::new(1, 1, Position::default());
+        w.apply(&emote(1, emotion::FLY));
+        assert!(w.flying);
+        w.apply(&emote(1, emotion::DIE));
+        assert!(w.dead && !w.flying);
+        w.apply(&emote(1, emotion::RESURRECT));
+        assert!(!w.dead);
+    }
+
+    /// Where a cast put its caster and its target (Aether Leash, Retreating Slash).
+    #[test]
+    fn places_after_casts() {
+        let at = |x| Position { x, y: 1.0, z: 2.0, heading: 9 };
+        let mut w = World::new(1, 1, Position::default());
+        w.apply(&npc(70, 0));
+        w.npcs.get_mut(&70).unwrap().destination = Some(at(90.0));
+        let result = |effector, dash, moved| ServerPacket::CastSpellResult { effector, target: Some(70), skill_id: 3123, level: 1, cooldown: 0, hit_time: 0, chain_success: false, dash, moved };
+        w.apply(&result(1, Some(at(5.0)), vec![(70, at(6.0)), (1, at(50.0))]));
+        assert_eq!((w.position.x, w.npcs[&70].position.x, w.npcs[&70].destination), (5.0, 6.0, None));
+        w.apply(&result(70, Some(at(8.0)), vec![]));
+        assert_eq!((w.position.x, w.npcs[&70].position.x), (5.0, 8.0));
     }
 
     #[test]

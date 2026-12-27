@@ -605,7 +605,7 @@ mod tests {
         let mut add = |id: u32, x: f32, aggressive: bool| {
             let position = Position { x, y: 0.0, z: 0.0, heading: 0 };
             let info = NpcInfo { object_id: id, template_id: 1, creature_type: if aggressive { 8 } else { 2 }, state: 0, position, hp_percent: 100, max_hp: 100, level: 10, player: false, creator: 0, speed: 0.0, attack_speed: 0 };
-            world.npcs.insert(id, aion_client::world::Npc { info, position, destination: None, target: None, hp_percent: 100, dead: false, lootable: false, abnormals: 0, seen: Instant::now() });
+            world.npcs.insert(id, aion_client::world::Npc { info, position, destination: None, target: None, hp_percent: 100, dead: false, lootable: false, abnormals: 0, moved: Instant::now(), seen: Instant::now() });
         };
         add(1, 0.0, true);
         add(2, 6.0, true);

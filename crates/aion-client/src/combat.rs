@@ -79,6 +79,9 @@ pub enum Refusal {
     /// 1300107: a follow-up without the skill it follows. Went unmapped until 2026-12-25: each one
     /// cost 3 s of waiting, a fifth of the healers' time at Sulfur's boss.
     NoChain,
+    /// 1300062, 1300063: silenced (no magical skills) or bound (no physical ones). Went unmapped until
+    /// 2026-12-27: 3 s of waiting each, then the same skill again.
+    Sealed,
 }
 
 impl Refusal {
@@ -94,6 +97,7 @@ impl Refusal {
             1300023 => Refusal::Interrupted,
             1300018 => Refusal::NotEnoughItem,
             1300107 => Refusal::NoChain,
+            1300062 | 1300063 => Refusal::Sealed,
             _ => return None,
         })
     }
@@ -262,6 +266,10 @@ const FOLLOW_UP: Duration = Duration::from_millis(3500);
 const SHELTER_LATEST: Duration = Duration::from_millis(1000);
 /// The way of a cast to the server.
 const SHELTER_LAG: Duration = Duration::from_millis(150);
+/// The server refuses a skill sooner than 350 ms after the last one began (1300021, and we then held the
+/// refused one back for 5 s), however short that one was (Retreating Slash, Perfect Parry).
+const SKILL_INTERVAL: Duration = Duration::from_millis(400);
+
 /// A buff counts as a shelter from this share of the damage on that it keeps off, and is saved for
 /// big hits from this one on.
 const SHELTERS_FROM: f32 = 0.1;
@@ -1104,7 +1112,9 @@ impl SkillBook {
     /// Own SM_CASTSPELL_RESULT.
     pub fn on_result(&mut self, skill_id: u16, cooldown_100ms: u32, chain_success: bool) {
         let now = Instant::now();
+        let mut next = now;
         if let Some(p) = self.pending.take_if(|p| p.skill_id == skill_id) {
+            next = p.sent + SKILL_INTERVAL;
             if p.pet {
                 self.spirit_refusals = 0;
             }
@@ -1120,7 +1130,7 @@ impl SkillBook {
         let cd = if cooldown_100ms > 0 { cooldown_100ms } else { t.cooldown };
         self.cooldown_until.insert(t.cooldown_key(), now + Duration::from_millis(cd as u64 * 100));
         let last_hit = self.data.skill_hit_times(t, self.body, self.weapon_key, 1.0, 0.0).map(|(_, l)| l).unwrap_or(500);
-        self.next_skill_at = now + Duration::from_millis(last_hit as u64 + 150);
+        self.next_skill_at = next.max(now + Duration::from_millis(last_hit as u64 + 150));
         // like the server (`Skill.endCast`): what landed is the new chain, a skill without a
         // category ends the one before; a follow-up used it up either way
         if chain_success {
@@ -1147,7 +1157,8 @@ impl SkillBook {
         self.next_skill_at = Instant::now() + Duration::from_millis(300);
         match reason {
             // our MP or cooldown view was off: back off this skill for a moment
-            Refusal::NotEnoughMp | Refusal::NotReady => {
+            // (or another kind of skill still works)
+            Refusal::NotEnoughMp | Refusal::NotReady | Refusal::Sealed => {
                 self.disabled_until.insert(p.skill_id, Instant::now() + Duration::from_secs(5));
             }
             // don't restart it under every blow
@@ -1432,6 +1443,24 @@ mod tests {
         assert_eq!(on(&[(1689, Duration::from_secs(5))]), Some(1689), "nearly out");
         assert_eq!(on(&[(1756, hour)]), None);
         assert!(book.choose_friend_buff(620, 600, 10.0, &[], &inv).is_none(), "mana kept");
+    }
+
+    /// Against the server data: Retreating Slash hits after 0.1 s, but the server takes no skill for
+    /// 350 ms; bound or silenced, only the refused skill waits.
+    #[test]
+    fn not_faster_than_the_server_allows() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let mut book = SkillBook::new(data, false, false, 5);
+        let choice = |id| Choice { skill_id: id, level: 1, name: String::new(), target: SkillTarget::Enemy, hit_time_ms: 100, cast_ms: 0, range: 3.0 };
+        let sent = Instant::now();
+        book.on_sent(&choice(1092));
+        book.on_result(1092, 100, false);
+        assert!(book.next_skill_at >= sent + SKILL_INTERVAL);
+        book.on_sent(&choice(1783));
+        assert_eq!(book.on_system_message(1300063), Some(Refusal::Sealed));
+        assert!(!book.is_casting() && book.pending.is_none());
+        assert!(book.disabled_until.contains_key(&1783) && Instant::now() >= book.unable_until);
     }
 
     /// A cast we moved out of ourselves may go out again; one a hit cancelled waits.

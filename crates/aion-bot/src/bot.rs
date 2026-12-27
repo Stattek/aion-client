@@ -217,6 +217,9 @@ fn ranged_class(class_id: u32) -> bool {
     matches!(class_id, 5..=10 | 12 | 14..=16)
 }
 
+/// So many skills in a row refused as too far: a monster that isn't at us is left.
+const TOO_FAR_MOST: u32 = 8;
+
 /// How long a melee class waits for a monster it has pulled out of its pack before it goes there.
 const PULLED_COMES: Duration = Duration::from_secs(4);
 
@@ -904,6 +907,10 @@ struct Bot<'a> {
     seen_targets: HashMap<u32, (u32, Position, bool)>,
     /// SM_ATTACK_RESPONSE rejections per target.
     rejects: HashMap<u32, u32>,
+    /// Skills in a row the server found too far from this target.
+    too_far: (u32, u32),
+    /// A target the server called invalid just now: dying of a blow under way, more often than not.
+    dropped: Option<(u32, Instant)>,
     /// Gatherable templates the server told us we can't gather (no skill, or too low).
     cant_gather: std::collections::HashSet<u32>,
     /// Flight transports (NPC, location) that did nothing, and when (the server's price can be
@@ -1128,6 +1135,8 @@ async fn play(
         heal_skip: HashMap::new(),
         fight: None,
         rejects: HashMap::new(),
+        too_far: (0, 0),
+        dropped: None,
         movie: None,
         movie_page: None,
         skills,
@@ -1405,7 +1414,12 @@ impl Bot<'_> {
     fn on_skill_packet(&mut self, packet: &ServerPacket) {
         let me = self.world.me;
         // pulled or knocked away: the walk under way started somewhere else
-        if matches!(packet, ServerPacket::ForcedMove { target, .. } if *target == me) && matches!(self.state, State::Moving { goal: Goal::Attack(_) | Goal::Dodge { .. } | Goal::Siege { .. }, .. }) {
+        let moved = match packet {
+            ServerPacket::ForcedMove { target, .. } => *target == me,
+            ServerPacket::CastSpellResult { effector, dash, .. } => *effector == me && dash.is_some(),
+            _ => false,
+        };
+        if moved && matches!(self.state, State::Moving { goal: Goal::Attack(_) | Goal::Dodge { .. } | Goal::Siege { .. }, .. }) {
             self.state = State::Idle { until: Instant::now() };
         }
         let Some(book) = self.skills.as_mut() else { return };
@@ -1422,6 +1436,7 @@ impl Bot<'_> {
                     debug!(skill = skill_id, ?target, "heal or hold landed");
                 }
                 Stats::inc(&self.stats.skill_hits);
+                self.too_far = (0, 0);
                 book.on_result(*skill_id, *cooldown, *chain_success);
             }
             ServerPacket::SkillCancel { effector, skill_id } if *effector == me => {
@@ -1695,6 +1710,9 @@ impl Bot<'_> {
         s.send(cm::target_select(target, false))?;
         self.world.target = Some(target);
         let hp = self.world.npcs.get(&target).map_or(100, |n| n.hp_percent);
+        if self.fight.is_none_or(|f| f.target != target) {
+            self.rejects.remove(&target);
+        }
         let clock = fight_clock(self.fight, target, hp, now);
         self.fight = Some(clock);
         self.state = State::Attacking { target, since: clock.since, next_hit: now };
@@ -2662,6 +2680,7 @@ impl Bot<'_> {
                 let corners = raw
                     .map(|c| trim_path(from, c.into_iter().map(|[x, y, z]| Position { x, y, z, heading: 0 }).collect(), stop_short))
                     .filter(|c| match goal {
+                        Goal::Attack(_) if ends_short(c, from.distance(&to), stop_short) => false,
                         Goal::Attack(t) => walk_worth_it(path_len([from.x, from.y, from.z], &to_points(c)), from.distance(&to), self.siege_target(t) || self.guide_target(t)),
                         _ => true,
                     });
@@ -2887,9 +2906,15 @@ impl Bot<'_> {
                 self.on_siege_npc_died(id);
                 self.pvp_player_died(id);
                 self.seen_targets.remove(&id);
-                if matches!(self.state, State::Attacking { target, .. } if target == id)
-                    || matches!(self.state, State::Moving { goal: Goal::Attack(t), .. } if t == id)
-                {
+                let current = matches!(self.state, State::Attacking { target, .. } if target == id)
+                    || matches!(self.state, State::Moving { goal: Goal::Attack(t), .. } if t == id);
+                // (given up on while alive: its corpse is another matter, 2026-12-27: one kill in eight
+                // was never looted; players come back)
+                if self.world.npcs.get(&id).is_some_and(|n| !n.info.player) {
+                    self.blacklist.remove(&id);
+                }
+                let dropped = self.dropped.take_if(|(t, at)| just_dropped(*t, at.elapsed(), id)).is_some();
+                if current || dropped {
                     Stats::inc(&self.stats.kills);
                     STATUS.note_kill(self.index);
                     if self.world.npcs.get(&id).is_some_and(|n| n.info.player) {
@@ -2898,6 +2923,9 @@ impl Bot<'_> {
                     }
                     self.pace_kill(id);
                     self.watch_kill();
+                }
+                // (else we are on to something else already)
+                if current {
                     self.stop_moving(s)?;
                     self.state = State::Idle { until: Instant::now() + Duration::from_millis(800) };
                 }
@@ -2946,6 +2974,12 @@ impl Bot<'_> {
                     State::Attacking { target, .. } | State::Moving { goal: Goal::Attack(target), .. } => target,
                     _ => return Ok(()),
                 };
+                // too fast, or we are stunned: wait (it says nothing about the target; counted, two stuns
+                // and one "too far" had us leave a monster that was hitting us, 2026-12-26)
+                if message == 7 {
+                    debug!(message, target, "attack rejected");
+                    return Ok(());
+                }
                 let rejects = self.rejects.entry(target).or_insert(0);
                 *rejects += 1;
                 debug!(
@@ -2956,9 +2990,8 @@ impl Bot<'_> {
                     npc = ?self.world.npcs.get(&target).map(|n| (n.position, n.info.level, n.info.creature_type)),
                     "attack rejected"
                 );
-                // SM_ATTACK_RESPONSE: 4 too far, 7 too fast (wait), else obstacle/invalid/other area/too close
+                // SM_ATTACK_RESPONSE: 4 too far, else obstacle/invalid/other area/too close
                 match message {
-                    7 if *rejects < 10 => {}
                     4 if *rejects < 3 => {
                         if let Some(npc) = self.world.npcs.get(&target) {
                             let (to, short) = (npc.position, self.attack_range() * 0.5);
@@ -2966,6 +2999,9 @@ impl Bot<'_> {
                         }
                     }
                     _ => {
+                        if message == 2 {
+                            self.dropped = Some((target, Instant::now()));
+                        }
                         self.stop_moving(s)?;
                         self.blacklist.insert(target, Instant::now());
                         self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
@@ -3067,6 +3103,12 @@ impl Bot<'_> {
                 }
                 self.trap.arrived();
                 self.kisk.arrived();
+                // moved while dead (a siege clears its fortress): still to be revived
+                if self.world.dead {
+                    self.world.flying = false;
+                    self.home = self.world.position;
+                    return Ok(());
+                }
                 if self.kisk.revived_there() && self.world.kisk.is_some_and(|k| k.map == self.world.world_id && k.position.distance(&self.world.position) < 30.0) {
                     info!(revives = self.world.bound_kisk().map(|(_, k)| k.revives), "back to life at our kisk");
                     self.bind.forget_death();
@@ -3903,10 +3945,17 @@ impl Bot<'_> {
             self.no_paths = (0, self.world.position);
             tokio::time::sleep(MAP_LOAD).await;
             s.send(cm::level_ready())?;
-            self.state = State::Idle { until: Instant::now() + Duration::from_secs(1) };
+            if !self.world.dead {
+                self.state = State::Idle { until: Instant::now() + Duration::from_secs(1) };
+            }
             return Ok(());
         }
         let now = Instant::now();
+        // (a cutscene or a loot list took the state of a dead bot: nothing would revive it)
+        if self.world.dead && !matches!(self.state, State::Dead { .. }) {
+            warn!("dead, but busy with something else: waiting for the revive");
+            self.state = State::Dead { since: now, revive_sent: None, res_taken: None };
+        }
         self.close_left_loot(s)?;
         if let Some((movie, due)) = self.movie {
             if now >= due {
@@ -4075,9 +4124,9 @@ impl Bot<'_> {
                     match self.world.npcs.get(&t) {
                         Some(npc) if !npc.dead => {
                             let engage = attack_engage;
-                            if npc.position.distance_2d(&mover.destination()) > engage + 2.0 && self.last_path.elapsed() >= REPATH_EVERY {
+                            let to = npc.position_now();
+                            if to.distance_2d(&mover.destination()) > engage + 2.0 && self.last_path.elapsed() >= REPATH_EVERY {
                                 self.world.position = mover.position();
-                                let to = npc.position;
                                 return self.move_to(s, to, engage, Goal::Attack(t));
                             }
                         }
@@ -4373,9 +4422,18 @@ impl Bot<'_> {
             State::Attacking { target, since, next_hit } => {
                 let (target, since_t, next_hit_t) = (*target, *since, *next_hit);
                 if refused == Some(Refusal::TooFar) {
-                    if let Some(npc) = self.world.npcs.get(&target) {
-                        let to = npc.position;
-                        return self.move_to(s, to, range * 0.7, Goal::Attack(target));
+                    let n = if self.too_far.0 == target { self.too_far.1 + 1 } else { 1 };
+                    self.too_far = (target, n);
+                    if let Some(to) = self.world.npcs.get(&target).map(|n| n.position_now()) {
+                        // (it isn't where we think it is: not for a minute on the same spot)
+                        if n >= TOO_FAR_MOST && !self.fighting_us(target) {
+                            debug!(target, n, "too far again and again: leaving it");
+                            self.blacklist.insert(target, now);
+                            self.state = State::Idle { until: now + Duration::from_millis(300) };
+                            return Ok(());
+                        }
+                        let short = if n >= 3 { (range * 0.7).min(SIGHT_CLOSE_IN) } else { range * 0.7 };
+                        return self.move_to(s, to, short, Goal::Attack(target));
                     }
                 }
                 // the server refused the cast (no line of sight, target gone), or ignored it. An
@@ -4385,7 +4443,7 @@ impl Bot<'_> {
                 let fighting = self.fighting_us(target) || self.world.npcs.get(&target).is_some_and(|n| n.hp_percent < 100);
                 // no line of sight: a door or a corner between us; come closer first
                 if let Some(short) = (refused == Some(Refusal::Obstacle)).then(|| self.close_in_for_sight(target)).flatten() {
-                    if let Some(to) = self.world.npcs.get(&target).filter(|n| !n.dead).map(|n| n.position) {
+                    if let Some(to) = self.world.npcs.get(&target).filter(|n| !n.dead).map(|n| n.position_now()) {
                         debug!(target, short, "no line of sight: closing in");
                         // (in the end right up to it: a Bard's or Gunner's "melee" range is 10 m and more,
                         // and they stayed where they were, 2026-11-28, 244 refusals again within 1.5 s)
@@ -4394,6 +4452,9 @@ impl Bot<'_> {
                 }
                 if refused == Some(Refusal::InvalidTarget) && !self.fighting_us(target) {
                     self.siege_npc_gone(target);
+                }
+                if refused == Some(Refusal::InvalidTarget) {
+                    self.dropped = Some((target, now));
                 }
                 if bad_target || (unanswered && !fighting) {
                     self.blacklist.insert(target, now);
@@ -4405,10 +4466,11 @@ impl Bot<'_> {
                         return Ok(()); // standing still until the cast finishes
                     }
                 }
-                let Some(npc) = self.world.npcs.get(&target).cloned() else {
+                let Some(mut npc) = self.world.npcs.get(&target).cloned() else {
                     self.state = State::Idle { until: now };
                     return Ok(());
                 };
+                npc.position = npc.position_now();
                 if npc.dead || npc.hp_percent == 0 || since_t.elapsed() > TARGET_TIMEOUT {
                     if !npc.dead {
                         self.blacklist.insert(target, now);
@@ -5339,6 +5401,17 @@ fn walk_worth_it(walk: f32, straight: f32, wanted: bool) -> bool {
     wanted || walk <= 2.0 * straight + 10.0
 }
 
+/// A path that is over at once although the target is `straight` m away: it leads below or above it
+/// (2026-12-27: 54 walks on the spot under a monster 11 m up).
+fn ends_short(path: &[Position], straight: f32, stop_short: f32) -> bool {
+    path.is_empty() && straight > stop_short + 1.0
+}
+
+/// Whether the monster that died is the target the server called invalid a moment ago.
+fn just_dropped(target: u32, since: Duration, died: u32) -> bool {
+    target == died && since < Duration::from_secs(5)
+}
+
 fn to_points(path: &[Position]) -> Vec<[f32; 3]> {
     path.iter().map(|p| [p.x, p.y, p.z]).collect()
 }
@@ -5720,6 +5793,7 @@ mod tests {
             dead: false,
             lootable: false,
             abnormals: 0,
+            moved: Instant::now(),
             seen: Instant::now(),
         };
         let mut w = World::new(1, 1, p(0.0, 0.0));
@@ -6010,6 +6084,9 @@ mod tests {
     /// Templars, Gladiators, Assassins, Chanters and Aethertechs go right up to it, whatever their pull reaches.
     #[test]
     fn who_fights_from_afar() {
+        // under the monster: no way; next to it: there
+        assert!(ends_short(&[], 11.0, 1.0) && !ends_short(&[], 1.2, 1.05) && !ends_short(&[Position::default()], 11.0, 1.0));
+        assert!(just_dropped(7, Duration::from_secs(1), 7) && !just_dropped(7, Duration::from_secs(10), 7) && !just_dropped(7, Duration::ZERO, 8));
         // far off: an opener, then only its follow-up; up close no Smite
         assert_eq!(attacks_for(false, false, false, false), Attacks::NoFillers);
         assert_eq!(attacks_for(false, false, false, true), Attacks::FollowUps);
