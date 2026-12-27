@@ -400,9 +400,10 @@ fn discardable(stacks: &[Stack]) -> Vec<&Stack> {
 
 /// Stacks to throw away to get up to `need` slots back. With nothing but gear left, the least
 /// valuable piece alone, and only when `gear` says that no sale is possible and the cube is full.
-fn to_discard(stacks: &[Stack], need: usize, gear: bool) -> Vec<u32> {
+/// Rare stacks only when `rare` says that no sale is coming.
+fn to_discard(stacks: &[Stack], need: usize, gear: bool, rare: bool) -> Vec<u32> {
     let rows = discardable(stacks);
-    let junk: Vec<u32> = rows.iter().filter(|s| s.tier != Tier::Gear).take(need).map(|s| s.object_id).collect();
+    let junk: Vec<u32> = rows.iter().filter(|s| s.tier != Tier::Gear && (rare || !s.rare)).take(need).map(|s| s.object_id).collect();
     if junk.is_empty() && gear {
         return rows.first().filter(|_| need > 0).map(|s| s.object_id).into_iter().collect();
     }
@@ -713,7 +714,7 @@ impl Bot<'_> {
                 // turn is still to come)
                 // (nor for a dangerous way alone: gear is what sells)
                 let no_sale = !cut_off && (self.bags.failed_sales >= 2 || self.nearest_merchant().is_none());
-                return self.discard(s, DISCARD_TO - free, free == 0 && no_sale);
+                return self.discard(s, DISCARD_TO - free, free == 0 && no_sale, no_sale || cut_off);
             }
             return Ok(false);
         }
@@ -733,16 +734,16 @@ impl Bot<'_> {
 
     /// No merchant here, nothing it would take, or sales that free nothing (the server's daily
     /// sell limit): throw away what we need least (`to_discard`; `gear`: a piece of gear too when
-    /// there is nothing else).
-    fn discard(&mut self, s: &Session, need: usize, gear: bool) -> Result<bool, ClientError> {
+    /// there is nothing else; `rare`: rare stacks too, not while a sale only waits for its turn).
+    fn discard(&mut self, s: &Session, need: usize, gear: bool, rare: bool) -> Result<bool, ClientError> {
         let stacks = self.stacks();
-        let rows = to_discard(&stacks, need, gear);
+        let rows = to_discard(&stacks, need, gear, rare);
         if rows.is_empty() {
             return Ok(false);
         }
         for object_id in &rows {
             let item = stacks.iter().find(|s| s.object_id == *object_id).map(|s| (s.item_id, s.count));
-            info!(object_id, ?item, free = self.free_slots(), "cube full and no sale possible: throwing away");
+            info!(object_id, ?item, free = self.free_slots(), "cube nearly full: throwing away");
             s.send(cm::delete_item(*object_id))?;
         }
         self.bags.failed_sales = 0;
@@ -1007,7 +1008,11 @@ mod tests {
         assert!(item_value(0, 1, "COMMON", false) > 0, "no price still counts");
         // the least valuable go first when throwing away
         let stacks = [worth(1, 500, false), worth(2, 50, false), worth(3, 300, true)];
-        assert_eq!(to_discard(&stacks, 2, true), vec![2, 3]);
+        assert_eq!(to_discard(&stacks, 2, true, true), vec![2, 3]);
+        // a sale is still to come: rare ones stay for it
+        assert_eq!(to_discard(&stacks, 3, false, false), vec![2, 1]);
+        assert!(to_discard(&stacks[2..], 2, false, false).is_empty());
+        assert_eq!(to_discard(&stacks[2..], 2, false, true), vec![3]);
         // on the way only common ones go, rare ones stay
         assert_eq!(to_drop_on_the_way(&stacks, 3), vec![2, 1]);
     }
@@ -1044,11 +1049,11 @@ mod tests {
     fn gear_goes_last() {
         let of = |id: u32, value: u64, tier: Tier| Stack { tier, ..worth(id, value, false) };
         let stacks = [of(1, 10, Tier::Gear), of(2, 20, Tier::Other), of(3, 900, Tier::Material), of(4, 500, Tier::WeakPotion), of(5, 5, Tier::Gear), of(6, 30, Tier::Material)];
-        assert_eq!(to_discard(&stacks, 10, true), vec![6, 3, 4, 2]);
+        assert_eq!(to_discard(&stacks, 10, true, true), vec![6, 3, 4, 2]);
         assert_eq!(to_drop_on_the_way(&stacks, 3), vec![6, 3, 4]);
         let gear = [of(1, 10, Tier::Gear), of(5, 5, Tier::Gear)];
-        assert_eq!(to_discard(&gear, 3, true), vec![5]);
-        assert!(to_discard(&gear, 3, false).is_empty(), "a sale is still possible");
+        assert_eq!(to_discard(&gear, 3, true, true), vec![5]);
+        assert!(to_discard(&gear, 3, false, true).is_empty(), "a sale is still possible");
         assert!(to_drop_on_the_way(&gear, 3).is_empty());
         // a drop takes junk's place, not cheap gear's, unless gear is all there is
         assert_eq!(room_for_drops(&stacks, 0, &[25]), (vec![2], vec![]));
@@ -1145,7 +1150,7 @@ mod tests {
         // the server says the cube is full: the merchant gets everything
         assert_eq!(to_sell(&stacks, 0).len(), 9);
         // thrown away last
-        assert_eq!(to_discard(&stacks, 4, true), vec![20, 1, 2, 3]);
+        assert_eq!(to_discard(&stacks, 4, true, true), vec![20, 1, 2, 3]);
     }
 
     #[test]
@@ -1163,8 +1168,8 @@ mod tests {
         ];
         assert_eq!(to_sell(&stacks, BROKER_HOLD), vec![(2, 1), (1, 1)]);
         // throw away the cheapest breakable ones that aren't kept
-        assert_eq!(to_discard(&stacks, 2, true), vec![5, 4]);
-        assert_eq!(to_discard(&stacks, 10, true), vec![5, 4, 1, 2]);
+        assert_eq!(to_discard(&stacks, 2, true, true), vec![5, 4]);
+        assert_eq!(to_discard(&stacks, 10, true, true), vec![5, 4, 1, 2]);
         let many: Vec<Stack> = (0..50).map(|i| stack(i, 10, true, true, false)).collect();
         assert_eq!(to_sell(&many, BROKER_HOLD).len(), 36);
     }
