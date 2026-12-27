@@ -196,6 +196,10 @@ pub struct QuestScript {
     /// `defaultOnKillEvent(env, npcs, from, to, var)` (2947: the arena's 10 kills in var 4, while
     /// var 0 stays 5 until Garm is told). All at their value: the kills are done.
     pub kill_counters: Vec<(u8, u8)>,
+    /// With `kill_counters`: the kills that end the quest or its step once those are done, and the
+    /// var 0 range they count at (`None`: any). 14013's last monster (`(env, npc, 0, true, 3)`) was
+    /// never hunted, only killed by chance.
+    pub last_kills: Vec<(Vec<u32>, Option<(u8, u8)>)>,
     /// `(npc, var, value)`: a talk NPC whose dialog checks `getQuestVarById(var) == value` for a
     /// var other than 0 (2947: Garm at var 4 == 10, the arena's kills): who to tell once a
     /// `kill_counters` count is full.
@@ -981,7 +985,7 @@ fn lure(text: &str) -> Option<Lure> {
 
 static RE_KILL_STEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"changeQuestStep\(env,\s*(\d+),").unwrap());
 static RE_KILL_VARS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"defaultOnKillEvent\(env,\s*(?:new\s+int\[\]\s*)?(?:\{[^}]*\}|\w+),\s*(\d+),\s*(\d+|true|false)(?:,\s*(\d+))?\s*\)").unwrap()
+    Regex::new(r"defaultOnKillEvent\(env,\s*(?:new\s+int\[\]\s*)?(\{[^}]*\}|\w+),\s*(\d+),\s*(\d+|true|false)(?:,\s*(\d+))?\s*\)").unwrap()
 });
 
 /// Tokens of `onDialogEvent` for the button scan: `case X:` (an action or an NPC), a dialog action
@@ -1404,24 +1408,34 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
             }
         }
         for c in RE_KILL_VARS.captures_iter(&text) {
-            if let Some(n) = c.get(3).filter(|n| n.as_str() != "0") {
+            let npcs: Vec<u32> = c[1].split(|ch: char| !ch.is_alphanumeric() && ch != '_').filter(|t| !t.is_empty()).flat_map(|t| resolve(t, &consts, &arrays, &loops)).collect();
+            let other_var = c.get(4).filter(|n| n.as_str() != "0");
+            match (other_var, c[2].parse::<u8>()) {
+                (Some(_), _) if &c[3] == "true" => s.last_kills.push((npcs, None)),
+                (None, Ok(from)) => s.last_kills.push((npcs, Some((from, c[3].parse().unwrap_or(from.saturating_add(1)))))),
+                _ => {}
+            }
+            if let Some(n) = other_var {
                 // counts another var: up to the highest `to`. (Its range still goes into
                 // `kill_vars` below as before: that read `c.get(4)`, never there, and some
                 // handlers' kills may count at a var 0 only these ranges cover.)
-                if let (Ok(var), Ok(to)) = (n.as_str().parse::<u8>(), c[2].parse::<u8>()) {
+                if let (Ok(var), Ok(to)) = (n.as_str().parse::<u8>(), c[3].parse::<u8>()) {
                     match s.kill_counters.iter_mut().find(|(v, _)| *v == var) {
                         Some(e) => e.1 = e.1.max(to),
                         None => s.kill_counters.push((var, to)),
                     }
                 }
             }
-            let Ok(from) = c[1].parse::<u8>() else { continue };
-            let to = c[2].parse::<u8>().unwrap_or(from.saturating_add(1)); // `true`/`false`: one step
+            let Ok(from) = c[2].parse::<u8>() else { continue };
+            let to = c[3].parse::<u8>().unwrap_or(from.saturating_add(1)); // `true`/`false`: one step
             if !s.kill_vars.contains(&(from, to)) {
                 s.kill_vars.push((from, to));
             }
         }
         static RE_ITEM_START: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"sendQuestDialog\(\s*env,\s*4\s*\)|\bstartQuest\(").unwrap());
+        if s.kill_counters.is_empty() {
+            s.last_kills.clear();
+        }
         s.item_start = s.start_npcs.is_empty() && method_body(&text, "onItemUseEvent").is_some_and(|b| RE_ITEM_START.is_match(b));
         // steps the kill handler takes itself (Ascension: the last raider at 54, the boss after),
         // and var ranges it counts kills in (24011: `if (var > 0 && var < 6)` adds one)

@@ -1720,7 +1720,7 @@ impl Brain {
             // (given up again and again with no target: no way to them that we know of, 2026-12-23:
             // 14023's skyrays, on a floor of the Eracus temple nothing in the navmesh leads down
             // to, 23 times, 540 alone 7)
-            let hopeless = why == NO_TARGET && self.give_ups.get(&quest).is_some_and(|n| *n >= NO_TARGET_GIVE_UPS);
+            let hopeless = matches!(why, NO_TARGET | UNREACHABLE) && self.give_ups.get(&quest).is_some_and(|n| *n >= NO_TARGET_GIVE_UPS);
             self.shelve_for(quest, why, if hopeless { SHELVE_LONG } else { SHELVE_FOR }, true);
         }
     }
@@ -2059,6 +2059,7 @@ impl Brain {
                 && open(e)
                 && !self.hop_refused(e.npc, e.hop)
                 && !closed.contains(&(e.npc, e.hop))
+                && !self.cut_off(world, e.npc)
         };
         // not where we would be stuck without the fare back, unless leaving here costs even more
         // (2026-12-24: 548 took a free portal to Reshanta with 703 kinah, 2118 short of any way off, and stood
@@ -2111,6 +2112,26 @@ impl Brain {
         self.spot_on_map(world, npc).is_some()
     }
 
+    /// The quest under way that a death in an instance counts against, when its handler takes us in there
+    /// alone though the map has room for more (14047's Azoturan: 37 deaths in 94 min, none counted): the
+    /// one that wants `killer` (template), else the `task` we were at.
+    pub fn private_quest_died(&self, world: &World, task: u32, killer: Option<u32>) -> Option<u32> {
+        if !self.data.travel.is_instance(world.world_id) {
+            return None;
+        }
+        let private = |id: u32| {
+            let under_way = world.quest(id).is_some_and(|q| q.status == quest_status::START);
+            self.data.quests.get(id).filter(|t| under_way && !t.script.private_instances.is_empty() && !ASCENSION.contains(&id))
+        };
+        let hunts = |t: &&QuestTemplate| killer.is_some_and(|k| t.script.kill_npcs.contains(&k) || t.kills.iter().any(|n| n.npc_ids.contains(&k)));
+        let wanted = world.quests.keys().filter_map(|&id| private(id)).filter(hunts).map(|t| t.id).min();
+        let here = |t: &&QuestTemplate| {
+            let s = &t.script;
+            s.talk_npcs.iter().chain(&s.kill_npcs).chain(&s.end_npcs).any(|n| self.data.quests.spots(*n, world.world_id).next().is_some())
+        };
+        wanted.or_else(|| private(task).filter(here).map(|t| t.id))
+    }
+
     /// Out of reach was judged from a spot cut off from the rest of the map: forget unreachable
     /// spots, NPCs given up on and shelved quests.
     pub fn forget_unreachable(&mut self) {
@@ -2125,6 +2146,11 @@ impl Brain {
             a.tried_npcs.clear();
             a.unreached.clear();
         }
+    }
+
+    /// No way to this NPC from around here, at any of its spots (a teleporter: other ways are looked for).
+    fn cut_off(&self, world: &World, npc: u32) -> bool {
+        self.bad_spots.iter().any(|(n, _, j)| *n == npc && j.holds(world)) && self.spot_on_map(world, npc).is_none()
     }
 
     fn spot_on_map(&self, world: &World, npc: u32) -> Option<Position> {
@@ -3358,7 +3384,15 @@ impl Brain {
         // (a work item only when using it does something: 1971's was "used" 21 times, 2026-12-25)
         let works = |i: &u32| data.items.get(*i).is_none_or(|t| t.use_skill.is_some() || t.use_area.is_some());
         let work_items = t.work_items.iter().filter(|i| works(i));
-        let usable: Vec<u32> = s.use_items.iter().chain(work_items).copied().filter(|i| world.item_count(*i) > 0 && !used_items.contains(i)).collect();
+        // (on another map than the item's zone: travel there first, below; used here it was refused and
+        // counted as used, 2026-12-26)
+        let held: Vec<u32> = s.use_items.iter().chain(work_items).copied().filter(|i| world.item_count(*i) > 0 && !used_items.contains(i)).collect();
+        let elsewhere = |i: u32| {
+            let maps = self.use_zone_maps(s, i);
+            if maps.contains(&world.world_id) { Vec::new() } else { maps }
+        };
+        let zone_maps: Vec<u32> = held.iter().flat_map(|&i| elsewhere(i)).collect();
+        let usable: Vec<u32> = held.into_iter().filter(|&i| elsewhere(i).is_empty()).collect();
         if let Some(&item) = usable.first() {
             if let Some(task) = self.zone_task(world, quest, s, &visited) {
                 return Some(task);
@@ -3379,7 +3413,13 @@ impl Brain {
         let counted = !s.kill_counters.is_empty() && s.kill_counters.iter().all(|&(var, done)| q.counter(var) >= done);
         // the NPC whose dialog checks that count first (2026-11-28: by nearest talk NPC, bots
         // flew to Aegir and walked to Kvasir before Garm, ~2.5 min)
-        if counted {
+        // (the monster that counts only then: 14013's, 3502's Anuhart)
+        let last: Vec<u32> = if counted {
+            s.last_kills.iter().filter(|(_, at)| at.is_none_or(|(from, to)| (from..to).contains(&var0))).flat_map(|(n, _)| n.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        if counted && last.is_empty() {
             let tell: Vec<u32> = s
                 .counter_npcs
                 .iter()
@@ -3391,7 +3431,7 @@ impl Brain {
             }
         }
         let kill_now = !counted && (s.kill_vars.is_empty() || s.kill_vars.iter().any(|&(from, to)| (from..to).contains(&var0)));
-        let kill_npcs: &[u32] = if kill_now { &s.kill_npcs } else { &[] };
+        let kill_npcs: &[u32] = if kill_now { &s.kill_npcs } else { &last };
         // (a monster in sight comes first: kill_spawned spawners would only spawn another one)
         let kill_first = (!s.npc_vars.is_empty() && hinted.is_empty() && self.located(world, kill_npcs))
             || world.nearest_with_template(kill_npcs, 60.0, &|n| !n.dead).is_some();
@@ -3429,6 +3469,7 @@ impl Brain {
             maps.extend(s.rings.iter().filter_map(|r| data.travel.rings.get(r)).map(|r| r.map_id));
         }
         maps.extend(s.windstreams.iter().filter(|id| !ridden.contains(id)).filter_map(|id| data.travel.flypath(*id)).map(|p| p.start.map_id));
+        maps.extend(zone_maps);
         if !maps.contains(&world.world_id) {
             if let Some((npc, hop)) = self.route(world, &maps) {
                 return Some(Task::Travel { quest, npc, hop });
@@ -3498,6 +3539,13 @@ impl Brain {
         s.use_zones.iter().chain(own).find_map(|prefix| {
             self.data.quests.zones.iter().find(|(name, z)| z.map_id == world.world_id && name.starts_with(prefix.as_str())).map(|(n, z)| (n.clone(), *z))
         })
+    }
+
+    /// The maps of the zones the item has to be used in; empty when it has none that we know.
+    fn use_zone_maps(&self, s: &aion_data::QuestScript, item: u32) -> Vec<u32> {
+        let own = self.data.items.get(item).and_then(|t| t.use_area.as_ref());
+        let prefixes: Vec<&String> = s.use_zones.iter().chain(own).collect();
+        self.data.quests.zones.iter().filter(|(name, _)| prefixes.iter().any(|p| name.starts_with(p.as_str()))).map(|(_, z)| z.map_id).collect()
     }
 
     fn zone_task(&self, world: &World, quest: u32, s: &aion_data::QuestScript, visited: &[String]) -> Option<Task> {
@@ -4792,6 +4840,56 @@ mod tests {
         assert!(matches!(brain.active_task(&world, &nine), Some(Task::Kill { quest: 2947, .. })));
         // the Elyos arena quest counts the same way
         assert_eq!(data.quests.get(1922).unwrap().script.kill_counters, vec![(4, 10)]);
+    }
+
+    /// Against the server data: the monster that counts once the other kills are made, quest items whose
+    /// zone is on another map, and deaths in an instance a quest takes us into alone.
+    #[test]
+    fn last_kills_item_zones_and_private_deaths() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let mut brain = Brain::new(data.clone(), QuestFocus::Fastest, Race::Elyos, 11);
+        let mut world = World::new(1, 210030000, Position::default());
+        world.stats.level = 20;
+        let at = |quest_id, vars| QuestEntry { quest_id, status: quest_status::START, vars };
+        let mut kills = |quest, vars, map| {
+            world.world_id = map;
+            let q = at(quest, vars);
+            world.quests = HashMap::from([(quest, q)]);
+            match brain.active_task(&world, &q) {
+                Some(Task::Kill { npcs, .. }) => npcs,
+                Some(Task::Talk { npc, .. }) => {
+                    // (the giver first: then without them)
+                    brain.attempts_of(&world, quest).tried_npcs.push(npc);
+                    match brain.active_task(&world, &q) {
+                        Some(Task::Kill { npcs, .. }) => npcs,
+                        other => panic!("{other:?}"),
+                    }
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(kills(14013, 28993, 210030000), [210202]);
+        assert!(!data.quests.get(2947).unwrap().script.last_kills.iter().any(|(n, _)| !n.is_empty()));
+
+        // 1373: its zone isn't in Sanctum
+        let script = &data.quests.get(1373).unwrap().script;
+        let maps = brain.use_zone_maps(script, 182201372);
+        assert!(!maps.is_empty() && !maps.contains(&110010000), "{maps:?}");
+        world.world_id = 110010000;
+        world.inventory.insert(5, (182201372, 1));
+        let q = at(1373, 0);
+        world.quests = HashMap::from([(1373, q)]);
+        assert!(!matches!(brain.active_task(&world, &q), Some(Task::UseItem { .. })));
+
+        world.quests = HashMap::from([(14047, at(14047, 5))]);
+        world.world_id = 310100000;
+        assert_eq!(brain.private_quest_died(&world, 0, Some(233877)), Some(14047));
+        assert_eq!(brain.private_quest_died(&world, 1562, Some(233877)), Some(14047));
+        assert_eq!(brain.private_quest_died(&world, 14047, Some(214524)), Some(14047));
+        assert_eq!(brain.private_quest_died(&world, 0, Some(214524)), None);
+        world.world_id = 210040000;
+        assert_eq!(brain.private_quest_died(&world, 14047, Some(233877)), None);
     }
 
     /// Against the server data: coin shops (TODO 24). Bronze-coin gear has its coin price, and
