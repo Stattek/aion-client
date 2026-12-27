@@ -1923,6 +1923,36 @@ impl Bot<'_> {
     /// cruise, landing at most `SAFE_DROP` above `to`), clear of walls and shields, and fits the flight time.
     /// Right after a landing (`FLY_REUSE`) a route that would do comes back as a wait.
     fn air_route(&self, from: Position, to: Position) -> Option<AirRoute> {
+        self.air_route_by(from, to, false)
+    }
+
+    /// `air_route`, else one through walls and rock (never through a shield): for when nothing else gets us there.
+    /// Many offices in towns have no way in that we know of but through the roof (2026-12-27: 167 of 193 flights in
+    /// the logs). Not where one may fly everywhere: there `air_hop` finds a way round.
+    fn air_route_anyhow(&self, from: Position, to: Position) -> Option<AirRoute> {
+        self.air_route(from, to).or_else(|| self.through_walls_here().then(|| self.air_route_by(from, to, true))?)
+    }
+
+    /// Whether `air_route_anyhow` can find more than `air_route` on this map.
+    fn through_walls_here(&self) -> bool {
+        let everywhere = self.travel.as_ref().and_then(|t| t.data.travel.maps.get(&self.world.world_id)).is_some_and(|m| m.fly);
+        !everywhere && self.nav_map().is_some_and(|nav| nav.walls().is_some())
+    }
+
+    /// The flight from here to a goal no walk leads to: through a wall only when we can't walk to where a
+    /// clear one starts, nor fly to ground that leads there.
+    fn flight_to_goal(&self, nav: &NavMap, from: Position, to: Position) -> Option<AirRoute> {
+        self.air_route(from, to).or_else(|| {
+            let route = self.air_route_anyhow(from, to)?;
+            if self.take_off_point(nav, from, to, false).is_some() || self.landing_point(nav, from, to, false).is_some() {
+                return None;
+            }
+            info!(?from, ?to, "flying through a wall: no other way");
+            Some(route)
+        })
+    }
+
+    fn air_route_by(&self, from: Position, to: Position, through_walls: bool) -> Option<AirRoute> {
         let travel = self.travel.as_ref()?;
         if !self.is_daeva() || self.world.flying {
             return None;
@@ -1939,7 +1969,7 @@ impl Bot<'_> {
             return None;
         }
         let nav = self.nav_map();
-        let sky = self.sky(nav.as_deref());
+        let sky = self.sky(nav.as_deref().filter(|_| !through_walls));
         let clear = |a: [f32; 3], b: [f32; 3]| sky.clear(a, b);
         let route = plan_air_route_with(&travel.data.travel, self.world.world_id, from, to, fp.saturating_sub(reserve), max_fp - reserve, self.fly_speed(), clear)?;
         let cooldown = self.fly_ready_at.saturating_duration_since(Instant::now());
@@ -2142,7 +2172,7 @@ impl Bot<'_> {
         }
         let fp = if self.world.max_fp > 0 { self.world.fp } else { BASE_FLY_TIME };
         let max_fp = if self.world.max_fp > 0 { self.world.max_fp } else { BASE_FLY_TIME };
-        match self.air_route(from, at) {
+        match self.air_route_anyhow(from, at) {
             Some(AirRoute::Go(corners)) if fp >= AERIAL_FIGHT_FP.min(max_fp) => {
                 info!(target, ?to, fp, "monster in the air: flying up to fight it");
                 self.take_off(s, corners, Goal::Attack(target))?;
@@ -2167,21 +2197,23 @@ impl Bot<'_> {
     /// nearest to it from which one does, and the path there. Of the points we can walk to
     /// (`fly_points`), a few flights at most are planned.
     /// Under a roof first out into the open: from there a flight, or the first of several, may do.
-    fn take_off_point(&self, nav: &NavMap, from: Position, to: Position) -> Option<(Position, Vec<[f32; 3]>)> {
+    /// (`anyhow`: through walls too, `air_route_anyhow`.)
+    fn take_off_point(&self, nav: &NavMap, from: Position, to: Position, anyhow: bool) -> Option<(Position, Vec<[f32; 3]>)> {
         if let Some(out) = self.out_from_roof(nav, from) {
             return Some(out);
         }
-        self.take_off_among(nav, &self.fly_points_near(nav, to, from.z), from, to)
+        self.take_off_among(nav, &self.fly_points_near(nav, to, from.z), from, to, anyhow)
     }
 
     /// The first of `points` we can walk to from which a flight reaches `to`, and the path there.
-    fn take_off_among(&self, nav: &NavMap, points: &[Position], from: Position, to: Position) -> Option<(Position, Vec<[f32; 3]>)> {
+    fn take_off_among(&self, nav: &NavMap, points: &[Position], from: Position, to: Position, anyhow: bool) -> Option<(Position, Vec<[f32; 3]>)> {
         // (the path first: between pieces that aren't joined it fails at once. 2026-12-25: 24023's
         // 204408 is 334 m from the nearest ground in its fly area one can walk to)
         let mut tried = 0;
         for p in points {
             let Some(path) = nav.find_path([from.x, from.y, from.z], [p.x, p.y, p.z]) else { continue };
-            if self.air_route(*p, to).is_some() {
+            let route = if anyhow { self.air_route_anyhow(*p, to) } else { self.air_route(*p, to) };
+            if route.is_some() {
                 return Some((*p, path));
             }
             tried += 1;
@@ -2194,7 +2226,7 @@ impl Bot<'_> {
 
     /// The way back: we stand in a fly area that `to` is outside of, on a piece of navmesh nothing
     /// leads off. The ground nearest to us with a path to `to`, and the flight there.
-    fn landing_point(&self, nav: &NavMap, from: Position, to: Position) -> Option<(Position, AirRoute)> {
+    fn landing_point(&self, nav: &NavMap, from: Position, to: Position, anyhow: bool) -> Option<(Position, AirRoute)> {
         if !self.can_fly_at(Position { z: from.z + 1.0, ..from }) {
             return None;
         }
@@ -2203,7 +2235,8 @@ impl Bot<'_> {
             if nav.find_path([p.x, p.y, p.z], [to.x, to.y, to.z]).is_none() {
                 continue;
             }
-            if let Some(route) = self.air_route(from, p) {
+            let route = if anyhow { self.air_route_anyhow(from, p) } else { self.air_route(from, p) };
+            if let Some(route) = route {
                 return Some((p, route));
             }
             tried += 1;
@@ -2561,7 +2594,7 @@ impl Bot<'_> {
                     }
                     // (to the player leading us as to a quest goal, island by island)
                     if let Some(quest) = goal.fly_quest().or(led.then_some(0)).filter(|_| speed == RUN_SPEED) {
-                        match self.air_route(from, to) {
+                        match self.flight_to_goal(&nav, from, to) {
                             Some(AirRoute::Go(corners)) => {
                                 info!(quest, ?to, "no path: flying");
                                 // the object we fly to is used up there, not landed under
@@ -2618,20 +2651,28 @@ impl Bot<'_> {
                                         self.fly_wait_until = Some(self.fly_ready_at);
                                         return Ok(());
                                     }
-                                } else if let Some((p, path)) = self.take_off_point(&nav, from, to) {
-                                    info!(quest, at = ?p, ?to, walk_m = path_len([from.x, from.y, from.z], &path) as i32, "no path: walking to a take-off point");
-                                    return self.walk_to_take_off(s, &nav, from, path, quest, to, then_goal(&goal));
-                                } else if let Some((p, route)) = self.landing_point(&nav, from, to) {
-                                    match route {
-                                        AirRoute::Go(corners) => {
-                                            info!(quest, at = ?p, ?to, "no path: flying to ground that leads there");
-                                            return self.take_off(s, corners, Goal::FlyTo { quest });
+                                } else {
+                                    // (through walls when nothing else does)
+                                    for anyhow in [false, true] {
+                                        if anyhow && !self.through_walls_here() {
+                                            break;
                                         }
-                                        AirRoute::Wait(wait) => {
-                                            info!(quest, fp = self.world.fp, wait_s = wait.as_secs(), "no path: waiting for flight time to get off here");
-                                            self.state = State::Idle { until: Instant::now() + wait };
-                                            self.fly_wait_until = Some(Instant::now() + wait);
-                                            return Ok(());
+                                        if let Some((p, path)) = self.take_off_point(&nav, from, to, anyhow) {
+                                            info!(quest, at = ?p, ?to, walk_m = path_len([from.x, from.y, from.z], &path) as i32, through_wall = anyhow, "no path: walking to a take-off point");
+                                            return self.walk_to_take_off(s, &nav, from, path, quest, to, then_goal(&goal));
+                                        }
+                                        match self.landing_point(&nav, from, to, anyhow) {
+                                            Some((p, AirRoute::Go(corners))) => {
+                                                info!(quest, at = ?p, ?to, through_wall = anyhow, "no path: flying to ground that leads there");
+                                                return self.take_off(s, corners, Goal::FlyTo { quest });
+                                            }
+                                            Some((_, AirRoute::Wait(wait))) => {
+                                                info!(quest, fp = self.world.fp, wait_s = wait.as_secs(), "no path: waiting for flight time to get off here");
+                                                self.state = State::Idle { until: Instant::now() + wait };
+                                                self.fly_wait_until = Some(Instant::now() + wait);
+                                                return Ok(());
+                                            }
+                                            None => {}
                                         }
                                     }
                                 }
@@ -4410,7 +4451,7 @@ impl Bot<'_> {
                         Goal::Siege { .. } => State::Idle { until: now },
                         Goal::Leap { leap, .. } => self.start_leap(s, leap)?,
                         Goal::Lift { ride, .. } => self.start_ride(s, ride)?,
-                        Goal::TakeOff { quest, to } => match self.air_route(self.world.position, to) {
+                        Goal::TakeOff { quest, to } => match self.air_route_anyhow(self.world.position, to) {
                             Some(AirRoute::Go(corners)) => {
                                 info!(quest, ?to, "flying from the take-off point");
                                 // (landing, one walks to the object from there)

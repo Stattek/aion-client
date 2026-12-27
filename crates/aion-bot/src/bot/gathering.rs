@@ -264,7 +264,7 @@ impl Bot<'_> {
         let (fp, max_fp) = self.flight_time();
         let need = d / self.fly_speed() + self.gather_fp(object_id) + FP_MARGIN;
         let now = Instant::now();
-        match self.air_route(from, at) {
+        match self.air_route_anyhow(from, at) {
             Some(AirRoute::Go(corners)) if fp >= need.min(max_fp) => {
                 info!(object_id, quest, to = ?node, fp, "a node in the air: flying up to it");
                 self.take_off(s, corners, Goal::FlyTo { quest })?;

@@ -1174,7 +1174,11 @@ impl Bot<'_> {
         let at = |[x, y, z]: [f32; 3]| Position { x, y, z, heading: 0 };
         let walk = |q: &[f32; 3]| nav.find_path(from, *q).filter(|w| !self.shield_on(me, w)).map(|w| (way_out_cost(me, &w, &foes), *q));
         let on_foot = places.iter().filter(|_| !lost.no_walk).filter_map(walk).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, q)| (at(q), true));
-        on_foot.or_else(|| places.iter().map(|q| at(*q)).find(|p| self.air_route(me, *p).is_some()).map(|p| (p, false)))
+        let by_air = || {
+            let places = || places.iter().map(|q| at(*q));
+            places().find(|p| self.air_route(me, *p).is_some()).or_else(|| places().find(|p| self.air_route_anyhow(me, *p).is_some()))
+        };
+        on_foot.or_else(|| by_air().map(|p| (p, false)))
     }
 
     /// Whether we, with those of our group near us, can beat `id`. (Players: `pvp_gate` decides.)

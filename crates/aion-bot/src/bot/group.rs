@@ -1268,7 +1268,7 @@ impl Bot<'_> {
             z: from.z + (to.z - from.z) * k,
             heading: 0,
         };
-        match self.air_route(from, stop) {
+        match self.air_route_anyhow(from, stop) {
             Some(AirRoute::Go(corners)) => {
                 info!(?to, fp = self.world.fp, "flying up to the leader");
                 self.take_off(s, corners, Goal::Follow)?;
