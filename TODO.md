@@ -1500,8 +1500,8 @@ Bot behaviour still to build, in order.
       end; the meeting place is picked without a look for a path.
     - `env.getTargetId() == X` isn't read for `npc_vars` (92 handlers). 24014 at 6 of 5 needs a GM.
 62. **Other bugs of the same log**, not worked on:
-    - **Walls**: `no walls … truncated` (10 maps) is no bug of ours: the deployed server's geodata is in the old format, `aion-server/game-server/data/geo` in
-      the new one. Both are read since 68.8.
+    - **Walls**: `no walls … truncated` (10 maps) came from an old copy of the server's data in `~/aion_servers` on the bots' machine, which `make` preferred
+      to the submodule's; it said nothing about the live server. `make` uses the submodule's now. Both formats are read since 68.8.
     - **Broker**: 120 of 120 visits did nothing, all 10 listings taken: about 586 min. `broker_wanted` (`market.rs`) should wait until something is sold or runs out.
     - **Deaths**: 57 of 59 with no helper near; 517 (level 40) and 541 (30) died 6 times each on long walks alone. The soul healer costs up to
       684,888 at level 40: 83 min sat out.

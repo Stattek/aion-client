@@ -51,7 +51,7 @@ Characters are created on the first run. `--race` and `--class` choose what they
 **Server data.** The bots read skills, quests, NPCs, items and travel from `game-server/data/static_data`, the quest and
 instance handlers next to it, and walls from `game-server/data/geo`, which the navmeshes are built from too. The server
 doesn't have to be built. The data should match the server the bots play on, so the Makefile takes
-`~/aion_servers/game-server/data` when it exists, else the `aion-server` submodule's. Without static data bots only
+the `aion-server` submodule's (keep it on the commit the live server was built from). Without static data bots only
 auto-attack; without navmeshes they walk in straight lines.
 
 **Several bots on one address.** The server allows 2 clients per IP and MAC address

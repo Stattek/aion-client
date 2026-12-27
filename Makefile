@@ -5,9 +5,9 @@
 
 -include local.mk
 
-# the deployed server's data if it is on this machine (it matches what the bots play on), else the
-# aion-server submodule's
-SERVER_DATA ?= $(firstword $(wildcard $(HOME)/aion_servers/game-server/data) $(CURDIR)/aion-server/game-server/data)
+# the server's data (quests, NPCs, geodata), read from this machine's disk: keep the aion-server submodule on
+# the commit the live server was built from
+SERVER_DATA ?= $(CURDIR)/aion-server/game-server/data
 STATIC_DATA ?= $(SERVER_DATA)/static_data
 # the login server; your own goes in local.mk (not in git): LOGIN = <address>:2106
 LOGIN       ?= 127.0.0.1:2106
