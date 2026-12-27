@@ -1072,7 +1072,7 @@ Bot behaviour still to build, in order.
     5. **Second monster**: put to sleep or rooted while we finish the first (`SkillTarget::Other`), no area skills
        meanwhile; casts of up to 1 s first while being hit; in a fight one buff, then an attack.
     6. **Eltnen's town**: only a lift goes up (an open shaft at x 284-292, y 2770-2776, z 142-263); it isn't in the
-       server's data, so its stops and times are unknown and bots don't ride it. They take the flights of 203920 and
+       server's data, so its stops and times are unknown (ridden since 66; it ends in the Abyss gate's chamber). They take the flights of 203920 and
        205250, now also when following a bot or on an errand with no path (`cut_off` in `move_to_at`).
     7. **Leap through a floor**: from the Abyss gate's chamber (z 142.8) to z 0.2. Falls of 51 m+ through a narrow hole are
        refused (`narrow_opening`); works with the present nav files. Files built from now on also store high ceilings.
@@ -1502,7 +1502,7 @@ Bot behaviour still to build, in order.
        Givers in Sanctum's upper hall are left out (`NO_WAY_TO`).
     Live checks: `came here for it and got nowhere`, `talks go round in circles`, `a round trip`, `leaving it`; hand-ins on other maps; quests given up for room;
     XP per hour at 30-34; repeatables taken again; quests in the log after an hour.
-    Open: starting quests from an item in the bag; a way to Sanctum's upper hall; what groups cost (at 30-34 solo 0.87M XP/h, driving 0.42M, following 0.31M, not
+    Open: starting quests from an item in the bag; what groups cost (at 30-34 solo 0.87M XP/h, driving 0.42M, following 0.31M, not
     looked into); hunting looks at our own map only; `leave_task` picks a map for its hunting, not its quests.
 64. **Siege of 1132 (Siel's Eastern) in circles** (logs/aion-bots-20261226-142626.log, 22:24 UTC on): in by gate 0, the ramp down to the boss passes 35 m
     under gate 1, which still stood; `at_gate` took the bots for outside of it and sent them back to the open gate, a lap every 56 s. Built (NOT live-tested):
@@ -1512,3 +1512,14 @@ Bot behaviour still to build, in order.
     either (they come as SM_ATTACK_STATUS only), so 548 healed a spirit again and again with its own HP. Built (NOT live-tested): 5 s to 80 s between refused
     tries, the spirit let go after 3 in a row, no such heal below half of our own HP. Live check: `the spirit is out of reach`.
     Open: a follower waits for a driver that does nothing.
+66. **Lifts** (logs/aion-bots-20261225-195108.log: 803 "no path" lines to Sanctum's upper hall, 35 NPC spots with the quests of Fasimedes, Jumentis,
+    Thrasymedes, ...). The server knows no lifts and takes the height we report. Built (unit/data-tested, NOT live-tested): `crates/aion-nav/lifts.txt` (shaft,
+    floors, speed) and `NavMap::find_lift`; `bot/lift.rs` rides where no walk leads or the walk is far longer, on its own schedule, reporting every 0.5 s;
+    nothing interrupts a ride; followers go to the floor their leader is nearer to. In the file: Sanctum (590-805) and the shaft from Eltnen's town (264) down
+    to the Abyss gate (143).
+    The speed (8 m/s) is a guess. Our moves don't name the platform (its id is in the client's files), so other players may see us beside it.
+    Live checks: `taking a lift`, `riding a lift`, `off the lift`; talks with 203700 and 203707; no fall damage; no ping-pong. A player riding near a bot logs
+    `a player on a platform` with its id, height and place on it: that gives the stops, and the speed from two lines.
+    Open: is there a lift in Eltnen's shaft at all (only the open shaft is known)? Other lifts: `--example islands` looked at all cities and the Elyos maps
+    up to Cygnea (not Morheim, Altgard, Beluslan, Brusthonin, Gelkmaros, Enshar): the rest it lists there looks like gaps in cliffs. In Pandaemonium no
+    part with NPCs needs a lift. The client's `Data/FlightPath` and level files for ids and times.

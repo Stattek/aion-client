@@ -33,7 +33,7 @@ Paths are relative to `crates/`.
 | Which quest a bot picks, its next step, NPC dialogs | `aion-bot/src/quests.rs` (`Brain`, `TalkRun`) |
 | XP per hour, measured quest times | `aion-bot/src/xp.rs`, `aion-bot/src/bot/pace.rs` |
 | Other server data | `aion-data/src/`: `items.rs`, `skills.rs`, `travel.rs`, `recipes.rs`, `siege.rs`, `guide.rs` (hand-written instance guides) |
-| No path, jumps and glides, walls, doors | `aion-nav/src/`: `query.rs`, `links.rs`, `walls.rs`, `doors.rs`; tools in `aion-nav/examples/` |
+| No path, jumps and glides, walls, doors, lifts | `aion-nav/src/`: `query.rs`, `links.rs`, `walls.rs`, `doors.rs`, `lifts.rs` (`lifts.txt`), ridden in `aion-bot/src/bot/lift.rs`; tools in `aion-nav/examples/` |
 | Building navmeshes | `aion-nav/src/`: `geo.rs`, `build.rs`, `stitch.rs` |
 | A bot's main loop | `aion-bot/src/bot.rs`: `play`, `on_event` (packets), `step` (current `State`), `choose_next` (what to do next) |
 | One behavior (gear, market, siege, pvp, rest, …) | the file of that name in `aion-bot/src/bot/` |

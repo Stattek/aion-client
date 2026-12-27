@@ -1,0 +1,6 @@
+# Lifts: a platform going up and down a round shaft. The server has none of them; the shafts are
+# from the geodata and the navmesh (`--example islands` finds them), the speeds are a guess: the
+# client reads the real ones from its own data files.
+# map x y (the shaft's middle) radius low high (the floors' heights) speed (m/s) name
+110010000 1866 1511 4.5 590.2 805.6 8 Sanctum
+210020000 288 2773 4.5 142.8 264.0 8 Eltnen

@@ -7,6 +7,7 @@
 pub mod build;
 pub mod doors;
 pub mod geo;
+pub mod lifts;
 pub mod links;
 pub mod query;
 pub mod raster;
@@ -23,6 +24,7 @@ use thiserror::Error;
 
 pub use build::{BuildParams, TileGrid};
 pub use doors::DoorBox;
+pub use lifts::{lifts, Lift, Ride, RidePart};
 pub use links::{Leap, LeapKind, LeapLimits};
 pub use query::{NavMap, NavRegistry};
 pub use raster::Terrain;

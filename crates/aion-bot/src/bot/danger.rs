@@ -541,7 +541,7 @@ impl Bot<'_> {
     /// (`way_too_dangerous`) and are only led round.
     pub(super) fn safe_way(&mut self, nav: &NavMap, from: Position, path: Vec<[f32; 3]>, goal: &Goal) -> Option<Vec<[f32; 3]>> {
         let start = [from.x, from.y, from.z];
-        let long = path_len(start, &path) >= LONG_WALK && goal.on_foot() && !matches!(goal, Goal::Wander | Goal::Leap { .. }) && !matches!(goal, Goal::Attack(t) if self.siege_target(*t));
+        let long = path_len(start, &path) >= LONG_WALK && goal.on_foot() && !matches!(goal, Goal::Wander | Goal::Leap { .. } | Goal::Lift { .. }) && !matches!(goal, Goal::Attack(t) if self.siege_target(*t));
         // (instances are full of packs, and their quests go through them; a player leads where they like,
         // but to a siege we find the way ourselves)
         let instance = self.travel.as_ref().is_some_and(|t| t.data.travel.is_instance(self.world.world_id));

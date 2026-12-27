@@ -33,6 +33,16 @@ pub enum StartClass {
     Artist = 15,
 }
 
+/// The moving object (a lift, a ship) someone stands on, in the move packets (`VEHICLE`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Platform {
+    /// The client's id for it (16 bits; the server only passes it on).
+    pub id: u32,
+    pub part: u32,
+    /// Where on it they stand, from its own origin.
+    pub at: [f32; 3],
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Position {
     pub x: f32,

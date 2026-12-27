@@ -1941,7 +1941,7 @@ mod tests {
             assert_eq!(w.position_of(id).map(|p| (p.x, p.z)), Some((10.0 + i as f32, 2.0)), "{id}");
         }
         assert!(w.position.heading == 30 && w.npcs[&70].destination.is_none());
-        w.apply(&ServerPacket::Move { object_id: 50, position: at(40.0), move_type: 0, destination: None });
+        w.apply(&ServerPacket::Move { object_id: 50, position: at(40.0), move_type: 0, destination: None, platform: None });
         assert_eq!(w.position_of(50).unwrap().x, 40.0);
         assert!(w.position_of(99).is_none());
         w.world_id = 5;

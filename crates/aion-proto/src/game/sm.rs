@@ -1,9 +1,26 @@
 //! Server packet decoders. Packets the bot doesn't need stay `Other` (bodies are length-framed,
 //! so skipping them is always safe). Decoders read only the leading fields they need.
 
+use super::cm::move_type as mask;
 use super::opcodes::sm;
-use super::types::{CharacterInfo, Position, Race};
+use super::types::{CharacterInfo, Platform, Position, Race};
 use crate::codec::{Reader, Result};
+
+/// In a glide flag: one more byte follows (`GlideFlag.WIND_BOX`).
+const WIND_BOX: u8 = 0x80;
+
+/// The platform at the end of a player's SM_MOVE, after what its other bits bring.
+fn platform(r: &mut Reader, move_type: u8) -> Result<Platform> {
+    // (the destination is read already; without ABSOLUTE it is a direction)
+    if move_type & mask::START_TO_POINT == mask::START_DIRECTION {
+        r.skip(12)?;
+    }
+    // the glide flag, with a second byte in a wind box
+    if move_type & mask::GLIDE != 0 && r.u8()? & WIND_BOX != 0 {
+        r.skip(1)?;
+    }
+    Ok(Platform { id: r.u32()?, part: r.u32()?, at: [r.f32()?, r.f32()?, r.f32()?] })
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct VersionCheck {
@@ -347,7 +364,8 @@ pub enum ServerPacket {
     NpcInfo(NpcInfo),
     Delete { object_id: u32, animation: u8 },
     /// `destination`: where a moving NPC is heading (absolute target point), if it is.
-    Move { object_id: u32, position: Position, move_type: u8, destination: Option<Position> },
+    /// `platform`: the lift or ship a player stands on.
+    Move { object_id: u32, position: Position, move_type: u8, destination: Option<Position>, platform: Option<Platform> },
     StatsInfo(StatsInfo),
     StatUpdateHp { hp: u32, max_hp: u32 },
     AttackStatus { object_id: u32, value: i32, kind: u8, percent: u8 },
@@ -668,7 +686,9 @@ impl ServerPacket {
                 // POSITION | MANUAL: a target point follows; with ABSOLUTE it is the destination
                 // (NPCs: `NpcMoveController.getTargetX2`), else a player's direction vector
                 let destination = if move_type & 0xE0 == 0xE0 { Some(Position { x: r.f32()?, y: r.f32()?, z: r.f32()?, heading }) } else { None };
-                ServerPacket::Move { object_id, position: Position { x, y, z, heading }, move_type, destination }
+                // (only read to know the platforms: a short packet has none)
+                let platform = (move_type & mask::VEHICLE != 0).then(|| platform(&mut r, move_type).ok()).flatten();
+                ServerPacket::Move { object_id, position: Position { x, y, z, heading }, move_type, destination, platform }
             }
             sm::STATS_INFO => {
                 let object_id = r.u32()?;
@@ -1817,6 +1837,26 @@ mod tests {
         let mut w = Writer::new();
         w.u8(7).u8(0).u32(77).u32(0).u32(0).u8(3).u64(150).u64(400);
         assert_eq!(broker(w), BrokerPacket::SellWindow { object_id: 77, low: 150, high: 400 });
+    }
+
+    /// A player on a lift (`SM_MOVE.writeImpl`): the platform comes last, after a running player's
+    /// direction and a glide's bytes.
+    #[test]
+    fn a_player_on_a_platform() {
+        let on = Some(Platform { id: 513, part: 2, at: [1.0, -2.0, 0.5] });
+        let read = |kind: u8, before: &dyn Fn(&mut Writer)| {
+            let mut w = Writer::new();
+            w.u32(9).f32(1.0).f32(2.0).f32(3.0).u8(10).u8(kind);
+            before(&mut w);
+            w.u32(513).u32(2).f32(1.0).f32(-2.0).f32(0.5);
+            let ServerPacket::Move { platform, .. } = ServerPacket::decode(sm::MOVE, &w.into_inner()).unwrap() else { panic!() };
+            platform
+        };
+        assert_eq!(read(mask::VEHICLE, &|_| ()), on);
+        assert_eq!(read(mask::VEHICLE | mask::START_DIRECTION, &|w| { w.f32(6.0).f32(0.0).f32(0.0); }), on);
+        assert_eq!(read(mask::VEHICLE | mask::START_TO_POINT, &|w| { w.f32(6.0).f32(0.0).f32(0.0); }), on);
+        assert_eq!(read(mask::VEHICLE | mask::GLIDE, &|w| { w.u8(0x80).u8(7); }), on);
+        assert_eq!(read(mask::STOP, &|_| ()), None);
     }
 
     #[test]

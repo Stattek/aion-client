@@ -11,7 +11,7 @@ use aion_client::world::Dialog;
 use aion_client::{ClientError, Identity, Session, World, WorldEvent};
 use aion_proto::game::cm;
 use aion_data::{Counter, GameData};
-use aion_nav::{query::path_len, Leap, LeapKind, LeapLimits, NavMap, NavRegistry};
+use aion_nav::{query::path_len, Leap, LeapKind, LeapLimits, NavMap, NavRegistry, Ride, RidePart};
 use aion_proto::game::cm::{dialog_action, emotion_type, move_type};
 use aion_proto::game::sm::{at_step, counter_flag, quest_status, PlayMovie, QuestEntry, ServerPacket};
 use aion_proto::game::types::{Gender, Position, Race, StartClass};
@@ -58,6 +58,7 @@ mod guide;
 mod instance;
 mod jobs;
 mod kisk;
+mod lift;
 mod lure;
 mod pace;
 mod pulls;
@@ -627,6 +628,8 @@ enum Goal {
     Buy { object_id: u32, quest: u32, item: u32, count: u64 },
     /// Walk to where a jump, drop or glide starts (on the way to a quest goal), then do it.
     Leap { leap: Leap, quest: Option<u32> },
+    /// Walk to a lift (on the way to anything), then ride it.
+    Lift { ride: Ride, quest: Option<u32> },
     /// Fly to a point the navmesh can't reach, then land.
     FlyTo { quest: u32 },
     /// Walk to where a flight to `to` (too far to fly from where we were) can start, then fly.
@@ -685,7 +688,7 @@ impl Goal {
     fn leaps(&self, distance: f32) -> bool {
         match self {
             Goal::Follow => distance > 15.0,
-            _ => self.on_foot() && !matches!(self, Goal::Wander | Goal::Leap { .. }),
+            _ => self.on_foot() && !matches!(self, Goal::Wander | Goal::Leap { .. } | Goal::Lift { .. }),
         }
     }
 
@@ -699,7 +702,7 @@ impl Goal {
     fn fly_quest(&self) -> Option<u32> {
         match self {
             Goal::Hop { quest, .. } | Goal::FlyTo { quest } | Goal::TakeOff { quest, .. } | Goal::Rings { quest } | Goal::WindEntry { quest, .. } => Some(*quest),
-            Goal::Leap { quest, .. } => *quest,
+            Goal::Leap { quest, .. } | Goal::Lift { quest, .. } => *quest,
             // (quest 0, like the way down after a flight)
             Goal::Siege { on_foot: false, .. } => Some(0),
             _ => self.detour_quest(),
@@ -787,6 +790,8 @@ enum State {
     SoulHealing { object_id: u32, asked: bool, since: Instant },
     /// In the air between pieces of navmesh: jumping, dropping or gliding (see `step_leap`).
     Leaping { leap: Leap, started: Instant, updates: u32 },
+    /// On a lift, `part` of the way, `secs` after setting out as last reported at `last` (`lift`).
+    Lifting { ride: Ride, part: RidePart, secs: f32, last: Instant },
     /// CM_EMOTION FLY sent: fly along `corners` once the server confirms (own SM_EMOTION FLY).
     TakingOff { corners: Vec<Position>, goal: Goal, since: Instant },
     /// At a merchant: dialog → BUY (SM_TRADELIST) → CM_BUY_ITEM, until the item arrives.
@@ -890,6 +895,8 @@ struct Bot<'a> {
     rides: Vec<(u32, u32, Position, Instant)>,
     /// The monster we are leading somewhere (`lure`).
     lure: Option<lure::Lured>,
+    /// When we last rode lifts (`lift`).
+    lift_rides: Vec<Instant>,
     /// Leaps carried out (rounded ends, when): one needed again soon after didn't get us
     /// anywhere (`leap_refused`).
     leaps_done: Vec<([i32; 6], Instant)>,
@@ -1093,6 +1100,7 @@ async fn play(
         rides: Vec::new(),
         lure: None,
         leaps_done: Vec::new(),
+        lift_rides: Vec::new(),
         heal_watch: HashMap::new(),
         heal_skip: HashMap::new(),
         fight: None,
@@ -1201,6 +1209,9 @@ async fn play(
                             bot.on_kisk_message(*msg_id);
                         }
                         bot.on_instance_info(&packet);
+                        if let ServerPacket::Move { object_id, position, platform: Some(platform), .. } = &packet {
+                            bot.platform_seen(*object_id, *position, platform);
+                        }
                         if let Some(ev) = bot.world.apply(&packet) {
                             bot.on_event(s, ev)?;
                         }
@@ -2156,7 +2167,7 @@ impl Bot<'_> {
     /// count the goal as out of reach and do something else.
     pub(super) fn on_the_way(&self) -> bool {
         match self.state {
-            State::Moving { .. } | State::TakingOff { .. } | State::Leaping { .. } => true,
+            State::Moving { .. } | State::TakingOff { .. } | State::Leaping { .. } | State::Lifting { .. } => true,
             State::Idle { .. } => self.fly_wait_until.is_some_and(|t| Instant::now() < t),
             _ => false,
         }
@@ -2385,6 +2396,7 @@ impl Bot<'_> {
         let (mover, packet) = match self.nav_map() {
             None => Mover::start(from, approach_point(&from, &to, stop_short), speed),
             Some(nav) => {
+                let to = if matches!(goal, Goal::Follow | Goal::Rally) { self.off_the_lift(&nav, to) } else { to };
                 let mut raw = nav.find_path([from.x, from.y, from.z], [to.x, to.y, to.z]);
                 // a straight walk onto (or off) a cut-off piece: only when no flight gets there
                 let mut stretch = None;
@@ -2412,6 +2424,13 @@ impl Bot<'_> {
                     if let Some(path) = within_reach(&nav, from, to, NPC_REACH).filter(|p| !self.route_blocked(from, p)) {
                         debug!(?goal, ?to, "no path to the NPC's spot: to the nearest point within reach");
                         raw = Some(path);
+                    }
+                }
+                // a lift, where walking doesn't get there or is a long way round
+                if speed == RUN_SPEED {
+                    let walk = raw.as_ref().map(|c| path_len([from.x, from.y, from.z], c));
+                    if let Some((path, ride)) = self.lift_on_the_way(&nav, from, to, walk, &goal) {
+                        return self.walk_then_ride(s, &nav, from, path, ride, goal.fly_quest());
                     }
                 }
                 // can't walk there: fly (Daevas, in fly areas) before looking for a flight transport
@@ -2558,7 +2577,7 @@ impl Bot<'_> {
                 // (following a player too: the transport they took, `leader_flight_end`, or one
                 // that catches up with them)
                 // (with no path at all also behind a bot and for errands: Eltnen's town is only
-                // joined to the rest by its lift, which the server doesn't know, and by flights;
+                // joined to the land outside by flights (its lift goes to the Abyss gate);
                 // 2026-12-22: 186 "no path" lines following between the two)
                 let cut_off = raw.is_none()
                     && matches!(goal, Goal::Follow | Goal::Sell { .. } | Goal::Broker { .. } | Goal::Warehouse { .. } | Goal::Train { .. } | Goal::Buy { .. } | Goal::Bind { .. } | Goal::SoulHeal { .. });
@@ -2658,9 +2677,9 @@ impl Bot<'_> {
                         Goal::Warehouse { .. } => self.warehouse_failed(),
                         Goal::Train { .. } => self.train_failed(),
                         Goal::Siege { loc, on_foot } => self.siege_unreachable(loc, on_foot),
-                        Goal::Leap { quest, .. } => {
+                        Goal::Leap { quest, .. } | Goal::Lift { quest, .. } => {
                             if let (Some(b), Some(q)) = (self.brain.as_mut(), quest) {
-                                b.failed(q, "leap out of reach");
+                                b.failed(q, "leap or lift out of reach");
                             }
                         }
                         Goal::Wander => {
@@ -3850,6 +3869,13 @@ impl Bot<'_> {
         self.command_step(s)?;
         // loot rolls have 17 s: answered whatever we do
         self.roll_step(s)?;
+        // on a lift for up to half a minute: whatever comes up waits for the floor (a walk or a fight
+        // from the middle of the shaft would end in a fall)
+        if matches!(self.state, State::Lifting { .. }) {
+            self.sync_party();
+            self.summon_tick(s)?;
+            return self.lift_tick(s);
+        }
         // flying: keep the flight time for the way down (a fight up there ends early for it)
         if self.world.flying
             && !matches!(self.state, State::TakingOff { .. } | State::Leaping { .. } | State::Moving { goal: Goal::FlyTo { .. }, .. })
@@ -4205,6 +4231,7 @@ impl Bot<'_> {
                         Goal::Craft { object_id, quest, recipe } => self.arrive_at_tool(s, object_id, quest, recipe)?,
                         Goal::Siege { .. } => State::Idle { until: now },
                         Goal::Leap { leap, .. } => self.start_leap(s, leap)?,
+                        Goal::Lift { ride, .. } => self.start_ride(s, ride)?,
                         Goal::TakeOff { quest, to } => match self.air_route(self.world.position, to) {
                             Some(AirRoute::Go(corners)) => {
                                 info!(quest, ?to, "flying from the take-off point");
@@ -4459,6 +4486,8 @@ impl Bot<'_> {
                 let (leap, started, updates) = (*leap, *started, *updates);
                 self.step_leap(s, leap, started, updates)?;
             }
+            // (above)
+            State::Lifting { .. } => {}
             State::Binding { since } => {
                 let since = *since;
                 self.binding_tick(since);
