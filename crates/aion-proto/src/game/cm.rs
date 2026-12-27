@@ -197,6 +197,14 @@ pub fn leave_party(own_id: u32, alliance: bool) -> Vec<u8> {
     w.into_inner()
 }
 
+/// Hands the lead of our party to `member` (CM_PLAYER_STATUS_INFO GROUP_SET_LEADER, 3, or
+/// ALLIANCE_SET_CAPTAIN, 17). The server ignores it from anyone but the leader.
+pub fn set_leader(member: u32, alliance: bool) -> Vec<u8> {
+    let mut w = client_packet(cm::PLAYER_STATUS_INFO);
+    w.u8(if alliance { 17 } else { 3 }).u32(member).u32(0).u32(0);
+    w.into_inner()
+}
+
 /// CM_FIND_GROUP (group finder board, own race). Group type 0 = group.
 pub mod find_group {
     use super::{client_packet, cm};
@@ -747,6 +755,16 @@ mod tests {
         let body = create_character(1, "bot0000", "Botty", Gender::Male, Race::Elyos, StartClass::Warrior);
         // header 5 + id 4 + "bot0000\0" 16 + name 52 + 12 + appearance 76 + type 1
         assert_eq!(body.len(), 5 + 4 + 16 + 52 + 12 + 76 + 1);
+    }
+
+    /// CM_PLAYER_STATUS_INFO as the server reads it: command, member, alliance group, second member.
+    #[test]
+    fn set_leader_layout() {
+        for (alliance, command) in [(false, 3), (true, 17)] {
+            let body = set_leader(5002, alliance);
+            let mut r = Reader::new(&body[5..]);
+            assert_eq!((r.u8().unwrap(), r.u32().unwrap(), r.u32().unwrap(), r.u32().unwrap(), r.remaining()), (command, 5002, 0, 0, 0));
+        }
     }
 
     /// Body sizes as the game.dll builders store them (header excluded).

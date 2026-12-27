@@ -13,11 +13,13 @@
 
 use std::time::{Duration, Instant};
 
+use aion_client::world::Group;
 use aion_client::{ClientError, Session};
 use aion_proto::game::cm::{self, chat};
 use tracing::{debug, info};
 
 use super::Bot;
+use crate::coord::BotName;
 
 /// The server's `gameserver.chat.whisper.level`: below it our whispers are refused
 /// (STR_CANT_WHISPER_LEVEL).
@@ -32,6 +34,8 @@ const ANSWER_EVERY: Duration = Duration::from_secs(3);
 pub(super) enum Command {
     /// Leave our group for `INVITE_WINDOW`, keeping out of bots' groups meanwhile.
     LeaveParty,
+    /// Hand the lead of our group to the player who asks.
+    Lead,
     /// Turn our experience gain off or on with the server's `.noexp`, and tell what it said.
     NoExp,
     /// The list of commands.
@@ -44,6 +48,7 @@ pub(super) enum Command {
 const COMMANDS: &[(Command, &[&str], &str)] = &[
     (Command::Help, &["help", "commands", "h", "?", ""], "this list"),
     (Command::LeaveParty, &["leaveparty", "leavegroup", "leave"], "i leave my group so u can inv me"),
+    (Command::Lead, &["lead", "leader"], "makes u leader of my group"),
     (Command::NoExp, &["noexp"], "turns my xp on/off"),
 ];
 
@@ -104,6 +109,32 @@ fn help() -> String {
     format!("commands: {}", list.join(", "))
 }
 
+/// What `\\lead` comes to.
+#[derive(Debug, PartialEq, Eq)]
+enum Lead {
+    /// Theirs: the member with this object id.
+    Pass(u32),
+    NoGroup,
+    /// They aren't in our group.
+    Outsider,
+    /// They lead it already.
+    Theirs,
+    /// Someone else leads, so it isn't ours to give (their name, if we know it).
+    NotOurs(Option<String>),
+}
+
+/// Whether `from` can have the lead of our group from us.
+fn lead_for(group: Option<&Group>, me: u32, from: &str) -> Lead {
+    let Some(g) = group else { return Lead::NoGroup };
+    let asker = g.members.iter().find(|(_, m)| m.info.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(from)));
+    match asker {
+        None => Lead::Outsider,
+        Some((id, _)) if *id == g.leader => Lead::Theirs,
+        Some((id, _)) if g.leader == me => Lead::Pass(*id),
+        Some(_) => Lead::NotOurs(g.members.get(&g.leader).and_then(|m| m.info.name.clone())),
+    }
+}
+
 /// Whispered commands waiting for the next step, at most.
 pub(super) const QUEUE_MAX: usize = 4;
 
@@ -131,6 +162,8 @@ impl Bot<'_> {
         // one leave per step: the group is still ours until the server answers, and ten queued
         // `\\leave`s sent ten leave packets at once (TODO 34.28)
         let mut left = false;
+        // the same for the lead: ours until the server answers, and only the first to ask gets it
+        let mut passed = false;
         self.noexp_step(s)?;
         while let Some((from, command)) = self.commands.pop_front() {
             // one `.noexp` at a time, so each answer goes to who asked for it, and no faster than we
@@ -148,6 +181,12 @@ impl Bot<'_> {
                 Command::LeaveParty => {
                     left = true;
                     self.leave_party_for(s, &from)?
+                }
+                Command::Lead if left || passed => continue,
+                Command::Lead => {
+                    let lead = lead_for(self.world.group.as_ref(), self.world.me, &from);
+                    passed = matches!(lead, Lead::Pass(_));
+                    self.pass_lead(s, &from, lead)?
                 }
                 Command::NoExp => {
                     s.send(cm::chat_public(chat::SAY, SERVER_NOEXP))?;
@@ -180,6 +219,24 @@ impl Bot<'_> {
         Ok(format!("kk left my group, inv me :) (ill wait {} min)", INVITE_WINDOW.as_secs() / 60))
     }
 
+    /// `\\lead` from `from`: what we answer. The bots follow the new leader once the server names them
+    /// (SM_GROUP_INFO).
+    fn pass_lead(&self, s: &Session, from: &str, lead: Lead) -> Result<String, ClientError> {
+        Ok(match lead {
+            Lead::Pass(member) => {
+                let alliance = self.world.group.as_ref().is_some_and(|g| g.alliance);
+                info!(to = %BotName(from), member, alliance, "passing the lead");
+                s.send(cm::set_leader(member, alliance))?;
+                "kk u lead now :)".into()
+            }
+            Lead::NoGroup => "im not in a group, inv me :)".into(),
+            Lead::Outsider => "sry, ur not in my group".into(),
+            Lead::Theirs => "u already lead :)".into(),
+            Lead::NotOurs(Some(leader)) => format!("im not the leader, ask {leader}"),
+            Lead::NotOurs(None) => "im not the leader".into(),
+        })
+    }
+
     /// Whispers `text` to `to`, at most once per `ANSWER_EVERY`. Too low to whisper, we say it aloud
     /// if `aloud`.
     fn answer(&mut self, s: &Session, to: &str, text: &str, aloud: bool) -> Result<(), ClientError> {
@@ -197,6 +254,9 @@ impl Bot<'_> {
 
 #[cfg(test)]
 mod tests {
+    use aion_proto::game::sm::{GroupMember, ServerPacket};
+    use aion_proto::game::types::Position;
+
     use super::*;
 
     #[test]
@@ -208,6 +268,8 @@ mod tests {
         assert_eq!(parse(r"\\leave pls"), Some(Command::LeaveParty));
         assert_eq!(parse(r"\\help"), Some(Command::Help));
         assert_eq!(parse(r" \\HELP me"), Some(Command::Help));
+        assert_eq!(parse(r"\\lead"), Some(Command::Lead));
+        assert_eq!(parse(r"\\Leader pls"), Some(Command::Lead));
         assert_eq!(parse(r"\\noexp"), Some(Command::NoExp));
         assert_eq!(parse(".noexp"), None);
         assert_eq!(parse(r"\\foo"), Some(Command::Unknown));
@@ -217,6 +279,42 @@ mod tests {
         assert_eq!(parse("leaveparty"), None);
         assert_eq!(parse(r"hi \\leave"), None);
         assert_eq!(parse("help"), None);
+    }
+
+    /// Only a member gets the lead, and only when it is ours to give.
+    #[test]
+    fn who_gets_the_lead() {
+        let (me, player, other) = (1, 2, 3);
+        let member = |object_id, name: &str| {
+            ServerPacket::GroupMemberInfo(GroupMember {
+                group_id: 9,
+                object_id,
+                max_hp: 100,
+                hp: 100,
+                max_mp: 100,
+                mp: 100,
+                map_id: 1,
+                copy: 1,
+                position: Position::default(),
+                class_id: 0,
+                level: 10,
+                event: 5,
+                flying: false,
+                name: Some(name.into()),
+            })
+        };
+        let mut w = aion_client::World::new(me, 1, Position::default());
+        assert_eq!(lead_for(w.group.as_ref(), me, "Stranger"), Lead::NoGroup);
+        w.apply(&ServerPacket::GroupInfo { group_id: 9, leader_id: me, alliance: false });
+        for (object_id, name) in [(player, "Playerone"), (other, "Botother")] {
+            w.apply(&member(object_id, name));
+        }
+        assert_eq!(lead_for(w.group.as_ref(), me, "playerone"), Lead::Pass(player));
+        assert_eq!(lead_for(w.group.as_ref(), me, "Stranger"), Lead::Outsider);
+        w.apply(&ServerPacket::GroupInfo { group_id: 9, leader_id: other, alliance: false });
+        assert_eq!(lead_for(w.group.as_ref(), me, "Playerone"), Lead::NotOurs(Some("Botother".into())));
+        w.apply(&ServerPacket::GroupInfo { group_id: 9, leader_id: player, alliance: false });
+        assert_eq!(lead_for(w.group.as_ref(), me, "Playerone"), Lead::Theirs);
     }
 
     /// Only the server's own answer counts, whatever else is said meanwhile.
@@ -247,7 +345,7 @@ mod tests {
     #[test]
     fn the_list() {
         let list = help();
-        assert_eq!(list, r"commands: \\help (this list), \\leaveparty (i leave my group so u can inv me), \\noexp (turns my xp on/off)");
+        assert_eq!(list, r"commands: \\help (this list), \\leaveparty (i leave my group so u can inv me), \\lead (makes u leader of my group), \\noexp (turns my xp on/off)");
         for (command, words, _) in COMMANDS {
             assert!(list.contains(&format!("{PREFIX}{} ", words[0])));
             assert!(words.iter().all(|w| parse(&format!("{PREFIX}{w}")) == Some(*command)), "{command:?}");

@@ -1556,3 +1556,5 @@ Bot behaviour still to build, in order.
     long-range skill and its follow-ups, then goes right up (`attacks_for`; 4 s wait for one pulled out of its pack); no slow attack that is ready again at
     once (`is_filler`: Smite) unless there is no way there, it flies or it stands aside from an area attack. `cast` lines have `distance`.
     Live checks: Chanter fights with long-range skills only down to the Templars' share; deaths per hour of Chanters and Assassins; `cast refused` TooFar.
+68. **`\\lead`**, whispered to a bot that leads: hands the lead of its group or alliance to the player who asks, if they are in it (`bot/commands.rs`).
+    Built (unit-tested, NOT live-tested). Live check: `passing the lead`, then `group` with `leader=false`, and the bots follow the player.
