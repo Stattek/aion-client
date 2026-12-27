@@ -1791,6 +1791,10 @@ impl Brain {
     /// progress, and 556 went in 144 times in 2 h). Not Ascension, as in `died_on`; its handlers
     /// also go on from step 54 to 4 or 5.
     pub fn progressed(&mut self, q: &QuestEntry, before: Option<&QuestEntry>) {
+        // (done: taken again it starts anew; a work order handed in ends every talk in the same state)
+        if q.status == quest_status::COMPLETE {
+            self.talk_rounds.remove(&q.quest_id);
+        }
         if before.is_some_and(|b| stepped_back(b, q)) && !ASCENSION.contains(&q.quest_id) {
             if self.shelved(q.quest_id) {
                 debug!(quest = q.quest_id, name = self.name(q.quest_id), var0 = q.var(0), "put back to an earlier step: stays shelved");
@@ -6377,6 +6381,20 @@ mod tests {
             brain.talk_ended(&world, 51, 510);
         }
         assert!(brain.on_hold(51));
+    }
+
+    /// Handed in each time, a repeatable quest ends its talks in the same state (work orders were shelved
+    /// after the third, 2026-12-26).
+    #[test]
+    fn talks_that_finish_the_quest_are_no_circle() {
+        let (mut brain, mut world) = leveling();
+        let at = started(51);
+        world.quests.insert(51, at);
+        for _ in 0..2 * TALK_ROUNDS {
+            brain.progressed(&QuestEntry { status: quest_status::COMPLETE, ..at }, Some(&at));
+            brain.talk_ended(&world, 51, 510);
+        }
+        assert!(!brain.shelved(51) && !brain.on_hold(51));
     }
 
     /// Repeatable quests: again while the server lets us, and as a prerequisite only once done for good.
