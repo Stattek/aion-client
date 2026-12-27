@@ -17,7 +17,7 @@
 //! Every long walk (quests, following, meetings, errands) goes round the worst spots where the navmesh
 //! has a way (`safer_route`; TODO 43: 61 deaths in the camp 155 m from an obelisk of Beluslan, whose
 //! west side is only 9 m longer). What is still too dangerous then is refused: errands from `LIMIT`
-//! on, the rest from `WALK_LIMIT`. Where a bot died twice (`Dares::places`) counts as 2.5 more monsters
+//! on, the rest from `WALK_LIMIT`. Where a bot died twice (`Dares::places`) counts as 2.5 more monsters (more with each further death)
 //! for an hour. With nothing but refused ways for `DARE_AFTER` it goes all the same, once well.
 //!
 //! `Board`: what group members near each other are going for, or would if the way were safer. Two
@@ -69,6 +69,9 @@ const DEADLY_WITHIN: Duration = Duration::from_secs(30 * 60);
 const DEADLY_FOR: Duration = Duration::from_secs(60 * 60);
 /// … which weighs as much as this many monsters, from this near.
 const DEADLY_WEIGHT: f32 = 2.5;
+/// … and one more for each further death there, up to this. (2026-12-25: 523 died nine times at one spot
+/// whose 2.5 never reached a limit.)
+const DEADLY_MOST: f32 = 5.5;
 /// Refused ways only, for this long: go anyway, during `DARE_FOR`.
 const DARE_AFTER: Duration = Duration::from_secs(5 * 60);
 const DARE_FOR: Duration = Duration::from_secs(3 * 60);
@@ -155,8 +158,9 @@ impl Foe {
         self.reach
     }
 
-    fn place(at: [f32; 3]) -> Self {
-        Self { npc: 0, at, reach: REACH_MAX, level: 0, elite: false, fixed: Some(DEADLY_WEIGHT) }
+    fn place((at, deaths): ([f32; 3], usize)) -> Self {
+        let weight = (DEADLY_WEIGHT + deaths.saturating_sub(2) as f32).min(DEADLY_MOST);
+        Self { npc: 0, at, reach: REACH_MAX, level: 0, elite: false, fixed: Some(weight) }
     }
 }
 
@@ -369,8 +373,8 @@ impl Dares {
         self.dare_until = None;
     }
 
-    /// The places on `map` where we died twice.
-    fn places(&self, map: u32, now: Instant) -> Vec<[f32; 3]> {
+    /// The places on `map` where we died twice, and how many deaths of the last `DEADLY_FOR` were there.
+    fn places(&self, map: u32, now: Instant) -> Vec<([f32; 3], usize)> {
         let mut out: Vec<[f32; 3]> = Vec::new();
         for (i, (m, at, t)) in self.deaths.iter().enumerate().rev() {
             if *m != map || now.duration_since(*t) >= DEADLY_FOR || out.iter().any(|p| near(p, at)) {
@@ -380,7 +384,8 @@ impl Dares {
                 out.push(*at);
             }
         }
-        out
+        let deaths = |p: &[f32; 3]| self.deaths.iter().filter(|(m, at, t)| *m == map && now.duration_since(*t) < DEADLY_FOR && near(p, at)).count();
+        out.into_iter().map(|p| (p, deaths(&p))).collect()
     }
 
     /// A long walk was safe enough: we have somewhere to go.
@@ -703,7 +708,7 @@ mod tests {
         let risk = |foes: Vec<Foe>, companions| FightRisk { foes: Arc::new(foes), level: 30, max_hp: 2400, companions };
         assert!(!risk(known.clone(), 0).too_much(&at(0.0)));
         assert!(risk(known.clone(), 0).too_much(&at(106.0)) && !risk(known.clone(), 2).too_much(&at(106.0)));
-        let deadly = known.into_iter().chain([Foe::place([0.0, 0.0, 0.0])]).collect();
+        let deadly = known.into_iter().chain([Foe::place(([0.0, 0.0, 0.0], 2))]).collect();
         assert!(risk(deadly, 0).too_much(&at(5.0)));
         // four at once: not even to hunt
         let r = risk(known4(), 0);
@@ -776,15 +781,24 @@ mod tests {
         d.died(8, p(500.0), at(2));
         assert!(d.places(7, at(3)).is_empty(), "once each");
         d.died(7, p(540.0), at(29));
-        assert_eq!(d.places(7, at(30)), vec![[540.0, 0.0, 0.0]]);
+        assert_eq!(d.places(7, at(30)), vec![([540.0, 0.0, 0.0], 2)]);
         assert!(d.places(8, at(30)).is_empty() && d.places(7, at(89)).is_empty(), "another map, an hour later");
         let mut d = Dares::default();
         d.died(7, p(500.0), at(0));
         d.died(7, p(500.0), at(31));
         assert!(d.places(7, at(32)).is_empty(), "too long apart");
         // it weighs on a way past it, with nothing else there
-        let w = worst_spot(&[Foe::place([500.0, 0.0, 0.0])], 40, START, &EAST).unwrap();
+        let w = worst_spot(&[Foe::place(([500.0, 0.0, 0.0], 2))], 40, START, &EAST).unwrap();
         assert_eq!((w.weight, w.npc), (DEADLY_WEIGHT, 0));
+        // worse with each further death
+        let mut d = Dares::default();
+        for m in 0..5 {
+            d.died(7, p(500.0), at(m));
+        }
+        assert_eq!(d.places(7, at(5)), vec![([500.0, 0.0, 0.0], 5)]);
+        assert_eq!(d.places(7, at(62)), vec![([500.0, 0.0, 0.0], 2)]);
+        let weight = |n| worst_spot(&[Foe::place(([500.0, 0.0, 0.0], n))], 40, START, &EAST).unwrap().weight;
+        assert!(weight(3) == 3.5 && weight(5) >= WALK_LIMIT && weight(10) == DEADLY_MOST);
     }
 
     /// Nothing but refused ways: after 5 min, once well, we go anyway for a while.
