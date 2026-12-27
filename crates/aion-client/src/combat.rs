@@ -326,6 +326,8 @@ pub struct Context<'a> {
     pub inventory: &'a HashMap<u32, (u32, u64)>,
     /// In a fight (a target engaged or something hitting us): short buffs go out only then.
     pub in_fight: bool,
+    /// Sitting to recover, nobody to fight: only heals, anything else would have us stand up.
+    pub resting: bool,
     /// Our summon's HP percent, `None` without one: spirit commands need it.
     pub summon_hp: Option<u32>,
     /// How long one of our own effects (by skill id) still runs (`World.effects`; `None`: not on
@@ -639,7 +641,8 @@ impl SkillBook {
     /// Longest range among usable offensive skills, if the class fights at range (not the holds,
     /// which never go at the target: a Gladiator's Ankle Snare reaches 25 m).
     pub fn preferred_range(&self) -> Option<f32> {
-        self.known().filter(|t| t.is_offensive() && !t.is_hold()).filter_map(|t| t.range).filter(|&r| r >= 10.0).reduce(f32::max)
+        // (nor by one that needs divine power: a Ranger's Aether Arrow, 30 m, every 30 min at best)
+        self.known().filter(|t| t.is_offensive() && !t.is_hold() && t.dp_cost == 0).filter_map(|t| t.range).filter(|&r| r >= 10.0).reduce(f32::max)
     }
 
     fn ready(&self, t: &SkillTemplate, now: Instant) -> bool {
@@ -763,6 +766,10 @@ impl SkillBook {
             if let Some(t) = candidates.iter().filter(|t| t.is_self_heal()).find(castable) {
                 return Some(make(t, SkillTarget::Me, 0.0));
             }
+        }
+        // (2026-12-25: 591 buffs stood bots up within 30 s of sitting down, 115 did not sit again)
+        if ctx.resting {
+            return None;
         }
         // a shelter is about to go out (`keep_quiet`)
         if now < self.quiet_until {
@@ -1341,6 +1348,7 @@ mod tests {
             attack_range: 2.0,
             inventory: &inv,
             in_fight: true,
+            resting: false,
             summon_hp,
             buff_left: &none,
             others: &[],
@@ -1434,6 +1442,7 @@ mod tests {
         let none = |_: u16| None;
         let calm = Context { in_fight: false, target_distance: None, ..fight(&inv, &none, &[]) };
         assert_eq!(book.choose(&calm).map(|c| c.skill_id), Some(1689));
+        assert!(book.choose(&Context { resting: true, ..calm }).is_none(), "once rested");
         assert!(book.choose(&Context { on_me: &[1756], ..calm }).is_none(), "Blessing of Rock is stronger");
         let hour = Duration::from_secs(3600);
         let on = |on: &[(u16, Duration)]| book.choose_friend_buff(1000, 600, 10.0, on, &inv).map(|c| c.skill_id);
@@ -1495,6 +1504,7 @@ mod tests {
             attack_range: 2.0,
             inventory,
             in_fight: true,
+            resting: false,
             summon_hp: None,
             buff_left,
             others,

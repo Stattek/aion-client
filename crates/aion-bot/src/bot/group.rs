@@ -461,6 +461,8 @@ const FIGHT_FRESH: Duration = Duration::from_secs(8);
 const HURT_FRESH: Duration = Duration::from_secs(3);
 /// … and its last fight counts this long.
 const FIGHT_FRESH_HURT: Duration = Duration::from_secs(30);
+/// The new leader comes a moment before the news that the old one is offline.
+const HANDED_OVER: Duration = Duration::from_secs(5);
 /// Leave a group whose leader has been offline this long.
 const LEADER_GONE: Duration = Duration::from_secs(180);
 /// CM_INSTANCE_LEAVE again after this long if we are still in the instance.
@@ -834,6 +836,9 @@ fn hits_text(damage: &[(Instant, u32)], now: Instant) -> String {
 
 #[derive(Debug)]
 pub(super) struct GroupPlan {
+    /// The player who led us, when last seen leading: the server passes the lead on at once when they
+    /// disconnect (`PlayerDisconnectedEvent`), to one of us as a rule.
+    led_by: Option<(u32, Instant)>,
     /// Walking to a take-off point after the player leading us: where the flight goes, and where
     /// they were then.
     take_off_for: Option<(Position, Position)>,
@@ -962,6 +967,23 @@ pub(super) fn air_follow(leader_aloft: bool, distance: f32) -> AirFollow {
     }
 }
 
+/// Whose being offline makes us leave: the leader, or the player who led us until they went offline
+/// (not one who handed the lead over). `player`: a player leads us now. `online`: a member's state
+/// (`None`: not in the group).
+fn watched_leader(led_by: &mut Option<(u32, Instant)>, leader: u32, player: bool, online: impl Fn(u32) -> Option<bool>, now: Instant) -> u32 {
+    if player {
+        *led_by = Some((leader, now));
+    } else if led_by.is_some_and(|(who, at)| online(who) != Some(false) && now.duration_since(at) > HANDED_OVER) {
+        *led_by = None;
+    }
+    led_by.map_or(leader, |(who, _)| who)
+}
+
+/// Whether somebody we invited may still answer.
+fn invite_out(invited: &HashMap<String, Instant>) -> bool {
+    invited.values().any(|t| t.elapsed() < FIRST_INVITE)
+}
+
 impl GroupPlan {
     /// `recruit_now`: post a recruitment right away (testing).
     pub(super) fn new(recruit_now: bool, name: String) -> Self {
@@ -974,6 +996,7 @@ impl GroupPlan {
             rand::thread_rng().gen_range(5..30)
         };
         Self {
+            led_by: None,
             take_off_for: None,
             stay: None,
             // as if it had died enough already
@@ -1184,6 +1207,16 @@ impl Bot<'_> {
                 self.state = State::Idle {
                     until: Instant::now() + Duration::from_millis(500),
                 };
+            }
+            // beside the edge they stand behind (2026-12-26: five came down 100 m below): right to them,
+            // else to the nearest ground (the caller)
+            AirFollow::Land if !self.can_land_at(at) => {
+                let over = Position { z: to.z + 1.0, ..to };
+                if at.distance_2d(&to) <= 1.0 || !self.can_fly_at(over) {
+                    return Ok(false);
+                }
+                let Some(way) = self.air_way(at, over) else { return Ok(false) };
+                self.fly_through(s, &way, Goal::Follow)?;
             }
             AirFollow::Land => {
                 debug!("the leader is on the ground here: landing");
@@ -1678,12 +1711,18 @@ impl Bot<'_> {
                 let size = self.group_size();
                 let leader = self.world.is_leader();
                 COORD.set_party(self.world.me, self.world.group.as_ref().map(|g| g.id));
+                let me = self.world.me;
                 let p = &mut self.group_plan;
                 match &self.world.group {
                     Some(g) => {
-                        p.applied = None;
+                        // (one that reached the server after the group formed stays on the board, and
+                        // others went on inviting us: `addApplication`)
+                        if p.applied.take().is_some() {
+                            s.send(find_group::withdraw(me))?;
+                        }
                         if p.group_id != Some(g.id) {
                             p.leaving = None;
+                            p.led_by = None;
                             // a new group: its time without progress starts now, nothing shared yet
                             p.progress.1 = Instant::now();
                             p.separated_since = None;
@@ -1721,6 +1760,7 @@ impl Bot<'_> {
                         // (left for good: kept, the next leave of the same group began as a second try, the
                         // wrong way, and the server had us in it for hours: 108 bots, 2026-12-25)
                         p.leaving = None;
+                        p.led_by = None;
                         p.away_since = None;
                         p.separated_since = None;
                         p.recruiting = None;
@@ -1815,6 +1855,10 @@ impl Bot<'_> {
         list: &[Recruitment],
     ) -> Result<(), ClientError> {
         if self.world.group.is_some() || self.group_plan.applied.is_some() {
+            return Ok(());
+        }
+        // (one of ours may form our own group any moment)
+        if self.group_plan.recruiting.is_some() && invite_out(&self.group_plan.invited) {
             return Ok(());
         }
         let (me, level, map) = (
@@ -1932,12 +1976,17 @@ impl Bot<'_> {
                 p.separated_since = None;
                 return Ok(());
             }
+            let led = self.player_led();
             let Some(g) = &self.world.group else {
                 return Ok(());
             };
-            // a group whose leader stays offline is no use
-            let leader_online =
-                g.leader == me || g.members.get(&g.leader).is_some_and(|m| m.online);
+            // a group whose leader stays offline is no use, nor one whose player is gone and left the
+            // lead to one of us (unless another player is still in it)
+            let named = g.members.get(&g.leader).is_some_and(|m| m.info.name.is_some());
+            let player_here = g.members.values().any(|m| m.online && m.info.name.as_deref().is_some_and(|n| !COORD.is_bot_name(n)));
+            let watched = watched_leader(&mut self.group_plan.led_by, g.leader, led && named, |id| g.members.get(&id).map(|m| m.online), now);
+            let watched = if player_here { g.leader } else { watched };
+            let leader_online = watched == me || g.members.get(&watched).is_some_and(|m| m.online);
             let leader = g.leader == me;
             let repost_text = self.board_text("Group up");
             let p = &mut self.group_plan;
@@ -1953,7 +2002,7 @@ impl Bot<'_> {
             }
             // a leader fills the group up to six: the recruitment again (as the group), applications
             // (not while it is off on a solo quest: the board text would name its instance)
-            if leader && size < GROUP_SIZE && p.away_since.is_none() {
+            if leader && size < GROUP_SIZE && p.away_since.is_none() && p.leader_offline_since.is_none() {
                 if now >= p.next_repost {
                     s.send(find_group::recruit(me, &repost_text))?;
                     p.recruiting = Some(now);
@@ -2467,7 +2516,7 @@ impl Bot<'_> {
                 g.members.values().any(|m| {
                     m.online
                         && m.info.hp > 0
-                        && m.info.map_id == self.world.world_id
+                        && self.world.is_here(&m.info)
                         && heals(m.info.class_id as u32)
                         && m.info.position.distance(&self.world.position) <= GROUP_SPREAD
                 })
@@ -2493,7 +2542,7 @@ impl Bot<'_> {
                     m.online
                         && m.info.hp > 0
                         && m.hp_percent() >= HELPER_HP
-                        && m.info.map_id == self.world.world_id
+                        && self.world.is_here(&m.info)
                         && m.info.position.distance(&at) <= HELP_RANGE
                         && !COORD.away(g.id, m.info.object_id)
                 })
@@ -2534,6 +2583,8 @@ impl Bot<'_> {
                 format!("{name} offline")
             } else if m.info.map_id != self.world.world_id {
                 format!("{name} on map {}", m.info.map_id)
+            } else if !self.world.is_here(&m.info) {
+                format!("{name} in another copy of the map")
             } else {
                 let d = m.info.position.distance(&here);
                 if m.info.hp > 0 {
@@ -3732,6 +3783,24 @@ mod tests {
         // landed over there: to them first, then down
         assert_eq!(air_follow(false, 40.0), AirFollow::FlyTo);
         assert_eq!(air_follow(false, 5.0), AirFollow::Land);
+    }
+
+    /// A player's party ends for us when they go offline, not when they hand the lead over.
+    #[test]
+    fn whose_absence_counts() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut led = None;
+        assert_eq!(watched_leader(&mut led, 5, true, |_| Some(true), at(0)), 5);
+        assert_eq!(watched_leader(&mut led, 9, false, |_| Some(true), at(1)), 5, "not known yet");
+        assert_eq!(watched_leader(&mut led, 9, false, |_| Some(false), at(170)), 5, "offline");
+        assert_eq!(watched_leader(&mut led, 9, false, |_| Some(true), at(171)), 9, "back: handed over");
+        let mut led = Some((5, at(0)));
+        assert_eq!(watched_leader(&mut led, 9, false, |_| None, at(6)), 9, "left the group");
+        assert_eq!(led, None);
+        let old = Instant::now().checked_sub(FIRST_INVITE + Duration::from_secs(1));
+        assert!(invite_out(&HashMap::from([("A".into(), Instant::now())])));
+        assert!(!invite_out(&old.map(|t| ("A".into(), t)).into_iter().collect()));
     }
 
     #[test]

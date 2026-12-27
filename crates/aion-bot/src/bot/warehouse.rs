@@ -185,6 +185,11 @@ impl WarehousePlan {
         self.current = None;
     }
 
+    /// A trip belongs to the map it was planned on (`Bot::plans_map`).
+    pub(super) fn drop_plan(&mut self) {
+        self.pending = None;
+    }
+
     /// The visit is over: when the next may be.
     fn visited(&mut self, now: Instant) {
         self.not_before = Some(now + if self.moved > 0 { VISIT_AGAIN } else { IDLE_VISIT_AGAIN });

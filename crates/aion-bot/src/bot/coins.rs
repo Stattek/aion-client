@@ -89,6 +89,11 @@ impl CoinPlan {
         Self { next_look: Instant::now() + Duration::from_secs(60), pending: None, refused: HashMap::new(), trip: None, last_trip: None, unreachable: HashMap::new() }
     }
 
+    /// A trip belongs to the map it was planned on (`Bot::plans_map`).
+    pub(super) fn drop_plan(&mut self) {
+        self.pending = None;
+    }
+
     /// The shopping for `item` is over (`got`: it arrived).
     pub(super) fn done(&mut self, item: u32, got: bool) {
         if self.pending.is_some_and(|(b, _)| b.item == item) {

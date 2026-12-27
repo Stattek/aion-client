@@ -532,13 +532,14 @@ impl World {
         Self { me, world_id, client_world_id: world_id, position, ..Default::default() }
     }
 
-    /// Living NPCs that target us now (`targeted_by`), the first time each did within `fresh`.
+    /// Living enemies that target us now (`targeted_by`), the first time each did within `fresh`.
     pub fn targeting_me(&self, fresh: Duration) -> impl Iterator<Item = &Npc> + '_ {
         self.targeted_by
             .iter()
             .filter(move |(_, at)| at.elapsed() < fresh)
             .filter_map(|(id, _)| self.npcs.get(id))
-            .filter(|n| !n.dead && n.hp_percent > 0)
+            // (a soul healer or merchant looks at whom it talks to)
+            .filter(|n| !n.dead && n.hp_percent > 0 && (n.info.is_attackable() || n.info.is_enemy_player()))
     }
 
     /// How many living NPCs are on `id`, as far as we saw within 10 s.
@@ -694,6 +695,11 @@ impl World {
         self.group.as_ref().is_some_and(|g| g.leader == self.me)
     }
 
+    /// Whether a member is on our map, in the same copy of it.
+    pub fn is_here(&self, m: &GroupMember) -> bool {
+        m.map_id == self.world_id && m.copy == self.client_world_id
+    }
+
     fn took_damage(&mut self, new_hp: u32) {
         if new_hp < self.stats.hp {
             self.damage.push((Instant::now(), self.stats.hp - new_hp));
@@ -776,7 +782,8 @@ impl World {
                     target: None,
                     attacked_by: None,
                 });
-                if m.hp < entry.info.hp && entry.info.map_id == m.map_id {
+                // (one who goes offline is sent with 0 of 0: no damage)
+                if m.max_hp > 0 && m.hp < entry.info.hp && entry.info.map_id == m.map_id {
                     entry.damage.push((Instant::now(), entry.info.hp - m.hp));
                     entry.damage.retain(|(t, _)| t.elapsed() < DAMAGE_WINDOW);
                 }
@@ -785,7 +792,9 @@ impl World {
                 if entry.info.name.is_none() {
                     entry.info.name = name;
                 }
-                entry.online = m.event != group_event::DISCONNECTED;
+                // (0 max HP: offline, whatever the event: an offline member is sent when somebody
+                // joins and when the alliance's groups change)
+                entry.online = m.event != group_event::DISCONNECTED && m.max_hp > 0;
                 if let Some(f) = self.friends.get_mut(&m.object_id).filter(|_| m.max_hp > 0) {
                     f.max_hp = m.max_hp;
                     f.hp_seen((m.hp as u64 * 100 / m.max_hp as u64) as u32);
@@ -1150,6 +1159,11 @@ impl World {
                 }
             }
             ServerPacket::StatsInfo(stats) if stats.object_id == self.me || self.me == 0 => {
+                // (a buff that goes off at every hit sends these first, with the hit already in: Tactical
+                // Retreat, 16 deaths with no damage seen before them)
+                if stats.max_hp == self.stats.max_hp {
+                    self.took_damage(stats.hp);
+                }
                 self.stats = stats.clone();
                 return Some(WorldEvent::HpChanged);
             }
@@ -1231,11 +1245,12 @@ impl World {
             }
             ServerPacket::Emotion { sender, emotion: emotion::LAND, speed, .. } if *sender == self.me => {
                 // `endFly` leaves the flying state before the broadcast: the speed is the ground one
-                self.flying = false;
+                let was = std::mem::replace(&mut self.flying, false);
                 if *speed > 0.0 {
                     self.ground_speed = Some(*speed);
                 }
-                return Some(WorldEvent::Landed);
+                // (not the echo of our own landing)
+                return was.then_some(WorldEvent::Landed);
             }
             ServerPacket::Emotion { sender, emotion: emotion::START_FLYTELEPORT, .. } if *sender == self.me => self.on_transport = true,
             // (the echo may come before a delayed landing, still at the transport's speed)
@@ -1553,6 +1568,9 @@ mod tests {
         w.apply(&look(2));
         assert_eq!(w.targeting_me(Duration::from_secs(20)).count(), 0, "turned to someone else");
         w.apply(&look(1));
+        w.npcs.get_mut(&70).unwrap().info.creature_type = 38;
+        assert_eq!(w.targeting_me(Duration::from_secs(20)).count(), 0, "no enemy");
+        w.npcs.get_mut(&70).unwrap().info.creature_type = 8;
         w.npcs.get_mut(&70).unwrap().dead = true;
         assert_eq!(w.targeting_me(Duration::from_secs(20)).count(), 0, "dead");
     }
@@ -2023,6 +2041,37 @@ mod tests {
         assert!(!w.dead);
     }
 
+    /// The server ending our flight is an event, the echo of our own landing isn't.
+    #[test]
+    fn landings_by_the_server() {
+        let mut w = World::new(1, 1, Position::default());
+        w.apply(&emote(1, emotion::FLY));
+        assert!(matches!(w.apply(&emote(1, emotion::LAND)), Some(WorldEvent::Landed)));
+        w.apply(&emote(1, emotion::FLY));
+        w.flying = false;
+        assert!(w.apply(&emote(1, emotion::LAND)).is_none());
+    }
+
+    /// Damage that shows in our stats first counts once; a lower maximum is no damage. And a member in
+    /// another copy of our map isn't here.
+    #[test]
+    fn damage_in_stats_and_other_copies() {
+        let mut w = World::new(1, 310100000, Position::default());
+        let stats = |hp, max_hp| ServerPacket::StatsInfo(StatsInfo { object_id: 1, hp, max_hp, ..Default::default() });
+        w.apply(&stats(1000, 1000));
+        w.apply(&stats(700, 1000));
+        assert_eq!(w.recent_damage(), 300);
+        w.apply(&stats(700, 1000));
+        w.apply(&stats(500, 800));
+        assert_eq!(w.recent_damage(), 300);
+
+        let ServerPacket::GroupMemberInfo(mut m) = member(2, group_event::MOVEMENT) else { panic!() };
+        (m.map_id, m.copy) = (310100000, 310100001);
+        assert!(!w.is_here(&m));
+        w.client_world_id = 310100001;
+        assert!(w.is_here(&m));
+    }
+
     /// Where a cast put its caster and its target (Aether Leash, Retreating Slash).
     #[test]
     fn places_after_casts() {
@@ -2058,6 +2107,25 @@ mod tests {
         assert!(w.position_of(2).is_none(), "a member on another map");
     }
 
+    /// Offline members come with no HP, under several events; going offline is no damage.
+    #[test]
+    fn offline_members() {
+        let mut w = World::new(1, 1, Position::default());
+        w.apply(&ServerPacket::GroupInfo { group_id: 7, leader_id: 2, alliance: false });
+        let mut send = |event, max_hp| {
+            let ServerPacket::GroupMemberInfo(mut m) = member(2, event) else { panic!() };
+            (m.max_hp, m.hp) = (max_hp, max_hp);
+            w.apply(&ServerPacket::GroupMemberInfo(m));
+            let m = &w.group.as_ref().unwrap().members[&2];
+            (m.online, m.damage.len())
+        };
+        assert_eq!(send(group_event::MOVEMENT, 100), (true, 0));
+        assert_eq!(send(group_event::DISCONNECTED, 0), (false, 0));
+        assert_eq!(send(7, 0), (false, 0));
+        assert_eq!(send(5, 0), (false, 0));
+        assert_eq!(send(13, 100), (true, 0));
+    }
+
     fn member(object_id: u32, event: u8) -> ServerPacket {
         ServerPacket::GroupMemberInfo(GroupMember {
             group_id: 7,
@@ -2067,6 +2135,7 @@ mod tests {
             max_mp: 100,
             mp: 100,
             map_id: 1,
+            copy: 1,
             position: Position::default(),
             class_id: 0,
             level: 10,

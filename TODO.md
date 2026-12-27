@@ -1417,6 +1417,25 @@ Bot behaviour still to build, in order.
     long melee bots are out (`stepping out of its areas`, `going back in`); `the fortress is lost`, deaths after the end; `taking off` with its corners.
     Open: nobody flies out of the hall of 1141 any more: without Return or Escape bots stay there and defend themselves. Trips across Reshanta take longer round
     the rock. Doors and houses don't stop flights. "Last stretch straight" walks aren't checked. Low-level melee have few defensive skills for bosses.
+68. **Bug hunt** (ten searches of code and logs up to 20261227-004840, each finding checked by a second look). Built (unit/data-tested, NOT live-tested):
+    1. **Dead for good**: a bot that died flying was still "flying" (24 deaths, 9 of them the server's full 30 min); a dead bot moved, shown a cutscene or raised late
+       is noticed now. Landings beside an edge (7 deaths) go to the ground beside first.
+    2. **Fights**: a target called invalid just before it died was never looted (about one kill in eight); positions after dashes, pulls and on a
+       monster's walk (`position_now`); no walks on the spot under a monster; 400 ms between skills; silenced or bound; only heals while sitting.
+    3. **Rangers** never wore a bow: two daggers beat it by the numbers. Now a bow first, never back. A worn two-hander counted twice, for every class.
+    4. **Groups**: the second leave of the same group went the wrong way and the server kept the bot in it for hours (121 times); stale applications;
+       a player leader who goes offline ends the party after 3 min, unless another player is in it; members in another copy of the map are no help.
+    5. **Quests**: objects are selected before use (24012); a teleporter out of reach no longer costs the far NPC (502: 39 quests); items used on the map of their
+       zone; the last monster of 14013, 14054 and 3502; deaths in 14047's instance count; repeatables were shelved after three hand-ins.
+    6. **Errands**: no broker trip with all listings taken, no undercutting ourselves; plans end with a change of map; merchants put off by spot.
+    7. **Danger and flights**: a place where we keep dying weighs more with each death (up to 5.5); 9 m/s before the first take-off, running buffs left out.
+    Live checks: `check1/gaps.py`'s question (no death over 75 s to the rebirth message); `looting corpse` per kill; Rangers' bow skills and the broker's bows;
+    `leaving again the other way` gone; 24012 at var0 3; visits with `listed=0` and 10 listings; `keeps dying in its instance` for 14047;
+    `dead, but busy with something else`; `flight ended by the server`; `no ground right below`.
+    Open: **walls** (see 62). Reading the old .geo format is easy (one record per placement, always a scale), but most town flights of the logs go through a
+    roof into an office no walk leads to (190 of 193 on five maps blocked, 167 with no other way): it needs a second plan without walls where `m.fly` is off.
+    Merchants and 55 quest NPCs that stand somewhere only at some hours (`temporary_spawn`, SM_GAME_TIME unread). Rare stacks thrown away while
+    a sale waits. Nobody goes to buy potions. Drivers that lose the lead after a change of map. 14013's bots walk back to 203129 after each kill.
 58. **Bots standing about in Morheim and Altgard for up to an hour** (same log). A leader invited all applicants in the same moment; the server
     (`PlayerGroupService.createGroup`) made one group per answer, 5 of 23 times, and kept only the last as the leader's. The others stood where they last saw
     the leader, until `Stalled` (60 min). Built (NOT live-tested): the first applicant is invited alone (`invites_now`), updates about another group
@@ -1517,6 +1536,8 @@ Bot behaviour still to build, in order.
     floors, speed) and `NavMap::find_lift`; `bot/lift.rs` rides where no walk leads or the walk is far longer, on its own schedule, reporting every 0.5 s;
     nothing interrupts a ride; followers go to the floor their leader is nearer to. In the file: Sanctum (590-805) and the shaft from Eltnen's town (264) down
     to the Abyss gate (143).
+    **From the logs up to 2026-12-27**: 19 rides started and finished. A player's moves name Sanctum's platform: id 9, part 0, cruising at about 13.2 m/s.
+    Not just 13 in `lifts.txt`: `LONGEST_STEP` (0.9 s) would then lose 11.9 m in one move, and over 10 m is fall damage; about 0.6 s with it.
     The speed (8 m/s) is a guess. Our moves don't name the platform (its id is in the client's files), so other players may see us beside it.
     Live checks: `taking a lift`, `riding a lift`, `off the lift`; talks with 203700 and 203707; no fall damage; no ping-pong. A player riding near a bot logs
     `a player on a platform` with its id, height and place on it: that gives the stops, and the speed from two lines.

@@ -106,7 +106,8 @@ pub(super) enum SellStage {
 pub(super) struct BagPlan {
     pending: Option<(Merchant, Instant)>,
     /// Merchants that didn't work: npc → when.
-    failed: HashMap<u32, Instant>,
+    /// By NPC and spot: some stand elsewhere at another hour.
+    failed: HashMap<(u32, (i32, i32)), Instant>,
     /// Sales in a row that freed nothing.
     failed_sales: u32,
     /// Testing (`--sell-first`): sell at the nearest merchant right away.
@@ -129,6 +130,11 @@ pub(super) struct BagPlan {
 impl BagPlan {
     pub(super) fn new(test: bool) -> Self {
         Self { test, ..Default::default() }
+    }
+
+    /// A trip belongs to the map it was planned on (`Bot::plans_map`).
+    pub(super) fn drop_plan(&mut self) {
+        self.pending = None;
     }
 
     /// A sale is planned (`jobs`).
@@ -362,6 +368,10 @@ fn worn(t: &ItemTemplate, worn_groups: &[String]) -> bool {
     t.stigma.as_ref().is_some_and(|s| s.groups.iter().any(|g| worn_groups.contains(g)))
 }
 
+fn spot_key(p: &Position) -> (i32, i32) {
+    (p.x as i32, p.y as i32)
+}
+
 /// The broker stacks held for the next broker visit: the `most` most valuable.
 fn held(stacks: &[Stack], most: usize) -> HashSet<u32> {
     let mut rows: Vec<&Stack> = stacks.iter().filter(|s| s.broker && !s.keep).collect();
@@ -583,8 +593,9 @@ impl Bot<'_> {
         data.quests
             .spawns
             .iter()
-            .filter(|(npc, _)| !failed.contains_key(npc) && data.quests.npc(**npc).is_some_and(|t| t.buys() && t.serves(race)))
+            .filter(|(npc, _)| data.quests.npc(**npc).is_some_and(|t| t.buys() && t.serves(race)))
             .flat_map(|(&npc, spots)| spots.iter().filter(|s| s.map_id == map).map(move |s| Merchant { npc, spot: Position { x: s.x, y: s.y, z: s.z, heading: 0 } }))
+            .filter(|m| !failed.contains_key(&(m.npc, spot_key(&m.spot))))
             // (the way there kills us: only one right here)
             .filter(|m| !off || m.spot.distance(&here) <= NEAR)
             .collect()
@@ -810,7 +821,7 @@ impl Bot<'_> {
 
     pub(super) fn merchant_failed(&mut self) {
         if let Some((m, _)) = self.bags.pending.take() {
-            self.bags.failed.insert(m.npc, Instant::now());
+            self.bags.failed.insert((m.npc, spot_key(&m.spot)), Instant::now());
         }
     }
 

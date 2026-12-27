@@ -217,6 +217,9 @@ fn ranged_class(class_id: u32) -> bool {
     matches!(class_id, 5..=10 | 12 | 14..=16)
 }
 
+/// Flying speed of every class without wings that change it (`PlayerGameStats.getFlySpeed`).
+const FLY_SPEED: f32 = 9.0;
+
 /// So many skills in a row refused as too far: a monster that isn't at us is left.
 const TOO_FAR_MOST: u32 = 8;
 
@@ -1045,6 +1048,16 @@ struct Bot<'a> {
     arrived_at: Instant,
     /// Deaths in a solo instance per quest we were on, when (`SOLO_DEATHS`).
     solo_deaths: HashMap<u32, Vec<Instant>>,
+    /// Set while the brain is taken out (`do_task`), told it afterwards: we are stuck (its
+    /// `forget_unreachable`), the last spawn spot has no way to it (`UNREACHABLE`), or the teleporter
+    /// at this place hasn't.
+    forget_later: bool,
+    no_way_there: bool,
+    way_shut: Option<(u32, Position)>,
+    /// The map the errand plans were made on.
+    plans_map: u32,
+    /// Alive again though `State::Dead`, since.
+    alive_since: Option<Instant>,
     /// "Keeps dying" holds per quest so far, and our level at the last one (`SOLO_DEATHS_HOLD`
     /// doubles with each).
     solo_death_holds: HashMap<u32, (u32, u8)>,
@@ -1161,6 +1174,11 @@ async fn play(
         replanned_for: HashSet::new(),
         arrived_at: Instant::now(),
         solo_deaths: HashMap::new(),
+        forget_later: false,
+        no_way_there: false,
+        way_shut: None,
+        plans_map: 0,
+        alive_since: None,
         solo_death_holds: HashMap::new(),
         summons: Default::default(),
         instance_run: None,
@@ -1527,6 +1545,7 @@ impl Bot<'_> {
             attack_range: self.attack_range(),
             inventory: &self.world.inventory,
             in_fight,
+            resting: target.is_none() && self.resting_for_ourselves() && self.wants_rest(),
             summon_hp: self.world.summon.map(|s| s.hp_percent()),
             buff_left: &buff_left,
             others: &others,
@@ -1944,10 +1963,11 @@ impl Bot<'_> {
         RUN_SPEED * self.speed_factor()
     }
 
-    /// Flying speed to plan with: our unslowed flying speed from the last take-off (the run speed
+    /// Flying speed to plan with: our unslowed flying speed from the last take-off (`FLY_SPEED`
     /// before the first one), times the slows on us now.
     fn fly_speed(&self) -> f32 {
-        self.fly_base.unwrap_or(RUN_SPEED) * self.speed_factor()
+        // (running faster doesn't make us fly faster: scrolls and sprints raise the ground speed alone)
+        self.fly_base.unwrap_or(FLY_SPEED) * self.speed_factor().min(1.0)
     }
 
     /// CM_EMOTION FLY; the move starts on the server's SM_EMOTION FLY (none comes if it refuses).
@@ -1970,6 +1990,16 @@ impl Bot<'_> {
     fn ground_below(&self, p: Position) -> Option<Position> {
         let nav = self.nav_map()?;
         (0..70).find_map(|i| nav.snap([p.x, p.y, p.z - i as f32 * 6.0])).filter(|g| g[2] <= p.z + 2.0).map(|[x, y, z]| Position { x, y, z, heading: 0 })
+    }
+
+    /// The ground straight below `p`, where `drop_to_ground` puts us (`ground_below` looks 3 m around).
+    fn ground_under(&self, p: Position) -> Option<f32> {
+        let nav = self.nav_map()?;
+        (0..40).find_map(|i| nav.ground_z(p.x, p.y, p.z - i as f32 * 4.0))
+    }
+
+    fn can_land_at(&self, p: Position) -> bool {
+        !up_in_the_air(p.z, self.ground_under(p))
     }
 
     /// Up in the air: no ground within `SAFE_DROP` below (aerial spawns, or where we fly).
@@ -2212,7 +2242,7 @@ impl Bot<'_> {
     /// After a landing: our position on the ground below (the server lets us fall there).
     fn drop_to_ground(&mut self, s: &Session) -> Result<(), ClientError> {
         let p = self.world.position;
-        if let Some(z) = self.nav_map().and_then(|n| (0..40).find_map(|i| n.ground_z(p.x, p.y, p.z - i as f32 * 4.0))) {
+        if let Some(z) = self.ground_under(p) {
             self.world.position.z = z;
             s.send(cm::move_packet(&self.world.position, move_type::STOP, None))?;
         }
@@ -2321,9 +2351,11 @@ impl Bot<'_> {
     /// death, bots going straight back in after each). Gear for under-geared bots: TODO 24.
     /// On no quest just then (a door's key, hunting): the one quest that brings us in there.
     /// `HOLD_UNTIL_LEVEL` quests have their own rule.
-    fn died_in_solo_instance(&mut self) {
+    fn died_in_solo_instance(&mut self, killer: Option<u32>) {
         let map = self.world.world_id;
-        if !self.travel.as_ref().is_some_and(|t| t.data.travel.solo_instance(map)) {
+        let task = self.quest_task.as_ref().map_or(0, |t| t.quest());
+        let private = self.brain.as_ref().and_then(|b| b.private_quest_died(&self.world, task, killer));
+        if private.is_none() && !self.travel.as_ref().is_some_and(|t| t.data.travel.solo_instance(map)) {
             return;
         }
         let level = self.my_level();
@@ -2339,7 +2371,7 @@ impl Bot<'_> {
             }
             return;
         }
-        let quest = self.quest_task.as_ref().map(|t| t.quest()).filter(|q| *q != 0).or_else(|| {
+        let quest = private.or(Some(task).filter(|q| *q != 0)).or_else(|| {
             match self.brain.as_ref()?.solo_quests_here(&self.world)[..] {
                 [quest] => Some(quest),
                 _ => None,
@@ -2401,8 +2433,9 @@ impl Bot<'_> {
         self.no_paths.0 += 1;
         if self.no_paths.0 == STUCK_AFTER {
             info!(map = self.world.world_id, at = ?from, "stuck on a small piece of navmesh: retrying given-up quests, leaping off");
-            if let Some(b) = self.brain.as_mut() {
-                b.forget_unreachable();
+            match self.brain.as_mut() {
+                Some(b) => b.forget_unreachable(),
+                None => self.forget_later = true,
             }
             if self.arrived_at.elapsed() < LANDED_STUCK {
                 info!(map = self.world.world_id, at = ?from, "stuck where the server put us: Return or Escape soon");
@@ -2852,6 +2885,16 @@ impl Bot<'_> {
         self.state = State::Talking(run);
     }
 
+    /// Alive again where we died.
+    fn back_to_life(&mut self) {
+        info!("resurrected where we died");
+        Stats::inc(&self.stats.resurrected);
+        self.after_revive();
+        self.weapon_drawn = false;
+        self.home = self.world.position;
+        self.state = State::Idle { until: Instant::now() + Duration::from_secs(1) };
+    }
+
     fn on_event(&mut self, s: &Session, ev: WorldEvent) -> Result<(), ClientError> {
         if let WorldEvent::DialogPage(d) = &ev {
             self.resume_talk(d);
@@ -2875,7 +2918,7 @@ impl Bot<'_> {
                     self.killers.retain(|_, t| t.elapsed() < KILLER_AVOID);
                     self.killers.insert(killer, at);
                 }
-                self.died_in_solo_instance();
+                self.died_in_solo_instance(killer.and_then(|(id, _)| self.world.npcs.get(&id)).map(|n| n.info.template_id));
                 self.group_plan.died();
                 self.siege.died();
                 self.kisk.died();
@@ -3030,13 +3073,11 @@ impl Bot<'_> {
             WorldEvent::TookOff => {
                 // (the server sends the flying speed just before FLY, so it was taken for the ground speed:
                 // 2026-12-25, a base of 6.3 at 12.6 m/s, flights planned half as long as they can be)
-                if let Some(v) = self.ground_before.take() {
-                    self.world.ground_speed = Some(v);
-                }
-                // the flying speed without the slows on us now, for planning later flights (only
-                // when we know those slows: soul sickness would pass for our base speed)
-                if let (Some(v), Some(_)) = (self.world.fly_speed.filter(|v| (1.0..=30.0).contains(v)), self.world.ground_speed) {
-                    self.fly_base = Some(v / self.speed_factor());
+                let ground = self.ground_before.take();
+                self.world.ground_speed = ground;
+                // the flying speed without the slows on us now, for planning later flights
+                if let Some(v) = self.world.fly_speed.filter(|v| (1.0..=30.0).contains(v)) {
+                    self.fly_base = Some(fly_base(v, ground));
                 }
                 if let State::TakingOff { .. } = self.state {
                     let State::TakingOff { corners, goal, .. } = std::mem::replace(&mut self.state, State::Idle { until: Instant::now() }) else { unreachable!() };
@@ -3051,7 +3092,12 @@ impl Bot<'_> {
                         self.world.position = mover.position();
                         Some(*quest)
                     }
-                    State::TakingOff { goal, .. } => goal.fly_quest(),
+                    State::TakingOff { goal, .. } => goal.fly_quest().or(Some(0)),
+                    // (to a monster or node up here)
+                    State::Moving { goal: Goal::Attack(_) | Goal::Gather { .. }, mover } => {
+                        self.world.position = mover.position();
+                        Some(0)
+                    }
                     // (flying with the player leading us)
                     State::Moving { goal: Goal::Follow, mover } => {
                         self.world.position = mover.position();
@@ -3084,12 +3130,7 @@ impl Bot<'_> {
             WorldEvent::Resurrected => {
                 // alive where we died; a bind point revive teleports next (`Respawned`)
                 if matches!(self.state, State::Dead { res_taken: Some(_), revive_sent: None, .. }) {
-                    info!("resurrected where we died");
-                    Stats::inc(&self.stats.resurrected);
-                    self.after_revive();
-                    self.weapon_drawn = false;
-                    self.home = self.world.position;
-                    self.state = State::Idle { until: Instant::now() + Duration::from_secs(1) };
+                    self.back_to_life();
                 }
             }
             WorldEvent::Respawned => {
@@ -3470,13 +3511,22 @@ impl Bot<'_> {
             Location::Spot(p) => self.move_to(s, p, 2.0, Goal::Reach { quest, npc: Some(npc) })?,
             Location::Travel { npc, hop } => {
                 let (hop_npc, hop) = self.nearest_way(brain, npc, hop);
-                match brain.locate(&self.world, hop_npc) {
+                let at = match brain.locate(&self.world, hop_npc) {
                     Some(Location::Visible { object_id, position }) => {
                         debug!(quest, hop_npc, ?hop, "travelling");
                         self.move_to(s, position, 1.5, Goal::Hop { object_id, hop, quest })?;
+                        position
                     }
-                    Some(Location::Spot(p)) => self.move_to(s, p, 2.0, Goal::Reach { quest, npc: None })?,
+                    Some(Location::Spot(p)) => {
+                        self.move_to(s, p, 2.0, Goal::Reach { quest, npc: None })?;
+                        p
+                    }
                     _ => return Ok(false),
+                };
+                // (2026-12-26: the far NPC was given up on for it, for good; 502 lost 39 quests on one
+                // island)
+                if !self.on_the_way() && !self.dares.refused {
+                    self.way_shut = Some((hop_npc, at));
                 }
             }
         }
@@ -3515,6 +3565,8 @@ impl Bot<'_> {
         let now = Instant::now();
         // (only a walk of this task counts)
         self.dares.refused = false;
+        self.no_way_there = false;
+        self.way_shut = None;
         if self.quest_task.as_ref() != Some(&task) {
             info!(quest = task.quest(), name = brain.name(task.quest()), ?task, "quest task");
         }
@@ -3534,7 +3586,7 @@ impl Bot<'_> {
                     Some(loc) => self.go(s, brain, quest, npc, loc, |object_id| (Goal::Talk { object_id, npc, quest }, 1.5))?,
                     None => false,
                 };
-                if !started && self.dares.refused {
+                if !started && (self.dares.refused || self.way_shut.is_some()) {
                     return Ok(false);
                 }
                 if !started {
@@ -3553,7 +3605,7 @@ impl Bot<'_> {
                     Some(loc) => self.go(s, brain, quest, npc, loc, |_| (Goal::Approach { quest, npc }, 2.0))?,
                     None => false,
                 };
-                if !started && self.dares.refused {
+                if !started && (self.dares.refused || self.way_shut.is_some()) {
                     return Ok(false);
                 }
                 if !started {
@@ -3730,7 +3782,7 @@ impl Bot<'_> {
                     None => false,
                 };
                 if !started {
-                    if !self.dares.refused {
+                    if !self.dares.refused && self.way_shut.is_none() {
                         brain.npc_useless(&self.world, quest, npc);
                     }
                     return Ok(false);
@@ -3819,6 +3871,7 @@ impl Bot<'_> {
             }
             self.visited_spots.push((spot, now)); // unreachable: try another spot next time
             if !self.dares.refused {
+                self.no_way_there = self.unvisited_spot(brain, npcs).is_none();
                 return Ok(false);
             }
         }
@@ -3940,6 +3993,13 @@ impl Bot<'_> {
             // revived or teleported: the client reloads the map and reports ready again
             self.world.respawned = false;
             self.home = self.world.position;
+            if self.plans_map != self.world.world_id {
+                self.plans_map = self.world.world_id;
+                self.bags.drop_plan();
+                self.market.drop_plan();
+                self.warehouse.drop_plan();
+                self.coins.drop_plan();
+            }
             // (a Return to an obelisk on the same map comes without a teleport animation)
             self.on_escape_teleport();
             self.no_paths = (0, self.world.position);
@@ -3955,6 +4015,14 @@ impl Bot<'_> {
         if self.world.dead && !matches!(self.state, State::Dead { .. }) {
             warn!("dead, but busy with something else: waiting for the revive");
             self.state = State::Dead { since: now, revive_sent: None, res_taken: None };
+        }
+        // (raised late, or by a GM; a revive at a bind point teleports right with it)
+        if !self.world.dead && matches!(self.state, State::Dead { .. }) {
+            if self.alive_since.get_or_insert(now).elapsed() > Duration::from_secs(3) {
+                self.back_to_life();
+            }
+        } else {
+            self.alive_since = None;
         }
         self.close_left_loot(s)?;
         if let Some((movie, due)) = self.movie {
@@ -4250,6 +4318,10 @@ impl Bot<'_> {
                                     return self.move_to(s, p, 2.0, Goal::Talk { object_id, npc, quest });
                                 }
                                 self.face(s, &p)?;
+                                // like the client: some objects answer only their user's target (24012's
+                                // cart, `useQuestObject`)
+                                s.send(cm::target_select(object_id, false))?;
+                                self.world.target = Some(object_id);
                             }
                             let (mut run, packet) = TalkRun::start(object_id, npc, quest, 0, Vec::new(), 0);
                             run.items = self.inventory_total();
@@ -4258,6 +4330,8 @@ impl Bot<'_> {
                             State::Talking(run)
                         }
                         Goal::Use { object_id, quest } => {
+                            s.send(cm::target_select(object_id, false))?;
+                            self.world.target = Some(object_id);
                             s.send(cm::show_dialog(object_id))?;
                             self.used.insert(object_id, now);
                             if let (Some(b), Some(n)) = (self.brain.as_mut(), self.world.npcs.get(&object_id)) {
@@ -4374,6 +4448,13 @@ impl Bot<'_> {
                             debug!(quest, "flight over, staying up");
                             self.visited_spots.push((self.world.position, now));
                             State::Idle { until: now + Duration::from_millis(300) }
+                        }
+                        // the ground is beside us, not below (landing dropped 531 by 147 m, 2026-12-26): over
+                        // it first
+                        Goal::FlyTo { quest } if !self.can_land_at(self.world.position) && self.landing_spot(self.world.position).is_some_and(|g| g.distance_2d(&self.world.position) > 0.5) => {
+                            debug!(quest, "no ground right below: landing beside");
+                            self.visited_spots.push((self.world.position, now));
+                            return self.descend(s);
                         }
                         Goal::FlyTo { quest } => {
                             debug!(quest, "landing");
@@ -4937,6 +5018,13 @@ impl Bot<'_> {
                     tasks += 1;
                     let quest = task.quest();
                     let r = self.do_task(s, &mut brain, task);
+                    if std::mem::take(&mut self.forget_later) {
+                        brain.forget_unreachable();
+                    }
+                    if let Some((via, at)) = self.way_shut.take() {
+                        brain.spot_unreachable(&self.world, via, at);
+                    }
+                    let no_way = std::mem::take(&mut self.no_way_there);
                     match r {
                         Ok(true) => {
                             started = true;
@@ -4946,7 +5034,7 @@ impl Bot<'_> {
                         // (a mission: when more of the group are with us)
                         Ok(false) if self.dares.refused && brain.is_campaign(quest) => brain.hold_for_group(quest, self.helpers_near(self.world.position), MISSION_HOLD),
                         Ok(false) if self.dares.refused && quest != 0 => brain.hold(quest, "the way there is too dangerous", WAY_HOLD),
-                        Ok(false) => brain.failed(quest, "no target"),
+                        Ok(false) => brain.failed(quest, if no_way { crate::quests::UNREACHABLE } else { "no target" }),
                         Err(e) => {
                             self.brain = Some(brain);
                             return Err(e);
@@ -5277,6 +5365,15 @@ fn zone_heights(t: &aion_data::TravelData, map: u32, center: Position) -> Option
     let around = |z: &&aion_data::Prism| (0..=SAFE_DROP as i32).any(|dz| z.contains(center.x, center.y, center.z + 0.5 + dz as f32));
     // (`fly_points` looks 12 m over the upper one)
     t.fly_zones.get(&map)?.iter().filter(around).map(|z| (z.bottom, z.top - 12.0)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+}
+
+/// Our flying speed without the slows on us at the take-off (`ground`: the running speed just before).
+fn fly_base(fly: f32, ground: Option<f32>) -> f32 {
+    match ground.filter(|v| *v > 0.0) {
+        Some(g) => fly / (g / RUN_SPEED).clamp(0.2, 1.0),
+        // (slowed or not: we don't know)
+        None => fly.max(FLY_SPEED),
+    }
 }
 
 /// Whether something at height `z` over `ground` (the navmesh below it) is up in the air: a fall down from
@@ -6082,6 +6179,12 @@ mod tests {
     }
 
     /// Templars, Gladiators, Assassins, Chanters and Aethertechs go right up to it, whatever their pull reaches.
+    #[test]
+    fn flying_speed_without_slows() {
+        assert_eq!((fly_base(12.24, None), fly_base(4.5, None)), (12.24, FLY_SPEED));
+        assert_eq!((fly_base(12.24, Some(RUN_SPEED * 1.13)), fly_base(4.5, Some(RUN_SPEED / 2.0))), (12.24, 9.0));
+    }
+
     #[test]
     fn who_fights_from_afar() {
         // under the monster: no way; next to it: there

@@ -245,6 +245,8 @@ pub struct GroupMember {
     pub max_mp: u32,
     pub mp: u32,
     pub map_id: u32,
+    /// Map + instance - 1: which copy of the map (a channel, an instance), like `World::client_world_id`.
+    pub copy: u32,
     pub position: Position,
     pub class_id: u8,
     pub level: u8,
@@ -829,7 +831,7 @@ impl ServerPacket {
                 let (max_hp, hp, max_mp, mp) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
                 r.skip(4 + 4 + 4)?; // max fp, fp, unk
                 let map_id = r.u32()?;
-                r.skip(4)?; // map + instance - 1
+                let copy = r.u32()?;
                 let (x, y, z) = (r.f32()?, r.f32()?, r.f32()?);
                 let class_id = r.u8()?;
                 r.skip(1)?; // gender
@@ -847,6 +849,7 @@ impl ServerPacket {
                     max_mp,
                     mp,
                     map_id,
+                    copy,
                     position: Position { x, y, z, heading: 0 },
                     class_id,
                     level,
