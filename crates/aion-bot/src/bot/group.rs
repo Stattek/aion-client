@@ -1683,6 +1683,7 @@ impl Bot<'_> {
                     Some(g) => {
                         p.applied = None;
                         if p.group_id != Some(g.id) {
+                            p.leaving = None;
                             // a new group: its time without progress starts now, nothing shared yet
                             p.progress.1 = Instant::now();
                             p.separated_since = None;
@@ -1717,6 +1718,9 @@ impl Bot<'_> {
                         self.guide = None;
                         let p = &mut self.group_plan;
                         p.leader_offline_since = None;
+                        // (left for good: kept, the next leave of the same group began as a second try, the
+                        // wrong way, and the server had us in it for hours: 108 bots, 2026-12-25)
+                        p.leaving = None;
                         p.away_since = None;
                         p.separated_since = None;
                         p.recruiting = None;
