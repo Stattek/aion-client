@@ -180,6 +180,9 @@ impl Bot<'_> {
     /// SM_MESSAGE: log what we hear and maybe answer it.
     pub(super) fn on_chat_packet(&mut self, packet: &ServerPacket) {
         let ServerPacket::Message { chat_type, race, sender, name, text } = packet else { return };
+        if self.on_noexp_reply(*chat_type, *sender, text) {
+            return;
+        }
         // a player's whispered command (`commands`), with or without small talk
         if *chat_type == chat::WHISPER && *sender != self.world.me && !COORD.is_bot_name(name) {
             // (a few at most: whispers come faster than steps, TODO 34.28)

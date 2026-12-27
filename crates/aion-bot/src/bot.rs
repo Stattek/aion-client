@@ -1043,6 +1043,8 @@ struct Bot<'a> {
     commands: std::collections::VecDeque<(String, commands::Command)>,
     /// When we last answered one.
     command_answered: Option<Instant>,
+    /// The server's `.noexp` we used for a player, until they are told what came of it.
+    noexp_asked: Option<commands::NoExpAsked>,
     /// Fighting players or running from them (`--pvp`).
     pvp: pvp::PvpPlan,
 }
@@ -1174,6 +1176,7 @@ async fn play(
         chat: args.chat.then(|| chat::ChatPlan::new(name.clone())),
         commands: std::collections::VecDeque::new(),
         command_answered: None,
+        noexp_asked: None,
         pvp: pvp::PvpPlan::new(args.pvp, &name),
         stats,
     };
