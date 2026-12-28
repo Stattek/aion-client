@@ -120,6 +120,8 @@ pub struct Friend {
     pub resting: bool,
     /// Its buffs and debuffs (SM_ABNORMAL_EFFECT).
     pub effects: Vec<Effect>,
+    /// Its `AbnormalState` bits, from the same packet.
+    pub abnormals: u32,
     pub seen: Instant,
     /// When it last hit an NPC (or enemy player) or was hit by one.
     pub last_fight: Option<Instant>,
@@ -381,6 +383,10 @@ impl OwnSummon {
         }
     }
 }
+
+/// `AbnormalState.DISEASE`: no heal of HP works, spell or potion (`CreatureLifeStats.increaseHp`).
+/// (2026-12-28: 571 cast five in vain in its last fight.)
+pub const DISEASE: u32 = 1 << 7;
 
 /// One of our own effects (SM_ABNORMAL_STATE).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1053,7 +1059,7 @@ impl World {
                 // sent again for one we know (a class change, a new look): the rest stays, its
                 // effects above all, which don't come again
                 let old = self.friends.remove(object_id);
-                let (max_hp, effects, last_fight, attacked_by, damage) = old.map_or_else(Default::default, |f| (f.max_hp, f.effects, f.last_fight, f.attacked_by, f.damage));
+                let (max_hp, effects, abnormals, last_fight, attacked_by, damage) = old.map_or_else(Default::default, |f| (f.max_hp, f.effects, f.abnormals, f.last_fight, f.attacked_by, f.damage));
                 let friend = Friend {
                     object_id: *object_id,
                     name: d.name.clone(),
@@ -1067,6 +1073,7 @@ impl World {
                     flying: is_flying(d.state),
                     resting: is_resting(d.state),
                     effects,
+                    abnormals,
                     seen: Instant::now(),
                     last_fight,
                     attacked_by,
@@ -1214,6 +1221,7 @@ impl World {
                 if let Some(n) = self.npcs.get_mut(object_id) {
                     n.abnormals = *abnormals;
                 } else if let Some(f) = self.friends.get_mut(object_id) {
+                    f.abnormals = *abnormals;
                     apply_effects(&mut f.effects, *slots, effects, Instant::now());
                 }
             }
@@ -1879,6 +1887,10 @@ mod tests {
         w.apply(&player(50, 0, false, 1));
         assert_eq!(w.friends[&50].effects.iter().map(|e| e.skill).collect::<Vec<_>>(), [20, 11]);
         assert_eq!((w.friends[&50].hp_percent, w.friends[&50].max_hp), (90, 8000));
+        w.apply(&ServerPacket::CreatureState { object_id: 50, abnormals: DISEASE, slots: 0, effects: vec![] });
+        assert_eq!(w.friends[&50].abnormals, DISEASE);
+        w.apply(&player(50, 0, false, 1));
+        assert_eq!(w.friends[&50].abnormals, DISEASE, "kept when it is shown again");
         // sitting down to rest: seen happening, or on coming into sight
         w.apply(&emote(50, emotion::SIT));
         assert!(w.friends[&50].resting && !w.resting);

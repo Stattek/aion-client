@@ -13,6 +13,8 @@ use aion_data::skills::{cant_act, Attack};
 use aion_data::{weapon_key, Activation, BodyType, Counter, GameData, SkillTemplate, Spirit};
 use tracing::debug;
 
+use crate::world::DISEASE;
+
 /// Starting weapon group per class (`player_initial_data.xml`); specializations inherit it.
 /// The static name of a weapon item group.
 pub fn static_weapon_group(group: &str) -> Option<&'static str> {
@@ -760,7 +762,7 @@ impl SkillBook {
         if now < self.unable_until {
             return None;
         }
-        if ctx.hp_percent < 50 {
+        if ctx.hp_percent < 50 && ctx.abnormals & DISEASE as u64 == 0 {
             // a heal with a cast time is cancelled by every hit taken: only out of a fight
             let castable = |t: &&&SkillTemplate| t.cast_ms == 0 || ctx.target_distance.is_none();
             if let Some(t) = candidates.iter().filter(|t| t.is_self_heal()).find(castable) {
@@ -1294,6 +1296,30 @@ mod tests {
         let heal = book.choose_heal(10_000, &wound(500, 10.0), &HashMap::new()).expect("a heal");
         assert_eq!((heal.skill_id, heal.name.as_str()), (1842, "Healing Light"));
         let me = book.choose_heal(10_000, &Wound { me: true, ..wound(500, 0.0) }, &HashMap::new()).expect("a heal");
+        // out of a fight: healed when hurt, but no heal works while diseased
+        let (inv, none) = (HashMap::new(), |_: u16| None);
+        let hurt = |abnormals| Context {
+            hp_percent: 40,
+            mp: 10_000,
+            dp: 0,
+            target_distance: None,
+            target_max_distance: None,
+            attack_range: 2.0,
+            inventory: &inv,
+            in_fight: false,
+            resting: true,
+            summon_hp: None,
+            buff_left: &none,
+            others: &[],
+            hit_lately: false,
+            abnormals,
+            target_abnormals: 0,
+            on_me: &[],
+            hate: Hate::Any,
+            attacks: Attacks::Any,
+        };
+        assert!(book.choose(&hurt(0)).is_some());
+        assert!(book.choose(&hurt(DISEASE as u64)).is_none());
         assert_eq!(me.skill_id, 1842);
         let ids: Vec<u16> = book.known().map(|t| t.id).collect();
         assert!(ids.contains(&1687) && !ids.contains(&1686) && !ids.contains(&1685) && !ids.contains(&1838), "{ids:?}");

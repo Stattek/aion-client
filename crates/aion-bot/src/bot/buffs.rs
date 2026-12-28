@@ -667,6 +667,7 @@ mod tests {
             flying: false,
             resting: false,
             effects: Vec::new(),
+            abnormals: 0,
             seen: start,
             last_fight: None,
             attacked_by: None,

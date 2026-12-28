@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use aion_client::world::DISEASE;
 use aion_client::{ClientError, Session};
 use aion_data::{is_magical_class, Buff, Consumable};
 use aion_proto::game::cm;
@@ -80,7 +81,9 @@ impl Bot<'_> {
         // (waiting outside a boss's areas we want our HP back, as with several on us)
         let attackers = if self.stance.out.is_some() { 3 } else { self.world.targeting_me(TARGETED_FRESH).count() };
         let p = &self.consumables;
-        for kinds in wanted(self.world.hp_percent(), mp, is_magical_class(self.class_now()), hard_fight, attackers) {
+        // (diseased: a potion heals nothing)
+        let hp = if self.world.abnormals & DISEASE as u64 != 0 { 100 } else { self.world.hp_percent() };
+        for kinds in wanted(hp, mp, is_magical_class(self.class_now()), hard_fight, attackers) {
             if let [Consumable::Buff(b)] = kinds[..] {
                 if p.buffed.get(&b).is_some_and(|t| t.elapsed() < BUFF_EVERY) {
                     continue;
