@@ -6,9 +6,10 @@
 //! over the map (`NavMap::landing_spots`), each leg a flight `plan_air_route_with` accepts: inside
 //! the fly area, within a full flight time, and clear of what is in the sky ([`Sky`]): walls and
 //! rock, the gates of a fortress while they stand, and the shield of one that isn't ours (the
-//! server kills who touches one). A teleporter or flight transport on the island we
-//! stand on is another way to start: the search begins at its landing as well, with what it
-//! takes to get there as a head start to make up for.
+//! server kills who touches one), and the flame shell round Reshanta's core ([`through_core`]).
+//! A teleporter or flight transport on the island we stand on is another way to start: the search
+//! begins at its landing as well, with what it takes to get there as a head start to make up for.
+//! With no way from there either, the trip goes to one that starts on another island first.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
@@ -61,6 +62,54 @@ const NEXT_RIDE: f32 = 60.0;
 /// A plan is followed while we are this close to where its last hop should have landed us.
 const ON_PLAN: f32 = 20.0;
 
+/// Reshanta's core, "the Eye": a shell of flame that kills whoever passes through it, in or out, of either race
+/// and siege or not (`PassByMaterialService`: material 16, skill 12054; inside it and out one is safe). In the
+/// server's geodata it is the mesh `na_ab_lmark_col_01a.cgf`, a sphere of 28 sides with a ring every 1/28 turn,
+/// open at the top: the last ring (radius, height) is the rim of the only way in and out. 2026-12-27/28: 512,
+/// 516, 525, 554 and 560 died within 3 m of where their flight met it, and nobody on the 72 flights near it
+/// that didn't. The zones CORE and CORE2 there (r = 650, 450) only limit items.
+pub(super) const CORE_MAP: u32 = 400010000;
+const CORE: [f32; 3] = [2140.104, 1925.5823, 2303.9];
+const CORE_RADIUS: f32 = 600.8;
+const CORE_SIDES: usize = 28;
+const CORE_RIM: (f32, f32) = (122.2, 2897.3);
+
+static CORE_SHELL: LazyLock<aion_nav::Shield> = LazyLock::new(|| {
+    let step = std::f32::consts::TAU / CORE_SIDES as f32;
+    // the rings (radius, height) from the bottom up
+    let mut rings: Vec<(f32, f32)> = (0..CORE_SIDES / 2 - 1)
+        .map(|i| i as f32 * step - std::f32::consts::FRAC_PI_2)
+        .map(|a| (CORE_RADIUS * a.cos(), CORE[2] + CORE_RADIUS * a.sin()))
+        .collect();
+    rings.push(CORE_RIM);
+    let corner = |(r, z): (f32, f32), side: usize| {
+        let a = (side % CORE_SIDES) as f32 * step;
+        [CORE[0] + r * a.cos(), CORE[1] + r * a.sin(), z]
+    };
+    let mut triangles = Vec::new();
+    for pair in rings.windows(2) {
+        for side in 0..CORE_SIDES {
+            let (a, b) = (corner(pair[0], side), corner(pair[0], side + 1));
+            let (c, d) = (corner(pair[1], side + 1), corner(pair[1], side));
+            triangles.extend([[a, b, c], [a, c, d]]);
+        }
+    }
+    aion_nav::Shield::new(triangles)
+});
+
+/// Whether a straight flight from `a` to `b` in Reshanta goes through the shell round the core. (The distances
+/// first: most flights are nowhere near it. Its sides lie 593 to 606 m from the middle.)
+pub(super) fn through_core(a: [f32; 3], b: [f32; 3]) -> bool {
+    if dist(a, CORE).max(dist(b, CORE)) < CORE_RADIUS - 10.0 {
+        return false;
+    }
+    let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let along: f32 = (0..3).map(|i| (CORE[i] - a[i]) * d[i]).sum();
+    let k = (along / (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).max(0.01)).clamp(0.0, 1.0);
+    let nearest = [a[0] + d[0] * k, a[1] + d[1] * k, a[2] + d[2] * k];
+    dist(nearest, CORE) < CORE_RADIUS + 10.0 && CORE_SHELL.crossed_by(a, b)
+}
+
 /// What a flight has to stay clear of.
 pub(super) struct Sky<'a> {
     /// The fortress shields that kill us.
@@ -69,12 +118,14 @@ pub(super) struct Sky<'a> {
     pub walls: Option<&'a Walls>,
     /// The fortress gates that stand (their `static_id`).
     pub gates: Vec<u32>,
+    /// On Reshanta: the shell round its core.
+    pub core: bool,
 }
 
 impl Sky<'_> {
     /// Whether nothing is in the way of a straight flight from `a` to `b`.
     pub(super) fn clear(&self, a: [f32; 3], b: [f32; 3]) -> bool {
-        !self.walls.is_some_and(|w| w.in_the_way(a, b, &self.gates)) && self.shields.iter().all(|s| !s.crossed_by(a, b))
+        !(self.core && through_core(a, b)) && !self.walls.is_some_and(|w| w.in_the_way(a, b, &self.gates)) && self.shields.iter().all(|s| !s.crossed_by(a, b))
     }
 }
 
@@ -201,6 +252,13 @@ pub(super) enum NoTrip {
     TooManyFlights { places: usize },
     /// The goal is under a roof, and no walk leads out from there.
     UnderRoof,
+}
+
+impl NoTrip {
+    /// Whether it may be due to where we are, not to the goal alone.
+    fn about_here(self) -> bool {
+        !matches!(self, NoTrip::CutOff { .. } | NoTrip::UnderRoof)
+    }
 }
 
 /// A way to `node`: flown from `prev`, or (`flown` false) a flight from there still to be checked, with
@@ -373,6 +431,18 @@ pub(super) struct AirPlan {
     in_vain: Option<(Position, Position, Instant)>,
 }
 
+/// Of the rides that start out of walking reach, the way to this many is looked for.
+const FAR_RIDES: usize = 2;
+
+/// Those of `rides` that end nearer to `to` than `from` is, the shortest way round first.
+fn nearer_rides(rides: impl Iterator<Item = Flight>, from: Position, to: Position) -> Vec<Flight> {
+    let round = |f: &Flight| from.distance(&f.start) + f.end.distance(&to);
+    let mut rides: Vec<Flight> = rides.filter(|f| f.end.distance(&to) < from.distance(&to)).collect();
+    rides.sort_by(|a, b| round(a).total_cmp(&round(b)));
+    rides.truncate(FAR_RIDES);
+    rides
+}
+
 /// Whether a search from `from` to `to` found nothing just now.
 fn looked(last: Option<(Position, Position, Instant)>, from: Position, to: Position) -> bool {
     let near = |a: Position, b: Position| a.distance(&b) < 10.0;
@@ -397,7 +467,7 @@ fn xyz(p: Position) -> [f32; 3] {
 impl Bot<'_> {
     /// What is in the sky here for us (`nav`: this map's, `Bot::nav_map`).
     pub(super) fn sky<'b>(&'b self, nav: Option<&'b NavMap>) -> Sky<'b> {
-        Sky { shields: self.enemy_shields(), walls: nav.and_then(NavMap::walls), gates: self.standing_gates() }
+        Sky { shields: self.enemy_shields(), walls: nav.and_then(NavMap::walls), gates: self.standing_gates(), core: self.world.world_id == CORE_MAP }
     }
 
     /// The gates on this map that stand, as far as our bots know: of the fortresses under siege (at peace
@@ -543,15 +613,32 @@ impl Bot<'_> {
             near.is_empty() || near.iter().any(flies)
         };
         let land = if lands { Some(to) } else { self.out_from_roof(nav, to).map(|(spot, _)| spot) };
-        let trip = land.ok_or(NoTrip::UnderRoof).and_then(|land| {
+        let fly_to = |land: Position| {
             let sky = self.sky(Some(nav));
             plan_flights(&travel.data.travel, self.world.world_id, &graph, |a, b| sky.clear(a, b), &starts, xyz(land), max_fp, speed)
+        };
+        // (else first to a ride that starts on another island: 2026-12-28 564 went round and round on Reshanta's
+        // upper islands for two and a half hours, two flights from the transport down to the Western Shard)
+        let trip = land.ok_or(NoTrip::UnderRoof).and_then(&fly_to).or_else(|why| {
+            let far = travel.flights(&self.world).filter(|f| !self.ride_refused(f, to) && !direct.iter().any(|(d, _)| d == *f)).copied();
+            let rides = if why.about_here() { nearer_rides(far, from, to) } else { Vec::new() };
+            rides
+                .into_iter()
+                .find_map(|ride| {
+                    let trip = fly_to(ride.start).ok()?;
+                    info!(npc = ride.npc, loc = ride.loc_id, ?to, "no way by flights alone: to a teleport or flight transport on another island");
+                    Some(trip)
+                })
+                .ok_or(why)
         });
         let trip = match trip {
             Ok(trip) => trip,
             Err(why) => {
                 info!(?from, ?to, ?why, max_fp, speed, rides = rides.len(), "no way through the air");
                 self.air_plan.in_vain = Some((from, to, Instant::now()));
+                if why.about_here() {
+                    self.trap.no_air_way(Instant::now());
+                }
                 return None;
             }
         };
@@ -687,7 +774,7 @@ mod tests {
         nav.load_all();
         let graph = AirGraph::new(open_spots(&nav));
         let shields = aion_nav::shields::read_shields(&navdir).remove(&map).unwrap_or_default();
-        let sky = Sky { shields: shields.iter().collect(), walls: nav.walls(), gates: Vec::new() };
+        let sky = Sky { shields: shields.iter().collect(), walls: nav.walls(), gates: Vec::new(), core: true };
         let agent = [587.52057, 1162.4762, 2836.5127];
         for (name, up) in [("Elyos", [2055.9, 662.4, 2845.3]), ("Asmodians", [1599.7, 2950.4, 2945.3])] {
             let plan = |max_fp, speed| {
@@ -699,6 +786,60 @@ mod tests {
             // (found out from its end, in no time)
             assert!(matches!(plan(60, 12.6), Err(NoTrip::CutOff { .. })), "{name}");
         }
+    }
+
+    #[test]
+    fn round_the_core_or_in_from_the_top() {
+        // the five deaths of 2026-12-27/28: from where, to where
+        for (n, from, to) in [
+            (512, [1637.5, 1397.05, 1542.8], [2155.35, 1550.15, 2279.6]),
+            (516, [2678.7, 1382.2, 2608.1], [2409.3, 1795.15, 2193.57]),
+            (525, [2680.75, 1671.2, 2690.66], [2156.34, 2134.44, 2244.42]),
+            (554, [2678.7, 1382.2, 2608.1], [2416.15, 1809.2, 2260.57]),
+            (560, [1519.98, 1237.08, 1691.94], [1971.12, 1638.3, 2247.64]),
+        ] {
+            assert!(through_core(from, to) && through_core(to, from), "{n}");
+        }
+        // 564 lived: off the rock that lies on the shell, 614 m from the middle
+        assert!(!through_core([2333.25, 1798.13, 2869.3], [2446.75, 1650.15, 2935.83]));
+        // in and out through the hole at the top, and about inside; not out at the side
+        let (over, inside) = ([2140.0, 1926.0, 2925.0], [2111.0, 1887.0, 2512.5]);
+        assert!(!through_core(over, inside) && !through_core(inside, over));
+        assert!(!through_core(inside, [2155.35, 1550.15, 2271.6]));
+        assert!(through_core(inside, [2800.0, 1900.0, 2500.0]));
+        // under it
+        assert!(!through_core([1900.0, 1900.0, 1600.0], [2400.0, 1950.0, 1600.0]));
+        // only on Reshanta
+        let sky = |core| Sky { shields: Vec::new(), walls: None, gates: Vec::new(), core };
+        assert!(!sky(true).clear(inside, [2800.0, 1900.0, 2500.0]) && sky(false).clear(inside, [2800.0, 1900.0, 2500.0]));
+    }
+
+    /// Down from Reshanta's upper islands, where 564 (Elyos) went round and round on 2026-12-28: the flights
+    /// alone are too long a search, but the transport down starts on an island they do get to.
+    #[test]
+    fn down_from_the_upper_islands_by_transport() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let navdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav");
+        let map = CORE_MAP;
+        let Ok(file) = aion_nav::NavFile::read(&aion_nav::NavFile::path(&navdir, map)) else {
+            eprintln!("no nav/{map}.nav, skipping");
+            return;
+        };
+        let data = aion_data::GameData::load(std::path::Path::new(&dir)).unwrap();
+        let nav = NavMap::new(file).with_geo(Some(geo_of(&dir)));
+        nav.load_all();
+        let graph = AirGraph::new(open_spots(&nav));
+        let sky = Sky { shields: Vec::new(), walls: nav.walls(), gates: Vec::new(), core: true };
+        let (from, to) = ([2542.0, 1152.0, 2800.4], [2886.0, 1014.0, 1528.0]);
+        let flights = crate::quests::flights(&data, aion_data::QuestRace::Elyos);
+        let rides = nearer_rides(flights[&map].iter().filter(|f| f.fortress.is_none()).copied(), at(from), at(to));
+        let ride = rides.first().expect("a ride that ends nearer");
+        assert_eq!(ride.npc, 278514, "{rides:?}");
+        let plan = |starts: &[([f32; 3], f32)], to| plan_flights(&data.travel, map, &graph, |a, b| sky.clear(a, b), starts, to, 72, 12.42);
+        let there = plan(&[(from, 0.0)], xyz(ride.start)).unwrap_or_else(|e| panic!("no way to the transport: {e:?}"));
+        let on = plan(&[(xyz(ride.start), 0.0), (xyz(ride.end), ride.seconds + TELEPORT_SECS)], to).unwrap_or_else(|e| panic!("no way on from there: {e:?}"));
+        eprintln!("{} flights to the transport, {} after it", there.stops.len(), on.stops.len());
+        assert_eq!(on.start, 1, "down by the transport: {on:?}");
     }
 
     #[test]
@@ -758,7 +899,7 @@ mod tests {
         let fort = &data.siege.fortresses[&1141];
         let gates: Vec<u32> = fort.sets.values().flat_map(|s| &s.gates).filter_map(|g| g.static_id).collect();
         assert!(gates.contains(&49) && gates.contains(&50), "{gates:?}");
-        let sky = Sky { shields: Vec::new(), walls: Some(walls), gates };
+        let sky = Sky { shields: Vec::new(), walls: Some(walls), gates, core: true };
         let fly = |a: [f32; 3], b: [f32; 3]| match plan_air_route_with(&data.travel, map, at(a), at(b), 60, 60, 12.0, |p, q| sky.clear(p, q)) {
             Some(AirRoute::Go(c)) => Some(c.into_iter().map(xyz).collect::<Vec<_>>()),
             _ => None,
@@ -793,7 +934,7 @@ mod tests {
             let beside = |m: f32| [gate[0] + x / len * m, gate[1] + y / len * m, gate[2] + 2.0];
             s.clear(beside(4.0), beside(-4.0))
         };
-        let open = Sky { shields: Vec::new(), walls: Some(walls), gates: Vec::new() };
+        let open = Sky { shields: Vec::new(), walls: Some(walls), gates: Vec::new(), core: true };
         for g in &fort.sets.values().next().unwrap().gates {
             assert!(!through([g.x, g.y, g.z], &sky) && through([g.x, g.y, g.z], &open), "{g:?}");
         }
@@ -835,7 +976,7 @@ mod tests {
         let nav = NavMap::new(file).with_geo(Some(geo_of(&dir)));
         nav.load_all();
         let graph = AirGraph::new(open_spots(&nav));
-        let sky = Sky { shields: shields.clone(), walls: nav.walls(), gates: Vec::new() };
+        let sky = Sky { shields: shields.clone(), walls: nav.walls(), gates: Vec::new(), core: true };
         let from = [1078.0, 2839.0, 1636.0];
         for player in [[2490.858, 2752.3533, 1563.5763], [2499.0176, 2746.2039, 1567.3938]] {
             assert!(nav.find_path(from, player).is_none());
@@ -880,7 +1021,7 @@ mod tests {
         let t = &data.travel;
         // (and under siege: their gates stand)
         let gates = data.siege.fortresses.values().flat_map(|f| f.sets.values()).flat_map(|s| &s.gates).filter_map(|g| g.static_id).collect();
-        let sky = Sky { shields: shields.clone(), walls: nav.walls(), gates };
+        let sky = Sky { shields: shields.clone(), walls: nav.walls(), gates, core: true };
         let clear = |a: [f32; 3], b: [f32; 3]| sky.clear(a, b);
         for (race, name, landing) in [(QuestRace::Elyos, "Teminon", 35u32), (QuestRace::Asmodians, "Primum", 38)] {
             let l = t.teleport_locations[&landing];

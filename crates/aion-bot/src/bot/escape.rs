@@ -28,6 +28,10 @@
 //! lets us cast both in there (`Skill.canUseSkill`, `PlayerRestrictions`: nothing about instances;
 //! the maps' NO_RETURN_BATTLE flag is never read).
 //!
+//! On Reshanta's islands there is always some walk or flight, if only round and round (2026-12-28: 564 for
+//! 156 minutes). There it counts how long no search finds the way through the air we want (`Trap::no_air_way`),
+//! with nothing done for a quest and no teleport since.
+//!
 //! The same for a bot alone that can't pay any way off its map (`Brain::fare_short`): Return is
 //! free. Bound on that very map it needs the kinah instead (`needs_fare`).
 
@@ -98,6 +102,8 @@ pub(super) struct Trap {
     since: Option<Instant>,
     /// Where we were then (`moved_on`).
     from: Option<Position>,
+    /// Since when `airways` has found no way for goals of ours; walks and flights don't end it (`progress`).
+    no_way: Option<Instant>,
     /// Flights and leaps since the last way out.
     hops: u8,
     tried_at: Option<Instant>,
@@ -155,6 +161,22 @@ impl Trap {
         self.abroad = false;
         self.broke = false;
         self.dead_end = false;
+    }
+
+    /// Again no way through the air to where we want. `TRAPPED_FOR` after the first time we are trapped, however
+    /// many walks and flights we found meanwhile. (Only when it happens again: a way there may turn up.)
+    pub(super) fn no_air_way(&mut self, now: Instant) {
+        let first = *self.no_way.get_or_insert(now);
+        if now.duration_since(first) >= TRAPPED_FOR {
+            self.since = Some(first);
+            self.from = None;
+        }
+    }
+
+    /// Something done for a quest, or a teleport: a way out for sure.
+    pub(super) fn progress(&mut self) {
+        self.no_way = None;
+        self.cleared();
     }
 
     /// We are at `at` now: the clock starts anew once that is `MOVED_ON` from where it started.
@@ -448,7 +470,7 @@ impl Bot<'_> {
             self.trap.test = false;
         }
         self.trap.fare = None;
-        self.trap.cleared();
+        self.trap.progress();
         self.trap.busy();
     }
 }
@@ -597,6 +619,36 @@ mod tests {
         assert_eq!(land_of(110010000), None); // Sanctum
         assert_eq!(land_of(400010000), None); // Reshanta
         assert_eq!(land_of(300030000), None); // an instance
+    }
+
+    #[test]
+    fn round_and_round_the_islands_is_a_trap() {
+        let t0 = Instant::now();
+        let min = |m: u64| t0 + Duration::from_secs(m * 60);
+        let spot = |x: f32| Position { x, y: 0.0, z: 2800.0, heading: 0 };
+        let mut trap = Trap::new(false);
+        // no way down; a flight to the next island, and again none from there
+        trap.no_air_way(t0);
+        trap.blocked(t0);
+        trap.cleared();
+        trap.moved_on(spot(500.0), min(3));
+        trap.no_air_way(min(3));
+        trap.blocked(min(3));
+        assert!(!trap.due(min(3)));
+        trap.cleared();
+        // (with a way again we are on it, however long ago the first search was)
+        assert!(!trap.due(min(6)));
+        // back on the first island: trapped, wherever the clock was started
+        trap.blocked(min(6));
+        trap.moved_on(spot(500.0), min(6));
+        trap.no_air_way(min(6));
+        trap.moved_on(spot(0.0), min(6));
+        assert!(trap.due(min(6)));
+        // a quest got on, or we were teleported: from the start
+        trap.progress();
+        trap.no_air_way(min(7));
+        trap.blocked(min(7));
+        assert!(!trap.due(min(7)) && !trap.due(min(11)));
     }
 
     #[test]
