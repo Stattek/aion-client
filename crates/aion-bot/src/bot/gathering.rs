@@ -42,6 +42,8 @@ const NODE_CHECK_EVERY: Duration = Duration::from_secs(1);
 const NODE_EVERY: Duration = Duration::from_secs(180);
 /// Hovering this far from a node in the air (the server wants 3 m).
 const HOVER: f32 = 1.5;
+/// Taking off, and stopping at the node before `node_in_the_air` looks at it (s of flight time).
+const TAKE_OFF_FP: f32 = 2.0;
 /// Nodes in the air this far up or down still count as close by.
 const NODE_HEIGHT: f32 = 60.0;
 /// A quest's node in the air is flown to from this far, once we are up there.
@@ -170,6 +172,13 @@ pub(super) fn gather_time(diff: u16) -> f32 {
     (1000.0 / per_step).ceil() * interval * 1.3
 }
 
+/// The flight time (s) a node in the air takes from here: `up` m to it, a gathering of `gather` s, `down` m to
+/// the ground, and the margin. The same sum before the take-off (`fly_up_to_node`) and up there
+/// (`node_in_the_air`). 2026-12-28: without the way down in the first, 220 of 223 flights turned back at the node.
+fn node_fp(up: f32, down: f32, speed: f32, gather: f32) -> f32 {
+    (up + down) / speed + gather + FP_MARGIN
+}
+
 /// Whether gathering a node of `template` would raise one of the `levelled` skills: a real
 /// gatherable with no item requirement, within our character level, whose level is at most our
 /// skill and not more than 40 below it, the skill not waiting for its next grade.
@@ -248,10 +257,16 @@ impl Bot<'_> {
         }
     }
 
+    /// Flight time a node in the air takes, `up` m of flight away (`node_fp`).
+    fn node_need(&self, object_id: u32, node: Position, up: f32) -> f32 {
+        let down = self.landing_spot(node).map_or(60.0, |g| g.distance(&node));
+        node_fp(up, down, self.fly_speed(), self.gather_fp(object_id))
+    }
+
     /// From the ground to a node in the air: take off towards a point `HOVER` short of it, if the
     /// flight time covers the flight, the gathering and the way down. For a quest's node
-    /// (`quest` not 0) we wait for flight time when a full one would do. Returns true when that
-    /// started (or the wait did).
+    /// (`quest` not 0) we wait for flight time when a full one would do. Never for one that takes more
+    /// than a full one. Returns true when that started (or the wait did).
     pub(super) fn fly_up_to_node(&mut self, s: &Session, object_id: u32, node: Position, quest: u32) -> Result<bool, ClientError> {
         if !self.is_daeva() || self.world.flying || !self.can_fly_at(node) {
             return Ok(false);
@@ -262,16 +277,33 @@ impl Bot<'_> {
         let at = Position { x: from.x + (node.x - from.x) * k, y: from.y + (node.y - from.y) * k, z: from.z + (node.z - from.z) * k, heading: from.heading_towards(&node) };
         // (air_route keeps the way down and a reserve for destinations in the air)
         let (fp, max_fp) = self.flight_time();
-        let need = d / self.fly_speed() + self.gather_fp(object_id) + FP_MARGIN;
+        let mut need = self.node_need(object_id, node, d) + TAKE_OFF_FP;
+        if need > max_fp {
+            return Ok(false);
+        }
         let now = Instant::now();
-        match self.air_route_anyhow(from, at) {
-            Some(AirRoute::Go(corners)) if fp >= need.min(max_fp) => {
+        let mut route = self.air_route_anyhow(from, at);
+        // (straight up to it when nothing is in between: over the top takes 50 m more; else as long as the way is)
+        if let Some(AirRoute::Go(corners)) = &mut route {
+            let nav = self.nav_map();
+            let sky = self.sky(nav.as_deref());
+            let low = from.z + 1.0;
+            let mut line = (0..=10).map(|i| i as f32 / 10.0).map(|k| Position { x: from.x + (at.x - from.x) * k, y: from.y + (at.y - from.y) * k, z: low + (at.z - low) * k, heading: 0 });
+            if sky.walls.is_some() && line.all(|p| self.can_fly_at(p)) && sky.clear([from.x, from.y, low], [at.x, at.y, at.z]) {
+                *corners = vec![at];
+            } else {
+                let way: Vec<[f32; 3]> = corners.iter().map(|c| [c.x, c.y, c.z]).collect();
+                need = self.node_need(object_id, node, aion_nav::query::path_len([from.x, from.y, from.z], &way)) + TAKE_OFF_FP;
+            }
+        }
+        match route {
+            Some(AirRoute::Go(corners)) if fp >= need => {
                 info!(object_id, quest, to = ?node, fp, "a node in the air: flying up to it");
                 self.take_off(s, corners, Goal::FlyTo { quest })?;
                 Ok(true)
             }
-            Some(route) if quest != 0 && need <= max_fp + 10.0 => {
-                let short = Duration::from_secs_f32(((need.min(max_fp) - fp).max(0.0) * 2.0 + 2.0).min(180.0));
+            Some(route) if quest != 0 && need <= max_fp => {
+                let short = Duration::from_secs_f32(((need - fp).max(0.0) * 2.0 + 2.0).min(180.0));
                 let wait = match route {
                     AirRoute::Wait(w) => w.max(short),
                     AirRoute::Go(_) => short,
@@ -306,9 +338,8 @@ impl Bot<'_> {
             _ => None,
         };
         let (object_id, node, quest) = quest_node.or_else(|| self.skill_node(me, true).filter(|_| self.gathering.aether).map(|(id, p)| (id, p, 0)))?;
-        let way_down = self.landing_spot(node).map_or(60.0, |g| g.distance(&node));
         let (fp, _) = self.flight_time();
-        let need = (me.distance(&node) + way_down) / self.fly_speed() + FP_MARGIN + self.gather_fp(object_id);
+        let need = self.node_need(object_id, node, me.distance(&node));
         (fp >= need).then_some((object_id, node, quest))
     }
 
@@ -637,6 +668,24 @@ mod tests {
         // a static object that is no gatherable
         q.gather_skill.insert(700001, (professions::ESSENCETAPPING, 1));
         data
+    }
+
+    /// Bot 590 at quest 1301's node (skill 1, 9 m/s, 60 s of flight time), 2026-12-28.
+    #[test]
+    fn a_flight_to_a_node_counts_the_way_down() {
+        let (speed, full, gather) = (9.0, 60.0, gather_time(0));
+        // 56 m up and 54 m down: 42 s of gathering don't fit in between. (Without the way down they
+        // seemed to, and it turned back at the node, over and over.)
+        assert!(node_fp(56.0, 0.0, speed, gather) <= full);
+        assert!(node_fp(56.0, 54.0, speed, gather) > full);
+        // a lower one does, and what is enough on the ground is still enough at the node
+        let (up, down) = (30.0, 28.0);
+        let need = node_fp(up, down, speed, gather) + TAKE_OFF_FP;
+        assert!(need <= full);
+        let left = need - TAKE_OFF_FP / 2.0 - (up - HOVER) / speed;
+        assert!(left >= node_fp(HOVER, down, speed, gather));
+        // more skill, less time: then the high one too
+        assert!(node_fp(56.0, 54.0, speed, gather_time(20)) + TAKE_OFF_FP <= full);
     }
 
     #[test]
