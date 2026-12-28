@@ -47,6 +47,8 @@ pub(super) struct BindPlan {
     /// Where we died last (map, position), until the revive.
     death_spot: Option<(u32, Position)>,
     pending: Option<(Obelisk, Instant)>,
+    /// We have set out for it.
+    set_out: bool,
     /// Obelisks that didn't work (refused, too far, already bound): npc → when.
     failed: HashMap<u32, Instant>,
     /// Testing (`--bind-first`): bind at the nearest other obelisk right away.
@@ -58,8 +60,17 @@ impl BindPlan {
         Self { test, ..Default::default() }
     }
 
-    pub(super) fn died(&mut self, map: u32, at: Position) {
+    /// A death on the way to the obelisk ends the plan, and that obelisk is left alone like one that
+    /// failed: the camp that killed us stands between it and us (2026-12-28: 105 of 782 deaths of a
+    /// run on such walks, 600 alone 20). Returns the obelisk then.
+    pub(super) fn died(&mut self, map: u32, at: Position) -> Option<u32> {
         self.death_spot = Some((map, at));
+        if !std::mem::take(&mut self.set_out) {
+            return None;
+        }
+        let (o, _) = self.pending.take_if(|(o, _)| o.map == map)?;
+        self.failed.insert(o.npc, Instant::now());
+        Some(o.npc)
     }
 
     /// Back at a kisk: that death says nothing about our obelisk.
@@ -153,6 +164,7 @@ impl Bot<'_> {
         }
         info!(npc = o.npc, price = o.price, kinah, distance, "dying far from the bind point: binding near there");
         p.pending = Some((o, Instant::now()));
+        p.set_out = false;
     }
 
     /// The bind errand, if one is planned and we are on its map. Returns true when it moved us.
@@ -168,13 +180,18 @@ impl Bot<'_> {
         if o.map != self.world.world_id {
             return Ok(false);
         }
+        self.bind.set_out = true;
         let visible = self.world.nearest_with_template(&[o.npc], 150.0, &|_| true).map(|n| (n.info.object_id, n.position));
         match visible {
             Some((object_id, at)) => self.move_to(s, at, 1.5, Goal::Bind { object_id })?,
             None => self.move_to(s, o.spot, 3.0, Goal::Bind { object_id: 0 })?,
         }
         if !self.on_the_way() {
-            warn!(npc = o.npc, "obelisk out of reach");
+            if self.dares.refused {
+                info!(npc = o.npc, "the way to the obelisk is too dangerous: not binding there");
+            } else {
+                warn!(npc = o.npc, "obelisk out of reach");
+            }
             self.bind_failed();
             return Ok(false);
         }
@@ -237,6 +254,20 @@ impl Bot<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_death_on_the_way_ends_the_plan() {
+        let at = Position { x: 0.0, y: 0.0, z: 0.0, heading: 0 };
+        let mut p = BindPlan::new(false);
+        p.pending = Some((Obelisk { npc: 5, map: 1, spot: at, price: 50 }, Instant::now()));
+        // planned only: the death has nothing to do with it
+        assert_eq!(p.died(1, at), None);
+        assert!(p.pending.is_some() && p.failed.is_empty());
+        p.set_out = true;
+        assert_eq!(p.died(1, at), Some(5));
+        assert!(p.pending.is_none() && p.failed.contains_key(&5) && p.death_spot.is_some());
+        assert_eq!(p.died(1, at), None);
+    }
 
     #[test]
     fn obelisk_choice_and_price() {

@@ -1556,5 +1556,28 @@ Bot behaviour still to build, in order.
     long-range skill and its follow-ups, then goes right up (`attacks_for`; 4 s wait for one pulled out of its pack); no slow attack that is ready again at
     once (`is_filler`: Smite) unless there is no way there, it flies or it stands aside from an area attack. `cast` lines have `distance`.
     Live checks: Chanter fights with long-range skills only down to the Templars' share; deaths per hour of Chanters and Assassins; `cast refused` TooFar.
-68. **`\\lead`**, whispered to a bot that leads: hands the lead of its group or alliance to the player who asks, if they are in it (`bot/commands.rs`).
-    Built (unit-tested, NOT live-tested). Live check: `passing the lead`, then `group` with `leader=false`, and the bots follow the player.
+69. **`\\lead`**, whispered to a bot that leads: hands the lead of its group or alliance to the player who asks, if they are in it (`bot/commands.rs`).
+    Built (unit-tested). Live once (2026-12-27): the lead was passed, but the player led for 9 s only. Live check: the bots follow the player.
+70. **Bug hunt, second** (logs/aion-bots-20261227-164509.log, 107 bots, 7 h, 782 deaths; times are upper bounds and overlap). Built (unit/data-tested, NOT live-tested):
+    1. **Binding** (about 105 deaths, 24 bots; 600 alone 20): the walk to the obelisk is refused when too dangerous, may take a flight, and a death on it ends the
+       plan and leaves that obelisk alone for an hour.
+    2. **Drivers** lost the lead on trips over several maps and at an instance's door (1931, 4523: 24 h of driving, never finished). Nearer counts per map, waiting
+       doesn't count (at most 10 min a turn), no wait for the group during a rally.
+    3. **[Group] quests** of the open world want two others within 100 m (`Bot::company`), for 3 min after they were; else other quests. Those in instances gather at the door.
+    4. **No path to the leader**: four looks in 30 s, then own quests for 5 min, near the group too (it was one look, then off by flight and back).
+    5. **Quests**: monsters whose counter is full are left (14013); a zone counts as visited on arrival (24024, 24015); no talk that sets the quest back (24015); its last totem;
+       kills that don't count are noticed despite loot; nodes that need a tool we don't have (28819); Java quests no NPC starts aren't travelled for (1847).
+    6. **Broker**: listings are kept in `broker-listings.txt` between runs; 15 places instead of 10 (the last 5 cost 4 %, not 2 %).
+    7. **Merchants**: errands walk the last stretch straight as quests do (203108: 61 trips, no sale); one not reached in time, or whose way killed us, is left for another.
+    8. **Dangerous ways** of quests: held 5, 10, 20, 40, then 60 min; a level-up ends it.
+    9. **Aether nodes**: one sum for up, gathering and down (223 flights in vain). At skill 1 most of 1301's nodes take more than 60 s of flight time: skipped.
+    10. **The Eye of Reshanta** is a shell of flame that kills whoever crosses it (5 deaths): flights go round it, or through the hole at the top (`through_core`).
+    11. **Reshanta's upper islands**: to a transport down on another island first; no way found for 5 min, whatever the hops between: Return.
+    12. **Diseased**: no heals or HP potions, for us or others.
+    Live checks: `died on the way to the obelisk`; 1931, 4523 and 14013 handed in; `entering the instance`; `who of the party is with us`; `still no way to the group`;
+    `going to sell` to 203108 followed by a sale; `loaded broker listings` after the second start, listings above 10; `to a teleport or flight transport on another island`;
+    no `died, nothing hit us lately` near the Eye.
+    Open: `MAX_TURN` still ends a turn after 10 min of walking, trips of 1931 and 4523 may take longer. Buying an Essencetapper (169405200, Pernon) for 28819 and the like.
+    Merchants are chosen as the crow flies; trips to them don't hop islands. The shells round Reshanta's two start areas kill the other race; walks don't check any of them.
+    584 probably drowned twice (navmesh over water). Ranger 590 has no bow. 1003 at steps 8-10; 18208, 28208 and 24030 need one more kill than we do.
+    15 stuck campaign quests (14024, 24014, 24052) need a GM.

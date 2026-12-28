@@ -27,7 +27,8 @@
 //! settle icon at login (SM_BROKER_SERVICE 5): that sends a bot to the broker, and what comes
 //! back unsold goes to a merchant.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,12 +45,14 @@ use super::gear::{choose, gear_budget, kinah_reserve, GearOffer};
 use super::{within_reach, Bot, Goal, State, FLIGHT_OVERHEAD, NPC_REACH, RUN_SPEED};
 use crate::quests::Location;
 
-/// Listings at most (the fee doubles past 10; the server allows 15).
-const MAX_LISTINGS: usize = 10;
+/// Listings at most (`BrokerService.registerItem`).
+const MAX_LISTINGS: usize = 15;
 /// What a merchant pays, in percent of an item's price (`gameserver.prices.vendor.sellmod`).
 const MERCHANT_PERCENT: u64 = 20;
-/// The broker's fee, in percent of the listing (4 past 10 listings: we stay at 10).
+/// The broker's fee, in percent of the listing: for the first `CHEAP_LISTINGS`, and for the rest.
 const FEE_PERCENT: u64 = 2;
+const FEE_PERCENT_MORE: u64 = 4;
+const CHEAP_LISTINGS: usize = 10;
 /// Price under the cheapest listing of the same item, in percent.
 const UNDERCUT_PERCENT: u64 = 95;
 /// Visits at most this often, and the buy check this often.
@@ -92,6 +95,51 @@ const CHECK_EVERY: Duration = Duration::from_secs(30);
 
 /// Listings our bots are about to buy: listing id → who (character name), since when.
 static CLAIMS: LazyLock<Mutex<HashMap<u32, (String, Instant)>>> = LazyLock::new(Mutex::default);
+
+/// Our bots' listings as last seen at the broker, by character name. Kept in a file between runs:
+/// the server tells them only at a broker (2026-12-28: 51 far trips right after login, every one with
+/// all places taken).
+static LISTINGS: LazyLock<Mutex<BTreeMap<String, Vec<OwnListing>>>> = LazyLock::new(Mutex::default);
+
+/// One line per character: its name, then `id:item:price:count:days left` for each listing.
+fn listings_to_text(all: &BTreeMap<String, Vec<OwnListing>>) -> String {
+    let one = |l: &OwnListing| format!(" {}:{}:{}:{}:{}", l.id, l.item_id, l.total_price, l.count, l.days_left);
+    all.iter().map(|(name, own)| format!("{name}{}\n", own.iter().map(one).collect::<String>())).collect()
+}
+
+/// A line that doesn't read is left out: that bot looks for itself, as without the file.
+fn listings_from_text(text: &str) -> BTreeMap<String, Vec<OwnListing>> {
+    let one = |s: &str| {
+        let mut n = s.split(':').map(|v| v.parse::<u64>().ok());
+        let mut next = || n.next().flatten();
+        Some(OwnListing { id: next()? as u32, item_id: next()? as u32, total_price: next()?, count: next()?, days_left: next()? as u8 })
+    };
+    let line = |l: &str| {
+        let mut words = l.split_whitespace();
+        Some((words.next()?.to_string(), words.map(one).collect::<Option<Vec<_>>>()?))
+    };
+    text.lines().filter_map(line).collect()
+}
+
+/// How many characters' listings the file has.
+pub(crate) fn load_listings(path: &Path) -> usize {
+    let Ok(text) = std::fs::read_to_string(path) else { return 0 };
+    let all = listings_from_text(&text);
+    let n = all.len();
+    *LISTINGS.lock().unwrap() = all;
+    n
+}
+
+pub(crate) fn save_listings(path: &Path) -> std::io::Result<()> {
+    let text = listings_to_text(&LISTINGS.lock().unwrap());
+    if text.is_empty() {
+        return Ok(());
+    }
+    // (written whole, then renamed, like the ledger)
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Broker {
@@ -198,7 +246,7 @@ pub(super) struct MarketPlan {
     last_buy_check: Option<Instant>,
     /// Slots far behind the broker had nothing suitable for: when we looked.
     lacks: HashMap<u64, Instant>,
-    /// Our listings when we last looked.
+    /// Our listings when we last looked, in this run or an earlier one (`LISTINGS`).
     own: Vec<OwnListing>,
     /// We have looked (`own` is empty before that too).
     own_known: bool,
@@ -237,14 +285,24 @@ impl MarketPlan {
 
     pub(super) fn new(test: bool, price_factor: f32, relist_hours: u32, relist_percent: u32, name: String) -> Self {
         let first_look = Some(Instant::now() + first_look_after(&name));
-        Self { test, price_factor, relist_hours, relist_percent, name, first_look, ..Default::default() }
+        let seen = LISTINGS.lock().unwrap().get(&name).cloned();
+        let (own_known, own) = (seen.is_some(), seen.unwrap_or_default());
+        Self { test, price_factor, relist_hours, relist_percent, name, first_look, own, own_known, ..Default::default() }
     }
 
-    /// Whether a listing of ours has been up `--broker-relist-hours`: by our own clock when we
-    /// listed it this run, else by the server's whole days left (so at least that old).
+    /// Our listings changed: for the next run.
+    fn keep_listings(&self) {
+        LISTINGS.lock().unwrap().insert(self.name.clone(), self.own.clone());
+    }
+
+    /// The fee for one more listing, in percent.
+    fn fee_percent(&self) -> u64 {
+        if self.own.len() < CHEAP_LISTINGS { FEE_PERCENT } else { FEE_PERCENT_MORE }
+    }
+
     /// How many more listings the broker takes from us; all of them while we don't know: before the
     /// first visit, or with something sold or expired. (2026-12-27: 1,006 visits in four runs set out
-    /// with a lot to list and all ten places taken.)
+    /// with a lot to list and all places taken.)
     pub(super) fn free_listings(&self) -> usize {
         if !self.own_known || self.settle_waiting {
             return MAX_LISTINGS;
@@ -257,6 +315,8 @@ impl MarketPlan {
         self.pending = None;
     }
 
+    /// Whether a listing of ours has been up `--broker-relist-hours`: by our own clock when we
+    /// listed it this run, else by the server's whole days left (so at least that old).
     fn relist_due(&self, l: &OwnListing) -> bool {
         self.relist_hours > 0
             && (self.listed_at.get(&l.id).is_some_and(|t| t.elapsed() >= Duration::from_secs(self.relist_hours as u64 * 3600))
@@ -279,15 +339,15 @@ pub(super) fn broker_worthy(t: &ItemTemplate, own_buffs: &[Buff]) -> bool {
 }
 
 /// Price per piece for a listing: under the cheapest one listed (`low`, 0 = none), else the
-/// item's price × `factor`. `None` when that, less the broker's fee, isn't more than a merchant
+/// item's price × `factor`. `None` when that, less the broker's `fee` (percent), isn't more than a merchant
 /// pays (`MERCHANT_PERCENT` of the item's price): selling there is better. An item taken back
 /// to be listed cheaper costs at most `relist`. `ours`: the cheapest one is our own, no need to go
 /// under it.
-fn price_for(low: u64, npc_price: u64, factor: f32, relist: Option<u64>, ours: bool) -> Option<u64> {
+fn price_for(low: u64, npc_price: u64, factor: f32, relist: Option<u64>, ours: bool, fee: u64) -> Option<u64> {
     let mut price = if low > 0 { if ours { low } else { low * UNDERCUT_PERCENT / 100 } } else { (npc_price as f64 * factor as f64) as u64 };
     price = price.min(relist.unwrap_or(u64::MAX));
     let merchant = npc_price * MERCHANT_PERCENT / 100;
-    (price > 0 && price - price * FEE_PERCENT / 100 > merchant).then_some(price)
+    (price > 0 && price - price * fee / 100 > merchant).then_some(price)
 }
 
 /// Listings last this many days; a new one shows one less (whole days left).
@@ -817,6 +877,9 @@ impl Bot<'_> {
         } else {
             self.broker_failed();
         }
+        if self.market.own_known {
+            self.market.keep_listings();
+        }
         self.market.last_visit = Some(Instant::now());
         self.state = State::Idle { until: Instant::now() + Duration::from_millis(700) };
         Ok(())
@@ -1005,14 +1068,15 @@ impl Bot<'_> {
         let Some(&(item_id, count)) = self.world.inventory.get(&object_id) else { return self.market_next(s) };
         let npc_price = self.brain.as_ref().and_then(|b| b.data().items.get(item_id)).map_or(0, |t| t.price);
         let relist = self.market.relist_price.get(&item_id).copied();
+        let percent = self.market.fee_percent();
         let ours = self.market.own.iter().any(|l| l.item_id == item_id && l.total_price / l.count.max(1) == low);
-        let Some(unit) = price_for(low, npc_price, self.market.price_factor, relist, ours) else {
+        let Some(unit) = price_for(low, npc_price, self.market.price_factor, relist, ours, percent) else {
             info!(item = item_id, low, npc_price, "not worth the broker: for the merchant");
             self.market.merchant_only.insert(item_id);
             return self.market_next(s);
         };
-        // 2 % fee, at least 10 (the server may add a tax on top)
-        let fee = (unit * count * FEE_PERCENT / 100).max(10);
+        // at least 10 (the server may add a tax on top)
+        let fee = (unit * count * percent / 100).max(10);
         if self.kinah_now() < fee * 2 {
             debug!(fee, kinah = self.kinah_now(), "no kinah for the broker fee");
             self.market.visit.no_more_listing = true;
@@ -1080,19 +1144,54 @@ mod tests {
     #[test]
     fn prices() {
         // under the cheapest listing
-        assert_eq!(price_for(1000, 100, 3.0, None, false), Some(950));
-        assert_eq!(price_for(1000, 100, 3.0, None, true), Some(1000), "our own");
+        assert_eq!(price_for(1000, 100, 3.0, None, false, 2), Some(950));
+        assert_eq!(price_for(1000, 100, 3.0, None, true, 2), Some(1000), "our own");
         // taken back to be listed cheaper: at most that, and to the merchant once it is too little
-        assert_eq!(price_for(1000, 100, 3.0, Some(400), false), Some(400));
-        assert_eq!(price_for(0, 100, 3.0, Some(20), false), None);
+        assert_eq!(price_for(1000, 100, 3.0, Some(400), false, 2), Some(400));
+        assert_eq!(price_for(0, 100, 3.0, Some(20), false, 2), None);
         // nobody lists it: the item's price × factor
-        assert_eq!(price_for(0, 100, 3.0, None, false), Some(300));
-        assert_eq!(price_for(0, 100, 0.5, None, false), Some(50));
+        assert_eq!(price_for(0, 100, 3.0, None, false, 2), Some(300));
+        assert_eq!(price_for(0, 100, 0.5, None, false, 2), Some(50));
         // a merchant pays a fifth of the price: under that, or just over it before the fee, he gets it
-        assert_eq!(price_for(90, 100, 3.0, None, false), Some(85));
-        assert_eq!(price_for(21, 100, 3.0, None, false), None);
-        assert_eq!(price_for(0, 100, 0.2, None, false), None);
-        assert_eq!(price_for(0, 0, 3.0, None, false), None);
+        assert_eq!(price_for(90, 100, 3.0, None, false, 2), Some(85));
+        assert_eq!(price_for(21, 100, 3.0, None, false, 2), None);
+        assert_eq!(price_for(0, 100, 0.2, None, false, 2), None);
+        assert_eq!(price_for(0, 0, 3.0, None, false, 2), None);
+    }
+
+    #[test]
+    fn listings_outlast_a_run() {
+        let l = |id| OwnListing { id, item_id: 2, total_price: 3_000_000_000_000, count: 4, days_left: 5 };
+        let name = "Botlistingtest".to_string();
+        let new = || MarketPlan::new(false, 3.0, 0, 75, name.clone());
+        // nothing stored: all places may be free
+        let mut m = new();
+        assert!(!m.own_known && m.free_listings() == 15);
+        m.own = (0..11).map(l).collect();
+        m.own_known = true;
+        m.keep_listings();
+        let m = new();
+        assert!(m.own_known && m.free_listings() == 4);
+        // something sold: how many places that frees is seen at the broker
+        assert_eq!(MarketPlan { settle_waiting: true, ..new() }.free_listings(), 15);
+        // as text, with one that has none listed and a line that doesn't read
+        let all = BTreeMap::from([("Bota".to_string(), vec![l(1), l(2)]), ("Botb".to_string(), Vec::new())]);
+        let text = listings_to_text(&all);
+        assert_eq!(text, "Bota 1:2:3000000000000:4:5 2:2:3000000000000:4:5\nBotb\n");
+        assert_eq!(listings_from_text(&format!("{text}Botc 1:x\n\n")), all);
+    }
+
+    #[test]
+    fn the_last_listings_cost_more() {
+        let l = |id| OwnListing { id, item_id: 2, total_price: 100, count: 1, days_left: 7 };
+        let mut m = MarketPlan::new(false, 3.0, 0, 75, String::new());
+        m.own = (0..9).map(l).collect();
+        assert_eq!(m.fee_percent(), 2);
+        m.own.push(l(9));
+        assert_eq!(m.fee_percent(), 4);
+        // just worth it for 2 %, not for 4
+        assert_eq!(price_for(2070, 10_000, 3.0, None, true, 2), Some(2070));
+        assert_eq!(price_for(2070, 10_000, 3.0, None, true, 4), None);
     }
 
     #[test]

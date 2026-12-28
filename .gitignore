@@ -6,6 +6,7 @@
 /scratch/
 /maps/
 /xp-ledger.txt
+/broker-listings.txt
 /ghidra_project/
 # local to one machine
 /local.mk

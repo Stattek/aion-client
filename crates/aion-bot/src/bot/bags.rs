@@ -609,6 +609,9 @@ impl Bot<'_> {
         let Some((m, _)) = self.bags.pending else { return };
         if self.bags.trip_death(map, Instant::now()) {
             info!(npc = m.npc, map, free = self.free_slots(), "the way to the merchant keeps killing us: throwing away instead");
+        } else if self.merchants().iter().any(|o| o.npc != m.npc) {
+            // (the only one stays: with none left gear would be thrown away)
+            self.merchant_failed();
         }
     }
 
@@ -656,8 +659,10 @@ impl Bot<'_> {
     pub(super) fn bag_step(&mut self, s: &Session) -> Result<bool, ClientError> {
         let free = if self.server_full() { 0 } else { self.free_slots() };
         let test = std::mem::take(&mut self.bags.test);
-        if self.bags.pending.is_some_and(|(_, since)| since.elapsed() > PLAN_FOR) {
-            self.bags.pending = None;
+        if let Some((m, _)) = self.bags.pending.filter(|(_, since)| since.elapsed() > PLAN_FOR) {
+            // (2026-12-28: 61 trips to 203108, none got there, and each next one went to them again)
+            info!(npc = m.npc, "the way to the merchant took too long: looking for another");
+            self.merchant_failed();
         }
         let on_quest = self.on_quest();
         // (sales that free nothing: no new plan until throwing away resets the count, TODO 34.3)

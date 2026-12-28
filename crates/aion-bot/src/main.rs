@@ -240,6 +240,9 @@ pub struct Args {
     /// Where the time quests took is kept between runs (`--quests fastest` estimates with it).
     #[arg(long, default_value = "xp-ledger.txt")]
     pub xp_ledger: std::path::PathBuf,
+    /// Where the bots' broker listings are kept between runs (the server tells them only at a broker).
+    #[arg(long, default_value = "broker-listings.txt")]
+    pub broker_listings: std::path::PathBuf,
     /// Seconds between status lines.
     #[arg(long, default_value_t = 30)]
     pub report_every: u64,
@@ -335,6 +338,11 @@ async fn main() -> anyhow::Result<()> {
         info!(quests = known, file = %args.xp_ledger.display(), "loaded measured quest times");
     }
 
+    let known = bot::load_listings(&args.broker_listings);
+    if known > 0 {
+        info!(characters = known, file = %args.broker_listings.display(), "loaded broker listings");
+    }
+
     spawn_memory_watchdog(args.max_rss_mb);
     let api = match &args.api {
         Some(addr) => {
@@ -363,7 +371,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let reporter = {
-        let (stats, every, ledger) = (stats.clone(), args.report_every, args.xp_ledger.clone());
+        let (stats, every, ledger, listings) = (stats.clone(), args.report_every, args.xp_ledger.clone(), args.broker_listings.clone());
         tokio::spawn(async move {
             let mut t = tokio::time::interval(Duration::from_secs(every.max(1)));
             t.tick().await;
@@ -372,6 +380,9 @@ async fn main() -> anyhow::Result<()> {
                 info!("{}", stats.summary());
                 if let Err(e) = xp::save_ledger(&ledger) {
                     tracing::warn!(file = %ledger.display(), "saving quest times: {e}");
+                }
+                if let Err(e) = bot::save_listings(&listings) {
+                    tracing::warn!(file = %listings.display(), "saving broker listings: {e}");
                 }
             }
         })
@@ -400,6 +411,9 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Err(e) = xp::save_ledger(&args.xp_ledger) {
         tracing::warn!(file = %args.xp_ledger.display(), "saving quest times: {e}");
+    }
+    if let Err(e) = bot::save_listings(&args.broker_listings) {
+        tracing::warn!(file = %args.broker_listings.display(), "saving broker listings: {e}");
     }
     info!("final: {}", stats.summary());
     Ok(())

@@ -27,6 +27,7 @@ use crafting::CraftPlan;
 use gathering::{GatherPlan, TrainStage};
 use gear::GearPlan;
 use market::{MarketPlan, MarketStage};
+pub(crate) use market::{load_listings, save_listings};
 use stigma::StigmaPlan;
 use group::{GroupPlan, GroupTurn};
 use instance::{InstancePlan, Rally};
@@ -76,8 +77,10 @@ use crate::{Args, Behavior, ClassChoice, RaceChoice};
 
 /// How often our gear is weighed against the gear quests' rewards.
 const GEAR_SYNC: Duration = Duration::from_secs(15);
-/// A quest whose way is too dangerous is looked at again after this long.
+/// A quest whose way is too dangerous is looked at again after this long, twice as long after each
+/// further refusal at the same level, at most `WAY_HOLD_MOST` (`way_hold`).
 const WAY_HOLD: Duration = Duration::from_secs(5 * 60);
+const WAY_HOLD_MOST: Duration = Duration::from_secs(60 * 60);
 const MISSION_HOLD: Duration = Duration::from_secs(45 * 60);
 const MAP_LOAD: Duration = Duration::from_secs(3);
 const HUNT_RADIUS: f32 = 30.0;
@@ -350,8 +353,9 @@ const SPOT_MEMORY: Duration = Duration::from_secs(300);
 const RIDES_IN_VAIN: usize = 2;
 const RIDE_SAME: f32 = 60.0;
 const BAD_FLIGHT_FOR: Duration = Duration::from_secs(20 * 60);
-/// `STR_GATHER_INCORRECT_SKILL`, `STR_GATHER_LEARN_SKILL`, `STR_GATHER_OUT_OF_SKILL_POINT`.
-const GATHER_REFUSALS: [u32; 3] = [1330066, 1330054, 1330001];
+/// `STR_GATHER_INCORRECT_SKILL`, `STR_GATHER_LEARN_SKILL`, `STR_GATHER_OUT_OF_SKILL_POINT`, and
+/// `STR_MSG_CANT_GATHERING_B_ITEM_CHECK`: an item the node needs that we don't have (quest 28819, 2026-12-28).
+const GATHER_REFUSALS: [u32; 4] = [1330066, 1330054, 1330001, 1400376];
 /// `STR_MSG_NOT_ENOUGH_MONEY` (`TradeService.buyFromShop`; not the stigma one, 1300413).
 const MSG_BUY_NOT_ENOUGH_KINAH: u32 = 1300759;
 
@@ -730,9 +734,14 @@ impl Goal {
     }
 
     /// Walks that are given up when the way is too dangerous (`danger`): the quests', to the group.
-    /// Errands ask beforehand.
+    /// Errands ask beforehand, but for binding.
     fn waits_for_safety(&self) -> bool {
-        self.detour_quest().is_some() || matches!(self, Goal::Follow | Goal::Rally | Goal::Hop { .. } | Goal::Flight { .. } | Goal::Buy { .. } | Goal::TakeOff { .. })
+        self.detour_quest().is_some() || matches!(self, Goal::Follow | Goal::Rally | Goal::Hop { .. } | Goal::Flight { .. } | Goal::Buy { .. } | Goal::TakeOff { .. } | Goal::Bind { .. })
+    }
+
+    /// A walk to an NPC for an errand: with no path a flight may do, and the last bit straight.
+    fn errand_npc(&self) -> bool {
+        matches!(self, Goal::Sell { .. } | Goal::Broker { .. } | Goal::Warehouse { .. } | Goal::Train { .. } | Goal::Buy { .. } | Goal::Bind { .. } | Goal::SoulHeal { .. })
     }
 
     /// Goals that take us somewhere else: when none finds a path for long, we are trapped
@@ -921,6 +930,11 @@ struct Bot<'a> {
     bad_flights: HashMap<(u32, u32), Instant>,
     /// Where the ride we walk to should take us, and the rides taken: (NPC, location, towards, when).
     ride_to: Option<Position>,
+    /// The zone of a quest we are walking to (`Task::Visit`).
+    visiting: Option<(u32, String)>,
+    /// Quests whose way was too dangerous: how often at this level (`way_hold`).
+    way_refusals: HashMap<u32, u32>,
+    way_refusals_level: u32,
     rides: Vec<(u32, u32, Position, Instant)>,
     /// The monster we are leading somewhere (`lure`).
     lure: Option<lure::Lured>,
@@ -1140,6 +1154,9 @@ async fn play(
         cant_gather: Default::default(),
         bad_flights: HashMap::new(),
         ride_to: None,
+        visiting: None,
+        way_refusals: HashMap::new(),
+        way_refusals_level: 0,
         rides: Vec::new(),
         lure: None,
         leaps_done: Vec::new(),
@@ -2706,7 +2723,9 @@ impl Bot<'_> {
                     }
                     // the goal stands on a bit of navmesh cut off from the rest (stairs or a ramp
                     // the builder missed): walk to the nearest reachable point, then straight on
-                    if goal.detour_quest().is_some() {
+                    // (errands too: a flight is taken where only the last bit is missing, `flight_detour`;
+                    // without this they landed next to merchant 203108 and flew back, 2026-12-28)
+                    if goal.detour_quest().is_some() || goal.errand_npc() {
                         if let Some(route) = last_stretch(&nav, from, to).filter(|r| !self.route_blocked(from, r)) {
                             stretch = Some((route, "no path: walking the last stretch straight"));
                         } else if let Some(route) = first_stretch(&nav, from, to).filter(|r| !self.route_blocked(from, r)) {
@@ -2721,8 +2740,8 @@ impl Bot<'_> {
                 // (with no path at all also behind a bot and for errands: Eltnen's town is only
                 // joined to the land outside by flights (its lift goes to the Abyss gate);
                 // 2026-12-22: 186 "no path" lines following between the two)
-                let cut_off = raw.is_none()
-                    && matches!(goal, Goal::Follow | Goal::Sell { .. } | Goal::Broker { .. } | Goal::Warehouse { .. } | Goal::Train { .. } | Goal::Buy { .. } | Goal::Bind { .. } | Goal::SoulHeal { .. });
+                // (to an obelisk also where it is only quicker: those walks lead past what killed us)
+                let cut_off = (raw.is_none() && (matches!(goal, Goal::Follow) || goal.errand_npc())) || matches!(goal, Goal::Bind { .. });
                 // (a follower far behind its group too, where that is quicker: TODO 40)
                 let catching_up = matches!(goal, Goal::Follow | Goal::Rally) && self.far_behind();
                 let detour = goal.detour_quest().or_else(|| (cut_off || catching_up || (matches!(goal, Goal::Follow) && self.player_led())).then_some(0));
@@ -2974,7 +2993,9 @@ impl Bot<'_> {
                 }
                 self.died_on_job();
                 self.died_on_sale_trip();
-                self.bind.died(self.world.world_id, self.world.position);
+                if let Some(npc) = self.bind.died(self.world.world_id, self.world.position) {
+                    info!(npc, "died on the way to the obelisk: leaving it alone for a while");
+                }
                 self.dares.died(self.world.world_id, self.world.position, Instant::now());
                 self.soul_heal.died();
                 self.state = State::Dead { since: Instant::now(), revive_sent: None, res_taken: None };
@@ -3006,7 +3027,7 @@ impl Bot<'_> {
                         info!(player = id, "killed the player we fought");
                     }
                     self.pace_kill(id);
-                    self.watch_kill();
+                    self.watch_kill(id);
                 }
                 // (else we are on to something else already)
                 if current {
@@ -3330,7 +3351,7 @@ impl Bot<'_> {
                 // getting something done: not trapped (a quest dropped or given up is no way out:
                 // 529 on 2026-11-27 lost its "landed" clock to a work order it let go)
                 if q.status != quest_status::NONE {
-                    self.trap.cleared();
+                    self.trap.progress();
                 }
                 Stats::inc(&self.stats.quest_updates);
                 self.pace_quest(q.quest_id, q.status, before.is_none());
@@ -3421,10 +3442,20 @@ impl Bot<'_> {
 
     /// Counts a kill made for a quest kill task; shelves the quest after `USELESS_KILLS` kills
     /// that changed nothing.
-    fn watch_kill(&mut self) {
-        let Some(Task::Kill { quest, .. }) = self.quest_task else { return };
+    fn watch_kill(&mut self, id: u32) {
+        let Some(Task::Kill { quest, npcs }) = &self.quest_task else { return };
+        let quest = *quest;
+        // (something else that attacked us on the way says nothing)
+        if !self.world.npcs.get(&id).is_some_and(|n| npcs.contains(&n.info.template_id)) {
+            return;
+        }
+        // kills the quest counts itself, no item to drop: loot is no progress (14013, 2026-12-28)
+        let counts_only = self.brain.as_ref().is_some_and(|b| {
+            let monsters = b.quest_monsters(quest);
+            npcs.iter().all(|n| monsters.contains(n)) && !b.data().quests.get(quest).is_some_and(|t| t.drops.iter().any(|d| npcs.contains(&d.npc)))
+        });
         let state = self.world.quest(quest).map(|q| (q.status, q.vars)).unwrap_or_default();
-        let inv = self.inventory_total();
+        let inv = if counts_only { 0 } else { self.inventory_total() };
         match &mut self.kill_watch {
             Some((q, st, i, n)) if *q == quest && *st == state && *i == inv => {
                 *n += 1;
@@ -3608,6 +3639,7 @@ impl Bot<'_> {
         self.dares.refused = false;
         self.no_way_there = false;
         self.way_shut = None;
+        self.visiting = None;
         if self.quest_task.as_ref() != Some(&task) {
             info!(quest = task.quest(), name = brain.name(task.quest()), ?task, "quest task");
         }
@@ -3835,12 +3867,16 @@ impl Bot<'_> {
                 }
             }
             Task::Visit { quest, zone, at } => {
-                brain.visited(&self.world, quest, &zone);
                 let at = brain.data().quests.zones.get(&zone).and_then(|z| self.zone_ground(z)).unwrap_or(at);
                 self.move_to(s, at, 0.0, Goal::Reach { quest, npc: None })?;
                 if !self.on_the_way() {
+                    // (no way there: another zone next time)
+                    if !self.dares.refused {
+                        brain.visited(&self.world, quest, &zone);
+                    }
                     return Ok(false);
                 }
+                self.visiting = Some((quest, zone));
             }
             Task::CastSkill { quest, skill, npcs } => {
                 brain.skill_cast(&self.world, quest, skill);
@@ -4528,6 +4564,12 @@ impl Bot<'_> {
                         }
                         Goal::Reach { quest, npc } => {
                             self.visited_spots.push((self.world.position, now));
+                            // (only now: a fight or a death on the way left the zone unseen for good, 24024)
+                            if let Some((_, zone)) = self.visiting.take_if(|(q, _)| *q == quest && npc.is_none()) {
+                                if let Some(b) = self.brain.as_mut() {
+                                    b.visited(&self.world, quest, &zone);
+                                }
+                            }
                             if let Some(npc) = npc {
                                 let visible = self.world.nearest_with_template(&[npc], 150.0, &|n| !n.dead).is_some();
                                 if !visible {
@@ -5054,6 +5096,13 @@ impl Bot<'_> {
                 brain.more_helpers(self.helpers_near(self.world.position));
                 let mut started = false;
                 let mut tasks = 0;
+                // (stronger now: the ways that were too dangerous are looked at again)
+                if self.way_refusals_level != self.world.stats.level as u32 {
+                    self.way_refusals_level = self.world.stats.level as u32;
+                    for (quest, _) in self.way_refusals.drain() {
+                        brain.end_hold(quest);
+                    }
+                }
                 for _ in 0..3 {
                     let Some(task) = brain.next_task(&self.world) else { break };
                     tasks += 1;
@@ -5074,7 +5123,11 @@ impl Bot<'_> {
                         // (no failure: again later, or when somebody comes along)
                         // (a mission: when more of the group are with us)
                         Ok(false) if self.dares.refused && brain.is_campaign(quest) => brain.hold_for_group(quest, self.helpers_near(self.world.position), MISSION_HOLD),
-                        Ok(false) if self.dares.refused && quest != 0 => brain.hold(quest, "the way there is too dangerous", WAY_HOLD),
+                        Ok(false) if self.dares.refused && quest != 0 => {
+                            let n = self.way_refusals.entry(quest).or_default();
+                            *n += 1;
+                            brain.hold(quest, "the way there is too dangerous", way_hold(*n));
+                        }
                         Ok(false) => brain.failed(quest, if no_way { crate::quests::UNREACHABLE } else { "no target" }),
                         Err(e) => {
                             self.brain = Some(brain);
@@ -5229,6 +5282,11 @@ fn leap_key(leap: &Leap) -> [i32; 6] {
 
 /// Of several portals to the same map, at most this many are looked at for a walk to them.
 const WAYS_TRIED: usize = 4;
+
+/// How long a quest is left alone after its way was too dangerous for the `n`th time at this level.
+fn way_hold(n: u32) -> Duration {
+    (WAY_HOLD * 2u32.pow(n.saturating_sub(1).min(8))).min(WAY_HOLD_MOST)
+}
 
 /// Whether a ride that gets us to the goal at `cost` (m) beats going there from here: a `walk`, or none but a
 /// `stretch` of it straight. From the ride's end it may go `straight` too: then it has to beat ours, or we ride
@@ -5583,6 +5641,18 @@ fn trim_path(from: Position, mut corners: Vec<Position>, short: f32) -> Vec<Posi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dangerous_ways_wait_longer() {
+        let mins = |n| way_hold(n).as_secs() / 60;
+        assert_eq!([mins(1), mins(2), mins(3), mins(4), mins(5), mins(40)], [5, 10, 20, 40, 60, 60]);
+    }
+
+    #[test]
+    fn errands_and_binding() {
+        assert!(Goal::Sell { object_id: 0 }.errand_npc() && !Goal::Follow.errand_npc());
+        assert!(Goal::Bind { object_id: 0 }.waits_for_safety() && !Goal::Sell { object_id: 0 }.waits_for_safety());
+    }
 
     /// Against `nav/120010000.nav`: Therf (quest 2945) in Pandaemonium's walled training ground,
     /// which the navmesh doesn't join to the city (seen 2026-11-15: every Asmodian shelved 2945).
