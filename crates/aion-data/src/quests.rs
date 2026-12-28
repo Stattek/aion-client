@@ -196,6 +196,9 @@ pub struct QuestScript {
     /// `defaultOnKillEvent(env, npcs, from, to, var)` (2947: the arena's 10 kills in var 4, while
     /// var 0 stays 5 until Garm is told). All at their value: the kills are done.
     pub kill_counters: Vec<(u8, u8)>,
+    /// `(var index, NPCs)`: whose kills each of the `kill_counters` counts (14013: 210126 in var 1,
+    /// 210200 and 210201 in var 2). An NPC the handler doesn't name there is in none.
+    pub counter_kills: Vec<(u8, Vec<u32>)>,
     /// With `kill_counters`: the kills that end the quest or its step once those are done, and the
     /// var 0 range they count at (`None`: any). 14013's last monster (`(env, npc, 0, true, 3)`) was
     /// never hunted, only killed by chance.
@@ -204,6 +207,10 @@ pub struct QuestScript {
     /// var other than 0 (2947: Garm at var 4 == 10, the arena's kills): who to tell once a
     /// `kill_counters` count is full.
     pub counter_npcs: Vec<(u32, u8, u8)>,
+    /// `(npc, step)`: the handler sets quest var 0 to that step on a button of the NPC whatever step the
+    /// quest is at (24015: Taora's `SELECT1_1_1` sets 1, with the totems at 2-4). Past it another talk
+    /// would only put the quest back.
+    pub step_resets: Vec<(u32, u8)>,
     /// NPCs with an at-distance event (walking close to them advances the quest).
     pub approach_npcs: Vec<u32>,
     /// Escort targets (`defaultStartFollowEvent`): an NPC follows the player to one of these and
@@ -598,6 +605,10 @@ pub struct QuestData {
     pub gather_skill: HashMap<u32, (u16, u16)>,
     /// Gatherable template → what else the server checks before a gathering starts.
     pub gather_limits: HashMap<u32, GatherLimits>,
+    /// Gatherable template → (item, how many) it can't be gathered without: `reqItem` with
+    /// `checkType` 2, used up by `eraseValue` a time (`GatherableController.getMaterials`). With
+    /// `checkType` 1 the item, worn, only changes what the node yields: not in here.
+    pub gather_items: HashMap<u32, (u32, u32)>,
     /// Item → NPCs that sell it for kinah (`npc_trade_list.xml` lists without an `npc_type`,
     /// contents in `goodslists/goodslists.xml`).
     pub sold_by: HashMap<u32, Vec<u32>>,
@@ -629,7 +640,7 @@ impl QuestData {
         for (id, spots) in gather {
             spawns.entry(id).or_default().extend(spots);
         }
-        let (gather_sources, gather_skill, gather_limits) = load_gather_sources(&static_data.join("gatherables/gatherable_templates.xml"))?;
+        let (gather_sources, gather_skill, gather_limits, gather_items) = load_gather_sources(&static_data.join("gatherables/gatherable_templates.xml"))?;
         let npcs = load_npcs(&static_data.join("npcs/npc_templates.xml"))?;
         let (mut sold_by, mut coin_sold_by) = load_shops(static_data)?;
         // a trade list alone makes no shop: the NPC must offer BUY (2026-11-27: broker 798056 has
@@ -648,6 +659,7 @@ impl QuestData {
             gather_sources,
             gather_skill,
             gather_limits,
+            gather_items,
             sold_by,
             coin_sold_by,
             crafted: load_crafted(&static_data.join("recipe/recipe_templates.xml"))?,
@@ -1218,6 +1230,38 @@ fn enter_vars(text: &str, number: impl Fn(&str) -> Vec<u32>) -> Vec<(u32, u8)> {
     out
 }
 
+/// See `QuestScript::step_resets` (`code`: the dialog's; `talk`: the quest's talk NPCs; `number`: what a
+/// constant stands for).
+fn step_resets(code: &str, talk: &BTreeSet<u32>, number: impl Fn(&str) -> Vec<u32>) -> Vec<(u32, u8)> {
+    static RE_SET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(setQuestVarById|setQuestVar)\(").unwrap());
+    static RE_ANY_VAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bvar\w*|getQuestVar").unwrap());
+    let mut out = Vec::new();
+    for call in guarded_calls(code, &RE_SET) {
+        let to = match (call.name, &call.args[..]) {
+            ("setQuestVar", [to]) | ("setQuestVarById", ["0", to]) => to.parse::<u8>(),
+            _ => continue,
+        };
+        let Ok(to) = to else { continue };
+        if call.conds.iter().any(|c| RE_ANY_VAR.is_match(c)) {
+            continue;
+        }
+        // the NPC named last before it
+        let npcs = RE_STEP_TOKEN
+            .captures_iter(&code[..call.start])
+            .filter_map(|c| c.get(1).or(c.get(2)))
+            .map(|t| number(t.as_str()).into_iter().filter(|n| talk.contains(n)).collect::<Vec<u32>>())
+            .filter(|npcs| !npcs.is_empty())
+            .last()
+            .unwrap_or_default();
+        for npc in npcs {
+            if !out.contains(&(npc, to)) {
+                out.push((npc, to));
+            }
+        }
+    }
+    out
+}
+
 /// See `QuestScript::item_buttons` (`code`: the dialog's; `talk`: the quest's talk NPCs; `number`: what a
 /// constant stands for).
 fn item_buttons(code: &str, talk: &BTreeSet<u32>, number: impl Fn(&str) -> Vec<u32>) -> Vec<(u32, u16, u32, Vec<u8>)> {
@@ -1411,8 +1455,8 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
             let npcs: Vec<u32> = c[1].split(|ch: char| !ch.is_alphanumeric() && ch != '_').filter(|t| !t.is_empty()).flat_map(|t| resolve(t, &consts, &arrays, &loops)).collect();
             let other_var = c.get(4).filter(|n| n.as_str() != "0");
             match (other_var, c[2].parse::<u8>()) {
-                (Some(_), _) if &c[3] == "true" => s.last_kills.push((npcs, None)),
-                (None, Ok(from)) => s.last_kills.push((npcs, Some((from, c[3].parse().unwrap_or(from.saturating_add(1)))))),
+                (Some(_), _) if &c[3] == "true" => s.last_kills.push((npcs.clone(), None)),
+                (None, Ok(from)) => s.last_kills.push((npcs.clone(), Some((from, c[3].parse().unwrap_or(from.saturating_add(1)))))),
                 _ => {}
             }
             if let Some(n) = other_var {
@@ -1423,6 +1467,10 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
                     match s.kill_counters.iter_mut().find(|(v, _)| *v == var) {
                         Some(e) => e.1 = e.1.max(to),
                         None => s.kill_counters.push((var, to)),
+                    }
+                    match s.counter_kills.iter_mut().find(|(v, _)| *v == var) {
+                        Some(e) => push_unique(&mut e.1, npcs.iter().copied()),
+                        None => s.counter_kills.push((var, npcs.clone())),
                     }
                 }
             }
@@ -1453,6 +1501,15 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
                 let to = if &c[3] == "<=" { hi.saturating_add(1) } else { hi };
                 if from < to && !s.kill_vars.contains(&(from, to)) {
                     s.kill_vars.push((from, to));
+                }
+            }
+            // the last kill, where it has a branch of its own right after such a range (24015: `if (var >= 2
+            // && var < 4) … else if (var == 4)` ends the quest; at 4 the bots had nothing left to hunt)
+            static RE_KILL_SET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(setStatus|setQuestVarById|setQuestVar)\(").unwrap());
+            for from in guarded_calls(body, &RE_KILL_SET).iter().flat_map(|call| var0_values(&call.conds)) {
+                let next = (from, from.saturating_add(1));
+                if s.kill_vars.iter().any(|&(_, to)| to == from) && !s.kill_vars.iter().any(|&(lo, to)| (lo..to).contains(&from)) {
+                    s.kill_vars.push(next);
                 }
             }
         }
@@ -1600,6 +1657,7 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
             s.button_vars = buttons.into_iter().map(|((n, b), v)| (n, b, v.into_iter().collect())).collect();
             s.npc_actions = actions.into_iter().collect();
             s.item_buttons = item_buttons(dialog_code, &talk, |t| resolve(t, &consts, &arrays, &loops));
+            s.step_resets = step_resets(dialog_code, &talk, |t| resolve(t, &consts, &arrays, &loops));
 
             // hand-in NPCs: the ones the REWARD branch names (from `== QuestStatus.REWARD` up to
             // the next status check; `setStatus(QuestStatus.REWARD)` in other branches isn't one)
@@ -1724,14 +1782,16 @@ fn load_shops(static_data: &Path) -> Result<(HashMap<u32, Vec<u32>>, HashMap<u32
     Ok((sold_by, coin_sold_by))
 }
 
-/// Item → gatherables it comes from, each gatherable's (skill, skill level), and its other limits.
+/// Item → gatherables it comes from, each gatherable's (skill, skill level), its other limits, and the
+/// item it can't be gathered without (`QuestData::gather_items`).
 #[allow(clippy::type_complexity)]
-fn load_gather_sources(path: &Path) -> Result<(HashMap<u32, Vec<u32>>, HashMap<u32, (u16, u16)>, HashMap<u32, GatherLimits>)> {
+fn load_gather_sources(path: &Path) -> Result<(HashMap<u32, Vec<u32>>, HashMap<u32, (u16, u16)>, HashMap<u32, GatherLimits>, HashMap<u32, (u32, u32)>)> {
     let text = read(path)?;
     let mut reader = Reader::from_str(&text);
     let mut sources: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut skills: HashMap<u32, (u16, u16)> = HashMap::new();
     let mut limits: HashMap<u32, GatherLimits> = HashMap::new();
+    let mut needs: HashMap<u32, (u32, u32)> = HashMap::new();
     let mut current = None;
     loop {
         match reader.read_event().map_err(|e| xml_error(path, e))? {
@@ -1746,6 +1806,9 @@ fn load_gather_sources(path: &Path) -> Result<(HashMap<u32, Vec<u32>>, HashMap<u
                     if let Some(g) = current {
                         let num = |name: &[u8]| attr(&e, name).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
                         limits.insert(g, GatherLimits { level: num(b"lvlLimit") as u8, req_item: num(b"reqItem") });
+                        if num(b"reqItem") != 0 && num(b"checkType") == 2 {
+                            needs.insert(g, (num(b"reqItem"), num(b"eraseValue")));
+                        }
                     }
                 }
                 b"material" => {
@@ -1758,7 +1821,7 @@ fn load_gather_sources(path: &Path) -> Result<(HashMap<u32, Vec<u32>>, HashMap<u
             _ => {}
         }
     }
-    Ok((sources, skills, limits))
+    Ok((sources, skills, limits, needs))
 }
 
 /// The server's `NpcRank`, in ordinal order.
@@ -2103,6 +2166,102 @@ public class _1002RequestoftheElim extends AbstractQuestHandler {
         let arrays = HashMap::from([("npcs".to_string(), vec![7, 8])]);
         let named = |t: &str| resolve(t, &HashMap::new(), &arrays, &HashMap::new());
         assert_eq!((named("npcs"), named("npcs[1]"), named("npcs[2]"), named("other[0]")), (vec![7, 8], vec![8], vec![], vec![]));
+    }
+
+    /// Whose kills each counter counts (14013).
+    #[test]
+    fn kills_by_counter() {
+        let s = handler(
+            94,
+            r#"
+	private final static int[] mob_ids = { 11, 12, 13, 14 };
+	public void register() {
+		for (int mob_id : mob_ids)
+			qe.registerQuestNpc(mob_id).addOnKillEvent(questId);
+	}
+	public boolean onKillEvent(QuestEnv env) {
+		int[] mobs = { 13, 14 };
+		if (targetId == 11)
+			return defaultOnKillEvent(env, 11, 0, 5, 1);
+		else if (targetId == 13 || targetId == 14)
+			return defaultOnKillEvent(env, mobs, 0, 7, 2);
+		else if (var1 == 5 && var2 == 7)
+			return defaultOnKillEvent(env, 12, 0, true, 3);
+		return false;
+	}"#,
+        );
+        assert_eq!(s.kill_npcs, vec![11, 12, 13, 14]);
+        assert_eq!(s.kill_counters, vec![(1, 5), (2, 7)]);
+        assert_eq!(s.counter_kills, vec![(1, vec![11]), (2, vec![13, 14])]);
+        assert_eq!(s.last_kills, vec![(vec![12], None)]);
+    }
+
+    /// 24015: a button that sets the step whatever it was, and the last kill in a branch of its own.
+    #[test]
+    fn steps_set_back_by_a_talk() {
+        let s = handler(
+            95,
+            r#"
+	public void register() {
+		qe.registerQuestNpc(101).addOnTalkEvent(questId);
+		qe.registerQuestNpc(102).addOnTalkEvent(questId);
+		qe.registerQuestNpc(700).addOnKillEvent(questId);
+	}
+	public boolean onKillEvent(QuestEnv env) {
+		int var = qs.getQuestVarById(0);
+		if (var >= 2 && var < 4) {
+			qs.setQuestVarById(0, var + 1);
+			return true;
+		} else if (var == 4) {
+			qs.setStatus(QuestStatus.REWARD);
+			return true;
+		} else if (var == 8) {
+			qs.setStatus(QuestStatus.REWARD);
+		}
+		return false;
+	}
+	public boolean onDialogEvent(QuestEnv env) {
+		switch (targetId) {
+			case 101:
+				switch (dialogActionId) {
+					case SELECT1_1_1:
+						qs.setQuestVarById(0, 1);
+						return true;
+				}
+			case 102:
+				switch (dialogActionId) {
+					case SETPRO2:
+						if (var == 1)
+							qs.setQuestVar(2);
+						qs.setQuestVarById(1, 3);
+						qs.setQuestVarById(0, var + 1);
+				}
+		}
+		return false;
+	}"#,
+        );
+        assert_eq!(s.step_resets, vec![(101, 1)]);
+        // (8 follows no known range: left as it was)
+        assert_eq!(s.kill_vars, vec![(2, 4), (4, 5)]);
+        assert_eq!(s.max_step, Some(8));
+    }
+
+    /// Only `checkType` 2 stops a gathering without the item.
+    #[test]
+    fn items_nodes_need() {
+        let path = std::env::temp_dir().join(format!("aion-gather-{}.xml", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"<gatherable_templates><gatherable_template id="1" harvestSkill="30002" skillLevel="1" reqItem="50" checkType="2" eraseValue="3"/>
+            <gatherable_template id="2" harvestSkill="30002" skillLevel="1" reqItem="51" checkType="1"/>
+            <gatherable_template id="3" harvestSkill="30002" skillLevel="1"/></gatherable_templates>"#,
+        )
+        .unwrap();
+        let loaded = load_gather_sources(&path);
+        let _ = std::fs::remove_file(&path);
+        let (_, _, limits, needs) = loaded.unwrap();
+        assert_eq!(needs, HashMap::from([(1, (50, 3))]));
+        assert_eq!((limits[&1].req_item, limits[&2].req_item, limits[&3].req_item), (50, 51, 0));
     }
 
     #[test]

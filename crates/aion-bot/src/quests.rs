@@ -400,6 +400,18 @@ impl Party {
     }
 }
 
+/// Who of our party is with us, for the quests it does together (`Brain::set_company`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Company {
+    /// Enough of it for a `[Group]` quest.
+    #[default]
+    Near,
+    /// Too few.
+    Apart,
+    /// We do our own quests for now, alone.
+    OnOwn,
+}
+
 /// Who a route is for (`Brain::search`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Entry {
@@ -654,6 +666,8 @@ pub struct Brain {
     stuck_order: Option<u32>,
     /// Our group (`set_party`): group quests and group instances wait for a party.
     party: Party,
+    /// Whether enough of it is near (`set_company`).
+    company: Company,
     /// Instances the server refused us at the door (cooldown, level, no party): map → until when
     /// routes leave them out.
     refused_instances: HashMap<u32, Instant>,
@@ -815,6 +829,7 @@ impl Brain {
             stay_shelved: Vec::new(),
             stuck_order: None,
             party: Party::default(),
+            company: Company::default(),
             refused_instances: HashMap::new(),
             pace: None,
             ledger: SharedLedger::default(),
@@ -913,6 +928,14 @@ impl Brain {
         self.party = party;
     }
 
+    /// Whether enough of our group is with us (the bot keeps this current).
+    pub fn set_company(&mut self, company: Company) {
+        if company != self.company {
+            debug!(?company, "who of the party is with us");
+            self.company = company;
+        }
+    }
+
     pub fn party(&self) -> Party {
         self.party
     }
@@ -956,7 +979,7 @@ impl Brain {
     /// we are in a party (`Party::ready`) whose instance we may enter; `[Group]` quests of the
     /// open world until we are in a party, when bots form parties at all (`--instances`; without
     /// it they are played like any other quest).
-    pub fn held(&self, world: &World, quest: u32) -> bool {
+    fn lacks_party(&self, world: &World, quest: u32) -> bool {
         let Some(need) = self.data.group_need(quest) else { return false };
         match need.instance {
             _ if need.alliance => need.instance.is_some() || self.party.enabled,
@@ -967,6 +990,26 @@ impl Brain {
                 let level = world.stats.level.min(255) as u8;
                 self.party.enabled && !self.party.player_led && self.party.size < 2 && l.saturating_add(EASY_BELOW) > level
             }),
+        }
+    }
+
+    /// A quest that waits for a party (`lacks_party`), or for the party to be with us.
+    pub fn held(&self, world: &World, quest: u32) -> bool {
+        self.lacks_party(world, quest) || self.lacks_company(world, quest)
+    }
+
+    /// `[Group]` quests of the open world take enough members near, not just in the party (2026-12-28: up
+    /// to 98 deaths of a run at them with the others far away, 600 alone at 1193). Those in an instance
+    /// gather at its door (`Bot::rally`), but nobody sets out for one alone. A finished quest is handed in
+    /// alone.
+    fn lacks_company(&self, world: &World, quest: u32) -> bool {
+        let Some(need) = self.data.group_need(quest) else { return false };
+        if !self.party.enabled || self.party.player_led || world.quest(quest).is_some_and(|q| q.status == quest_status::REWARD) {
+            return false;
+        }
+        match need.instance {
+            Some(map) => self.company == Company::OnOwn && world.world_id != map,
+            None => need.group_tag && self.company != Company::Near,
         }
     }
 
@@ -1052,6 +1095,13 @@ impl Brain {
         let until = Instant::now() + d;
         let e = self.holds.entry(quest).or_insert(until);
         *e = (*e).max(until);
+    }
+
+    /// Ends a `hold`: its reason may be gone.
+    pub fn end_hold(&mut self, quest: u32) {
+        if self.holds.remove(&quest).is_some() {
+            self.shelved.remove(&quest);
+        }
     }
 
     /// Holds a quest back until we have levelled up since `level`, or, when our gear was behind it,
@@ -1388,21 +1438,31 @@ impl Brain {
     }
 
     /// We may gather `template`: our level of its gathering skill is at least what it needs
-    /// (unknown templates: yes).
+    /// (unknown templates: yes), and we hold the item it can't be gathered without
+    /// (`QuestData::gather_items`: 28819's ore wants an Essencetapper, 169405200).
     pub fn can_gather(&self, world: &World, template: u32) -> bool {
+        self.skilled_for(world, template) && self.data.quests.gather_items.get(&template).is_none_or(|&(item, n)| world.item_count(item) >= n as u64)
+    }
+
+    fn skilled_for(&self, world: &World, template: u32) -> bool {
         self.data.quests.gather_skill.get(&template).is_none_or(|&(skill, level)| world.skill_levels.get(&skill).copied().unwrap_or(0) >= level)
     }
 
     /// An item of the quest still to bring is only gathered (no quest drop, no shop), from
-    /// gatherables all beyond our gathering skill.
+    /// gatherables all beyond our gathering skill, or that need an item we don't hold and that the
+    /// quest itself doesn't give.
     fn gathering_beyond_us(&self, world: &World, t: &QuestTemplate) -> bool {
         let q = &self.data.quests;
+        let given = |item: u32| {
+            t.work_items.contains(&item) || t.drops.iter().any(|d| d.item == item) || t.script.item_buttons.iter().any(|&(_, _, i, _)| i == item)
+        };
+        let possible = |g: u32| self.can_gather(world, g) || (self.skilled_for(world, g) && q.gather_items.get(&g).is_some_and(|&(item, _)| given(item)));
         t.collect.iter().any(|&(item, n)| {
             world.item_count(item) < n as u64
                 && t.drops.iter().all(|d| d.item != item)
                 // (a merchant of the other race is none: 1444, 1456 and 2474 were taken for the shop's sake)
                 && !q.sold_by.get(&item).is_some_and(|npcs| npcs.iter().any(|n| q.spawns.contains_key(n) && serves(&self.data, *n, self.race)))
-                && q.gather_sources.get(&item).is_some_and(|g| !g.is_empty() && g.iter().all(|&g| !self.can_gather(world, g)))
+                && q.gather_sources.get(&item).is_some_and(|g| !g.is_empty() && g.iter().all(|&g| !possible(g)))
         })
     }
 
@@ -1519,7 +1579,8 @@ impl Brain {
             && world.quest(quest).is_none_or(|q| q.status == quest_status::NONE || q.status == quest_status::LOCKED)
             && !self.shelved(quest)
             && !self.data.solo(quest)
-            && !self.held(world, quest)
+            // (however far the others are: somebody shares it)
+            && !self.lacks_party(world, quest)
             && !self.gathering_beyond_us(world, t)
             && Self::log_has_room(t, self.quests_in_log(world))
     }
@@ -3211,8 +3272,8 @@ impl Brain {
                 return None;
             }
             if self.gathering_beyond_us(world, t) {
-                info!(quest, name = %t.name, "gathering beyond our skill: leaving the quest alone");
-                self.shelve_for(quest, "gathering beyond our skill", SHELVE_LONG, true);
+                info!(quest, name = %t.name, "gathering beyond our skill or tools: leaving the quest alone");
+                self.shelve_for(quest, "gathering beyond our skill or tools", SHELVE_LONG, true);
                 return None;
             }
         }
@@ -3350,6 +3411,12 @@ impl Brain {
         // (for talks only: the giver may also sell what the quest wants)
         let mut tried = tried;
         tried.extend(self.idle_npcs(world, t, q, &hinted, &talked));
+        // while its kills are counted, not to those whose talk puts the quest back to an earlier step
+        // (24015's Taora: 597 went from 3 back to 1, 2026-12-28). (No `max_step`: whole-var steps,
+        // where var 0 alone says nothing, 3940's 306.)
+        if s.max_step.is_some() && s.kill_vars.iter().any(|&(from, to)| (from..to).contains(&var0)) {
+            tried.extend(s.step_resets.iter().filter(|&&(n, to)| to < var0 && !hinted.contains(&n)).map(|&(n, _)| n));
+        }
         // those with a page for this step but no button, while the step may be moved on by entering a zone (24024 at
         // 2, 2026-12-26: across the Abyss to 278004, who only talks, for a zone in Morheim)
         if s.zones.iter().any(|z| !visited.contains(z)) {
@@ -3434,17 +3501,17 @@ impl Brain {
             }
         }
         let kill_now = !counted && (s.kill_vars.is_empty() || s.kill_vars.iter().any(|&(from, to)| (from..to).contains(&var0)));
-        let kill_npcs: &[u32] = if kill_now { &s.kill_npcs } else { &last };
+        let kill_npcs: Vec<u32> = if kill_now { kills_left(s, q) } else { last };
         // (a monster in sight comes first: kill_spawned spawners would only spawn another one)
-        let kill_first = (!s.npc_vars.is_empty() && hinted.is_empty() && self.located(world, kill_npcs))
-            || world.nearest_with_template(kill_npcs, 60.0, &|n| !n.dead).is_some();
+        let kill_first = (!s.npc_vars.is_empty() && hinted.is_empty() && self.located(world, &kill_npcs))
+            || world.nearest_with_template(&kill_npcs, 60.0, &|n| !n.dead).is_some();
         if !kill_first {
             if let Some(npc) = self.talk_fallback(world, quest, &s.talk_npcs, &tried) {
                 return Some(Task::Talk { quest, npc, accept: false });
             }
         }
-        if self.located(world, kill_npcs) {
-            return Some(Task::Kill { quest, npcs: kill_npcs.to_vec() });
+        if self.located(world, &kill_npcs) {
+            return Some(Task::Kill { quest, npcs: kill_npcs });
         }
         if let Some(npc) = self.talk_fallback(world, quest, &s.talk_npcs, &tried) {
             return Some(Task::Talk { quest, npc, accept: false });
@@ -3557,6 +3624,22 @@ impl Brain {
             Some(Task::Visit { quest, zone: zone.clone(), at: Position { x: z.x, y: z.y, z: z.z, heading: 0 } })
         })
     }
+}
+
+/// The handler's `kill_npcs` whose kills still count, while not all of its `kill_counters` are full: not
+/// those whose own counter is, nor one that comes after the others or at another step (`last_kills`)
+/// (14013: at 5 of 5 and 0 of 7 all six bots went on hunting the first kind, 2026-12-28). NPCs the
+/// handler names no counter or step for may count.
+fn kills_left(s: &QuestScript, q: &QuestEntry) -> Vec<u32> {
+    let full = |var: u8| s.kill_counters.iter().any(|&(v, done)| v == var && q.counter(var) >= done);
+    let counts = |n: &u32| {
+        let mut counters = s.counter_kills.iter().filter(|(_, npcs)| npcs.contains(n)).peekable();
+        let mut steps = s.last_kills.iter().filter(|(npcs, _)| npcs.contains(n)).peekable();
+        (counters.peek().is_none() && steps.peek().is_none())
+            || counters.any(|(var, _)| !full(*var))
+            || steps.any(|(_, at)| at.is_some_and(|(from, to)| (from..to).contains(&q.var(0))))
+    };
+    s.kill_npcs.iter().copied().filter(|n| counts(n)).collect()
 }
 
 /// How much of a started quest is still ahead (0-1): by its handler's steps, else by its kills.
@@ -3811,13 +3894,15 @@ pub fn flights(data: &GameData, race: QuestRace) -> HashMap<u32, Vec<Flight>> {
 }
 
 /// The NPCs that start a quest: its start NPCs, else those the handler checks at var 0, else
-/// every talk NPC.
+/// every talk NPC. A Java handler without start NPCs has none: the server starts those quests from an
+/// item, a zone or by itself, and 1847's talk NPCs only sent the bots away. But for the ones it starts
+/// when we enter their NPC's map (`starts_on_enter`, 14010 and 24010): going to that NPC brings us there.
 fn starters(t: &QuestTemplate) -> Vec<u32> {
     let s = &t.script;
     if !s.start_npcs.is_empty() {
         return s.start_npcs.iter().copied().filter(|n| !NO_WAY_TO.contains(n)).collect();
     }
-    if s.item_start || auto_started(t) {
+    if s.item_start || auto_started(t) || (s.kind == "java" && !s.starts_on_enter) {
         return Vec::new();
     }
     let hinted: Vec<u32> = s.npc_vars.iter().filter(|(_, v)| v.contains(&0)).map(|(n, _)| *n).collect();
@@ -4904,6 +4989,122 @@ mod tests {
         assert_eq!(brain.private_quest_died(&world, 14047, Some(233877)), None);
     }
 
+    /// Against the server data: monsters whose counter is full are left out (14013 at 5 of 5 and 0 of 7),
+    /// in every quest that counts kills in another var.
+    #[test]
+    fn no_kills_for_a_full_counter() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let left = |quest_id: u32, vars: u32| {
+            let mut npcs = kills_left(&data.quests.get(quest_id).unwrap().script, &QuestEntry { quest_id, status: quest_status::START, vars });
+            npcs.sort_unstable();
+            npcs
+        };
+        // the last monster, 210202, only once both are full (`last_kills`)
+        assert_eq!(left(14013, 1), [210126, 210200, 210201]);
+        assert_eq!(left(14013, 321), [210200, 210201]);
+        assert_eq!(left(14013, 1 | 7 << 12), [210126]);
+        assert_eq!(left(14012, 1 | 5 << 6), [210157]);
+        assert_eq!(left(14012, 1 | 3 << 12), [210145, 210146]);
+        // var 0 counts the first two of 3329, var 1 the others
+        assert_eq!(left(3329, 4), [210914, 210932]);
+        assert_eq!(left(3329, 6 << 6), [210887, 210912]);
+        // 3502: the controller at 1, the generators in a var each, Anuhart at 2
+        assert_eq!(left(3502, 1), [214894, 214895, 214896, 214897]);
+        assert_eq!(left(3502, 2 | 1 << 6), [214896, 214897, 214904]);
+        // one counter for all: all of them, to the end
+        for quest in [1922, 2947] {
+            let all = data.quests.get(quest).unwrap().script.kill_npcs.len();
+            assert!(all > 0 && left(quest, 5).len() == all && left(quest, 5 | 9 << 24).len() == all, "{quest}");
+        }
+        // no counters at all: untouched
+        for t in data.quests.quests.values().filter(|t| t.script.kill_counters.is_empty()) {
+            let q = QuestEntry { quest_id: t.id, status: quest_status::START, vars: 1 };
+            assert_eq!(kills_left(&t.script, &q), t.script.kill_npcs, "{}", t.id);
+        }
+
+        // and the task itself
+        let mut brain = Brain::new(data.clone(), QuestFocus::Fastest, Race::Elyos, 11);
+        let mut world = World::new(1, 210030000, Position::default());
+        world.stats.level = 13;
+        let q = QuestEntry { quest_id: 14013, status: quest_status::START, vars: 321 };
+        world.quests.insert(14013, q);
+        brain.attempts_of(&world, 14013).tried_npcs.push(203129);
+        let task = brain.active_task(&world, &q);
+        assert!(matches!(&task, Some(Task::Kill { npcs, .. }) if npcs.len() == 2 && !npcs.contains(&210126)), "{task:?}");
+    }
+
+    /// Against the server data: once 24015's totems are being counted (2-4), not back to Taora, whose
+    /// button sets the quest to 1 at any step; at 0 to her.
+    #[test]
+    fn no_talk_that_sets_the_quest_back() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let s = &data.quests.get(24015).unwrap().script;
+        assert_eq!(s.step_resets, [(203669, 1)]);
+        assert!(s.kill_vars.iter().any(|&(from, to)| (from..to).contains(&4)), "{:?}", s.kill_vars);
+        let at = data.quests.spots(203669, 220030000).next().unwrap();
+        for var in 0..=4 {
+            let mut brain = Brain::new(data.clone(), QuestFocus::Fastest, Race::Asmodian, 1);
+            let mut world = World::new(1, 220030000, Position { x: at.x, y: at.y, z: at.z, heading: 0 });
+            world.stats.level = 20;
+            let q = QuestEntry { quest_id: 24015, status: quest_status::START, vars: var };
+            world.quests.insert(24015, q);
+            // (Suthran is asked in vain first, or not)
+            brain.attempts_of(&world, 24015).tried_npcs.push(203557);
+            let task = brain.active_task(&world, &q);
+            if var < 2 {
+                assert_eq!(task, Some(Task::Talk { quest: 24015, npc: 203669, accept: false }), "{var}");
+            } else {
+                assert_eq!(task, Some(Task::Kill { quest: 24015, npcs: vec![700099] }), "{var}");
+            }
+        }
+        // whole-var steps (3940's 306): her last page is still asked for
+        assert!(data.quests.get(3940).unwrap().script.max_step.is_none() && data.quests.get(4944).unwrap().script.max_step.is_none());
+    }
+
+    /// Against the server data: ore that takes a tool (28819's, `checkType` 2) isn't for us without it,
+    /// nor is the quest; the nodes a worn item only makes richer (`checkType` 1) are.
+    #[test]
+    fn nodes_that_need_a_tool() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        const TOOL: u32 = 169405200;
+        assert_eq!(data.quests.gather_items.get(&403502), Some(&(TOOL, 1)));
+        let brain = Brain::new(data.clone(), QuestFocus::Fastest, Race::Asmodian, 1);
+        let mut world = World::new(1, 710010000, Position::default());
+        world.stats.level = 40;
+        world.skill_levels.insert(30002, 499);
+        let ore = data.quests.get(28819).unwrap();
+        assert!(!brain.can_gather(&world, 403502) && brain.gathering_beyond_us(&world, ore));
+        world.inventory.insert(5, (TOOL, 1));
+        assert!(brain.can_gather(&world, 403502) && !brain.gathering_beyond_us(&world, ore));
+        world.inventory.clear();
+        // the quest gives the tool itself: possible
+        let mut given = ore.clone();
+        given.work_items.push(TOOL);
+        assert!(!brain.gathering_beyond_us(&world, &given));
+        // (1682's tea, from nodes with `checkType` 1)
+        assert!(data.quests.gather_sources[&152000415].iter().all(|g| data.quests.gather_limits[g].req_item != 0 && brain.can_gather(&world, *g)));
+    }
+
+    /// Against the server data: Java quests no NPC starts aren't fetched from their talk NPCs, but for
+    /// those the server starts on entering the NPC's map.
+    #[test]
+    fn quests_no_npc_starts() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        for quest in [1847, 1107, 1607, 3058, 4087, 1701, 2701] {
+            assert!(starters(data.quests.get(quest).unwrap()).is_empty(), "{quest}");
+        }
+        assert_eq!(starters(data.quests.get(14010).unwrap()), [203098]);
+        assert!(!starters(data.quests.get(24010).unwrap()).is_empty());
+        for race in [Race::Elyos, Race::Asmodian] {
+            let brain = Brain::new(data.clone(), QuestFocus::Fastest, race, 1);
+            assert!(!brain.pickups.iter().any(|p| [1847, 4087].contains(&p.quest)));
+        }
+    }
+
     /// Against the server data: coin shops (TODO 24). Bronze-coin gear has its coin price, and
     /// both capitals have coin shops.
     #[test]
@@ -5648,6 +5849,12 @@ mod tests {
         assert_eq!(brain.party_quest(&world), None);
         assert!(matches!(brain.next_task(&world), Some(t) if t.quest() == 20));
         assert!(brain.would_take(&world, 30));
+        // in the party, but not with it: the open-world one waits, the instance one only when we are on our own
+        brain.set_company(Company::Apart);
+        assert!(brain.held(&world, 20) && !brain.held(&world, 30));
+        brain.set_company(Company::OnOwn);
+        assert!(brain.held(&world, 20) && brain.held(&world, 30) && brain.would_take(&world, 30));
+        brain.set_company(Company::Near);
         // the instance has a level range (11-12) and its door may have said no
         world.stats.level = 13;
         assert!(brain.held(&world, 30));
