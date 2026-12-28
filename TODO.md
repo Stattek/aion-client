@@ -1579,5 +1579,6 @@ Bot behaviour still to build, in order.
     no `died, nothing hit us lately` near the Eye.
     Open: `MAX_TURN` still ends a turn after 10 min of walking, trips of 1931 and 4523 may take longer. Buying an Essencetapper (169405200, Pernon) for 28819 and the like.
     Merchants are chosen as the crow flies; trips to them don't hop islands. The shells round Reshanta's two start areas kill the other race; walks don't check any of them.
-    584 probably drowned twice (navmesh over water). Ranger 590 has no bow. 1003 at steps 8-10; 18208, 28208 and 24030 need one more kill than we do.
+    584 probably drowned twice, at (2085, 579, 89) and (2047, 556, 89): about 5 % of max HP a second, no attacker. Likely the navmesh leads through water (not checked);
+    a fix in `geo.rs`/`build.rs` needs `nav/` regenerated. Ranger 590 has no bow. 1003 at steps 8-10; 18208, 28208 and 24030 need one more kill than we do.
     15 stuck campaign quests (14024, 24014, 24052) need a GM.
