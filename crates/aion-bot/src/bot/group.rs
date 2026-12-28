@@ -33,7 +33,10 @@
 //! instance and no party of `PARTY_MIN` recruits for it by name (`LFG <instance> #<map> @<map>`);
 //! bots wanting the same instance apply from other maps too and travel to the leader. The
 //! coordinator lets party goals drive first, keeps the driver inside an instance while a member
-//! has something to do there, and the leave rules rest during a run.
+//! has something to do there, and the leave rules rest during a run. Being in the party isn't enough for a
+//! `[Group]` quest of the open world: enough members have to be near (`Bot::company`), or we do other quests
+//! (2026-12-28: up to 98 deaths of a run with the others far away). They get near as always: whoever drives another quest, or
+//! the leader when nobody has one, is followed, and calls a meeting when most are far away.
 //!
 //! Quest sharing (retail's quest journal "share"): while grouped with another of our bots, a bot
 //! shares its active quests one at a time (CM_QUEST_SHARE); a member that would take one answers
@@ -45,6 +48,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use aion_client::combat::{Choice, Refusal, SkillTarget, Wound, PARTY_HEAL_RANGE};
+use aion_client::world::DISEASE;
 use aion_client::{ClientError, Session, WorldEvent};
 use aion_proto::game::cm::{self, find_group};
 use aion_proto::game::sm::{Application, QuestEntry, Recruitment};
@@ -56,7 +60,7 @@ use tracing::{debug, info, warn};
 use super::ways::Trip;
 use super::{AirRoute, Bot, Goal, State};
 use crate::coord::{Aside, BotName, HealAsk, QuestView, Want, COORD, MEET_MOST};
-use crate::quests::{Brain, Location, Task};
+use crate::quests::{Brain, Company, Location, Task, PARTY_MIN};
 use crate::Behavior;
 
 /// This many deaths within `STRUGGLE_WINDOW` while solo: recruit at once instead of looking
@@ -143,6 +147,15 @@ const CHASE_JUMP: f32 = 60.0;
 const CHASE_DEATHS: u32 = 2;
 /// Couldn't catch up: our own quests for this long, then we try again.
 const OWN_FOR: Duration = Duration::from_secs(5 * 60);
+/// No path to where the group is: we wait and look again for this long (it moves on, or the leader stood
+/// on a rock; 2026-12-27: 2 591 times off to a quest of our own after a single look, 158 of them by air
+/// and straight back), and then do our own quests for `OWN_FOR`.
+const NO_WAY_FOR: Duration = Duration::from_secs(30);
+/// How often we look (four times in all: from `STUCK_AFTER` on we count as stuck).
+const NO_WAY_AGAIN: Duration = Duration::from_secs(8);
+/// A `[Group]` quest goes on this long without enough members near: they revive and walk back, or
+/// take the same flight after us.
+const COMPANY_FOR: Duration = Duration::from_secs(3 * 60);
 /// Far enough behind for a flight transport to be worth a look.
 const CHASE_FLY: f32 = 400.0;
 /// A flight we set out for keeps its walk this long; the next one only after `CHASE_FLY_AGAIN`
@@ -720,6 +733,8 @@ struct Chase {
     looked: Option<Instant>,
     /// Doing our own quests since.
     own: Option<Instant>,
+    /// … because no path leads to the group: however near it is, that says nothing.
+    cut_off: bool,
     /// Set out for a flight transport.
     flight: Option<Instant>,
 }
@@ -735,7 +750,7 @@ impl Chase {
     fn step(&mut self, distance: Option<f32>, on_the_way: bool, now: Instant) -> bool {
         let spent = self.looked.map_or(Duration::ZERO, |t| now.saturating_duration_since(t)).min(CHASE_EVERY * 5);
         let near = if self.own.is_some() { CHASE_NEAR } else { CHASE_FAR };
-        if distance.is_some_and(|d| d <= near) || self.own.is_some_and(|t| now.saturating_duration_since(t) >= OWN_FOR) {
+        if (!self.cut_off && distance.is_some_and(|d| d <= near)) || self.own.is_some_and(|t| now.saturating_duration_since(t) >= OWN_FOR) {
             self.reset();
             return false;
         }
@@ -789,6 +804,53 @@ impl Chase {
             && self.last.is_some_and(|d| d >= CHASE_FLY)
             && (self.flying_soon(now) || self.flight.is_none_or(|t| now.saturating_duration_since(t) >= CHASE_FLY_AGAIN))
     }
+}
+
+/// What to do about the way to the group this turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Look {
+    Now,
+    Later,
+    GiveUp,
+}
+
+/// No path to where we follow to: since when, and when we last looked.
+#[derive(Debug, Default)]
+struct NoWay(Option<(Instant, Instant)>);
+
+impl NoWay {
+    fn step(&mut self, now: Instant) -> Look {
+        let Some((since, looked)) = self.0 else { return Look::Now };
+        let ago = now.saturating_duration_since(looked);
+        // (something else came up meanwhile, a fight or an errand: from the start)
+        if ago >= NO_WAY_FOR {
+            self.0 = None;
+            return Look::Now;
+        }
+        if now.saturating_duration_since(since) >= NO_WAY_FOR {
+            self.0 = None;
+            return Look::GiveUp;
+        }
+        if ago >= NO_WAY_AGAIN { Look::Now } else { Look::Later }
+    }
+
+    /// Looked, and found none.
+    fn blocked(&mut self, now: Instant) {
+        self.0 = Some((self.0.map_or(now, |(since, _)| since), now));
+    }
+}
+
+/// Whether enough of the party is with us for a `[Group]` quest: `near` members now, or within
+/// `COMPANY_FOR` (`seen`: when they last were). On our own quests we are alone at once.
+fn company(seen: &mut Option<Instant>, near: usize, on_own: bool, now: Instant) -> Company {
+    if on_own {
+        *seen = None;
+        return Company::OnOwn;
+    }
+    if near + 1 >= PARTY_MIN {
+        *seen = Some(now);
+    }
+    if seen.is_some_and(|t| now.saturating_duration_since(t) < COMPANY_FOR) { Company::Near } else { Company::Apart }
 }
 
 /// Where a spread-out group meets, and what is there: with most of `people` (the driver first)
@@ -876,6 +938,9 @@ pub(super) struct GroupPlan {
     to_meeting: bool,
     /// Catching up with the group, or our own quests meanwhile.
     chase: Chase,
+    no_way: NoWay,
+    /// When enough of the party for a `[Group]` quest was last near (`company`).
+    company: Option<Instant>,
     /// Trying to rest early, without a healer near, since.
     resting_since: Option<Instant>,
     /// Our character name (our own entries on the board carry it).
@@ -1022,6 +1087,8 @@ impl GroupPlan {
             meet: GroupWait::default(),
             to_meeting: false,
             chase: Chase::default(),
+            no_way: NoWay::default(),
+            company: None,
             resting_since: None,
             group_id: None,
             next_touch: now,
@@ -1549,7 +1616,9 @@ impl Bot<'_> {
             if self.meet_step(s)? {
                 return Ok(GroupTurn::Busy);
             }
-            if self.wait_for_group() {
+            // (at an instance's door the rally does the waiting: this one kept us from looking at it)
+            if !self.rallying() && self.wait_for_group() {
+                COORD.hold_wheel(gid, me);
                 // (resting meanwhile, as in a wait for a pull)
                 if self.world.hp_percent() < 98 || self.mp_percent() < 98 {
                     self.sit_down(s)?;
@@ -1619,6 +1688,8 @@ impl Bot<'_> {
                 self.group_plan.held_since = None;
                 self.set_unlock(Vec::new());
                 self.group_plan.stay = Some(here).filter(|m| leader_map == Some(*m));
+                // (no `[Group]` quest for one alone: we choose this very turn)
+                self.sync_party();
                 return Ok(GroupTurn::Free);
             }
         };
@@ -2369,7 +2440,7 @@ impl Bot<'_> {
     fn on_flight_trip(&self) -> bool {
         matches!(
             &self.state,
-            State::Moving { goal: Goal::TakeOff { quest, .. } | Goal::FlyTo { quest }, .. }
+            State::Moving { goal: Goal::TakeOff { quest, .. } | Goal::FlyTo { quest } | Goal::Flight { quest, .. }, .. }
                 | State::TakingOff { goal: Goal::TakeOff { quest, .. } | Goal::FlyTo { quest }, .. } if *quest != 0
         )
     }
@@ -2530,6 +2601,55 @@ impl Bot<'_> {
             self.group_plan.chase.behind = true;
             self.group_plan.chase.own = Some(Instant::now());
         }
+    }
+
+    /// Whether enough of the party is with us (`company`): members on their own errands or quests aren't.
+    pub(super) fn company(&mut self) -> Company {
+        let near = self.world.group.as_ref().map_or(0, |g| {
+            g.members
+                .values()
+                .filter(|m| {
+                    m.online
+                        && m.info.hp > 0
+                        && self.world.is_here(&m.info)
+                        && m.info.position.distance(&self.world.position) <= CHASE_FAR
+                        && !COORD.away(g.id, m.info.object_id)
+                        && !COORD.aside(g.id, m.info.object_id)
+                })
+                .count()
+        });
+        let p = &mut self.group_plan;
+        let on_own = p.chase.own.is_some() || p.stay.is_some();
+        company(&mut p.company, near, on_own, Instant::now())
+    }
+
+    /// Walks to the group, its driver or its meeting. With no path there we wait and look again
+    /// (`NoWay`), then do our own quests for a while, near the group or not.
+    fn walk_to_group(&mut self, s: &Session, to: Position, goal: Goal) -> Result<FollowerTurn, ClientError> {
+        // (a player's party has its own wait, `tell_leader`; in an instance our own quests are near)
+        let waits = !self.player_led() && !self.in_instance();
+        let look = if waits { self.group_plan.no_way.step(Instant::now()) } else { Look::Now };
+        if look == Look::GiveUp {
+            info!(?to, distance = to.distance(&self.world.position), "still no way to the group: own quests meanwhile");
+            self.group_plan.chase.own = Some(Instant::now());
+            self.group_plan.chase.cut_off = true;
+            return Ok(FollowerTurn::LeaderOutOfReach);
+        }
+        if look == Look::Now {
+            self.move_to(s, to, FOLLOW_DIST / 2.0, goal)?;
+            self.own_quests_if_refused();
+            if self.on_the_way() {
+                self.group_plan.no_way = NoWay::default();
+                return Ok(FollowerTurn::Busy);
+            }
+            if !waits || self.group_plan.chase.own.is_some() {
+                return Ok(FollowerTurn::LeaderOutOfReach);
+            }
+            self.group_plan.no_way.blocked(Instant::now());
+        }
+        // (a second at a time: we still help the others, and fight what attacks us)
+        self.state = State::Idle { until: Instant::now() + Duration::from_secs(1) };
+        Ok(FollowerTurn::Busy)
     }
 
     /// How many group members are close enough to a fight at `at` to help with it: on our map,
@@ -2887,7 +3007,12 @@ impl Bot<'_> {
                 g.members.values().filter(|m| m.online && m.info.map_id == self.world.world_id && hurt(m.hp_percent(), m.info.position.distance(&self.world.position))).count()
             });
         turns.iter().find_map(|p| {
-            let on = if p.me { Some(&self.world.effects) } else { self.world.friends.get(&p.id).map(|f| &f.effects) };
+            let friend = self.world.friends.get(&p.id);
+            // (no heal works on it now)
+            if (if p.me { self.world.abnormals as u32 } else { friend.map_or(0, |f| f.abnormals) }) & DISEASE != 0 {
+                return None;
+            }
+            let on = if p.me { Some(&self.world.effects) } else { friend.map(|f| &f.effects) };
             let effects: Vec<u16> = on.into_iter().flatten().map(|e| e.skill).collect();
             let wound = Wound {
                 distance: p.distance,
@@ -3366,9 +3491,7 @@ impl Bot<'_> {
             }
             debug!(distance, "to the group's meeting");
             self.group_plan.to_meeting = true;
-            self.move_to(s, m.at, FOLLOW_DIST / 2.0, Goal::Rally)?;
-            self.own_quests_if_refused();
-            return Ok(if self.on_the_way() { FollowerTurn::Busy } else { FollowerTurn::LeaderOutOfReach });
+            return self.walk_to_group(s, m.at, Goal::Rally);
         }
         // (a player who took a flight transport: to where it lands, by the same transport)
         let to = self
@@ -3380,19 +3503,16 @@ impl Bot<'_> {
                 distance = to.distance(&self.world.position),
                 "following the leader"
             );
-            self.move_to(s, to, FOLLOW_DIST / 2.0, Goal::Follow)?;
-            self.own_quests_if_refused();
+            // (no path to the leader: it flies, or is across a gap)
+            let turn = self.walk_to_group(s, to, Goal::Follow)?;
             // (a walk to where a flight to them can start)
             self.group_plan.take_off_for = match &self.state {
                 State::Moving { goal: Goal::TakeOff { to: goal, .. }, .. } => Some((*goal, leader.position)),
                 _ => None,
             };
-            if self.on_the_way() {
-                return Ok(FollowerTurn::Busy);
-            }
-            // no path to the leader (it flies, or is across a gap)
-            return Ok(FollowerTurn::LeaderOutOfReach);
+            return Ok(turn);
         }
+        self.group_plan.no_way = NoWay::default();
         Ok(FollowerTurn::WithLeader)
     }
 }
@@ -3512,6 +3632,58 @@ mod tests {
         // it comes by while we do our own quests: with it again, without going back and forth at the edge
         let (gave_up, own) = chase(900, &|s| Some(if s < 100 { 500.0 } else if s < 200 { 90.0 } else { 30.0 }));
         assert_eq!((gave_up, own), (vec![60], 140));
+    }
+
+    /// No path to the group: we look again for 30 s, a few times, and give up once; a way found or a fight
+    /// in between starts it over.
+    #[test]
+    fn no_way_to_the_group() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut w = NoWay::default();
+        let mut looks = Vec::new();
+        for s in 0..30 {
+            match w.step(at(s)) {
+                Look::Now => {
+                    looks.push(s);
+                    w.blocked(at(s));
+                }
+                Look::Later => {}
+                Look::GiveUp => panic!("gave up after {s} s"),
+            }
+        }
+        assert_eq!(looks, [0, 8, 16, 24]);
+        assert_eq!((w.step(at(30)), w.step(at(31))), (Look::GiveUp, Look::Now));
+        w.blocked(at(31));
+        assert_eq!(w.step(at(31 + NO_WAY_FOR.as_secs())), Look::Now, "back from a fight: looks first");
+    }
+
+    /// Cut off from a group close by, our own quests go on for their five minutes.
+    #[test]
+    fn cut_off_near_the_group() {
+        let t0 = Instant::now();
+        let mut c = Chase { own: Some(t0), cut_off: true, ..Default::default() };
+        let own = (1..1000).take_while(|&s| {
+            c.step(Some(37.0), false, t0 + Duration::from_secs(s));
+            c.own.is_some()
+        });
+        assert_eq!(own.count() as u64, OWN_FOR.as_secs() - 1);
+        assert!(!c.cut_off);
+    }
+
+    /// A `[Group]` quest takes three of us near, goes on while some stray for a moment, and is nothing for one alone.
+    #[test]
+    fn company_for_group_quests() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut seen = None;
+        assert_eq!(company(&mut seen, 1, false, at(0)), Company::Apart, "in a party, but not together");
+        assert_eq!(company(&mut seen, 2, false, at(1)), Company::Near);
+        assert_eq!(company(&mut seen, 0, false, at(180)), Company::Near);
+        assert_eq!(company(&mut seen, 0, false, at(181)), Company::Apart);
+        assert_eq!(company(&mut seen, 2, false, at(200)), Company::Near);
+        assert_eq!(company(&mut seen, 2, true, at(201)), Company::OnOwn);
+        assert_eq!(company(&mut seen, 1, false, at(202)), Company::Apart, "not from before");
     }
 
     /// Fights and errands on the way don't count, a revive starts the minute over, two deaths end it.

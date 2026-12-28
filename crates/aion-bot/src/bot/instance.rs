@@ -172,7 +172,7 @@ impl Bot<'_> {
     }
 
     /// Waiting at an instance's door now: the rally was looked at lately.
-    fn rallying(&self) -> bool {
+    pub(super) fn rallying(&self) -> bool {
         self.instance.rally.is_some() && self.instance.rally_seen.is_some_and(|t| t.elapsed() < RALLY_STALE)
     }
 
@@ -189,15 +189,17 @@ impl Bot<'_> {
         matches!(self.instance.first, First::Inside(_, since) if since.elapsed() < FIRST_STAY)
     }
 
-    /// Tells the quest planner what group we are in.
+    /// Tells the quest planner what group we are in, and whether enough of it is with us.
     pub(super) fn sync_party(&mut self) {
         let size = 1 + self.world.group.as_ref().map_or(0, |g| g.members.values().filter(|m| m.online).count());
         let party = Party { size, player_led: self.player_led(), enabled: self.instance.enabled };
+        let company = self.company();
         if let Some(b) = self.brain.as_mut() {
             if b.party() != party {
                 debug!(?party, "party");
                 b.set_party(party);
             }
+            b.set_company(company);
         }
     }
 

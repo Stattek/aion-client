@@ -18,6 +18,8 @@
 //! separations of over 100 m), so one with company goes first, and one that waited `STARVED` for the
 //! wheel before that. A spread-out group meets first (`Meeting`), and members on an errand or
 //! doing their own quests for now (`Aside`) aren't waited for.
+//! Nearer counts for each map and way out of it on its own (`Legs`), so a goal several maps away moves
+//! too, and the time a driver waits for the others (`GroupCoord::hold`) isn't its turn's.
 //! A driver on its way to a flight keeps the wheel (`on_trip`): the walk to where it starts often leads away
 //! from the goal, and whoever drives next begins such a trip anew.
 
@@ -55,6 +57,8 @@ const STARVED: Duration = Duration::from_secs(20 * 60);
 const TRIP_MOST: Duration = Duration::from_secs(15 * 60);
 /// … and as long as it said so within this: it fights and rests on the way.
 const TRIP_STALE: Duration = Duration::from_secs(90);
+/// A driver waiting for the others says so every second or two; after a longer gap it did something else.
+const HOLD_STALE: Duration = Duration::from_secs(10);
 /// A meeting takes this long at most …
 pub const MEET_MOST: Duration = Duration::from_secs(4 * 60);
 /// … and the next one is called this much later.
@@ -121,20 +125,56 @@ pub struct Want {
     pub distance: f32,
 }
 
+/// The nearest a goal got on each map, towards something on it or towards a way off it (`Want::by_hop`):
+/// distances of two of these say nothing about each other (quests 1931 and 4523, 2026-12-27).
+type Legs = HashMap<(u32, bool), f32>;
+
+/// Whether `w` is `CLOSER` than ever on its leg (a new leg is), noted in `legs`. Going back and forth between
+/// two maps isn't, after the first time.
+fn nearer(legs: &mut Legs, w: &Want) -> bool {
+    let best = legs.get(&(w.map, w.by_hop)).copied();
+    // (a goal on another map is `f32::MAX` away, and `MAX - CLOSER == MAX`: that was "closer" on every
+    // call, TODO 34.25)
+    let nearer = best.is_none_or(|b| w.distance <= b - CLOSER && w.distance < f32::MAX);
+    if nearer {
+        legs.insert((w.map, w.by_hop), w.distance);
+    }
+    nearer
+}
+
+/// The driver's way to its goal this turn.
+#[derive(Debug)]
+struct Closest {
+    driver: u32,
+    /// The quest's progress key.
+    key: u64,
+    legs: Legs,
+    /// When it last got nearer.
+    at: Instant,
+}
+
+/// How long a goal was driven without moving (earlier turns), until when that was, and the nearest it
+/// ever got: nearer than that, it moves again.
+#[derive(Debug)]
+struct Idle {
+    stood: Duration,
+    until: Instant,
+    legs: Legs,
+}
+
 #[derive(Debug, Default)]
 struct GroupCoord {
     driver: Option<(u32, Instant)>,
+    /// The driver waiting for the others (`hold`): how long in all this turn, and when it last did.
+    held: Option<(Duration, Instant)>,
     /// The driver's trip by air this turn (`on_trip`): since when, and when it last said so.
     trip: Option<(Instant, Instant)>,
     /// The driver's quest progress key, and when it last changed.
     driver_progress: Option<(u32, u64, Instant)>,
-    /// The driver's closest approach to its goal (driver, progress key, distance), and when it
-    /// last got `CLOSER` than that.
-    driver_closest: Option<(u32, u64, f32, Instant)>,
-    /// Goal quests by quest and progress → how long they were driven without moving, and until when
-    /// that was. A quest that moves has another progress, so it starts afresh; members at the same
+    driver_closest: Option<Closest>,
+    /// Goal quests by quest and progress. A quest that moves has another progress, so it starts afresh; members at the same
     /// point of the same quest are stalled together.
-    idle: HashMap<(u32, u64), (Duration, Instant)>,
+    idle: HashMap<(u32, u64), Idle>,
     /// Member → its goal (none: nothing to do) and when it was posted.
     wants: HashMap<u32, (Option<Want>, Instant)>,
     /// The driver whose turn last ended on a stalled goal, and when.
@@ -165,7 +205,7 @@ type Rank = (u8, Reverse<u64>);
 impl GroupCoord {
     /// Driven `STALLED_AFTER` without moving (`idle`).
     fn is_stalled(&self, w: &Want) -> bool {
-        self.idle.get(&(w.quest, w.progress)).is_some_and(|(i, _)| *i >= STALLED_AFTER)
+        self.idle.get(&(w.quest, w.progress)).is_some_and(|i| i.stood >= STALLED_AFTER)
     }
 
     fn is_aside(&self, member: u32, now: Instant) -> bool {
@@ -199,6 +239,22 @@ impl GroupCoord {
         let Some(m) = self.meeting.as_mut().filter(|m| m.live(now)) else { return };
         let held = now.saturating_duration_since(m.counted);
         m.counted = now;
+        self.clocks_later(held, now);
+    }
+
+    /// The driver waits for the others, at an instance's door or for those behind (repeated while it does):
+    /// that time isn't its turn's either, up to `MAX_TURN` in a turn, so no wait keeps the wheel for ever.
+    fn hold(&mut self, now: Instant) {
+        let (all, last) = self.held.unwrap_or((Duration::ZERO, now));
+        let waited = now.saturating_duration_since(last);
+        let counts = waited < HOLD_STALE && all + waited <= MAX_TURN;
+        if counts {
+            self.clocks_later(waited, now);
+        }
+        self.held = Some((if counts { all + waited } else { all }, now));
+    }
+
+    fn clocks_later(&mut self, held: Duration, now: Instant) {
         let later = |t: &mut Instant| *t = (*t + held).min(now);
         if let Some((_, t)) = &mut self.driver {
             later(t);
@@ -206,8 +262,8 @@ impl GroupCoord {
         if let Some((_, _, t)) = &mut self.driver_progress {
             later(t);
         }
-        if let Some((_, _, _, t)) = &mut self.driver_closest {
-            later(t);
+        if let Some(c) = &mut self.driver_closest {
+            later(&mut c.at);
         }
     }
 }
@@ -679,6 +735,14 @@ impl Coordinator {
         }
     }
 
+    /// `me`, driving, waits for members that fell behind (repeated while it does).
+    pub fn hold_wheel(&self, group: u32, me: u32) {
+        let mut groups = self.groups.lock().unwrap();
+        if let Some(g) = groups.get_mut(&group).filter(|g| g.driver.is_some_and(|(d, _)| d == me)) {
+            g.hold(Instant::now());
+        }
+    }
+
     /// The member who drives now (`members`: the whole group, us included), choosing the next
     /// one when the turn is over. `None` when no bot has anything to do.
     pub fn driver(&self, group: u32, members: &[u32]) -> Option<u32> {
@@ -689,7 +753,7 @@ impl Coordinator {
         let mut groups = self.groups.lock().unwrap();
         let g = groups.entry(group).or_default();
         g.wants.retain(|m, (_, t)| members.contains(m) && now.saturating_duration_since(*t) < STALE);
-        g.idle.retain(|_, (_, t)| now.saturating_duration_since(*t) < STALLED_FOR);
+        g.idle.retain(|_, i| now.saturating_duration_since(i.until) < STALLED_FOR);
         g.joined.retain(|m, _| g.wants.contains_key(m));
         for m in g.wants.keys() {
             g.joined.entry(*m).or_insert(now);
@@ -708,15 +772,27 @@ impl Coordinator {
                     _ => g.driver_progress = Some((d, key, now)),
                 }
                 // walking to the goal (not just wandering around it) also counts
-                match g.driver_closest {
-                    // (a goal on another map is `f32::MAX` away, and `MAX - CLOSER == MAX`: that
-                    // was "closer" on every call, TODO 34.25)
-                    Some((pd, k, best, _)) if pd == d && k == key && (w.distance > best - CLOSER || w.distance == f32::MAX) => {}
-                    _ => g.driver_closest = Some((d, key, w.distance, now)),
+                match &mut g.driver_closest {
+                    Some(c) if c.driver == d && c.key == key => {
+                        if nearer(&mut c.legs, w) {
+                            c.at = now;
+                        }
+                    }
+                    slot => {
+                        let mut legs = Legs::new();
+                        nearer(&mut legs, w);
+                        *slot = Some(Closest { driver: d, key, legs, at: now });
+                    }
+                }
+                // nearer than in any turn before: what those stood still for is forgotten
+                let idle = g.idle.entry((w.quest, w.progress)).or_insert_with(|| Idle { stood: Duration::ZERO, until: now, legs: Legs::new() });
+                if nearer(&mut idle.legs, w) {
+                    idle.stood = Duration::ZERO;
+                    idle.until = now;
                 }
             }
             let fresh = |t: Instant| now.saturating_duration_since(t) < PROGRESS_GRACE;
-            let moving = g.driver_progress.is_some_and(|(pd, _, t)| pd == d && fresh(t)) || g.driver_closest.is_some_and(|(pd, _, _, t)| pd == d && fresh(t));
+            let moving = g.driver_progress.is_some_and(|(pd, _, t)| pd == d && fresh(t)) || g.driver_closest.as_ref().is_some_and(|c| c.driver == d && fresh(c.at));
             // (the time of a trip isn't the turn's: it goes on where the flight ends)
             let on_trip = g.on_trip(now);
             let flown = g.trip.map_or(Duration::ZERO, |(from, seen)| seen.saturating_duration_since(from));
@@ -726,10 +802,10 @@ impl Coordinator {
             let mut stalled = false;
             if let Some(w) = &goal {
                 let progress = g.driver_progress.filter(|(pd, _, _)| *pd == d).map_or(since, |(_, _, t)| t);
-                let closer = g.driver_closest.filter(|(pd, ..)| *pd == d).map_or(since, |(_, _, _, t)| t);
+                let closer = g.driver_closest.as_ref().filter(|c| c.driver == d).map_or(since, |c| c.at);
                 let this_turn = now.saturating_duration_since(progress.max(closer));
                 let id = (w.quest, w.progress);
-                let idle = g.idle.get(&id).map_or(Duration::ZERO, |(i, _)| *i) + this_turn;
+                let idle = g.idle.get(&id).map_or(Duration::ZERO, |i| i.stood) + this_turn;
                 stalled = idle >= STALLED_AFTER;
                 let others = g.wants.iter().any(|(m, (ow, _))| {
                     *m != d && ow.as_ref().is_some_and(|ow| !ow.solo && !(stay && (ow.leaves || !ow.inside)) && !g.is_stalled(ow))
@@ -737,7 +813,10 @@ impl Coordinator {
                 if turn_left && !(stalled && others && driven >= LEAST_TURN && !on_trip) {
                     return Some(d);
                 }
-                g.idle.insert(id, (idle, now));
+                if let Some(i) = g.idle.get_mut(&id) {
+                    i.stood = idle;
+                    i.until = now;
+                }
             }
             if stalled {
                 g.gave_up = Some((d, now));
@@ -748,6 +827,7 @@ impl Coordinator {
         let next = pick_driver(&g.wants, &g.last_turn, g.driver.map(|(d, _)| d), from.as_ref(), &|w| g.is_stalled(w), &|m, w| g.rank(m, w, now));
         g.driver = next.map(|d| (d, now));
         g.trip = None;
+        g.held = None;
         g.driver_progress = None;
         g.driver_closest = None;
         next
@@ -759,10 +839,16 @@ impl Coordinator {
         groups.get(&group).and_then(|g| g.gave_up).is_some_and(|(m, t)| m == member && t.elapsed() < STALE)
     }
 
-    /// The group's driver waits at an instance's door (refreshed while it does), or stopped.
+    /// The group's driver waits at an instance's door (refreshed while it does, and its turn stands still),
+    /// or stopped.
     pub fn set_rally(&self, group: u32, on: bool) {
+        let now = Instant::now();
         let mut groups = self.groups.lock().unwrap();
-        groups.entry(group).or_default().rally = on.then(Instant::now);
+        let g = groups.entry(group).or_default();
+        g.rally = on.then_some(now);
+        if on {
+            g.hold(now);
+        }
     }
 
     /// Whether the group is gathering at an instance's door.
@@ -847,6 +933,7 @@ impl Coordinator {
             if g.driver.is_some_and(|(d, _)| d == me) {
                 g.driver = None;
                 g.trip = None;
+                g.held = None;
             }
             if g.wants.is_empty() {
                 groups.remove(&group);
@@ -1101,6 +1188,71 @@ mod tests {
         let c = Coordinator::default();
         drive(&c, t0, 0..700, &|s| vec![(1, want(100, 5, 6000.0 - 6.0 * s as f32)), (2, None)]);
         assert!(!c.groups.lock().unwrap()[&9].is_stalled(&want(100, 5, 0.0).unwrap()));
+    }
+
+    /// A goal several maps away: each map's walk counts, however near the last one ended. Back and forth
+    /// between two maps doesn't.
+    #[test]
+    fn a_trip_over_several_maps_moves() {
+        let t0 = Instant::now();
+        let other = || want(200, 5, 900.0);
+        let c = Coordinator::default();
+        let far = |s: u64| {
+            if s < 100 {
+                want(100, 5, 600.0 - 6.0 * s as f32).map(|w| Want { by_hop: true, ..w })
+            } else {
+                want(100, 6, 3600.0 - 6.0 * s as f32)
+            }
+        };
+        assert_eq!(drive(&c, t0, 0..595, &|s| vec![(1, far(s)), (2, other())]), vec![(1, 595)]);
+        // the first turn's end, as for a driver standing still
+        let c = Coordinator::default();
+        let shuttle = |s: u64| want(100, 5 + (s / 30 % 2) as u32, 500.0).map(|w| Want { by_hop: true, ..w });
+        assert_eq!(drive(&c, t0, 0..300, &|s| vec![(1, shuttle(s)), (2, other())])[0], (1, TURN.as_secs()));
+    }
+
+    /// What earlier turns stood still for is forgotten once the goal is nearer than ever, not before.
+    #[test]
+    fn nearer_than_ever_is_no_longer_idle() {
+        let t0 = Instant::now();
+        let c = Coordinator::default();
+        let stood = |c: &Coordinator| c.groups.lock().unwrap()[&9].idle[&(100, 0)].stood;
+        // (the first step only chooses the driver)
+        drive(&c, t0, 0..10, &|_| vec![(1, want(100, 5, 300.0))]);
+        c.groups.lock().unwrap().get_mut(&9).unwrap().idle.get_mut(&(100, 0)).unwrap().stood = Duration::from_secs(540);
+        drive(&c, t0, 10..15, &|_| vec![(1, want(100, 5, 295.0))]);
+        assert_eq!(stood(&c), Duration::from_secs(540));
+        drive(&c, t0, 15..20, &|_| vec![(1, want(100, 5, 280.0))]);
+        assert_eq!(stood(&c), Duration::ZERO);
+    }
+
+    /// Waiting for the others doesn't cost the driver its turn, but no wait keeps the wheel for ever.
+    #[test]
+    fn a_waiting_driver_keeps_its_turn() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let goals = |_: u64| vec![(1, want(100, 5, 300.0)), (2, want(200, 5, 900.0))];
+        let wait = |c: &Coordinator, secs: std::ops::Range<u64>| -> Vec<u32> {
+            secs.step_by(5)
+                .map(|s| {
+                    let d = drive(c, t0, s..s + 5, &goals)[0].0;
+                    if d == 1 {
+                        c.groups.lock().unwrap().get_mut(&9).unwrap().hold(at(s));
+                    }
+                    d
+                })
+                .collect()
+        };
+        let c = Coordinator::default();
+        assert_eq!(drive(&c, t0, 0..60, &goals), vec![(1, 60)]);
+        assert!(wait(&c, 60..240).iter().all(|d| *d == 1));
+        let after = drive(&c, t0, 240..600, &goals);
+        assert!(after[0].0 == 1 && (170..=190).contains(&after[0].1), "{after:?}");
+        let c = Coordinator::default();
+        drive(&c, t0, 0..5, &goals);
+        let kept = wait(&c, 5..3000).iter().take_while(|d| **d == 1).count() as u64 * 5;
+        let most = (MAX_TURN + TURN).as_secs();
+        assert!((most - 20..=most + 20).contains(&kept), "{kept}");
     }
 
     /// The driver keeps the wheel on the way to a flight, though that leads away from its goal, and has
