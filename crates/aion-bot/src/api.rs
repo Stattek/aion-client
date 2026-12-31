@@ -81,8 +81,20 @@ fn terrain_view(map_id: u32, t: &aion_nav::Terrain) -> TerrainView {
     TerrainView { map_id, origin: t.origin, cell: t.cell, rows: t.rows, cols: t.cols, heights }
 }
 
-/// Binds `addr` and serves until the task is aborted.
-pub async fn serve(addr: &str, board: &'static StatusBoard, stats: Arc<Stats>, nav: Option<Arc<NavRegistry>>) -> anyhow::Result<()> {
+/// Serves on a thread of its own for as long as the process runs: `make watch` gets its answers however busy the
+/// bots keep theirs (2026-12-31: none for a minute).
+pub fn spawn(addr: String, board: &'static StatusBoard, stats: Arc<Stats>, nav: Option<Arc<NavRegistry>>) -> std::io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    std::thread::Builder::new().name("status-api".into()).spawn(move || {
+        if let Err(e) = runtime.block_on(serve(&addr, board, stats, nav)) {
+            tracing::error!("status API stopped: {e}");
+        }
+    })?;
+    Ok(())
+}
+
+/// Binds `addr` and serves.
+async fn serve(addr: &str, board: &'static StatusBoard, stats: Arc<Stats>, nav: Option<Arc<NavRegistry>>) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| anyhow::anyhow!("--api {addr}: {e}"))?;
     tracing::info!(addr = %listener.local_addr()?, "status API listening");
     axum::serve(listener, router(board, stats, nav)).await?;
@@ -139,6 +151,33 @@ mod tests {
         let d: DeathsView = serde_json::from_str(&body).unwrap();
         assert_eq!(d.deaths.len(), 1);
         assert_eq!(get(addr, "/api/terrain/210020000").await.0, 404, "no navmeshes here");
+    }
+
+    /// The bots' threads all taken, as on 2026-12-31: the API answers all the same.
+    #[test]
+    fn answers_while_the_bots_are_busy() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        let board: &'static StatusBoard = Box::leak(Box::default());
+        // (a port that was free just now)
+        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let bots = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        bots.block_on(async { spawn(addr.to_string(), board, Arc::new(Stats::default()), None) }).unwrap();
+        let busy: Vec<_> = (0..4).map(|_| bots.spawn(async { std::thread::sleep(Duration::from_secs(2)) })).collect();
+        let asked = Instant::now();
+        let mut c = loop {
+            match std::net::TcpStream::connect(addr) {
+                Ok(c) => break c,
+                Err(e) => assert!(asked.elapsed() < Duration::from_secs(1), "{e}"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        c.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        c.write_all(b"GET /api/bots HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        assert!(busy.iter().any(|b| !b.is_finished()), "the bots were done before");
     }
 
     /// A map with a navmesh, though no bot has been there; asked twice.

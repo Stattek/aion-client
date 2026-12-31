@@ -291,8 +291,18 @@ fn parse_indices(s: &str) -> Result<BotIndices, String> {
     Ok(BotIndices(out))
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+/// Threads beyond the workers: one for each bot that searches for a way or waits for its turn to (`bot::search`).
+/// (Not tokio's 512: each takes address space, which `make run` caps.)
+const MAX_SEARCH_THREADS: usize = 48;
+/// The summary this much late: the bots don't get their turns in time either.
+const LATE: Duration = Duration::from_secs(2);
+
+fn main() -> anyhow::Result<()> {
+    // (as many workers as TOKIO_WORKER_THREADS says)
+    tokio::runtime::Builder::new_multi_thread().max_blocking_threads(MAX_SEARCH_THREADS).enable_all().build()?.block_on(run())
+}
+
+async fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with_target(false)
@@ -344,17 +354,9 @@ async fn main() -> anyhow::Result<()> {
     }
 
     spawn_memory_watchdog(args.max_rss_mb);
-    let api = match &args.api {
-        Some(addr) => {
-            let (addr, stats, nav) = (addr.clone(), stats.clone(), nav.clone());
-            Some(tokio::spawn(async move {
-                if let Err(e) = api::serve(&addr, &status::STATUS, stats, nav).await {
-                    tracing::error!("status API stopped: {e}");
-                }
-            }))
-        }
-        None => None,
-    };
+    if let Some(addr) = &args.api {
+        api::spawn(addr.clone(), &status::STATUS, stats.clone(), nav.clone())?;
+    }
     let indices: Vec<u32> = args.bots.clone().map(|b| b.0).unwrap_or_else(|| (args.first..args.first + args.count).collect());
     info!(count = indices.len(), login = %args.login, behavior = ?args.behavior, "starting bots");
     let mut handles = Vec::new();
@@ -376,7 +378,10 @@ async fn main() -> anyhow::Result<()> {
             let mut t = tokio::time::interval(Duration::from_secs(every.max(1)));
             t.tick().await;
             loop {
-                t.tick().await;
+                let late = t.tick().await.elapsed();
+                if late >= LATE {
+                    tracing::warn!(late_ms = late.as_millis() as u64, "the threads are too busy: bots wait for their turns");
+                }
                 info!("{}", stats.summary());
                 if let Err(e) = xp::save_ledger(&ledger) {
                     tracing::warn!(file = %ledger.display(), "saving quest times: {e}");
@@ -406,9 +411,6 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     reporter.abort();
-    if let Some(api) = api {
-        api.abort();
-    }
     if let Err(e) = xp::save_ledger(&args.xp_ledger) {
         tracing::warn!(file = %args.xp_ledger.display(), "saving quest times: {e}");
     }

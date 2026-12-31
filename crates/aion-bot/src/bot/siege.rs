@@ -2012,6 +2012,11 @@ impl Bot<'_> {
         Ok(true)
     }
 
+    /// On a siege, or waiting for one to start.
+    pub(super) fn on_a_siege(&self) -> bool {
+        self.siege.joined.is_some()
+    }
+
     fn joined_siege(&self) -> Option<u32> {
         self.siege.joined.as_ref().map(|j| j.loc)
     }

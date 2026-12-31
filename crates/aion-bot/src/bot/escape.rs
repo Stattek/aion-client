@@ -32,6 +32,9 @@
 //! 156 minutes). There it counts how long no search finds the way through the air we want (`Trap::no_air_way`),
 //! with nothing done for a quest and no teleport since.
 //!
+//! Where nothing at all leads out, whatever the goal (`search::Shut`: the hall of a fortress after its siege), it
+//! doesn't take that long: `SHUT_IN_FOR`. Not on a siege (its gates may break) nor behind a player.
+//!
 //! The same for a bot alone that can't pay any way off its map (`Brain::fare_short`): Return is
 //! free. Bound on that very map it needs the kinah instead (`needs_fare`).
 
@@ -55,6 +58,8 @@ pub(super) const ESCAPE_SKILL: u16 = 302;
 const TRAPPED_FOR: Duration = Duration::from_secs(5 * 60);
 /// The same, stuck right where the server put us (`Trap::landed`).
 const LANDED_TRAPPED_FOR: Duration = Duration::from_secs(60);
+/// The same where nothing at all leads out (`Trap::shut_in`).
+const SHUT_IN_FOR: Duration = Duration::from_secs(30);
 /// After a cast that didn't take us away (or with both on cooldown), look again this much later.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 /// The bound obelisk this close on the same map: Return would put us where we are.
@@ -77,7 +82,7 @@ const WAY_OFF_RETRY: Duration = Duration::from_secs(30);
 /// A piece of navmesh from which no ground this far away can be walked to leads nowhere.
 const CONFINED_REACH: f32 = 100.0;
 /// Gliding off such a piece: farthest down (as far as the flight time lasts) and across.
-const WAY_OFF_GLIDE: (f32, f32) = (200.0, 60.0);
+pub(super) const WAY_OFF_GLIDE: (f32, f32) = (200.0, 60.0);
 
 /// How far down a glide gets on `fp` seconds of flight time (`Bot::leap_time`: a glide sinks
 /// `RUN_SPEED / 1.5` a second), at least the ordinary glide's drop and at most `WAY_OFF_GLIDE`'s.
@@ -126,6 +131,8 @@ pub(super) struct Trap {
     dead_end: bool,
     /// Stuck right after arriving (a broken instance exit, say): due after `LANDED_TRAPPED_FOR`.
     landed: bool,
+    /// Since when we know that nothing leads out of where we are, whatever the goal: due after `SHUT_IN_FOR`.
+    shut_in: Option<Instant>,
     /// Testing (`--escape-first`): due at once (after `RETRY_AFTER` between tries) until a cast
     /// has taken us away.
     test: bool,
@@ -161,6 +168,12 @@ impl Trap {
         self.abroad = false;
         self.broke = false;
         self.dead_end = false;
+        self.shut_in = None;
+    }
+
+    /// Nothing leads out of where we are, by foot, leap or flight.
+    pub(super) fn shut_in(&mut self, now: Instant) {
+        self.shut_in.get_or_insert(now);
     }
 
     /// Again no way through the air to where we want. `TRAPPED_FOR` after the first time we are trapped, however
@@ -190,6 +203,7 @@ impl Trap {
             self.from = Some(at);
             self.hops = 0;
             self.dead_end = false;
+            self.shut_in = None;
         }
     }
 
@@ -202,6 +216,7 @@ impl Trap {
     /// Arrived on a map (login, teleport, revive): where we were stuck is behind us.
     pub(super) fn arrived(&mut self) {
         self.landed = false;
+        self.shut_in = None;
     }
 
     /// Something other than wandering got under way (a walk to a goal, a fight, a teleport).
@@ -224,7 +239,7 @@ impl Trap {
             return false;
         }
         let wait = if self.landed || self.dead_end { LANDED_TRAPPED_FOR } else { TRAPPED_FOR };
-        self.test || self.abroad || self.broke || self.since.is_some_and(|t| now.duration_since(t) >= wait)
+        self.test || self.abroad || self.broke || self.since.is_some_and(|t| now.duration_since(t) >= wait) || self.shut_in.is_some_and(|t| now.duration_since(t) >= SHUT_IN_FOR)
     }
 
     fn tried(&mut self, now: Instant) {
@@ -353,6 +368,10 @@ impl Bot<'_> {
     pub(super) fn escape_step(&mut self, s: &Session) -> Result<bool, ClientError> {
         let now = Instant::now();
         self.trap.moved_on(self.world.position, now);
+        // (the gates of a siege may break, and a player may have us stay: the clock starts once that is over)
+        if self.on_a_siege() || self.player_led() {
+            self.trap.shut_in = None;
+        }
         if !self.trap.due(now) {
             return Ok(false);
         }
@@ -527,6 +546,28 @@ mod tests {
         trap.cleared();
         trap.blocked(t0 + Duration::from_secs(200));
         assert!(!trap.due(t0 + Duration::from_secs(200) + LANDED_TRAPPED_FOR));
+    }
+
+    #[test]
+    fn shut_in_is_a_trap_in_half_a_minute() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut trap = Trap::new(false);
+        trap.shut_in(t0);
+        trap.shut_in(at(20)); // the clock keeps its start
+        assert!(!trap.due(at(29)) && trap.due(at(30)));
+        // a cast broken off: again a while later
+        trap.tried(at(30));
+        assert!(!trap.due(at(60)) && trap.due(at(30) + RETRY_AFTER));
+        // on a siege or behind a player `escape_step` stops the clock
+        trap.shut_in = None;
+        assert!(!trap.due(at(200)));
+        // out after all, or taken elsewhere
+        for out in [Trap::cleared, Trap::arrived, Trap::progress] {
+            trap.shut_in(at(200));
+            out(&mut trap);
+            assert!(!trap.due(at(300)));
+        }
     }
 
     #[test]

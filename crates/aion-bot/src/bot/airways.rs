@@ -14,13 +14,14 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use aion_nav::{NavMap, Walls};
 use aion_proto::game::types::Position;
 use tracing::info;
 
 use super::bags::KINAH;
+use super::search::{searching, shut_on_foot, InVain, Search, Shut, SHUT};
 use super::{plan_air_route_with, AirRoute, Bot, BASE_FLY_TIME, FLY_REUSE, FP_MARGIN, RUN_SPEED};
 use crate::quests::Flight;
 
@@ -53,8 +54,6 @@ const LANDS_WITHIN: f32 = 120.0;
 /// From (or to) a place under a roof one walks to open ground at most this far off, of the nearest this many.
 const ROOF_WALK: f32 = 150.0;
 const ROOF_SPOTS: usize = 12;
-/// No way from here to there: not looked for again so soon.
-const NO_WAY_FOR: Duration = Duration::from_secs(60);
 /// Dialog, animation and loading of a teleport, in seconds.
 const TELEPORT_SECS: f32 = 15.0;
 /// From where a teleport ends one walks at most this far to the next flight transport (a straight line).
@@ -259,6 +258,11 @@ impl NoTrip {
     fn about_here(self) -> bool {
         !matches!(self, NoTrip::CutOff { .. } | NoTrip::UnderRoof)
     }
+
+    /// Whether no flight at all leaves where we stand, whatever the goal.
+    fn nowhere(self) -> bool {
+        matches!(self, NoTrip::NoEdges { places: 1, .. })
+    }
 }
 
 /// A way to `node`: flown from `prev`, or (`flown` false) a flight from there still to be checked, with
@@ -427,8 +431,10 @@ pub(super) struct AirPlan {
     ahead: Vec<Position>,
     /// Where the hop we last took lands.
     landing: Option<Position>,
-    /// The last search that found no way: from where, to where, and when.
-    in_vain: Option<(Position, Position, Instant)>,
+    /// Our searches that found no way.
+    pub(super) in_vain: InVain,
+    /// The last search found that no flight at all leaves from here, nor a teleport or flight transport.
+    nowhere: Option<Position>,
 }
 
 /// Of the rides that start out of walking reach, the way to this many is looked for.
@@ -441,12 +447,6 @@ fn nearer_rides(rides: impl Iterator<Item = Flight>, from: Position, to: Positio
     rides.sort_by(|a, b| round(a).total_cmp(&round(b)));
     rides.truncate(FAR_RIDES);
     rides
-}
-
-/// Whether a search from `from` to `to` found nothing just now.
-fn looked(last: Option<(Position, Position, Instant)>, from: Position, to: Position) -> bool {
-    let near = |a: Position, b: Position| a.distance(&b) < 10.0;
-    last.is_some_and(|(f, t, when)| near(f, from) && near(t, to) && when.elapsed() < NO_WAY_FOR)
 }
 
 /// Someone this far from where a trip to them goes is still there.
@@ -468,6 +468,47 @@ impl Bot<'_> {
     /// What is in the sky here for us (`nav`: this map's, `Bot::nav_map`).
     pub(super) fn sky<'b>(&'b self, nav: Option<&'b NavMap>) -> Sky<'b> {
         Sky { shields: self.enemy_shields(), walls: nav.and_then(NavMap::walls), gates: self.standing_gates(), core: self.world.world_id == CORE_MAP }
+    }
+
+    /// Stands for what is in the way here, for us: gates and shields. Another one once a siege begins or ends, or a
+    /// gate breaks.
+    pub(super) fn sky_key(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        self.standing_gates().hash(&mut h);
+        // (each stays where it was read to)
+        self.enemy_shields().iter().for_each(|s| std::ptr::from_ref(*s).hash(&mut h));
+        h.finish()
+    }
+
+    /// Where we are, for `search::SHUT`.
+    fn shut_here(&self, from: Position) -> Shut {
+        let max_fp = if self.world.max_fp > 0 { self.world.max_fp } else { BASE_FLY_TIME };
+        Shut { map: self.world.world_id, race: self.race, sky: self.sky_key(), at: from, reach: (max_fp as f32 - FP_MARGIN) * self.fly_speed() }
+    }
+
+    /// Whether nothing leads out of where we are, as we or another bot of our race found just now. The way out is
+    /// Return or Escape then (`escape`).
+    pub(super) fn shut_in(&mut self, nav: &NavMap, from: Position) -> bool {
+        let here = self.shut_here(from);
+        let joined = |a: Position, b: Position| nav.find_path(xyz(a), xyz(b)).is_some();
+        let shut = SHUT.lock().unwrap_or_else(|e| e.into_inner()).has(&here, Instant::now(), joined);
+        if shut {
+            self.trap.shut_in(Instant::now());
+        }
+        shut
+    }
+
+    /// After every search for a way from here to a goal failed: whether that is so for any goal, and if so, all of
+    /// our race here know it.
+    pub(super) fn note_shut(&mut self, nav: &NavMap, from: Position) {
+        if !self.air_plan.nowhere.take().is_some_and(|p| p.distance(&from) < 3.0) || self.out_from_roof(nav, from).is_some() || !shut_on_foot(nav, xyz(from), super::escape::WAY_OFF_GLIDE) {
+            return;
+        }
+        info!(map = self.world.world_id, at = ?from, "no way out of here by foot, leap or flight, wherever to");
+        let here = self.shut_here(from);
+        SHUT.lock().unwrap_or_else(|e| e.into_inner()).add(here, Instant::now());
+        self.trap.shut_in(Instant::now());
     }
 
     /// The gates on this map that stand, as far as our bots know: of the fortresses under siege (at peace
@@ -578,9 +619,18 @@ impl Bot<'_> {
             }
         }
         // (looked for just now, by a bot that has nothing better to do than to ask again)
-        let in_vain = self.air_plan.in_vain.filter(|_| looked(self.air_plan.in_vain, from, to));
-        self.air_plan = AirPlan { in_vain, ..Default::default() };
-        if in_vain.is_some() {
+        self.air_plan = AirPlan { in_vain: std::mem::take(&mut self.air_plan.in_vain), ..Default::default() };
+        let sky_key = self.sky_key();
+        if self.air_plan.in_vain.has(Search::Flights, sky_key, from, to, Instant::now()) {
+            return None;
+        }
+        searching("flights", || self.new_air_hop(nav, &travel, from, to, sky_key))
+    }
+
+    /// `air_hop` without a plan to go on with.
+    fn new_air_hop(&mut self, nav: &NavMap, travel: &crate::quests::Travel, from: Position, to: Position, sky_key: u64) -> Option<AirStep> {
+        // (another bot found out while we waited for our turn)
+        if self.shut_in(nav, from) {
             return None;
         }
         let max_fp = if self.world.max_fp > 0 { self.world.max_fp } else { BASE_FLY_TIME };
@@ -635,7 +685,10 @@ impl Bot<'_> {
             Ok(trip) => trip,
             Err(why) => {
                 info!(?from, ?to, ?why, max_fp, speed, rides = rides.len(), "no way through the air");
-                self.air_plan.in_vain = Some((from, to, Instant::now()));
+                self.air_plan.in_vain.add(Search::Flights, sky_key, from, to, Instant::now());
+                // (a ride refused lately is a way out all the same, later on)
+                let ride = |f: &Flight| nav.find_path(xyz(from), xyz(f.start)).is_some();
+                self.air_plan.nowhere = (why.nowhere() && rides.is_empty() && !travel.flights(&self.world).any(ride)).then_some(from);
                 if why.about_here() {
                     self.trap.no_air_way(Instant::now());
                 }
@@ -654,7 +707,8 @@ impl Bot<'_> {
             self.air_plan.landing = Some(stop);
         } else {
             // (still here when the wait is over: the plan is made again)
-            self.air_plan = AirPlan::default();
+            self.air_plan.to = None;
+            self.air_plan.ahead.clear();
         }
         Some(AirStep::Fly(stop, route))
     }
@@ -945,6 +999,51 @@ mod tests {
         assert!(!walls.leap_blocked([1382.4751, 1175.4751, 1514.4], [1381.6161, 1176.825, 1507.6], &sky.gates));
         assert!(walls.leap_blocked([1421.4001, 1171.3501, 1467.4], [1406.1077, 1166.6449, 1321.0554], &sky.gates));
         assert!(walls.leap_blocked([1389.7501, 1174.9501, 1469.0], [1382.1027, 1160.986, 1297.4086], &sky.gates));
+    }
+
+    /// The boss's room under the hall of 1141, where some 20 bots stood after the siege of 2026-12-31 and looked for
+    /// ways to one goal after the other: no flight leaves it, nor a walk or leap. Found once, asking again costs nothing.
+    #[test]
+    fn nothing_leads_out_of_the_room_under_1141() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let navdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav");
+        let map = CORE_MAP;
+        let Ok(file) = aion_nav::NavFile::read(&aion_nav::NavFile::path(&navdir, map)) else {
+            eprintln!("no nav/{map}.nav, skipping");
+            return;
+        };
+        let data = aion_data::GameData::load(std::path::Path::new(&dir)).unwrap();
+        let nav = NavMap::new(file).with_geo(Some(geo_of(&dir)));
+        nav.load_all();
+        let graph = AirGraph::new(open_spots(&nav));
+        let shields = aion_nav::shields::read_shields(&navdir).remove(&map).unwrap_or_default();
+        let sky = Sky { shields: shields.iter().collect(), walls: nav.walls(), gates: Vec::new(), core: true };
+        let glide = super::super::escape::WAY_OFF_GLIDE;
+        // where they stood, and goals of theirs all over the map
+        let (room, beside) = ([1354.0907, 1171.8586, 1507.6], [1357.21, 1164.3002, 1507.6]);
+        for to in [[3384.32, 2431.38, 2766.72], [886.309, 788.0, 1675.05], [1630.12, 1661.14, 2918.59], [917.547, 3003.08, 1655.35]] {
+            for max_fp in [60, 72] {
+                let why = plan_flights(&data.travel, map, &graph, |a, b| sky.clear(a, b), &[(room, 0.0)], to, max_fp, 13.05).unwrap_err();
+                assert!(why.nowhere(), "{to:?}: {why:?}");
+            }
+        }
+        assert!(shut_on_foot(&nav, room, glide));
+        // the courtyard above it isn't shut, nor open ground elsewhere
+        for open in [[1365.7201, 1197.9602, 1514.4], [1335.4801, 1197.54, 1530.7156], [2794.8, 2595.9, 1504.1]] {
+            assert!(!shut_on_foot(&nav, open, glide), "{open:?}");
+        }
+        // known from now on, for the others there too
+        let mut places = super::super::search::ShutPlaces::default();
+        let here = |p| Shut { map, race: aion_proto::game::types::Race::Asmodian, sky: 0, at: at(p), reach: 700.0 };
+        let joined = |a: Position, b: Position| nav.find_path(xyz(a), xyz(b)).is_some();
+        places.add(here(room), Instant::now());
+        let asked = Instant::now();
+        assert!(places.has(&here(room), asked, joined) && places.has(&here(beside), asked, joined));
+        let took = asked.elapsed();
+        eprintln!("two looks: {took:?}");
+        assert!(took.as_millis() < 5, "{took:?}");
+        // (over it, 7 m up: not the same place)
+        assert!(!places.has(&here([1358.0, 1172.0, 1514.4]), Instant::now(), joined));
     }
 
     #[test]

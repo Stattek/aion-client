@@ -28,6 +28,7 @@ use gathering::{GatherPlan, TrainStage};
 use gear::GearPlan;
 use market::{MarketPlan, MarketStage};
 pub(crate) use market::{load_listings, save_listings};
+use search::{searching, Search};
 use stigma::StigmaPlan;
 use group::{GroupPlan, GroupTurn};
 use instance::{InstancePlan, Rally};
@@ -68,6 +69,7 @@ mod pulls;
 mod pvp;
 mod rest;
 mod rolls;
+mod search;
 mod status_view;
 mod summon;
 mod warehouse;
@@ -797,6 +799,20 @@ fn fight_clock(clock: Option<FightClock>, target: u32, hp: u8, now: Instant) -> 
     }
 }
 
+/// One bot's turn (`Bot::step`) that takes this long is logged: too much of it and the others don't get theirs.
+const SLOW_TURN: Duration = Duration::from_secs(1);
+
+impl State {
+    /// What we are at, in short, for the log.
+    fn doing(&self) -> String {
+        let all = match self {
+            State::Moving { goal, .. } => format!("Moving {goal:?}"),
+            _ => format!("{self:?}"),
+        };
+        all.chars().take(80).collect()
+    }
+}
+
 #[derive(Debug)]
 enum State {
     Idle { until: Instant },
@@ -1310,7 +1326,12 @@ async fn play(
                     let _ = s.send(cm::disconnect());
                     return Err(ClientError::Timeout("server packets (300 s silence)"));
                 }
+                let (started, before) = (Instant::now(), bot.state.doing());
                 bot.step(s).await?;
+                let took = started.elapsed();
+                if took >= SLOW_TURN {
+                    warn!(ms = took.as_millis() as u64, before, after = bot.state.doing(), "a slow turn");
+                }
                 if bot.status_at.elapsed() >= STATUS_EVERY {
                     bot.publish_status();
                 }
@@ -2716,6 +2737,9 @@ impl Bot<'_> {
                             return Ok(());
                         }
                     }
+                    // nothing leads out of here, and that was found out before
+                    let shut = self.shut_in(&nav, from);
+                    let sky = self.sky_key();
                     // (to the player leading us as to a quest goal, island by island)
                     if let Some(quest) = goal.fly_quest().or(led.then_some(0)).filter(|_| limit.is_none()) {
                         match self.flight_to_goal(&nav, from, to) {
@@ -2748,7 +2772,7 @@ impl Bot<'_> {
                                 // (a player walks about: where they were when we planned the trip is
                                 // near enough)
                                 let to = if led { self.steady_goal(to) } else { to };
-                                match self.air_hop(&nav, from, to) {
+                                match if shut { None } else { self.air_hop(&nav, from, to) } {
                                     Some(airways::AirStep::Fly(stop, AirRoute::Go(corners))) => {
                                         info!(quest, ?stop, ?to, "no path: flying to an island on the way");
                                         return self.take_off(s, corners, Goal::FlyTo { quest });
@@ -2775,17 +2799,19 @@ impl Bot<'_> {
                                         self.fly_wait_until = Some(self.fly_ready_at);
                                         return Ok(());
                                     }
-                                } else {
+                                } else if !shut && !self.air_plan.in_vain.has(Search::TakeOff, sky, from, to, Instant::now()) {
                                     // (through walls when nothing else does)
                                     for anyhow in [false, true] {
                                         if anyhow && !self.through_walls_here() {
                                             break;
                                         }
-                                        if let Some((p, path)) = self.take_off_point(&nav, from, to, anyhow) {
+                                        // (another bot may have found the place shut while we waited for our turn)
+                                        let take_off = searching("take-off point", || if self.shut_in(&nav, from) { None } else { self.take_off_point(&nav, from, to, anyhow) });
+                                        if let Some((p, path)) = take_off {
                                             info!(quest, at = ?p, ?to, walk_m = path_len([from.x, from.y, from.z], &path) as i32, through_wall = anyhow, "no path: walking to a take-off point");
                                             return self.walk_to_take_off(s, &nav, from, path, quest, to, then_goal(&goal));
                                         }
-                                        match self.landing_point(&nav, from, to, anyhow) {
+                                        match searching("landing point", || if self.shut_in(&nav, from) { None } else { self.landing_point(&nav, from, to, anyhow) }) {
                                             Some((p, AirRoute::Go(corners))) => {
                                                 info!(quest, at = ?p, ?to, through_wall = anyhow, "no path: flying to ground that leads there");
                                                 return self.take_off(s, corners, Goal::FlyTo { quest });
@@ -2799,6 +2825,8 @@ impl Bot<'_> {
                                             None => {}
                                         }
                                     }
+                                    self.air_plan.in_vain.add(Search::TakeOff, sky, from, to, Instant::now());
+                                    searching("a way out", || self.note_shut(&nav, from));
                                 }
                                 debug!(quest, fp = self.world.fp, max_fp = self.world.max_fp, ?from, ?to, "no air route, no take-off point");
                             }
@@ -2806,24 +2834,44 @@ impl Bot<'_> {
                         }
                     }
                     // a jump, drop or glide (Daevas) between pieces of navmesh walking doesn't join
-                    if goal.leaps(from.distance(&to)) || (matches!(goal, Goal::Wander) && self.stuck()) {
+                    // (someone we follow doesn't stay: what was in vain says little. Where nothing leads out only near by)
+                    let remembers = !matches!(goal, Goal::Follow | Goal::Rally);
+                    let far = shut && from.distance(&to) > search::SHUT_REACH;
+                    if !far && (goal.leaps(from.distance(&to)) || (matches!(goal, Goal::Wander) && self.stuck())) {
                         let glide = (self.is_daeva() && self.world.can_glide() && Instant::now() >= self.fly_ready_at).then_some(GLIDE_LIMITS);
-                        if let Some((path, leap)) = nav.find_leap([from.x, from.y, from.z], [to.x, to.y, to.z], &LeapLimits { glide, ..Default::default() }).filter(|(p, l)| !self.leap_refused(l) && !self.leap_blocked(from, p, l)) {
+                        let find = |what, limits| {
+                            if remembers && self.air_plan.in_vain.has(what, sky, from, to, Instant::now()) {
+                                return None;
+                            }
+                            searching("leap", || nav.find_leap([from.x, from.y, from.z], [to.x, to.y, to.z], &limits))
+                        };
+                        if let Some((path, leap)) = find(Search::Leap, LeapLimits { glide, ..Default::default() }).filter(|(p, l)| !self.leap_refused(l) && !self.leap_blocked(from, p, l)) {
                             info!(kind = ?leap.kind, from = ?leap.from, to = ?leap.to, ?goal, "no path: leaping");
                             let quest = goal.fly_quest();
                             return self.walk_then_leap(s, &nav, from, path, leap, quest);
                         }
+                        // (wings back in a moment: another look then)
+                        if glide.is_some() || !self.is_daeva() {
+                            self.air_plan.in_vain.add(Search::Leap, sky, from, to, Instant::now());
+                        }
                         // stuck where nothing joins: most likely ground the navmesh builder missed (a
                         // slope players walk down); walk straight across a gap of up to STUCK_GAP
                         if self.stuck() {
-                            if let Some((path, leap)) = nav.find_leap([from.x, from.y, from.z], [to.x, to.y, to.z], &LeapLimits { gap: STUCK_GAP, ..Default::default() }).filter(|(p, l)| !self.leap_refused(l) && !self.leap_blocked(from, p, l)) {
+                            let wide = LeapLimits { gap: STUCK_GAP, ..Default::default() };
+                            let found = if remembers && self.air_plan.in_vain.has(Search::WideLeap, sky, from, to, Instant::now()) {
+                                None
+                            } else {
+                                searching("wide leap", || nav.find_leap([from.x, from.y, from.z], [to.x, to.y, to.z], &wide))
+                            };
+                            if let Some((path, leap)) = found.filter(|(p, l)| !self.leap_refused(l) && !self.leap_blocked(from, p, l)) {
                                 info!(from = ?leap.from, to = ?leap.to, ?goal, "stuck: walking straight off this piece");
                                 let leap = Leap { kind: LeapKind::Drop, ..leap };
                                 return self.walk_then_leap(s, &nav, from, path, leap, goal.fly_quest());
                             }
+                            self.air_plan.in_vain.add(Search::WideLeap, sky, from, to, Instant::now());
                             // nothing joins towards the goal: off this piece wherever that leads,
                             // when it leads nowhere itself (a ledge we were teleported onto)
-                            if self.way_off(s, &nav, "stuck")? {
+                            if !shut && self.way_off(s, &nav, "stuck")? {
                                 return Ok(());
                             }
                         }
@@ -2832,13 +2880,19 @@ impl Bot<'_> {
                     // the builder missed): walk to the nearest reachable point, then straight on
                     // (errands too: a flight is taken where only the last bit is missing, `flight_detour`;
                     // without this they landed next to merchant 203108 and flew back, 2026-12-28)
-                    if goal.detour_quest().is_some() || goal.errand_npc() {
-                        if let Some(route) = last_stretch(&nav, from, to).filter(|r| !self.route_blocked(from, r)) {
-                            stretch = Some((route, "no path: walking the last stretch straight"));
-                        } else if let Some(route) = first_stretch(&nav, from, to).filter(|r| !self.route_blocked(from, r)) {
-                            stretch = Some((route, "no path: walking straight off this piece first"));
-                        } else if let Some(route) = both_stretches(&nav, from, to).filter(|r| !self.route_blocked(from, r)) {
-                            stretch = Some((route, "no path: straight off this piece and the last stretch straight"));
+                    if (goal.detour_quest().is_some() || goal.errand_npc()) && !self.air_plan.in_vain.has(Search::Stretch, sky, from, to, Instant::now()) {
+                        stretch = searching("last stretch", || {
+                            if let Some(route) = last_stretch(&nav, from, to).filter(|r| !self.route_blocked(from, r)) {
+                                Some((route, "no path: walking the last stretch straight"))
+                            } else if let Some(route) = first_stretch(&nav, from, to).filter(|r| !self.route_blocked(from, r)) {
+                                Some((route, "no path: walking straight off this piece first"))
+                            } else {
+                                let route = both_stretches(&nav, from, to).filter(|r| !self.route_blocked(from, r))?;
+                                Some((route, "no path: straight off this piece and the last stretch straight"))
+                            }
+                        });
+                        if stretch.is_none() {
+                            self.air_plan.in_vain.add(Search::Stretch, sky, from, to, Instant::now());
                         }
                     }
                 }

@@ -1583,3 +1583,14 @@ Bot behaviour still to build, in order.
     Live checks: `mantra` lines (on, off, situation, role) with few `mantra refused`; walking speed +1 m/s; fight length, deaths and mana of 405, 501, 513, 525, 543, 549,
     570, 571 against logs/aion-bots-20261231-004627.log; `another Chanter in the group`. Open: Swiftwing still goes out on the ground; Binding Word may be
     on cooldown when it is needed, fights use it too.
+73. **Searches for a way no longer hold up the other bots** (`bot/search.rs`). Built, NOT live-tested. logs/aion-bots-20261231-040604.log, 22:06 to 22:09 UTC: some 20 bots, shut in under
+    the hall of 1141 after its siege, looked for ways to one goal after the other (0.8 s each, most of it for take-off and landing points); for a minute few others
+    got a turn, nor did the status API.
+    1. **Shut places** (`Shut`): no flight leaves, nor a teleport, walk (100 m), leap or glide: true for any goal, so the bots of a race there don't search again for 60 s.
+    2. **Every goal's failed searches** are remembered for 60 s (`InVain`), each of the searches by itself. Gates or shields changed (`sky_key`): both forgotten.
+    3. **Shut in for 30 s** (`SHUT_IN_FOR`): Return or Escape. Not on a siege, nor behind a player.
+    4. **`searching`**: `block_in_place`, half as many at once as there are workers. The status API has its own thread.
+    Live checks, after a siege of 1141: `no way out of here by foot, leap or flight`, then `casting` Return within a minute; few `a slow turn` and `a long search`; no
+    `the threads are too busy`; `make watch` without errors.
+    Open: searches outside `move_to` still run on the workers, some with a lock held (`APPROACHES`, `WAITING`, artifact `DRAWS`): `a slow turn` will show whether they matter.
+    Long flight searches that do lead somewhere take up to 3 s in Reshanta (`MAX_FLIGHTS`); collecting take-off points could be much cheaper (`fly_points`, a snap every 12 m of height).
