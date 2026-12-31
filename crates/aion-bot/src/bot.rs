@@ -1590,6 +1590,7 @@ impl Bot<'_> {
             attacks: target.map_or(Attacks::Any, |(id, dist)| self.attacks_at(id, dist)),
             party: self.party_near(),
             tough: self.tough_fight(target.map(|(id, _)| id)),
+            rage: self.wants_rage(),
             keep_for_heals: self.keeps_mp_for_heals(),
         };
         let reach = self.attack_range() + 1.0;
@@ -4280,6 +4281,8 @@ impl Bot<'_> {
         if self.mantra_step(s, false)? {
             return Ok(());
         }
+        // … and Rage Spell off when the group needs quick heals of it
+        self.rage_step(s)?;
         // long buffs for whoever of our race is near without them
         if matches!(self.state, State::Idle { .. } | State::Moving { .. }) && self.buff_others_step(s)? {
             return Ok(());

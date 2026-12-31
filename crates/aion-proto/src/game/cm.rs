@@ -345,6 +345,14 @@ pub fn toggle_off(skill_id: u16) -> Vec<u8> {
     w.into_inner()
 }
 
+/// CM_REMOVE_ALTERED_STATE (35): u16 skill, 2 × u8 the server skips. Takes one of our own effects off
+/// (no debuff: the server logs that as cheating); the next SM_ABNORMAL_STATE comes without it.
+pub fn remove_effect(skill_id: u16) -> Vec<u8> {
+    let mut w = client_packet(cm::REMOVE_ALTERED_STATE);
+    w.u16(skill_id).u8(0).u8(0);
+    w.into_inner()
+}
+
 /// `SummonMode` (CM_SUMMON_COMMAND).
 pub mod summon_mode {
     pub const ATTACK: u8 = 0;

@@ -47,7 +47,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use aion_client::combat::{Choice, PartyNear, Refusal, SkillTarget, Wound, PARTY_HEAL_RANGE};
+use aion_client::combat::{is_rage_spell, Choice, PartyNear, Refusal, SkillTarget, Wound, PARTY_HEAL_RANGE};
 use aion_client::world::DISEASE;
 use aion_client::{ClientError, Session, WorldEvent};
 use aion_proto::game::cm::{self, find_group};
@@ -236,6 +236,13 @@ const CLERIC_OUT_OF_MP: u32 = 15;
 /// A Chanter's heal shows among its target's effects within this after its cast (2026-12-31: Healing Light
 /// 0.7 s after Word of Revival).
 const HEAL_SHOWS: Duration = Duration::from_secs(2);
+/// A Chanter goes from damage to healing, or back, once that has fit for this long: groups come and go,
+/// and Rage Spell costs 379 MP each time.
+const ROLE_HOLDS: Duration = Duration::from_secs(60);
+/// Rage Spell goes out from this much mana (%) on.
+const RAGE_FROM_MP: u32 = 50;
+/// Taking it off is tried again after this.
+const RAGE_OFF_AGAIN: Duration = Duration::from_secs(10);
 /// A monster so many levels above us is a tough one, whatever its rating.
 const FAR_ABOVE: u8 = 3;
 /// Bards sing for mana under this (%), their own first.
@@ -487,6 +494,50 @@ impl Cleric {
 /// Whether a Chanter leaves `p` to a Cleric of the group: all but itself and whoever is about to die.
 fn left_to_cleric(clerics: &[Cleric], p: &Patient) -> bool {
     !p.me && !p.dying() && clerics.iter().any(|c| c.heals_at(&p.at))
+}
+
+/// What a Chanter is there for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Duty {
+    /// Alone, or beside a Cleric that can heal: with Rage Spell.
+    Damage,
+    /// The one who heals the group: without it, for quicker heals.
+    Healing,
+}
+
+fn duty(members_near: bool, clerics: &[Cleric], here: &Position) -> Duty {
+    if members_near && !clerics.iter().any(|c| c.heals_at(here)) {
+        Duty::Healing
+    } else {
+        Duty::Damage
+    }
+}
+
+#[derive(Debug, Default)]
+struct DutyPlan {
+    /// `None` until one has held for `ROLE_HOLDS`: Rage Spell stays as it is.
+    duty: Option<Duty>,
+    /// What fits now if it isn't `duty`, and since when.
+    turning: Option<(Duty, Instant)>,
+    /// When we last took Rage Spell off.
+    off_sent: Option<Instant>,
+}
+
+impl DutyPlan {
+    /// `fits` is what we would be there for now: true when that has just become our duty.
+    fn see(&mut self, fits: Duty, now: Instant) -> bool {
+        if self.duty == Some(fits) {
+            self.turning = None;
+            return false;
+        }
+        let since = self.turning.filter(|(d, _)| *d == fits).map_or(now, |(_, t)| t);
+        self.turning = Some((fits, since));
+        if now.duration_since(since) < ROLE_HOLDS {
+            return false;
+        }
+        *self = Self { duty: Some(fits), ..Default::default() };
+        true
+    }
 }
 
 /// Classes whose skills mostly take time to cast: mages, Priest and Cleric, Artist and Bard. (The Chanter's
@@ -945,6 +996,8 @@ fn hits_text(damage: &[(Instant, u32)], now: Instant) -> String {
 
 #[derive(Debug)]
 pub(super) struct GroupPlan {
+    /// Damage or healing, for a Chanter (`rage_step`).
+    duty: DutyPlan,
     /// The player who led us, when last seen leading: the server passes the lead on at once when they
     /// disconnect (`PlayerDisconnectedEvent`), to one of us as a rule.
     led_by: Option<(u32, Instant)>,
@@ -1152,6 +1205,7 @@ impl GroupPlan {
             leader_flight: None,
             leaving: None,
             heal: HealPlan::default(),
+            duty: DutyPlan::default(),
             name,
         }
     }
@@ -2995,6 +3049,35 @@ impl Bot<'_> {
         self.class_now() == CHANTER && self.members_here().any(|(_, _, d)| d <= HEAL_REACH)
     }
 
+    /// Whether a Chanter casts Rage Spell now (`Context::rage`).
+    pub(super) fn wants_rage(&self) -> bool {
+        self.group_plan.duty.duty == Some(Duty::Damage) && self.mp_percent() >= RAGE_FROM_MP
+    }
+
+    /// Every step: what a Chanter is there for, and Rage Spell off when that is healing.
+    pub(super) fn rage_step(&mut self, s: &Session) -> Result<(), ClientError> {
+        if self.class_now() != CHANTER || self.world.dead {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let members = self.members_here().filter(|(_, _, d)| *d <= HEAL_REACH).count();
+        let clerics = self.clerics_here();
+        if self.group_plan.duty.see(duty(members > 0, &clerics, &self.world.position), now) {
+            info!(duty = ?self.group_plan.duty.duty, members, clerics = clerics.len(), "Chanter: what we are there for");
+        }
+        if self.group_plan.duty.duty != Some(Duty::Healing) || self.group_plan.duty.off_sent.is_some_and(|t| now.duration_since(t) < RAGE_OFF_AGAIN) {
+            return Ok(());
+        }
+        let Some(data) = self.travel.as_ref().map(|t| &t.data) else { return Ok(()) };
+        let rage = self.world.effects.iter().map(|e| e.skill).find(|id| data.skills.get(*id).is_some_and(is_rage_spell));
+        if let Some(skill) = rage {
+            info!(skill, "taking Rage Spell off: we heal the group");
+            s.send(cm::remove_effect(skill))?;
+            self.group_plan.duty.off_sent = Some(now);
+        }
+        Ok(())
+    }
+
     /// Before running from `from` (standing still): a skill that slows it (Binding Word), else a shield for
     /// us when it hits us (Protective Ward). Chanters only. One a call; true when one went out.
     pub(super) fn shake_off(&mut self, s: &Session, from: u32) -> Result<bool, ClientError> {
@@ -4012,6 +4095,25 @@ mod tests {
         assert!(!left(Cleric { resting: true, ..cleric }, &hurt));
         // another one that can
         assert!(left_to_cleric(&[Cleric { resting: true, ..cleric }, cleric], &hurt));
+    }
+
+    #[test]
+    fn what_a_chanter_is_there_for() {
+        let here = spot(0.0, 0.0);
+        let cleric = Cleric { at: spot(10.0, 0.0), mp_percent: Some(60), resting: false };
+        assert_eq!(duty(false, &[], &here), Duty::Damage, "alone");
+        assert_eq!(duty(true, &[cleric], &here), Duty::Damage, "beside a Cleric");
+        assert_eq!(duty(true, &[], &here), Duty::Healing);
+        assert_eq!(duty(true, &[Cleric { mp_percent: Some(5), ..cleric }], &here), Duty::Healing, "out of mana");
+        assert_eq!(duty(true, &[Cleric { at: spot(35.0, 0.0), ..cleric }], &here), Duty::Healing, "out of reach");
+        // nothing for the first minute, nor for a moment without the Cleric
+        let (mut p, t) = (DutyPlan::default(), Instant::now());
+        let at = |s| t + Duration::from_secs(s);
+        assert!(!p.see(Duty::Damage, at(0)) && !p.see(Duty::Damage, at(59)) && p.duty.is_none());
+        assert!(p.see(Duty::Damage, at(60)) && !p.see(Duty::Damage, at(61)));
+        assert!(!p.see(Duty::Healing, at(70)) && !p.see(Duty::Damage, at(100)) && !p.see(Duty::Healing, at(101)) && !p.see(Duty::Healing, at(160)));
+        assert_eq!(p.duty, Some(Duty::Damage));
+        assert!(p.see(Duty::Healing, at(161)) && p.duty == Some(Duty::Healing));
     }
 
     #[test]

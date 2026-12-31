@@ -338,6 +338,11 @@ fn is_group_word(t: &SkillTemplate) -> bool {
     is_chanter_skill(t) && t.is_self_buff() && t.first_target == "ME" && t.target_relation == "MYPARTY" && !t.is_long_buff()
 }
 
+/// Rage Spell: more physical attack for 30 min, but heals with a cast time take a fifth longer.
+pub fn is_rage_spell(t: &SkillTemplate) -> bool {
+    t.group == "CH_NIGHTWISH"
+}
+
 /// Word of Life: a group Word that only heals, over time. (Block Curtain heals too, but is a shield.)
 fn is_word_of_life(t: &SkillTemplate) -> bool {
     is_group_word(t) && t.is_self_heal() && t.guard.shield.is_none()
@@ -419,6 +424,8 @@ pub struct Context<'a> {
     pub party: PartyNear,
     /// The target is a tough one: an elite, far above our level or a player.
     pub tough: bool,
+    /// A Chanter out for damage, with the mana for it: Rage Spell goes out, between fights.
+    pub rage: bool,
     /// Members count on our heals: buffs and attacks leave the mana for two (`SkillBook::heal_reserve`).
     pub keep_for_heals: bool,
 }
@@ -908,7 +915,7 @@ impl SkillBook {
         let due = |t: &&&SkillTemplate| t.target_status == 0 && !self.buff_wasted(t, ctx.on_me) && buff_due(t, (ctx.buff_left)(t.id), self.since_buff(t.id, now), ctx.in_fight);
         // (a Chanter's Words by whom they reach; its shield, 10 s every 2 min, once something hits us, and then
         // before the rest)
-        let worth_it = |t: &SkillTemplate| (!is_group_word(t) || wants_word(t, &ctx.party, ctx.tough || several)) && (!is_ward(t) || ctx.hit_lately);
+        let worth_it = |t: &SkillTemplate| (!is_group_word(t) || wants_word(t, &ctx.party, ctx.tough || several)) && (!is_ward(t) || ctx.hit_lately) && (!is_rage_spell(t) || (ctx.rage && !ctx.in_fight));
         let buffs = candidates.iter().filter(|t| buff_turn && t.is_self_buff() && !self.saved(t) && worth_it(t));
         if let Some(t) = buffs.filter(due).min_by_key(|t| (!is_ward(t), several && !t.defensive)) {
             return Some(make(t, SkillTarget::Me, 0.0));
@@ -1233,7 +1240,9 @@ impl SkillBook {
                 let theirs = t.is_friend_heal() && (w.me || w.same_team || t.target_relation != "MYPARTY");
                 (mine || theirs) && w.distance <= t.range.unwrap_or(25.0)
             })
-            .filter(|t| at_once(t) > 0 || !w.effects.contains(&t.id))
+            // (one that heals over time first of all does so already: Word of Revival again gives next to
+            // nothing for its mana. 2026-12-31: Chanters at 3 to 30 % HP cast it every 5 s)
+            .filter(|t| !w.effects.contains(&t.id) || at_once(t) >= slowly(t).max(1))
             .collect();
         let aim = |t: &SkillTemplate| if w.me || party(t) { SkillTarget::Me } else { SkillTarget::Friend };
         let pick = if w.urgent {
@@ -1257,8 +1266,6 @@ impl SkillBook {
                 .iter()
                 // (Word of Life gives its HP within 10 s)
                 .filter(|t| is_word_of_life(t) || (t.cooldown < EMERGENCY_COOLDOWN && (at_once(t) > 0 || percent >= HEAL_SLOWLY_FROM)))
-                // (Word of Revival heals a little at once and the rest slowly: no use twice)
-                .filter(|t| !(slowly(t) > at_once(t) && w.effects.contains(&t.id)))
                 .max_by(|a, b| score(a).total_cmp(&score(b)))
         }?;
         Some(self.choice_of(pick, aim(pick), w.distance))
@@ -1501,6 +1508,7 @@ mod tests {
             attacks: Attacks::Any,
             party: PartyNear::default(),
             tough: false,
+            rage: false,
             keep_for_heals: false,
         };
         assert!(book.choose(&hurt(0)).is_some());
@@ -1571,6 +1579,7 @@ mod tests {
             attacks: Attacks::Any,
             party: PartyNear::default(),
             tough: false,
+            rage: false,
             keep_for_heals: false,
         };
         assert!(book.choose(&ctx(None)).is_none_or(|c| c.skill_id != 3643));
@@ -1730,6 +1739,7 @@ mod tests {
             attacks: Attacks::Any,
             party: PartyNear::default(),
             tough: false,
+            rage: false,
             keep_for_heals: false,
         }
     }
@@ -2117,12 +2127,33 @@ mod tests {
         assert_eq!(pick(&book, &Wound { losing: 1500, ..on(3800) }), Some(1850), "it loses more than it gets");
         assert_eq!(pick(&book, &Wound { urgent: true, ..on(3800) }), Some(1850));
         assert_eq!(pick(&book, &hurt(3800)), Some(1850), "someone without it, while it isn't ready");
-        // ourselves, from `choose`: not again while it runs
+        // about to die: not again while it runs, on others or us
         book.cooldown_until.clear();
+        let Some(slow) = chanter(&[1745]) else { return };
+        for me in [false, true] {
+            let dying = Wound { urgent: true, me, ..hurt(500) };
+            assert_eq!(pick(&slow, &dying), Some(1745));
+            assert_eq!(pick(&slow, &Wound { effects: &[1745], ..dying }), None);
+            assert_eq!(pick(&book, &Wound { effects: &[1745], ..dying }), Some(1850), "the other one");
+        }
+        // ourselves, from `choose`: not again while it runs
         let none = |_: u16| None;
         let low = Context { hp_percent: 45, ..fight(&inv, &none, &[]) };
         assert_eq!(book.choose(&low).map(|c| c.skill_id), Some(1745));
         assert!(book.choose(&Context { on_me: &[1745], ..low }).is_none());
+    }
+
+    /// Against the server data: Rage Spell for a Chanter out for damage, before the fight.
+    #[test]
+    fn rage_for_damage() {
+        let Some(book) = chanter(&[1561]) else { return };
+        assert!(is_rage_spell(data_skill(&book, 1561)) && data_skill(&book, 1561).is_long_buff());
+        let inv = HashMap::new();
+        let none = |_: u16| None;
+        let calm = Context { target_distance: None, in_fight: false, ..fight(&inv, &none, &[]) };
+        assert!(book.choose(&calm).is_none(), "healing");
+        assert_eq!(book.choose(&Context { rage: true, ..calm }).map(|c| c.skill_id), Some(1561));
+        assert!(book.choose(&Context { rage: true, in_fight: true, ..calm }).is_none(), "in a fight");
     }
 
     /// Against the server data: Protective Ward once we are hit, before other buffs, and on a run.

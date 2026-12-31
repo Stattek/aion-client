@@ -1593,7 +1593,7 @@ Bot behaviour still to build, in order.
     Check with `RUST_LOG=info,aion_bot=debug,aion_client::session=trace` (`move sent`): distance over time against `speed changed`.
     Live (2026-12-31, logs/aion-bots-20261231-004627.log, 26 min): walked speed within 0.5 % of the server's (median, most speeds from 0.6 to 12 m/s); Celerity
     Mantra and running scrolls count at once; 3 walks planned again after a knockback. Not seen yet: a root or stun in the middle of a walk, a glide ended by the server.
-72. **Chanters: mantras, Words, heals.** Built (unit/data-tested, NOT live-tested). Before, no mantra was ever cast (they are toggles, class 11).
+72. **Chanters: mantras, Words, heals.** Built; 6 and the heals for the dying NOT live-tested. Before, no mantra was ever cast (they are toggles, class 11).
     1. **Mantras** (`bot/mantras.rs`): three at most, one step at a time: the least wanted off (CM_TOGGLE_SKILL_DEACTIVATE), then the new one. Invincibility and
        Shield stay, the third is Celerity (walking, running away, players), Hit (monsters; Revival below 39), Revival (rest) or Wind (flights of 60 m or more). What is
        on: SM_SKILL_ACTIVATION. Wind ends Celerity and blocks all mantras for 10 s.
@@ -1602,7 +1602,11 @@ Bot behaviour still to build, in order.
        Block Curtain were never cast before; Word of Life is a heal, from two hurt on. Protective Ward waits for the first hit.
     4. **Mana** for two heals is kept with members near. No direct heal while a heal over time covers the wound; the rest is left to a Cleric that can heal.
        Every healer: below half health no heal over time on itself while the same one runs (`choose`, as `choose_heal` always did).
+       Nor on anyone about to die. The 8 s without a skill after a hit broke it off (`on_cancel`) are deliberate: leave them.
     5. **Running from a player**: Celerity, then Binding Word, else Protective Ward (`shake_off`).
+    6. **Rage Spell** (+15 % attack, slower heals; `rage_step`): on alone or beside a Cleric that can heal, off (CM_REMOVE_ALTERED_STATE) as the group's only
+       healer. A change after 60 s; cast between fights, from 50 % mana on. Binding Word at any monster is fine (decided 2026-12-31).
+    Live (2026-12-31, logs/aion-bots-20261231-022400.log, 32 min): 497 mantras, none refused; +1 m/s; fights 12.5 s instead of 14.4 (median).
     Live checks: `mantra` lines (on, off, situation, role) with few `mantra refused`; walking speed +1 m/s; fight length, deaths and mana of 405, 501, 513, 525, 543, 549,
     570, 571 against logs/aion-bots-20261231-004627.log; `another Chanter in the group`. Open: Swiftwing still goes out on the ground; Binding Word may be
     on cooldown when it is needed, fights use it too.
