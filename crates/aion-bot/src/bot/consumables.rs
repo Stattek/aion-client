@@ -1,6 +1,6 @@
 //! Potions and buff scrolls in fights: an HP potion when health runs low (sooner with several
 //! monsters on us), an MP potion for casters short on mana, and the class's buff scrolls when a
-//! fight looks hard.
+//! fight looks hard. Running scrolls are for long walks instead (`run_scroll_step`).
 //!
 //! Using one is CM_USE_ITEM (type 0) with the item's object id; the item casts its
 //! `<skilluse>` skill. Items with the same `usedelayid` share a cooldown of `usedelay` ms
@@ -9,15 +9,15 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use aion_client::world::DISEASE;
+use aion_client::world::{Effect, World, DISEASE, HELD};
 use aion_client::{ClientError, Session};
-use aion_data::{is_magical_class, Buff, Consumable};
+use aion_data::{is_magical_class, Buff, Consumable, SkillData};
 use aion_proto::game::cm;
 use tracing::debug;
 
 use super::aggro::TARGETED_FRESH;
 use super::bags::{buffs_for, potion_strength};
-use super::{Bot, State};
+use super::{Bot, State, ATTACKED_FRESH};
 
 /// Drink an HP potion below this (percent) with none or one, two, and more monsters on us. It was 35
 /// for all: in the last two runs (to 2026-12-23) level 40+ bots that drank at 30-34 % died within 15 s in 13 of
@@ -30,6 +30,9 @@ const MP_BELOW: u32 = 25;
 const HP_FIRST: u32 = 15;
 /// A buff scroll is read again no sooner than this (they last about two minutes).
 const BUFF_EVERY: Duration = Duration::from_secs(120);
+/// A running scroll is read with at least this much of a walk on foot left, in metres. To be tuned:
+/// one lasts five minutes, about 2 000 m, so it is mostly wasted on a walk this short.
+const RUN_SCROLL_WALK: f32 = 200.0;
 
 #[derive(Debug, Default)]
 pub(super) struct ConsumablePlan {
@@ -55,12 +58,62 @@ fn wanted(hp: u32, mp: u32, magical: bool, hard_fight: bool, attackers: usize) -
         out.push(vec![Consumable::Mp, Consumable::HpMp]);
     }
     if hard_fight {
-        out.extend(buffs_for(magical).iter().map(|b| vec![Consumable::Buff(*b)]));
+        out.extend(buffs_for(magical).iter().filter(|b| **b != Buff::RunSpeed).map(|b| vec![Consumable::Buff(*b)]));
     }
     out
 }
 
+/// Whether this is the time for a running scroll, with `left` metres of the walk to go: on foot and
+/// free to use items, with nothing after us.
+fn run_scroll_due(w: &World, left: f32) -> bool {
+    let attacked = w.attacked_by.is_some_and(|(_, t)| t.elapsed() < ATTACKED_FRESH) || w.targeting_me(TARGETED_FRESH).next().is_some();
+    left >= RUN_SCROLL_WALK && !w.dead && !w.flying && !w.on_transport && !w.resting && !attacked && w.abnormals & HELD == 0
+}
+
+/// An effect of ours that the scroll's `skill` would end or be kept off by: another running scroll, or
+/// a faster form (the server lets the newer one win at the same `basiclvl`, whatever the speeds).
+fn sped_up(skills: &SkillData, skill: u16, effects: &[Effect], now: Instant) -> bool {
+    let scroll = skills.get(skill);
+    effects.iter().filter(|e| e.left(now).is_none_or(|l| !l.is_zero())).any(|e| {
+        e.skill == skill || scroll.zip(skills.get(e.skill)).is_some_and(|(s, on)| s.replaces(on) || s.beaten_by(on))
+    })
+}
+
 impl Bot<'_> {
+    /// On a walk with `left` metres on foot to go: read a running scroll if one is due. Returns true
+    /// if one went out. The walk goes on meanwhile: the scroll has no cast time, and the server only
+    /// stops item skills with one when we move (`Skill.canUseSkill`). It does cancel a cast under way
+    /// (`CM_USE_ITEM`), so none is read during one.
+    pub(super) fn run_scroll_step(&mut self, s: &Session, left: f32) -> Result<bool, ClientError> {
+        if !run_scroll_due(&self.world, left) || matches!(self.state, State::Attacking { .. }) || self.skills.as_ref().is_some_and(|b| b.busy()) {
+            return Ok(false);
+        }
+        let Some(brain) = self.brain.as_ref() else { return Ok(false) };
+        let data = brain.data();
+        let level = self.world.stats.level.max(10);
+        let now = Instant::now();
+        let p = &self.consumables;
+        // the fastest one
+        let pick = self
+            .world
+            .inventory
+            .iter()
+            .filter_map(|(obj, (item, _))| data.items.get(*item).map(|t| (*obj, t)))
+            .filter(|(_, t)| t.consumable() == Some(Consumable::Buff(Buff::RunSpeed)) && t.level as u16 <= level)
+            .filter(|(_, t)| p.ready_at.get(&t.use_delay_id).is_none_or(|r| now >= *r))
+            .max_by_key(|(_, t)| t.level);
+        let Some((object_id, t)) = pick else { return Ok(false) };
+        let Some(skill) = t.use_skill.and_then(|(id, _)| u16::try_from(id).ok()) else { return Ok(false) };
+        if sped_up(&data.skills, skill, &self.world.effects, now) {
+            return Ok(false);
+        }
+        debug!(item = t.id, name = %t.name, left, "reading a running scroll");
+        s.send(cm::use_item(object_id))?;
+        self.consumables.ready_at.insert(t.use_delay_id, now + Duration::from_millis(t.use_delay_ms.max(1000) as u64));
+        crate::stats::Stats::inc(&self.stats.consumables);
+        Ok(true)
+    }
+
     /// In a fight: use a potion or scroll if one is due. Returns true if one went out.
     pub(super) fn consumable_step(&mut self, s: &Session) -> Result<bool, ClientError> {
         if self.skills.as_ref().is_some_and(|b| b.busy()) || self.world.dead {
@@ -117,6 +170,8 @@ impl Bot<'_> {
 
 #[cfg(test)]
 mod tests {
+    use aion_proto::game::types::Position;
+
     use super::*;
 
     #[test]
@@ -134,6 +189,39 @@ mod tests {
         assert_eq!(wanted(20, 10, true, false, 1), vec![hp]);
         assert!(wanted(50, 10, true, false, 1).is_empty());
         assert!(wanted(80, 10, true, false, 3).is_empty());
+    }
+
+    #[test]
+    fn running_scrolls_are_for_walks() {
+        for magical in [false, true] {
+            assert!(!wanted(80, 80, magical, true, 1).contains(&vec![Consumable::Buff(Buff::RunSpeed)]));
+        }
+        let world = || World::new(1, 210010000, Position::default());
+        assert!(run_scroll_due(&world(), RUN_SCROLL_WALK));
+        assert!(!run_scroll_due(&world(), RUN_SCROLL_WALK - 1.0), "too short a walk");
+        let but = |change: fn(&mut World)| {
+            let mut w = world();
+            change(&mut w);
+            run_scroll_due(&w, 1000.0)
+        };
+        assert!(!but(|w| w.dead = true));
+        assert!(!but(|w| w.flying = true));
+        assert!(!but(|w| w.on_transport = true));
+        assert!(!but(|w| w.resting = true));
+        assert!(!but(|w| w.attacked_by = Some((7, Instant::now()))));
+        assert!(!but(|w| w.abnormals = 1 << 4), "rooted");
+        assert!(but(|w| w.abnormals = DISEASE as u64), "sick, but free to read");
+    }
+
+    #[test]
+    fn one_running_scroll_at_a_time() {
+        let now = Instant::now();
+        let on = |skill, ends| Effect { skill, level: 1, effector: 1, slot: 0, ends };
+        let skills = SkillData::default();
+        assert!(!sped_up(&skills, 9960, &[], now));
+        assert!(!sped_up(&skills, 9960, &[on(1, None)], now));
+        assert!(sped_up(&skills, 9960, &[on(1, None), on(9960, Some(now + Duration::from_secs(60)))], now));
+        assert!(!sped_up(&skills, 9960, &[on(9960, Some(now))], now), "run out");
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use aion_proto::game::sm::{
-    door_state, effect_slot, emotion, group_event, loot_status, quest_status, AbnormalEffect, Application, GroupLoot, GroupMember, ItemState, NpcInfo, QuestEntry, Recruitment, ServerPacket, SiegeLoc, StatsInfo,
+    creature_state, door_state, effect_slot, emotion, group_event, loot_status, quest_status, AbnormalEffect, Application, GroupLoot, GroupMember, ItemState, NpcInfo, QuestEntry, Recruitment, ServerPacket, SiegeLoc, StatsInfo,
 };
 use aion_proto::game::types::Position;
 
@@ -276,9 +276,10 @@ pub struct World {
     /// Flying (own SM_EMOTION FLY until LAND), and the speed the server gave with it.
     pub flying: bool,
     pub fly_speed: Option<f32>,
-    /// Our movement speed on the ground as the server last gave it (slows such as soul sickness
-    /// included). Every own SM_EMOTION carries the speed of the current movement mode, and the
-    /// server sends CHANGE_SPEED (35) whenever it changes (`PlayerGameStats.updateSpeedInfo`).
+    /// Our movement speed on the ground (and gliding) as the server last gave it, slows such as soul
+    /// sickness included: first in our own SM_PLAYER_INFO, then every own SM_EMOTION carries the speed of
+    /// the current movement mode, and CHANGE_SPEED (35) comes whenever it changes
+    /// (`PlayerGameStats.updateSpeedInfo`). 0: we can't move at all.
     pub ground_speed: Option<f32>,
     /// On a flight transport or windstream (own START_FLYTELEPORT until LAND_FLYTELEPORT): the
     /// emotions in between carry its speed, not ours.
@@ -533,7 +534,47 @@ pub enum WorldEvent {
     MovieStarted(aion_proto::game::sm::PlayMovie),
 }
 
+/// `AbnormalState` bits the retail client doesn't walk with (0x10280210): `HARD_CC`, which keeps us where
+/// we are, and fear and confusion, where the server walks us about. (Not sanctuary: it walks on.)
+pub const HELD: u64 = 1 << 2 | 1 << 3 | 1 << 4 | 1 << 6 | 1 << 9 | 1 << 11 | 1 << 12 | 1 << 13 | 1 << 14 | 1 << 15 | 1 << 16 | 1 << 19 | 1 << 22 | 1 << 25 | 1 << 26;
+/// Those of them the client sends no CM_MOVE at all in, not even a stop (0x1001c807, 0x10069ae0): charmed,
+/// thrown, pulled, spun, feared, confused. The server knows where we are then.
+const CARRIED: u64 = 1 << 6 | 1 << 9 | 1 << 11 | 1 << 14 | 1 << 15 | 1 << 16 | 1 << 19 | 1 << 22;
+/// What nobody glides with: held, a snare, no flying (client, 0x10280820), or moved back (server, `CANT_GLIDE`).
+const NO_GLIDE: u64 = HELD | 1 << 17 | 1 << 23 | 1 << 24;
+/// The server refuses to let anyone glide at this speed or less (`FlyController.MIN_GLIDE_SPEED`).
+const MIN_GLIDE_SPEED: f32 = 5.999;
+
 impl World {
+    /// Held where we are, or walked about by the server: no moves of our own.
+    pub fn held(&self) -> bool {
+        self.abnormals & HELD != 0
+    }
+
+    /// Moved by others or by the server: not even a stop is sent.
+    pub fn carried(&self) -> bool {
+        self.abnormals & CARRIED != 0
+    }
+
+    /// Whether our speed and what is on us let us glide (`FlyController.canGlide`).
+    pub fn can_glide(&self) -> bool {
+        self.abnormals & NO_GLIDE == 0 && self.ground_speed.is_none_or(|v| v > MIN_GLIDE_SPEED)
+    }
+
+    /// Our speed from a packet about ourselves, by our state in it: the server sets us flying before it
+    /// sends the flying speed, so that one comes before FLY (2026-12-25: taken for the ground speed).
+    fn own_speed(&mut self, state: u16, speed: f32) {
+        if !speed.is_finite() || speed < 0.0 {
+            return;
+        }
+        if state & creature_state::FLYING == 0 {
+            self.ground_speed = Some(speed);
+        } else if !self.on_transport && state & creature_state::RESTING == 0 {
+            // (a transport's speed isn't ours)
+            self.fly_speed = Some(speed);
+        }
+    }
+
     pub fn new(me: u32, world_id: u32, position: Position) -> Self {
         Self { me, world_id, client_world_id: world_id, position, ..Default::default() }
     }
@@ -872,6 +913,12 @@ impl World {
                 npc.info.speed = *speed;
             }
         }
+        if let ServerPacket::Emotion { sender, emotion: e, state, speed, .. } = packet {
+            // (not DIE: the state is a dead one's)
+            if *sender == self.me && *e != emotion::DIE {
+                self.own_speed(*state, *speed);
+            }
+        }
         match packet {
             ServerPacket::QuestList { quests } => {
                 for q in quests {
@@ -1016,6 +1063,9 @@ impl World {
                 // (a dead player can be moved too: `teleportDeadTo`, TODO 34.20)
                 if let Some(d) = details {
                     self.dead = d.dead();
+                    if let Some(speed) = d.speed.filter(|_| !d.dead()) {
+                        self.own_speed(d.state, speed);
+                    }
                 }
                 // the answer to CM_LEVEL_READY after a spawn, where the spawn put us: not a move
                 if self.spawn_info_due.take().is_some_and(|at| at.distance(position) < 2.0) {
@@ -1121,6 +1171,9 @@ impl World {
                     npc.destination = *destination;
                 } else if let Some(f) = self.friends.get_mut(object_id) {
                     f.position = *position;
+                } else if *object_id == self.me {
+                    // (fear and confusion: the server walks us about, and ignores our own moves)
+                    self.position = *position;
                 }
             }
             // (pulled, knocked down or back; ours too: the server has us there now)
@@ -1246,46 +1299,26 @@ impl World {
             ServerPacket::SummonUseSkill { summon, skill, level, target } => {
                 return Some(WorldEvent::SummonOrder { summon: *summon, skill: *skill, level: *level, target: *target });
             }
-            ServerPacket::Emotion { sender, emotion: emotion::FLY, speed, .. } if *sender == self.me => {
+            ServerPacket::Emotion { sender, emotion: emotion::FLY, .. } if *sender == self.me => {
                 self.flying = true;
-                self.fly_speed = Some(*speed);
                 return Some(WorldEvent::TookOff);
             }
-            ServerPacket::Emotion { sender, emotion: emotion::LAND, speed, .. } if *sender == self.me => {
-                // `endFly` leaves the flying state before the broadcast: the speed is the ground one
+            ServerPacket::Emotion { sender, emotion: emotion::LAND, .. } if *sender == self.me => {
                 let was = std::mem::replace(&mut self.flying, false);
-                if *speed > 0.0 {
-                    self.ground_speed = Some(*speed);
-                }
                 // (not the echo of our own landing)
                 return was.then_some(WorldEvent::Landed);
             }
             ServerPacket::Emotion { sender, emotion: emotion::START_FLYTELEPORT, .. } if *sender == self.me => self.on_transport = true,
             // (the echo may come before a delayed landing, still at the transport's speed)
             ServerPacket::Emotion { sender, emotion: emotion::LAND_FLYTELEPORT, .. } if *sender == self.me => self.on_transport = false,
-            ServerPacket::Emotion { sender, emotion: emotion::RESURRECT, speed, .. } if *sender == self.me => {
-                // (the speed is the revived one: soul sickness slows)
-                if *speed > 0.0 {
-                    self.ground_speed = Some(*speed);
-                }
+            ServerPacket::Emotion { sender, emotion: emotion::RESURRECT, .. } if *sender == self.me => {
                 self.dead = false;
                 self.flying = false;
                 self.resting = false;
                 return Some(WorldEvent::Resurrected);
             }
-            ServerPacket::Emotion { sender, emotion: e @ (emotion::SIT | emotion::STAND), speed, .. } if *sender == self.me => {
+            ServerPacket::Emotion { sender, emotion: e @ (emotion::SIT | emotion::STAND), .. } if *sender == self.me => {
                 self.resting = *e == emotion::SIT;
-                if *speed > 0.0 && !self.on_transport && !self.flying {
-                    self.ground_speed = Some(*speed);
-                }
-            }
-            // (not DIE: it carries the speed too, and has its own arm below)
-            ServerPacket::Emotion { sender, emotion: e, speed, .. } if *sender == self.me && *e != emotion::DIE && !self.on_transport && *speed > 0.0 => {
-                if self.flying {
-                    self.fly_speed = Some(*speed);
-                } else {
-                    self.ground_speed = Some(*speed);
-                }
             }
             ServerPacket::Emotion { sender, emotion: e @ (emotion::FLY | emotion::LAND | emotion::RESURRECT), .. } => {
                 if let Some(f) = self.friends.get_mut(sender) {
@@ -1724,7 +1757,7 @@ mod tests {
     fn own_death_emotion_with_speed_is_a_death() {
         let mut w = World::new(1, 1, Position::default());
         w.resting = true;
-        let die = ServerPacket::Emotion { sender: 1, emotion: emotion::DIE, speed: 6.0, target: None };
+        let die = ServerPacket::Emotion { sender: 1, emotion: emotion::DIE, state: 1, speed: 6.0, target: None };
         assert!(matches!(w.apply(&die), Some(WorldEvent::IDied)));
         assert!(w.dead && !w.resting);
     }
@@ -1813,7 +1846,7 @@ mod tests {
         let info = |object_id, enemy, state| ServerPacket::PlayerInfo {
             object_id,
             position: at(5.0),
-            details: Some(PlayerDetails { enemy, race: 1, class_id: 9, state, name: "Gank".into(), hp_percent: 90, level: 33, abyss_rank: 1, target: 0 }),
+            details: Some(PlayerDetails { enemy, race: 1, class_id: 9, state, name: "Gank".into(), hp_percent: 90, level: 33, abyss_rank: 1, target: 0, speed: None }),
         };
         let hit = |attacker, target| ServerPacket::Attack { attacker, target, target_hp_percent: 80, attacker_hp_percent: 90, counter: 0 };
         let mut w = World::new(1, 400010000, at(0.0));
@@ -1832,7 +1865,7 @@ mod tests {
         // our hits, its moves and its death are followed
         w.apply(&hit(1, 60));
         assert_eq!(w.npcs[&60].hp_percent, 80);
-        w.apply(&ServerPacket::Emotion { sender: 60, emotion: emotion::DIE, speed: 0.0, target: None });
+        w.apply(&ServerPacket::Emotion { sender: 60, emotion: emotion::DIE, state: 1, speed: 0.0, target: None });
         assert!(w.npcs[&60].dead);
         // seen again alive, then no enemy any more (the zone left), then one seen dead
         w.apply(&info(60, true, 1));
@@ -1847,7 +1880,7 @@ mod tests {
 
     fn player(object_id: u32, race: u8, enemy: bool, state: u16) -> ServerPacket {
         use aion_proto::game::sm::PlayerDetails;
-        let details = PlayerDetails { enemy, race, class_id: 10, state, name: "Pal".into(), hp_percent: 90, level: 50, abyss_rank: 1, target: 0 };
+        let details = PlayerDetails { enemy, race, class_id: 10, state, name: "Pal".into(), hp_percent: 90, level: 50, abyss_rank: 1, target: 0, speed: None };
         ServerPacket::PlayerInfo { object_id, position: Position { x: 5.0, ..Position::default() }, details: Some(details) }
     }
 
@@ -1856,7 +1889,7 @@ mod tests {
     }
 
     fn emote(sender: u32, emotion: u8) -> ServerPacket {
-        ServerPacket::Emotion { sender, emotion, speed: 6.0, target: None }
+        ServerPacket::Emotion { sender, emotion, state: 1, speed: 6.0, target: None }
     }
 
     #[test]
@@ -2025,7 +2058,7 @@ mod tests {
         let at = |x| Position { x, ..Position::default() };
         let mut w = World::new(1, 1, Position::default());
         w.apply(&npc(70, 0));
-        w.apply(&ServerPacket::Emotion { sender: 70, emotion: emotion::CHANGE_SPEED, speed: 2.0, target: None });
+        w.apply(&ServerPacket::Emotion { sender: 70, emotion: emotion::CHANGE_SPEED, state: 1, speed: 2.0, target: None });
         assert!(w.npcs[&70].info.speed == 2.0 && w.ground_speed.is_none());
         w.apply(&ServerPacket::Move { object_id: 70, position: at(0.0), move_type: 0, destination: Some(at(10.0)), platform: None });
         let after = |w: &mut World, secs| {
@@ -2096,6 +2129,42 @@ mod tests {
         assert_eq!((w.position.x, w.npcs[&70].position.x, w.npcs[&70].destination), (5.0, 6.0, None));
         w.apply(&result(70, Some(at(8.0)), vec![]));
         assert_eq!((w.position.x, w.npcs[&70].position.x), (5.0, 8.0));
+    }
+
+    /// The server's speed is ours as it is, on the ground and in the air.
+    #[test]
+    fn own_speeds() {
+        let mut w = World::new(1, 1, Position::default());
+        let speed = |emotion, state, speed| ServerPacket::Emotion { sender: 1, emotion, state, speed, target: None };
+        w.apply(&speed(emotion::CHANGE_SPEED, 1, 0.6));
+        assert_eq!((w.ground_speed, w.can_glide()), (Some(0.6), false));
+        // the flying speed comes before FLY
+        w.apply(&speed(emotion::CHANGE_SPEED, 1 | creature_state::FLYING, 4.5));
+        assert_eq!((w.ground_speed, w.fly_speed, w.flying), (Some(0.6), Some(4.5), false));
+        w.apply(&speed(emotion::FLY, 1 | creature_state::FLYING, 4.5));
+        assert!(w.flying);
+        w.apply(&speed(emotion::LAND, 1, 0.0));
+        assert_eq!((w.ground_speed, w.fly_speed), (Some(0.0), Some(4.5)));
+        // a transport's is not ours, and dying changes nothing
+        w.on_transport = true;
+        w.apply(&speed(emotion::CHANGE_SPEED, 1 | creature_state::FLYING, 12.0));
+        w.apply(&speed(emotion::DIE, 7, 3.0));
+        assert_eq!((w.ground_speed, w.fly_speed), (Some(0.0), Some(4.5)));
+        // at login
+        let details = aion_proto::game::sm::PlayerDetails { enemy: false, race: 1, class_id: 9, state: 1, name: "Me".into(), hp_percent: 90, level: 0, abyss_rank: 1, target: 0, speed: Some(7.08) };
+        w.apply(&ServerPacket::PlayerInfo { object_id: 1, position: Position::default(), details: Some(details) });
+        assert!(w.ground_speed == Some(7.08) && w.can_glide());
+        w.abnormals = 1 << 17;
+        assert!(!w.can_glide() && !w.held(), "snared");
+        w.abnormals = 1 << 4;
+        assert!(w.held() && !w.carried(), "rooted");
+        w.abnormals = 1 << 9;
+        assert!(w.held() && w.carried(), "feared");
+        w.abnormals = 1 << 31;
+        assert!(!w.held(), "in a sanctuary the client walks on");
+        // feared: where the server walks us
+        w.apply(&ServerPacket::Move { object_id: 1, position: Position { x: 9.0, ..Position::default() }, move_type: 0, destination: None, platform: None });
+        assert_eq!(w.position.x, 9.0);
     }
 
     #[test]

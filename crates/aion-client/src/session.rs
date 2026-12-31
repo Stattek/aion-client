@@ -181,6 +181,11 @@ impl Session {
     }
 
     pub fn send(&self, body: Vec<u8>) -> Result<()> {
+        // (to check our speed against the server's: RUST_LOG=…,aion_client::session=trace)
+        if tracing::enabled!(tracing::Level::TRACE) && aion_proto::game::client_packet_index(&body) == Some(aion_proto::game::opcodes::cm::MOVE) && body.len() >= 19 {
+            let at = |i: usize| f32::from_le_bytes([body[i], body[i + 1], body[i + 2], body[i + 3]]);
+            tracing::trace!(x = at(5), y = at(9), z = at(13), kind = body[18], "move sent");
+        }
         self.conn.send(body)
     }
 

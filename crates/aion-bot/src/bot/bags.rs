@@ -410,12 +410,13 @@ fn to_discard(stacks: &[Stack], need: usize, gear: bool, rare: bool) -> Vec<u32>
     junk
 }
 
-/// Buff scrolls worth keeping (and reading) for a class.
+/// Buff scrolls worth keeping (and reading) for a class: those for fights, and running scrolls for
+/// long walks (`run_scroll_step`).
 pub(super) fn buffs_for(magical: bool) -> &'static [Buff] {
     if magical {
-        &[Buff::CastSpeed, Buff::MagicalAttack, Buff::Defence]
+        &[Buff::CastSpeed, Buff::MagicalAttack, Buff::Defence, Buff::RunSpeed]
     } else {
-        &[Buff::AttackSpeed, Buff::PhysicalAttack, Buff::Defence]
+        &[Buff::AttackSpeed, Buff::PhysicalAttack, Buff::Defence, Buff::RunSpeed]
     }
 }
 
@@ -1201,5 +1202,6 @@ mod tests {
         assert_eq!(potions_to_buy(0, 350, 1000), 2);
         assert_eq!(potions_to_buy(0, 350, 100), 0);
         assert_eq!(buffs_for(true)[0], Buff::CastSpeed);
+        assert!([true, false].iter().all(|m| buffs_for(*m).contains(&Buff::RunSpeed)));
     }
 }

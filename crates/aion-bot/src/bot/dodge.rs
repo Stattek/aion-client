@@ -70,9 +70,6 @@ const WAIT_WAY: f32 = 12.0;
 const LOG_WITHIN: f32 = 30.0;
 /// The server turns creatures in steps of 3 degrees: cones are taken this much wider.
 const TURN_STEP: f32 = 3.0;
-/// `AbnormalState` bits that keep us where we are (`HARD_CC`, sanctuary), or walk us about
-/// (fear, confusion).
-const HELD: u64 = 1 << 2 | 1 << 3 | 1 << 4 | 1 << 6 | 1 << 9 | 1 << 11 | 1 << 12 | 1 << 13 | 1 << 14 | 1 << 15 | 1 << 16 | 1 << 19 | 1 << 22 | 1 << 25 | 1 << 26 | 1 << 31;
 
 /// (NPC template, skill) -> share of our max HP it took when it hit, all bots together.
 static TAKEN: LazyLock<Mutex<HashMap<(u32, u16), f32>>> = LazyLock::new(Default::default);
@@ -373,7 +370,7 @@ impl Bot<'_> {
         dangers.sort_by_key(|d| d.lands);
         if !self.free_to_dodge() {
             self.dodge.run = None;
-            if self.world.abnormals & HELD != 0 && !self.world.dead {
+            if self.world.held() && !self.world.dead {
                 let here = self.here();
                 dangers.retain(|d| d.on_us || d.area.hits(&here, EDGE));
                 for d in &dangers {
@@ -529,7 +526,7 @@ impl Bot<'_> {
         !w.dead
             && !w.flying
             && !w.on_transport
-            && w.abnormals & HELD == 0
+            && !w.held()
             && match &self.state {
                 State::Idle { .. } | State::Attacking { .. } | State::Looting { .. } | State::Gathering { .. } => true,
                 State::Moving { goal, .. } => !matches!(goal, Goal::FlyTo { .. } | Goal::Rings { .. } | Goal::WindEntry { .. } | Goal::Flee { .. }),
@@ -883,9 +880,11 @@ impl Bot<'_> {
 
     /// A step on the way we are on; there, we idle `until`. False when we aren't on one.
     pub(super) fn keep_walking(&mut self, s: &Session, until: Instant) -> Result<bool, ClientError> {
-        let factor = self.speed_factor();
+        let speed = self.speed_now();
         let State::Moving { mover, .. } = &mut self.state else { return Ok(false) };
-        mover.set_speed(mover.nominal() * factor);
+        if let Some(p) = mover.set_speed(speed) {
+            s.send(p)?;
+        }
         self.world.position = mover.position();
         let (packet, finished) = mover.tick();
         if finished {
@@ -981,8 +980,7 @@ impl Bot<'_> {
         self.stand_up(s)?;
         let corners: Vec<Position> = way.iter().map(|&[x, y, z]| Position { x, y, z, heading: 0 }).collect();
         let nav = self.nav_map();
-        let (mut mover, packet) = Mover::start_path(here, &corners, RUN_SPEED, |x, y, z| nav.as_ref().and_then(|n| n.ground_z(x, y, z)));
-        mover.set_speed(self.run_speed());
+        let (mut mover, packet) = Mover::start_path(here, &corners, self.speed_now(), |x, y, z| nav.as_ref().and_then(|n| n.ground_z(x, y, z)));
         mover.set_update_interval(MIN_UPDATE_INTERVAL);
         s.send(packet)?;
         Stats::inc(&self.stats.moves);

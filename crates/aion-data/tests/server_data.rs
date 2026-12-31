@@ -318,6 +318,20 @@ fn consumables_and_merchants() {
     assert_eq!(serum.use_delay_id, 11);
     assert_eq!(data.items.get(162000017).unwrap().consumable(), Some(Consumable::Mp));
     assert_eq!(data.items.get(164000071).unwrap().consumable(), Some(Consumable::Buff(Buff::AttackSpeed)));
+    // running scrolls: 5 min each, one cooldown of 15 s, the arenas' own left out
+    for (id, rank) in [(164000074, 1), (164000075, 2), (164000076, 3)] {
+        let t = data.items.get(id).unwrap();
+        assert_eq!(t.consumable(), Some(Consumable::Buff(Buff::RunSpeed)));
+        assert!(t.tradeable() && t.use_skill == Some((9960, rank)) && (t.use_delay_id, t.use_delay_ms) == (35, 15_000), "{t:?}");
+    }
+    assert_eq!(data.items.get(164000156).unwrap().consumable(), None);
+    let run = data.skills.get(9960).unwrap();
+    assert_eq!((run.cast_ms, run.buff_ms), (0, 300_000));
+    // reading one ends another scroll's effect and even a faster Worg form (one effect id), not
+    // Power Sprint
+    assert!([9960, 9937, 10858].iter().all(|id| run.replaces(data.skills.get(*id).unwrap())));
+    let sprint = data.skills.get(3903).unwrap();
+    assert!(!run.replaces(sprint) && !run.beaten_by(sprint));
     // return scrolls are no buff
     assert_eq!(data.items.get(164000090).unwrap().consumable(), None);
     // shops that only sell (coin vendors, Altgard's 799917) don't buy

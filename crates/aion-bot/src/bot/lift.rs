@@ -76,11 +76,8 @@ impl Bot<'_> {
             return Ok(());
         }
         let corners: Vec<Position> = path.into_iter().map(|p| position(p, 0)).collect();
-        let (mover, packet) = Mover::start_path(from, &corners, RUN_SPEED, |x, y, z| nav.ground_z(x, y, z));
-        s.send(packet)?;
-        Stats::inc(&self.stats.moves);
-        self.state = State::Moving { mover, goal: Goal::Lift { ride, quest } };
-        Ok(())
+        let (mover, packet) = Mover::start_path(from, &corners, self.speed_now(), |x, y, z| nav.ground_z(x, y, z));
+        self.set_out(s, mover, packet, Goal::Lift { ride, quest })
     }
 
     /// Beside the shaft: onto the lift.

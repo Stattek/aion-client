@@ -313,7 +313,7 @@ impl Bot<'_> {
             return Ok(false);
         }
         let fp = if self.world.max_fp > 0 { self.world.fp } else { BASE_FLY_TIME };
-        let glide = self.is_daeva().then(|| (glide_drop(fp), WAY_OFF_GLIDE.1));
+        let glide = (self.is_daeva() && self.world.can_glide()).then(|| (glide_drop(fp), WAY_OFF_GLIDE.1));
         let Some((path, leap)) = nav.find_way_off(from, &LeapLimits { glide, ..Default::default() }) else {
             if self.trap.since.is_none() {
                 info!(map = self.world.world_id, ?at, fp, why, "on a piece of navmesh that leads nowhere, and no way off it");

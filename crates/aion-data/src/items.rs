@@ -78,6 +78,8 @@ pub enum Consumable {
 pub enum Buff {
     AttackSpeed,
     CastSpeed,
+    /// Running speed (read on long walks, not in fights).
+    RunSpeed,
     PhysicalAttack,
     MagicalAttack,
     /// Physical defence, evasion, magic resist, anti-shock.
@@ -87,8 +89,9 @@ pub enum Buff {
 impl Consumable {
     /// From the template's cName: `remedy_hp_10a`, `potion_hp_10a` (the shops' serums),
     /// `potion_a_mp_…`, `remedy_hp_mp_…`; `scroll_speed_atk_…`, `scroll_speed_casting_…`,
-    /// `scroll_alchemy_NN…` (stat scrolls), `scroll_shield_all_…`. PvP, arena and instance-only
-    /// potions, cures and fly-time potions, and return/form/quest scrolls are not.
+    /// `scroll_speed_run_…`, `scroll_alchemy_NN…` (stat scrolls), `scroll_shield_all_…`. PvP, arena
+    /// and instance-only potions and scrolls (`scroll_pvp_t_speed_run_…`, `scroll_l_speed_run_…`),
+    /// event ones, cures and fly-time potions, and return/form/quest scrolls are not.
     pub fn from_cname(cname: &str) -> Option<Self> {
         let c = cname.to_ascii_lowercase();
         // the shops' own elixirs and panaceas, `shop_remedy_hp_30a`, `shop_potion_mp_40a` (not
@@ -109,6 +112,8 @@ impl Consumable {
             Buff::AttackSpeed
         } else if c.starts_with("scroll_speed_casting_") {
             Buff::CastSpeed
+        } else if c.starts_with("scroll_speed_run_") {
+            Buff::RunSpeed
         } else if c.starts_with("scroll_shield_all_") {
             Buff::Defence
         } else if let Some(n) = c.strip_prefix("scroll_alchemy_") {
@@ -456,6 +461,11 @@ mod tests {
         assert_eq!(Consumable::from_cname("potion_cure_hp_10a"), None);
         assert_eq!(Consumable::from_cname("potion_a_flytime_10a"), None);
         assert_eq!(Consumable::from_cname("scroll_speed_atk_30a"), Some(Consumable::Buff(Buff::AttackSpeed)));
+        assert_eq!(Consumable::from_cname("scroll_speed_run_30a"), Some(Consumable::Buff(Buff::RunSpeed)));
+        // the arenas' and the events' own, and the recipe
+        for other in ["scroll_l_speed_run_50a", "scroll_pvp_t_speed_run_50a", "event_scroll_speed_run_30a", "rec_l_al_scroll_speed_run_30a"] {
+            assert_eq!(Consumable::from_cname(other), None, "{other}");
+        }
         assert_eq!(Consumable::from_cname("scroll_alchemy_10a"), Some(Consumable::Buff(Buff::MagicalAttack)));
         assert_eq!(Consumable::from_cname("scroll_alchemy_04a"), None);
         assert_eq!(Consumable::from_cname("scroll_return_df1a"), None);

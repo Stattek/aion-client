@@ -258,6 +258,12 @@ const SHEATHE_AFTER: Duration = Duration::from_secs(10);
 const USE_WAIT: Duration = Duration::from_secs(8);
 /// Walking pace when leading an escorted NPC (it is lost if the player gets too far ahead).
 const ESCORT_SPEED: f32 = 3.5;
+/// Held (rooted, stunned, …), we look again this soon.
+const HELD_WAIT: Duration = Duration::from_millis(300);
+/// How long a jump keeps us in the air (s), for how far one gets us when slowed.
+const JUMP_AIR: f32 = 0.6;
+/// Flights are planned with no more than this much of a slow: it won't last that long.
+const SLOWEST_PLAN: f32 = 0.2;
 /// This near the escort's destination we are there (the server wants the follower within 20 m).
 const ESCORT_END: f32 = 4.0;
 /// Walks shorter than this never look for a flight transport.
@@ -818,7 +824,8 @@ enum State {
     /// At a soul healer (`asked`: for the healing).
     SoulHealing { object_id: u32, asked: bool, since: Instant },
     /// In the air between pieces of navmesh: jumping, dropping or gliding (see `step_leap`).
-    Leaping { leap: Leap, started: Instant, updates: u32 },
+    /// `total`: how long it takes at the speed we left the ground with.
+    Leaping { leap: Leap, started: Instant, updates: u32, total: Duration },
     /// On a lift, `part` of the way, `secs` after setting out as last reported at `last` (`lift`).
     Lifting { ride: Ride, part: RidePart, secs: f32, last: Instant },
     /// CM_EMOTION FLY sent: fly along `corners` once the server confirms (own SM_EMOTION FLY).
@@ -994,8 +1001,6 @@ struct Bot<'a> {
     fly_then: Option<(Goal, Position)>,
     /// Our flying speed without slows, worked out at the last take-off.
     fly_base: Option<f32>,
-    /// Our ground speed when we asked to take off.
-    ground_before: Option<f32>,
     /// The chain of flights we are on (island hopping).
     air_plan: airways::AirPlan,
     /// Where we last took off (somewhere to fly down to when there is no ground below).
@@ -1209,7 +1214,6 @@ async fn play(
         fly_wait_until: None,
         fly_then: None,
         fly_base: None,
-        ground_before: None,
         air_plan: airways::AirPlan::default(),
         took_off_at: None,
         landing_cache: std::cell::Cell::new(None),
@@ -1280,9 +1284,17 @@ async fn play(
                         if let ServerPacket::Move { object_id, position, platform: Some(platform), .. } = &packet {
                             bot.platform_seen(*object_id, *position, platform);
                         }
-                        if let Some(ev) = bot.world.apply(&packet) {
+                        let before = bot.world.position;
+                        let ev = bot.world.apply(&packet);
+                        // (a teleport or revive has its own event)
+                        if !matches!(ev, Some(WorldEvent::Respawned)) {
+                            bot.moved_by_server(s, before)?;
+                        }
+                        bot.on_glide_end(s, &packet)?;
+                        if let Some(ev) = ev {
                             bot.on_event(s, ev)?;
                         }
+                        bot.match_speed(s)?;
                     }
                     Err(e) => debug!(name = p.name(), "undecodable packet: {e}"),
                 }
@@ -1376,9 +1388,9 @@ impl Bot<'_> {
     /// Own flight teleport start: retail flies the path and reports the landing (CM_EMOTION 7);
     /// the server checks the time and the landing spot (paths in `flypath_template.xml`).
     fn on_flight(&mut self, packet: &ServerPacket) {
-        if let ServerPacket::Emotion { sender, emotion: aion_proto::game::sm::emotion::CHANGE_SPEED, speed, .. } = packet {
+        if let ServerPacket::Emotion { sender, emotion: aion_proto::game::sm::emotion::CHANGE_SPEED, state, speed, .. } = packet {
             if *sender == self.world.me {
-                debug!(speed, flying = self.world.flying, "speed changed");
+                debug!(speed, state, flying = self.world.flying, "speed changed");
             }
         }
         let ServerPacket::Emotion { sender, emotion: aion_proto::game::sm::emotion::START_FLYTELEPORT, target: Some(path), .. } = packet else {
@@ -1705,7 +1717,8 @@ impl Bot<'_> {
     /// does before swinging.
     fn face(&mut self, s: &Session, target: &Position) -> Result<(), ClientError> {
         let heading = self.world.position.heading_towards(target);
-        if heading != self.world.position.heading {
+        // (held, we can't turn either)
+        if heading != self.world.position.heading && !self.world.held() {
             self.world.position.heading = heading;
             s.send(cm::move_packet(&self.world.position, move_type::STOP, None))?;
         }
@@ -1782,14 +1795,27 @@ impl Bot<'_> {
     /// in a straight line. A goal that can't be reached (or only by a long detour) is given up:
     /// targets are blacklisted, wandering picks another point next time.
     fn move_to(&mut self, s: &Session, to: Position, stop_short: f32, goal: Goal) -> Result<(), ClientError> {
-        self.move_to_at(s, to, stop_short, goal, RUN_SPEED)
+        self.move_to_at(s, to, stop_short, goal, None)
     }
 
     /// Walks `path` (from `from`) to where `leap` starts; the leap itself follows on arrival.
+    /// Whether we are fast enough for `leap` now: the server lets nobody glide snared or slowed, and a
+    /// slowed jump falls short.
+    fn leap_carries(&self, leap: &Leap) -> bool {
+        match leap.kind {
+            LeapKind::Glide => self.world.can_glide(),
+            LeapKind::Jump => jump_carries(leap, self.run_speed()),
+            LeapKind::Drop => true,
+        }
+    }
+
     /// A leap we carried out `LEAP_AGAIN` times within `LEAP_AGAIN_WITHIN` and are asked for
     /// again: it doesn't get us anywhere (seen 2026-11-22: the same jump ~600 times each by
     /// three bots); refused until `LEAP_BAN` after the last of them.
     fn leap_refused(&self, leap: &Leap) -> bool {
+        if !self.leap_carries(leap) {
+            return true;
+        }
         let key = leap_key(leap);
         let now = Instant::now();
         let recent: Vec<Instant> = self.leaps_done.iter().filter(|(k, _)| *k == key).map(|(_, t)| *t).collect();
@@ -1811,11 +1837,8 @@ impl Bot<'_> {
             return Ok(());
         }
         let corners: Vec<Position> = path.into_iter().map(|[x, y, z]| Position { x, y, z, heading: 0 }).collect();
-        let (mover, packet) = Mover::start_path(from, &corners, RUN_SPEED, |x, y, z| nav.ground_z(x, y, z));
-        s.send(packet)?;
-        Stats::inc(&self.stats.moves);
-        self.state = State::Moving { mover, goal };
-        Ok(())
+        let (mover, packet) = Mover::start_path(from, &corners, self.speed_now(), |x, y, z| nav.ground_z(x, y, z));
+        self.set_out(s, mover, packet, goal)
     }
 
     /// Starts a jump, drop or glide at `leap.from`:
@@ -1825,6 +1848,11 @@ impl Bot<'_> {
     /// - glide (Daevas): CM_MOVE GLIDE towards the landing (`switchToGliding`).
     fn start_leap(&mut self, s: &Session, leap: Leap) -> Result<State, ClientError> {
         let now = Instant::now();
+        // (slowed or held since we set out for it: planned again in a moment)
+        if self.world.held() || !self.leap_carries(&leap) {
+            debug!(kind = ?leap.kind, speed = self.run_speed(), abnormals = self.world.abnormals, "too slow for the leap, or held: not now");
+            return Ok(State::Idle { until: now + HELD_WAIT });
+        }
         self.leaps_done.retain(|(_, t)| now.duration_since(*t) < LEAP_BAN);
         self.leaps_done.push((leap_key(&leap), now));
         let [fx, fy, fz] = leap.from;
@@ -1847,18 +1875,18 @@ impl Bot<'_> {
         }
         debug!(kind = ?leap.kind, ?leap.from, ?leap.to, "leap");
         Stats::inc(&self.stats.moves);
-        Ok(State::Leaping { leap, started: Instant::now(), updates: 0 })
+        Ok(State::Leaping { leap, started: Instant::now(), updates: 0, total: Self::leap_time(&leap, self.run_speed()) })
     }
 
-    /// How long a leap takes: across at `run` (running speed; a glide at the base one), plus the
-    /// fall (a glide sinks slowly).
+    /// How long a leap takes: across at `run` (our running speed), plus the fall (a glide sinks slowly).
     fn leap_time(leap: &Leap, run: f32) -> Duration {
         let [fx, fy, fz] = leap.from;
         let [tx, ty, tz] = leap.to;
         let across = ((tx - fx).powi(2) + (ty - fy).powi(2)).sqrt();
         let down = (fz - tz).max(0.0);
+        let run = run.max(0.1);
         let secs = match leap.kind {
-            LeapKind::Glide => across.max(down * 1.5) / RUN_SPEED,
+            LeapKind::Glide => across.max(down * 1.5) / run,
             LeapKind::Jump => across / run + (2.0 * (down + 1.0) / GRAVITY).sqrt(),
             LeapKind::Drop => across / run + (2.0 * down / GRAVITY).sqrt(),
         };
@@ -1868,8 +1896,7 @@ impl Bot<'_> {
     /// In the air: position updates (FALL, or GLIDE every second), then the landing — FALL at
     /// the landing ends a glide; a move without FALL (STOP) ends the fall (fall damage only above
     /// 10 m, none after gliding).
-    fn step_leap(&mut self, s: &Session, leap: Leap, started: Instant, updates: u32) -> Result<(), ClientError> {
-        let total = Self::leap_time(&leap, self.run_speed());
+    fn step_leap(&mut self, s: &Session, leap: Leap, started: Instant, updates: u32, total: Duration) -> Result<(), ClientError> {
         let t = started.elapsed();
         let [tx, ty, tz] = leap.to;
         let heading = self.world.position.heading;
@@ -1999,22 +2026,90 @@ impl Bot<'_> {
         })
     }
 
-    /// How much slows (soul sickness, …) cut our speed now: the ground speed the server last
-    /// gave us against the base run speed.
-    fn speed_factor(&self) -> f32 {
-        self.world.ground_speed.filter(|v| *v > 0.0).map_or(1.0, |v| (v / RUN_SPEED).clamp(0.2, 2.0))
+    /// Our running (and gliding) speed now, as the server has it: slows and speed buffs included.
+    fn run_speed(&self) -> f32 {
+        self.world.ground_speed.unwrap_or(RUN_SPEED)
     }
 
-    /// Our running speed now (slows and speed buffs included).
-    fn run_speed(&self) -> f32 {
-        RUN_SPEED * self.speed_factor()
+    /// The speed we move at now, on the ground or in the air; 0 while we are held. Other players' clients
+    /// walk us at the server's speed: at any other they see us jump.
+    fn speed_now(&self) -> f32 {
+        if self.world.held() {
+            0.0
+        } else if self.world.flying {
+            self.world.fly_speed.unwrap_or_else(|| self.fly_speed())
+        } else {
+            self.run_speed()
+        }
+    }
+
+    /// Starts a move (`packet`: its START, not sent while we are held).
+    fn set_out(&mut self, s: &Session, mover: Mover, packet: Vec<u8>, goal: Goal) -> Result<(), ClientError> {
+        if !mover.paused() {
+            s.send(packet)?;
+            Stats::inc(&self.stats.moves);
+        }
+        self.state = State::Moving { mover, goal };
+        Ok(())
+    }
+
+    /// Goes on at the speed we have now, if we are on our way: called after every packet, so a slow, a
+    /// speed buff or a root counts at once, as in the retail client.
+    fn match_speed(&mut self, s: &Session) -> Result<(), ClientError> {
+        let speed = self.speed_now();
+        let State::Moving { mover, goal } = &mut self.state else { return Ok(()) };
+        let was = mover.speed();
+        if let Some(packet) = mover.set_speed(speed) {
+            debug!(was, now = mover.speed(), ?goal, "going on at another speed");
+            self.world.position = mover.position();
+            // (thrown, pulled or feared: the server knows where we are)
+            if !(mover.paused() && self.world.carried()) {
+                s.send(packet)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Held: waits a moment where we are. Counts as on the way (`on_the_way`), the goal isn't out of reach.
+    fn wait_held(&mut self) {
+        let until = Instant::now() + HELD_WAIT;
+        self.state = State::Idle { until };
+        self.fly_wait_until = Some(until);
+    }
+
+    /// The server put us somewhere else than `before` (knocked back, pulled, feared): the walk we were on
+    /// starts from there, once we are free again.
+    fn moved_by_server(&mut self, s: &Session, before: Position) -> Result<(), ClientError> {
+        let here = self.world.position;
+        if self.world.dead || !matches!(self.state, State::Moving { .. }) || here.distance(&before) < 0.01 {
+            return Ok(());
+        }
+        let State::Moving { mover, goal } = std::mem::replace(&mut self.state, State::Idle { until: Instant::now() }) else { return Ok(()) };
+        debug!(from = ?before, to = ?here, ?goal, "moved by the server: planning the walk again");
+        // (flights and walks to a leap, lift or take-off belong to a plan made from elsewhere)
+        if self.world.flying || !goal.on_foot() || matches!(goal, Goal::Leap { .. } | Goal::Lift { .. } | Goal::TakeOff { .. } | Goal::Dodge { .. }) {
+            return Ok(());
+        }
+        let (to, limit) = (mover.destination(), mover.limit());
+        self.move_to_at(s, to, 0.0, goal, limit)
+    }
+
+    /// The server refused our glide or ended it (a snare, a stun): we fall.
+    fn on_glide_end(&mut self, s: &Session, packet: &ServerPacket) -> Result<(), ClientError> {
+        let ended = matches!(packet, ServerPacket::Emotion { sender, emotion: aion_proto::game::sm::emotion::STOP_GLIDE, .. } if *sender == self.world.me);
+        if ended && matches!(&self.state, State::Leaping { leap, .. } if leap.kind == LeapKind::Glide) {
+            info!(speed = self.run_speed(), abnormals = self.world.abnormals, "glide ended by the server");
+            self.drop_to_ground(s)?;
+            self.state = State::Idle { until: Instant::now() + Duration::from_secs(1) };
+        }
+        Ok(())
     }
 
     /// Flying speed to plan with: our unslowed flying speed from the last take-off (`FLY_SPEED`
     /// before the first one), times the slows on us now.
     fn fly_speed(&self) -> f32 {
         // (running faster doesn't make us fly faster: scrolls and sprints raise the ground speed alone)
-        self.fly_base.unwrap_or(FLY_SPEED) * self.speed_factor().min(1.0)
+        self.fly_base.unwrap_or(FLY_SPEED) * (self.run_speed() / RUN_SPEED).clamp(SLOWEST_PLAN, 1.0)
     }
 
     /// CM_EMOTION FLY; the move starts on the server's SM_EMOTION FLY (none comes if it refuses).
@@ -2026,7 +2121,6 @@ impl Bot<'_> {
 
     fn taking_off(&mut self, s: &Session, corners: Vec<Position>, goal: Goal) -> Result<State, ClientError> {
         self.took_off_at = Some(self.world.position);
-        self.ground_before = self.world.ground_speed;
         debug!(from = ?self.world.position, ?corners, "taking off");
         s.send(cm::emotion(emotion_type::FLY))?;
         self.fly_ready_at = Instant::now() + FLY_REUSE;
@@ -2071,12 +2165,9 @@ impl Bot<'_> {
             return Ok(());
         };
         let corners: Vec<Position> = path.into_iter().map(|[x, y, z]| Position { x, y, z, heading: 0 }).collect();
-        let (mover, packet) = Mover::start_path(from, &corners, RUN_SPEED, |x, y, z| nav.ground_z(x, y, z));
-        s.send(packet)?;
-        Stats::inc(&self.stats.moves);
+        let (mover, packet) = Mover::start_path(from, &corners, self.speed_now(), |x, y, z| nav.ground_z(x, y, z));
         self.fly_then = then.map(|g| (g, to));
-        self.state = State::Moving { mover, goal: Goal::TakeOff { quest, to } };
-        Ok(())
+        self.set_out(s, mover, packet, Goal::TakeOff { quest, to })
     }
 
     fn can_fly_at(&self, p: Position) -> bool {
@@ -2124,12 +2215,8 @@ impl Bot<'_> {
         let ground = self.landing_spot(p).unwrap_or(p);
         let to = Position { z: ground.z + 1.0, ..ground };
         info!(fp = self.world.fp, from = ?p, ?to, "flying down to land");
-        let speed = self.world.fly_speed.filter(|v| (1.0..=30.0).contains(v)).unwrap_or_else(|| self.fly_speed());
-        let (mover, packet) = Mover::start(p, to, speed);
-        s.send(packet)?;
-        Stats::inc(&self.stats.moves);
-        self.state = State::Moving { mover, goal: Goal::FlyTo { quest: 0 } };
-        Ok(())
+        let (mover, packet) = Mover::start(p, to, self.speed_now());
+        self.set_out(s, mover, packet, Goal::FlyTo { quest: 0 })
     }
 
     /// Flying with nothing to walk to: fight our kill task's monsters up here (or what attacks
@@ -2301,13 +2388,8 @@ impl Bot<'_> {
 
     /// Straight through the air (flying), no navmesh and no ground heights.
     fn fly_through(&mut self, s: &Session, corners: &[Position], goal: Goal) -> Result<(), ClientError> {
-        // in the air: the speed the server gave with the take-off
-        let speed = self.world.fly_speed.filter(|v| (1.0..=30.0).contains(v)).unwrap_or_else(|| self.fly_speed());
-        let (mover, packet) = Mover::start_path(self.world.position, corners, speed, |_, _, _| None);
-        s.send(packet)?;
-        Stats::inc(&self.stats.moves);
-        self.state = State::Moving { mover, goal };
-        Ok(())
+        let (mover, packet) = Mover::start_path(self.world.position, corners, self.speed_now(), |_, _, _| None);
+        self.set_out(s, mover, packet, goal)
     }
 
     /// Whether a move just asked for is under way: walking, taking off or flying, a jump, drop
@@ -2501,7 +2583,7 @@ impl Bot<'_> {
     /// client falling to the ground or being put back on it.
     fn settle_on_mesh(&mut self, s: &Session, nav: &NavMap) -> Result<(), ClientError> {
         let p = self.world.position;
-        if self.world.flying || nav.snap([p.x, p.y, p.z]).is_some() {
+        if self.world.flying || self.world.held() || nav.snap([p.x, p.y, p.z]).is_some() {
             return Ok(());
         }
         let Some([x, y, z]) = nav.nearest_ground([p.x, p.y, p.z]) else {
@@ -2533,8 +2615,14 @@ impl Bot<'_> {
         gate || self.route_blocked(from, &all)
     }
 
-    fn move_to_at(&mut self, s: &Session, to: Position, stop_short: f32, goal: Goal, speed: f32) -> Result<(), ClientError> {
+    fn move_to_at(&mut self, s: &Session, to: Position, stop_short: f32, goal: Goal, limit: Option<f32>) -> Result<(), ClientError> {
         self.dares.refused = false;
+        // held: only a fight goes on (with what comes to us); anything else waits here until we are free
+        if self.world.held() && !matches!(goal, Goal::Attack(_)) {
+            self.stop_moving(s)?;
+            self.wait_held();
+            return Ok(());
+        }
         self.stand_up(s)?;
         if let Some(nav) = self.nav_map() {
             self.settle_on_mesh(s, &nav)?;
@@ -2544,6 +2632,7 @@ impl Bot<'_> {
         // a new move: an old wait for flight time (cut short by a fight) is no longer one; the
         // waits below set it again (TODO 34.27)
         self.fly_wait_until = None;
+        let speed = self.speed_now();
         let (mover, packet) = match self.nav_map() {
             None => Mover::start(from, approach_point(&from, &to, stop_short), speed),
             Some(nav) => {
@@ -2578,7 +2667,7 @@ impl Bot<'_> {
                     }
                 }
                 // a lift, where walking doesn't get there or is a long way round
-                if speed == RUN_SPEED {
+                if limit.is_none() {
                     let walk = raw.as_ref().map(|c| path_len([from.x, from.y, from.z], c));
                     if let Some((path, ride)) = self.lift_on_the_way(&nav, from, to, walk, &goal) {
                         return self.walk_then_ride(s, &nav, from, path, ride, goal.fly_quest());
@@ -2601,7 +2690,7 @@ impl Bot<'_> {
                         if let Some(ground) = self.ground_near(&nav, to) {
                             if ground.distance(&from) > UNDER_LEADER {
                                 debug!(?to, ?ground, "the leader is up in the air: to the ground nearest to them");
-                                return self.move_to_at(s, ground, stop_short, goal, speed);
+                                return self.move_to_at(s, ground, stop_short, goal, limit);
                             }
                             debug!(?to, "the leader is up in the air: waiting below");
                             self.state = State::Idle { until: Instant::now() + UNDER_LEADER_WAIT };
@@ -2610,7 +2699,7 @@ impl Bot<'_> {
                         }
                     }
                     // (to the player leading us as to a quest goal, island by island)
-                    if let Some(quest) = goal.fly_quest().or(led.then_some(0)).filter(|_| speed == RUN_SPEED) {
+                    if let Some(quest) = goal.fly_quest().or(led.then_some(0)).filter(|_| limit.is_none()) {
                         match self.flight_to_goal(&nav, from, to) {
                             Some(AirRoute::Go(corners)) => {
                                 info!(quest, ?to, "no path: flying");
@@ -2656,7 +2745,7 @@ impl Bot<'_> {
                                         info!(quest, npc = flight.npc, loc = flight.loc_id, ?to, "no path: a teleport or flight transport towards it first");
                                         let at = self.world.nearest_with_template(&[flight.npc], 150.0, &|_| true).map(|n| n.position).unwrap_or(flight.start);
                                         self.ride_to = Some(to);
-                            return self.move_to_at(s, at, 1.5, Goal::Flight { quest, flight }, speed);
+                            return self.move_to_at(s, at, 1.5, Goal::Flight { quest, flight }, limit);
                                     }
                                     None => {}
                                 }
@@ -2700,7 +2789,7 @@ impl Bot<'_> {
                     }
                     // a jump, drop or glide (Daevas) between pieces of navmesh walking doesn't join
                     if goal.leaps(from.distance(&to)) || (matches!(goal, Goal::Wander) && self.stuck()) {
-                        let glide = (self.is_daeva() && Instant::now() >= self.fly_ready_at).then_some(GLIDE_LIMITS);
+                        let glide = (self.is_daeva() && self.world.can_glide() && Instant::now() >= self.fly_ready_at).then_some(GLIDE_LIMITS);
                         if let Some((path, leap)) = nav.find_leap([from.x, from.y, from.z], [to.x, to.y, to.z], &LeapLimits { glide, ..Default::default() }).filter(|(p, l)| !self.leap_refused(l) && !self.leap_blocked(from, p, l)) {
                             info!(kind = ?leap.kind, from = ?leap.from, to = ?leap.to, ?goal, "no path: leaping");
                             let quest = goal.fly_quest();
@@ -2745,7 +2834,7 @@ impl Bot<'_> {
                 // (a follower far behind its group too, where that is quicker: TODO 40)
                 let catching_up = matches!(goal, Goal::Follow | Goal::Rally) && self.far_behind();
                 let detour = goal.detour_quest().or_else(|| (cut_off || catching_up || (matches!(goal, Goal::Follow) && self.player_led())).then_some(0));
-                if let Some(quest) = detour.filter(|_| speed == RUN_SPEED) {
+                if let Some(quest) = detour.filter(|_| limit.is_none()) {
                     let walk = raw.as_ref().map(|c| path_len([from.x, from.y, from.z], c));
                     if walk.is_none_or(|w| w > FLIGHT_MIN_WALK) {
                         let straight = stretch.as_ref().map(|(r, _)| path_len([from.x, from.y, from.z], r));
@@ -2753,7 +2842,7 @@ impl Bot<'_> {
                             info!(quest, npc = flight.npc, loc = flight.loc_id, dialog = ?flight.dialog, ?walk, "taking a flight transport");
                             let at = self.world.nearest_with_template(&[flight.npc], 150.0, &|_| true).map(|n| n.position).unwrap_or(flight.start);
                             self.ride_to = Some(to);
-                            return self.move_to_at(s, at, 1.5, Goal::Flight { quest, flight }, speed);
+                            return self.move_to_at(s, at, 1.5, Goal::Flight { quest, flight }, limit);
                         }
                     }
                 }
@@ -2764,7 +2853,7 @@ impl Bot<'_> {
                 // round the dangerous spots, and not at all where that isn't enough
                 // (not on an escort: slower, and with a follower to keep)
                 if let Some(path) = raw.take() {
-                    raw = if speed == RUN_SPEED { self.safe_way(&nav, from, path, &goal) } else { Some(path) };
+                    raw = if limit.is_none() { self.safe_way(&nav, from, path, &goal) } else { Some(path) };
                     if raw.is_none() {
                         self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
                         return Ok(());
@@ -2876,10 +2965,7 @@ impl Bot<'_> {
                 }
             }
         };
-        s.send(packet)?;
-        Stats::inc(&self.stats.moves);
-        self.state = State::Moving { mover, goal };
-        Ok(())
+        self.set_out(s, mover.limited(limit), packet, goal)
     }
 
     /// A flight transport on this map that gets from `from` to `to` when walking can't (`walk`
@@ -2924,8 +3010,11 @@ impl Bot<'_> {
     fn stop_moving(&mut self, s: &Session) -> Result<(), ClientError> {
         if let State::Moving { mover, .. } = &self.state {
             let (pos, packet) = mover.stop_here();
-            self.world.position = pos;
-            s.send(packet)?;
+            // (paused: stopped already, and perhaps moved by the server since)
+            if !mover.paused() {
+                self.world.position = pos;
+                s.send(packet)?;
+            }
         }
         Ok(())
     }
@@ -3133,13 +3222,9 @@ impl Bot<'_> {
             ev @ (WorldEvent::Question { code: kisk::KISK_QUESTION, .. } | WorldEvent::KiskBound(_) | WorldEvent::KiskUpdated(_) | WorldEvent::KiskGone(_)) => self.on_kisk_event(s, &ev)?,
             ev @ (WorldEvent::Question { .. } | WorldEvent::BindPointChanged) => self.on_bind_event(s, &ev)?,
             WorldEvent::TookOff => {
-                // (the server sends the flying speed just before FLY, so it was taken for the ground speed:
-                // 2026-12-25, a base of 6.3 at 12.6 m/s, flights planned half as long as they can be)
-                let ground = self.ground_before.take();
-                self.world.ground_speed = ground;
                 // the flying speed without the slows on us now, for planning later flights
-                if let Some(v) = self.world.fly_speed.filter(|v| (1.0..=30.0).contains(v)) {
-                    self.fly_base = Some(fly_base(v, ground));
+                if let Some(v) = self.world.fly_speed.filter(|v| *v > 0.0) {
+                    self.fly_base = Some(fly_base(v, self.world.ground_speed));
                 }
                 if let State::TakingOff { .. } = self.state {
                     let State::TakingOff { corners, goal, .. } = std::mem::replace(&mut self.state, State::Idle { until: Instant::now() }) else { unreachable!() };
@@ -3893,7 +3978,7 @@ impl Bot<'_> {
                     return Ok(true);
                 }
                 // (slower than running: no flight transport on the way either, `move_to_at`)
-                self.move_to_at(s, to, 0.0, Goal::Reach { quest, npc: None }, ESCORT_SPEED)?;
+                self.move_to_at(s, to, 0.0, Goal::Reach { quest, npc: None }, Some(ESCORT_SPEED))?;
                 if !self.on_the_way() {
                     brain.escort_given_up(&self.world, quest);
                     return Ok(false);
@@ -4219,11 +4304,16 @@ impl Bot<'_> {
             }
             return Ok(());
         }
-        let ground_factor = self.speed_factor();
+        // a long walk ahead: a running scroll (read on the way)
+        let left = match &self.state {
+            State::Moving { mover, goal } if goal.on_foot() && mover.limit().is_none() => mover.left(),
+            _ => 0.0,
+        };
+        self.run_scroll_step(s, left)?;
+        // (a landing of our own changes the speed without a packet)
+        self.match_speed(s)?;
         let in_group_instance = self.in_group_instance();
         let at_kisk = matches!(self.state, State::Dead { .. }) && self.revives_at_kisk();
-        let flying = self.world.flying;
-        let fly_speed = self.world.fly_speed.filter(|v| (1.0..=30.0).contains(v));
         // (healers keep their distance from elites and bosses)
         let attack_engage = match &self.state {
             State::Moving { goal: Goal::Attack(t), .. } => self.engage_range_for(*t),
@@ -4260,9 +4350,6 @@ impl Bot<'_> {
                 }
             }
             State::Moving { mover, goal } => {
-                // our speed as the server has it (soul sickness, slows, speed buffs): walking
-                // faster makes other players' clients see us jump ahead
-                mover.set_speed(if flying { fly_speed.unwrap_or(mover.speed()) } else { mover.nominal() * ground_factor });
                 // follow a target that moved away from the point we are walking to
                 if let Goal::Attack(t) = goal {
                     let t = *t;
@@ -4270,7 +4357,9 @@ impl Bot<'_> {
                         Some(npc) if !npc.dead => {
                             let engage = attack_engage;
                             let to = npc.position_now();
-                            if to.distance_2d(&mover.destination()) > engage + 2.0 && self.last_path.elapsed() >= REPATH_EVERY {
+                            // held, and it came to us: nothing to walk any more
+                            let came = mover.paused() && !mover.arrived() && self.last_path.elapsed() >= HELD_WAIT && to.distance(&mover.position()) <= engage;
+                            if came || (to.distance_2d(&mover.destination()) > engage + 2.0 && self.last_path.elapsed() >= REPATH_EVERY) {
                                 self.world.position = mover.position();
                                 return self.move_to(s, to, engage, Goal::Attack(t));
                             }
@@ -4315,10 +4404,10 @@ impl Bot<'_> {
                         if exposed.len() >= 2 && !exposed.iter().all(|id| self.replanned_for.contains(id)) {
                             self.replanned_for.extend(exposed.iter().copied());
                             debug!(pack = exposed.len(), ?goal, "a pack ahead: planning the walk again around it");
-                            let to = mover.destination();
+                            let (to, limit) = (mover.destination(), mover.limit());
                             let goal = std::mem::replace(goal, Goal::Wander);
                             self.world.position = mover.position();
-                            return self.move_to(s, to, 0.0, goal);
+                            return self.move_to_at(s, to, 0.0, goal, limit);
                         }
                     }
                 }
@@ -4767,9 +4856,9 @@ impl Bot<'_> {
                     self.state = State::Idle { until: now };
                 }
             }
-            State::Leaping { leap, started, updates } => {
-                let (leap, started, updates) = (*leap, *started, *updates);
-                self.step_leap(s, leap, started, updates)?;
+            State::Leaping { leap, started, updates, total } => {
+                let (leap, started, updates, total) = (*leap, *started, *updates, *total);
+                self.step_leap(s, leap, started, updates, total)?;
             }
             // (above)
             State::Lifting { .. } => {}
@@ -5466,10 +5555,17 @@ fn zone_heights(t: &aion_data::TravelData, map: u32, center: Position) -> Option
     t.fly_zones.get(&map)?.iter().filter(around).map(|z| (z.bottom, z.top - 12.0)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
+/// Whether a jump at `run` m/s gets across: any does at the usual speed (what the navmesh links were
+/// made for), a slower one only as far as we get while in the air.
+fn jump_carries(leap: &Leap, run: f32) -> bool {
+    let across = (leap.to[0] - leap.from[0]).hypot(leap.to[1] - leap.from[1]);
+    run >= RUN_SPEED || across <= run * JUMP_AIR
+}
+
 /// Our flying speed without the slows on us at the take-off (`ground`: the running speed just before).
 fn fly_base(fly: f32, ground: Option<f32>) -> f32 {
     match ground.filter(|v| *v > 0.0) {
-        Some(g) => fly / (g / RUN_SPEED).clamp(0.2, 1.0),
+        Some(g) => fly / (g / RUN_SPEED).clamp(SLOWEST_PLAN, 1.0),
         // (slowed or not: we don't know)
         None => fly.max(FLY_SPEED),
     }
@@ -6290,6 +6386,16 @@ mod tests {
     }
 
     /// Templars, Gladiators, Assassins, Chanters and Aethertechs go right up to it, whatever their pull reaches.
+    #[test]
+    fn slowed_leaps() {
+        let jump = |across| Leap { kind: LeapKind::Jump, from: [0.0; 3], to: [across, 0.0, 0.0] };
+        assert!(jump_carries(&jump(3.5), RUN_SPEED) && jump_carries(&jump(3.5), 12.0));
+        assert!(!jump_carries(&jump(3.5), 3.0) && jump_carries(&jump(0.8), 3.0) && !jump_carries(&jump(0.8), 0.6));
+        // a glide goes on at our own speed
+        let glide = Leap { kind: LeapKind::Glide, from: [0.0; 3], to: [24.0, 0.0, 0.0] };
+        assert_eq!((Bot::leap_time(&glide, 6.0).as_secs(), Bot::leap_time(&glide, 12.0).as_secs()), (4, 2));
+    }
+
     #[test]
     fn flying_speed_without_slows() {
         assert_eq!((fly_base(12.24, None), fly_base(4.5, None)), (12.24, FLY_SPEED));

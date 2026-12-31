@@ -14,6 +14,8 @@ pub const RUN_SPEED: f32 = 6.0;
 pub const UPDATE_INTERVAL: Duration = Duration::from_millis(1000);
 /// The shortest gap between them (`Player_UpdateMovement`).
 pub const MIN_UPDATE_INTERVAL: Duration = Duration::from_millis(150);
+/// The client tells of a speed change on the way only above this (m/s, 0x1001ccc5); its next update tells the rest.
+const SPEED_TOLD: f32 = 0.3;
 /// Spacing of the ground-height samples between corners.
 const SAMPLE_STEP: f32 = 2.0;
 
@@ -27,11 +29,15 @@ pub struct Mover {
     corners: Vec<usize>,
     /// Corner currently walked towards.
     leg: usize,
-    /// Speed the move was started with (the unslowed one for walking).
-    nominal: f32,
+    /// Never faster than this (an escort, whose NPC has to keep up).
+    limit: Option<f32>,
+    /// 0: held where we are, nothing is sent.
     speed: f32,
-    /// When walking at `speed` from the start would have got us where we are now.
-    started: Instant,
+    /// The speed at our last START.
+    told: f32,
+    /// How far along the path we were at `since`; at `speed` from then on.
+    walked: f32,
+    since: Instant,
     last_update: Instant,
     /// Gap between position updates.
     update_every: Duration,
@@ -90,8 +96,8 @@ impl Mover {
             along.push(along[i - 1] + points[i - 1].distance(&points[i]));
         }
         let now = Instant::now();
-        let speed = speed.max(0.5);
-        let mut mover = Self { points, along, corners: corner_idx, leg: 0, nominal: speed, speed, started: now, last_update: now, update_every: UPDATE_INTERVAL, summon };
+        let speed = speed.max(0.0);
+        let mut mover = Self { points, along, corners: corner_idx, leg: 0, limit: None, speed, told: speed, walked: 0.0, since: now, last_update: now, update_every: UPDATE_INTERVAL, summon };
         let packet = mover.leg_packet(from);
         (mover, packet)
     }
@@ -100,6 +106,7 @@ impl Mover {
     fn leg_packet(&mut self, mut here: Position) -> Vec<u8> {
         let to = self.points[self.corners[self.leg]];
         here.heading = here.heading_towards(&to);
+        self.told = self.speed;
         self.packet(&here, move_type::START_TO_POINT, Some((to.x, to.y, to.z)))
     }
 
@@ -119,25 +126,56 @@ impl Mover {
         d
     }
 
-    /// The speed the move was started with.
-    pub fn nominal(&self) -> f32 {
-        self.nominal
+    pub fn limit(&self) -> Option<f32> {
+        self.limit
+    }
+
+    /// From the start on no faster than `limit`.
+    pub fn limited(mut self, limit: Option<f32>) -> Self {
+        self.limit = limit;
+        self.speed = limit.map_or(self.speed, |l| self.speed.min(l));
+        self.told = self.speed;
+        self
+    }
+
+    /// Held where we are: the server gave us no speed, or a root, stun, … keeps us.
+    pub fn paused(&self) -> bool {
+        self.speed == 0.0
     }
 
     pub fn speed(&self) -> f32 {
         self.speed
     }
 
-    /// Goes on at another speed (a slow came or went) from where we are now.
-    pub fn set_speed(&mut self, speed: f32) {
-        let speed = speed.max(0.5);
-        if (speed - self.speed).abs() < 0.01 {
-            return;
+    /// Goes on at another speed (a slow came or went) from where we are now. Returns the packet for it: a
+    /// STOP when we can't go on (0), else a new START from here if it is much of a change. (The client's START
+    /// has a direction; ours the next corner, like all our walks: uphill the server takes one with a direction
+    /// for a jump.)
+    pub fn set_speed(&mut self, speed: f32) -> Option<Vec<u8>> {
+        let speed = self.limit.map_or(speed, |l| speed.min(l)).max(0.0);
+        if (speed - self.speed).abs() < 1e-4 {
+            return None;
         }
         let d = self.travelled();
-        self.speed = speed;
-        let now = Instant::now();
-        self.started = now.checked_sub(Duration::from_secs_f32(d / speed)).unwrap_or(now);
+        (self.walked, self.since, self.speed) = (d, Instant::now(), speed);
+        if d >= self.total() {
+            return None; // (there: `tick` sends the STOP)
+        }
+        let here = self.position_at(d);
+        if speed == 0.0 {
+            self.told = 0.0;
+            return Some(self.packet(&here, move_type::STOP, None));
+        }
+        if (speed - self.told).abs() <= SPEED_TOLD && self.told > 0.0 {
+            return None;
+        }
+        self.last_update = Instant::now();
+        self.leg = self.leg_at(d);
+        Some(self.leg_packet(here))
+    }
+
+    fn leg_at(&self, d: f32) -> usize {
+        self.corners.iter().position(|&c| self.along[c] > d).unwrap_or(self.corners.len() - 1)
     }
 
     /// Tells the server where we are this often (not under `MIN_UPDATE_INTERVAL`): it knows only
@@ -151,7 +189,7 @@ impl Mover {
     }
 
     fn travelled(&self) -> f32 {
-        (self.started.elapsed().as_secs_f32() * self.speed).min(self.total())
+        (self.walked + self.since.elapsed().as_secs_f32() * self.speed).min(self.total())
     }
 
     /// Position after walking `d` meters along the path.
@@ -182,6 +220,11 @@ impl Mover {
         self.position_at(self.travelled() + d)
     }
 
+    /// Metres still to go.
+    pub fn left(&self) -> f32 {
+        self.total() - self.travelled()
+    }
+
     pub fn arrived(&self) -> bool {
         self.travelled() >= self.total()
     }
@@ -192,8 +235,11 @@ impl Mover {
         if self.arrived() {
             return (Some(self.packet(&self.destination(), move_type::STOP, None)), true);
         }
+        if self.paused() {
+            return (None, false);
+        }
         let d = self.travelled();
-        let leg = self.corners.iter().position(|&c| self.along[c] > d).unwrap_or(self.corners.len() - 1);
+        let leg = self.leg_at(d);
         if leg != self.leg {
             self.leg = leg;
             self.last_update = Instant::now();
@@ -293,12 +339,51 @@ mod tests {
         let from = Position { x: 0.0, y: 0.0, z: 0.0, heading: 0 };
         let to = Position { x: 100.0, y: 0.0, z: 0.0, heading: 0 };
         let (mut m, _) = Mover::start(from, to, 6.0);
-        m.started -= Duration::from_secs(2);
-        let before = m.position().x;
-        m.set_speed(3.0);
-        assert!((m.position().x - before).abs() < 0.05, "{} vs {before}", m.position().x);
-        assert_eq!(m.nominal(), 6.0);
-        assert_eq!(m.speed(), 3.0);
+        m.since -= Duration::from_secs(2);
+        for speed in [3.0, 0.6, 12.0] {
+            let before = m.position().x;
+            assert!(m.set_speed(speed).is_some() && m.set_speed(speed).is_none(), "said once");
+            assert!((m.position().x - before).abs() < 0.05, "{} vs {before}", m.position().x);
+            assert_eq!(m.speed(), speed);
+        }
+    }
+
+    /// Small changes are walked at once but told only when they add up.
+    #[test]
+    fn small_changes_are_not_told() {
+        let to = Position { x: 100.0, y: 0.0, z: 0.0, heading: 0 };
+        let (mut m, _) = Mover::start(Position::default(), to, 6.0);
+        assert!(m.set_speed(6.2).is_none() && m.speed() == 6.2);
+        assert!(m.set_speed(6.4).is_some() && m.speed() == 6.4);
+    }
+
+    /// Rooted: a STOP, then nothing, and on from the same place; rooted at the start too.
+    #[test]
+    fn held_on_the_way() {
+        let from = Position { x: 0.0, y: 0.0, z: 0.0, heading: 0 };
+        let to = Position { x: 100.0, y: 0.0, z: 0.0, heading: 0 };
+        let (mut m, _) = Mover::start(from, to, 6.0);
+        m.since -= Duration::from_secs(2);
+        assert_eq!(m.set_speed(0.0), Some(m.stop_here().1));
+        let at = m.position().x;
+        m.since -= Duration::from_secs(5);
+        m.last_update -= Duration::from_secs(5);
+        assert!(m.paused() && m.tick() == (None, false) && m.position().x == at);
+        assert!(m.set_speed(6.0).is_some() && (m.position().x - at).abs() < 0.05);
+        let (mut m, _) = Mover::start(from, to, 0.0);
+        m.since -= Duration::from_secs(5);
+        assert!(m.tick() == (None, false) && m.position().x == 0.0);
+    }
+
+    /// An escort isn't left behind by a speed buff, and a slow counts for it too.
+    #[test]
+    fn no_faster_than_the_limit() {
+        let to = Position { x: 100.0, y: 0.0, z: 0.0, heading: 0 };
+        let (m, _) = Mover::start(Position::default(), to, 6.0);
+        let mut m = m.limited(Some(3.5));
+        assert_eq!(m.speed(), 3.5);
+        assert!(m.set_speed(12.0).is_none() && m.speed() == 3.5);
+        assert!(m.set_speed(2.0).is_some() && m.speed() == 2.0);
     }
 
     #[test]

@@ -120,6 +120,8 @@ pub struct PlayerDetails {
     pub abyss_rank: u16,
     /// The object the player has selected (0: none or unknown).
     pub target: u32,
+    /// Its movement speed (m/s), when found (`player_info_speed`).
+    pub speed: Option<f32>,
 }
 
 /// SM_PLAYER_INFO ends in a block of fixed size after the player's note: level H, display H,
@@ -138,6 +140,18 @@ fn player_info_tail(tail: &[u8]) -> Option<(u8, u16, u32)> {
     let rank = u16::from_le_bytes([tail[6], tail[7]]);
     let target = u32::from_le_bytes([tail[10], tail[11], tail[12], tail[13]]);
     (1..=80).contains(&level).then_some((level as u8, rank, target))
+}
+
+/// The movement speed in `rest` (SM_PLAYER_INFO after the HP): it can't be walked to there either, but
+/// the position `at` (the packet's first 12 bytes) comes again a fixed way behind it: speed F, attack speed
+/// base H and current H, port animation C, store message S (empty without a store), direction 3 F, position 3 F.
+fn player_info_speed(rest: &[u8], at: &[u8]) -> Option<f32> {
+    const BACK: usize = 4 + 2 + 2 + 1 + 2 + 12;
+    let i = rest.windows(12).rposition(|w| w == at)?.checked_sub(BACK)?;
+    let speed = f32::from_le_bytes(rest[i..i + 4].try_into().ok()?);
+    let attack = u16::from_le_bytes([rest[i + 4], rest[i + 5]]);
+    // (with a store's message in between these are some other bytes)
+    (rest[i + 9..i + 11] == [0, 0] && (500..=6000).contains(&attack) && (0.0..=50.0).contains(&speed)).then_some(speed)
 }
 
 impl PlayerDetails {
@@ -392,7 +406,8 @@ pub enum ServerPacket {
     FortressStatus { seconds: u32, next_states: Vec<(u32, u8)> },
     /// `target`: the target object for DIE/START_LOOT/END_LOOT, the flight path id for START_FLYTELEPORT.
     /// `speed`: the sender's movement speed after the emotion (the fly speed after FLY).
-    Emotion { sender: u32, emotion: u8, speed: f32, target: Option<u32> },
+    /// `state`: its `CreatureState` bits (`creature_state`), which say what kind of speed it is.
+    Emotion { sender: u32, emotion: u8, state: u16, speed: f32, target: Option<u32> },
     /// SM_QUESTION_WINDOW: a yes/no question (`code` 60000: group invite, 70000: alliance invite,
     /// `params[0]` the inviter).
     QuestionWindow { code: u32, params: Vec<String>, sender_id: u32 },
@@ -577,6 +592,13 @@ pub mod door_state {
 }
 
 /// `EmotionType` ids the bot cares about.
+pub mod creature_state {
+    /// Flying (also on a flight transport); not while gliding.
+    pub const FLYING: u16 = 1 << 1;
+    /// Sitting; with `FLYING` and 1 (active): dead.
+    pub const RESTING: u16 = 1 << 2;
+}
+
 pub mod emotion {
     /// Sat down / stood up (echo of our CM_EMOTION; STAND also when an effect makes us stand).
     pub const SIT: u8 = 2;
@@ -603,6 +625,8 @@ pub mod emotion {
     pub const NEUTRALMODE_IN_STANDING: u8 = 39;
     /// Our movement speed changed (buff, slow, soul sickness): the speed field has the new one.
     pub const CHANGE_SPEED: u8 = 35;
+    /// A glide ended, or was refused (`FlyController.switchToGliding`).
+    pub const STOP_GLIDE: u8 = 47;
     pub const START_LOOT: u8 = 40;
     pub const END_LOOT: u8 = 41;
 }
@@ -917,14 +941,14 @@ impl ServerPacket {
             sm::EMOTION => {
                 let sender = r.u32()?;
                 let emotion = r.u8()?;
-                r.skip(2)?;
+                let state = r.u16()?;
                 let speed = r.f32()?;
                 let target = if matches!(emotion, emotion::DIE | emotion::START_LOOT | emotion::END_LOOT | emotion::START_FLYTELEPORT) && r.remaining() >= 4 {
                     Some(r.u32()?)
                 } else {
                     None
                 };
-                ServerPacket::Emotion { sender, emotion, speed, target }
+                ServerPacket::Emotion { sender, emotion, state, speed, target }
             }
             sm::LOOT_STATUS => ServerPacket::LootStatus { object_id: r.u32()?, status: r.u8()? },
             sm::LOOT_ITEMLIST => {
@@ -1199,14 +1223,16 @@ impl ServerPacket {
                     r.str_z()?; // legion name
                     let hp_percent = r.u8()?;
                     let _ = heading;
+                    let rest = r.rest();
+                    let at: Vec<u8> = [x, y, z].into_iter().flat_map(f32::to_le_bytes).collect();
+                    let speed = player_info_speed(rest, &at);
                     // (dp H, C and the equipment mask D at least before the tail)
-                    let (level, abyss_rank, target) = if r.remaining() >= PLAYER_INFO_TAIL + 7 {
-                        r.skip(r.remaining() - PLAYER_INFO_TAIL)?;
-                        player_info_tail(r.rest()).unwrap_or_default()
+                    let (level, abyss_rank, target) = if rest.len() >= PLAYER_INFO_TAIL + 7 {
+                        player_info_tail(&rest[rest.len() - PLAYER_INFO_TAIL..]).unwrap_or_default()
                     } else {
                         Default::default()
                     };
-                    Ok(PlayerDetails { enemy, race, class_id, state, name, hp_percent, level, abyss_rank, target })
+                    Ok(PlayerDetails { enemy, race, class_id, state, name, hp_percent, level, abyss_rank, target, speed })
                 };
                 let details = details().ok();
                 ServerPacket::PlayerInfo { object_id, position: Position { x, y, z, heading: 0 }, details }
@@ -1606,6 +1632,24 @@ mod tests {
         assert!(matches!(ServerPacket::decode(sm::SUMMON_OWNER_REMOVE, &w.into_inner()).unwrap(), ServerPacket::SummonRemoved { object_id: 0x5000 }));
     }
 
+    /// Our own speed at login: 7.08 m/s in front of the second position; none behind a store's message.
+    #[test]
+    fn speed_in_player_info() {
+        let at: Vec<u8> = [10.0f32, 20.0, 30.0].into_iter().flat_map(f32::to_le_bytes).collect();
+        let packet = |store: &str| {
+            let mut w = crate::codec::Writer::new();
+            w.zeros(40);
+            w.f32(1.0).f32(7.08).u16(1500).u16(1200).u8(0).str_z(store).zeros(12);
+            let mut b = w.into_inner();
+            b.extend_from_slice(&at);
+            b.extend_from_slice(&[0; 40]);
+            b
+        };
+        assert_eq!(player_info_speed(&packet(""), &at), Some(7.08));
+        assert_eq!(player_info_speed(&packet("cheap potions"), &at), None);
+        assert_eq!(player_info_speed(&at, &at), None);
+    }
+
     #[test]
     fn abnormal_state() {
         // SM_ABNORMAL_STATE.writeImpl: D abnormals, D 0, D 0, C slot, H n, n × {D effector, H skill, C level, C slot, D ms}
@@ -1718,7 +1762,7 @@ mod tests {
         let ServerPacket::PlayerInfo { object_id: 0x1234, position, details: Some(d) } = p else { panic!("{p:?}") };
         assert_eq!((position.x, position.y, position.z), (10.0, 20.0, 30.0));
         // (40 bytes of anything after the HP: no tail that checks out)
-        assert_eq!(d, PlayerDetails { enemy: true, race: 1, class_id: 9, state: 1, name: "Gank".into(), hp_percent: 80, level: 0, abyss_rank: 0, target: 0 });
+        assert_eq!(d, PlayerDetails { enemy: true, race: 1, class_id: 9, state: 1, name: "Gank".into(), hp_percent: 80, level: 0, abyss_rank: 0, target: 0, speed: None });
         assert!(!d.dead());
         // in a legion (its name comes before the HP), not an enemy, dead
         let p = ServerPacket::decode(sm::PLAYER_INFO, &packet(false, 7, Some("Legion"), None)).unwrap();

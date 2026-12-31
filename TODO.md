@@ -1582,3 +1582,12 @@ Bot behaviour still to build, in order.
     584 probably drowned twice, at (2085, 579, 89) and (2047, 556, 89): about 5 % of max HP a second, no attacker. Likely the navmesh leads through water (not checked);
     a fix in `geo.rs`/`build.rs` needs `nav/` regenerated. Ranger 590 has no bow. 1003 at steps 8-10; 18208, 28208 and 24030 need one more kill than we do.
     15 stuck campaign quests (14024, 24014, 24052) need a GM.
+71. **Speed as the server has it.** Slows, speed buffs, roots and stuns count at once, as in the retail client (`aion-client-re`, address map after `0x1001bd70`).
+    1. **Speed** (`Bot::speed_now`, `match_speed` after every packet): no limits of our own any more (0.6 m/s was walked at 1.2), known from the login on (our
+       SM_PLAYER_INFO). SM_EMOTION's state tells a flying speed from a ground one. A change over 0.3 m/s on the way sends a new START.
+    2. **Held** (`world::HELD`: the client's list, without sanctuary): the walk stops and goes on afterwards. Thrown, pulled or feared: not even a STOP is sent.
+    3. **Moved by the server** (knocked back, pulled, feared): the walk is planned again from there; before, the old walk went on from where it had been.
+    4. **Glides** at our own speed, none when snared or at 5.999 m/s or less; a slowed jump only as far as it carries. Escorts at 3.5 m/s at most, also after a new plan.
+    5. **Running scrolls**: every class keeps and buys up to 5, and reads one with 200 m or more to walk (`RUN_SCROLL_WALK`, to be tuned).
+    Ours differs from the client: START_TO_POINT where it sends a direction (0xC0), which the server takes for a jump when it points up.
+    Check with `RUST_LOG=info,aion_bot=debug,aion_client::session=trace` (`move sent`): distance over time against `speed changed`.

@@ -62,8 +62,10 @@ const BUY_EVERY: Duration = Duration::from_secs(30 * 60);
 const NEAR_BROKER: f32 = 500.0;
 /// Broker stacks that make a visit worth it.
 const LIST_AT: usize = 3;
-/// Buff scrolls of our class to carry.
+/// Buff scrolls of our class to carry, and running scrolls besides (they go on walks, five minutes
+/// each, and would else take the place of those for fights).
 const BUFF_SCROLLS: u64 = 5;
+const RUN_SCROLLS: u64 = 5;
 /// Searches per visit at most, further result pages included.
 pub(super) const MAX_SEARCHES: usize = 20;
 /// Results come 36 at a time, from a page of 9 on (`BrokerService.getRequestedPage`).
@@ -382,11 +384,12 @@ fn merge_pick(stacks: &[(u32, u32, u64)], max_stack: impl Fn(u32) -> u64, skip: 
 }
 
 /// What we would buy: a gear upgrade for a slot (its gain, whether the slot is far behind, the most we
-/// pay), or a buff scroll of ours.
+/// pay), a buff scroll of ours for fights, or a running scroll.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Want {
     Gear { slot: u64, gain: f32, behind: bool, cap: u64 },
     Scroll,
+    RunScroll,
 }
 
 /// A listing to buy.
@@ -410,7 +413,7 @@ fn searches(wants: &HashMap<u32, Want>) -> Vec<Vec<u32>> {
     let mut ids: Vec<(u8, f32, u32)> = wants
         .iter()
         .map(|(&id, w)| match w {
-            Want::Scroll => (0, 0.0, id),
+            Want::Scroll | Want::RunScroll => (0, 0.0, id),
             Want::Gear { gain, behind: true, .. } => (1, *gain, id),
             Want::Gear { gain, .. } => (2, *gain, id),
         })
@@ -420,9 +423,9 @@ fn searches(wants: &HashMap<u32, Want>) -> Vec<Vec<u32>> {
 }
 
 /// Listings to buy within `budget` (`gear_budget`): gear first (`choose`, none above its price
-/// limit), then the cheapest buff scrolls up to `scrolls` pieces. Never `me`'s own listings, nor
-/// the ones in `taken`.
-fn pick_buys(listings: &[Listing], wants: &HashMap<u32, Want>, budget: (u64, u64), mut scrolls: u64, me: &str, taken: &HashSet<u32>) -> Vec<Buy> {
+/// limit), then the cheapest buff scrolls up to `scrolls` pieces (for fights, for running). Never
+/// `me`'s own listings, nor the ones in `taken`.
+fn pick_buys(listings: &[Listing], wants: &HashMap<u32, Want>, budget: (u64, u64), scrolls: (u64, u64), me: &str, taken: &HashSet<u32>) -> Vec<Buy> {
     let listings: Vec<&Listing> = listings.iter().filter(|l| l.seller != me && l.count > 0 && !taken.contains(&l.id)).collect();
     let offers = listings
         .iter()
@@ -437,18 +440,20 @@ fn pick_buys(listings: &[Listing], wants: &HashMap<u32, Want>, budget: (u64, u64
         .map(|l| Buy { listing: l.id, item: l.item_id, count: l.count, cost: l.total_price })
         .collect();
     let mut budget = budget.1.saturating_sub(out.iter().map(|b| b.cost).sum());
-    let mut scroll_rows: Vec<&Listing> = listings.into_iter().filter(|l| wants.get(&l.item_id) == Some(&Want::Scroll)).collect();
-    scroll_rows.sort_by_key(|l| l.total_price / l.count);
-    for l in scroll_rows {
-        if scrolls == 0 {
-            break;
-        }
-        let unit = l.total_price / l.count;
-        let n = if l.split { scrolls.min(l.count).min(budget / unit.max(1)) } else if l.count <= scrolls && l.total_price <= budget { l.count } else { 0 };
-        if n > 0 {
-            budget -= unit * n;
-            scrolls -= n;
-            out.push(Buy { listing: l.id, item: l.item_id, count: n, cost: unit * n });
+    for (want, mut scrolls) in [(Want::Scroll, scrolls.0), (Want::RunScroll, scrolls.1)] {
+        let mut scroll_rows: Vec<&Listing> = listings.iter().copied().filter(|l| wants.get(&l.item_id) == Some(&want)).collect();
+        scroll_rows.sort_by_key(|l| l.total_price / l.count);
+        for l in scroll_rows {
+            if scrolls == 0 {
+                break;
+            }
+            let unit = l.total_price / l.count;
+            let n = if l.split { scrolls.min(l.count).min(budget / unit.max(1)) } else if l.count <= scrolls && l.total_price <= budget { l.count } else { 0 };
+            if n > 0 {
+                budget -= unit * n;
+                scrolls -= n;
+                out.push(Buy { listing: l.id, item: l.item_id, count: n, cost: unit * n });
+            }
         }
     }
     out
@@ -890,7 +895,8 @@ impl Bot<'_> {
     fn pick_listings(&mut self) {
         let now = Instant::now();
         let budget = gear_budget(self.kinah_now(), self.world.stats.level);
-        let scrolls = BUFF_SCROLLS.saturating_sub(self.carried_scrolls());
+        let (carried, running) = self.carried_scrolls();
+        let scrolls = (BUFF_SCROLLS.saturating_sub(carried), RUN_SCROLLS.saturating_sub(running));
         let behind = self.slots_behind();
         let me = &self.market.name;
         let (found, wants) = (&self.market.visit.found, &self.market.visit.wants);
@@ -956,26 +962,24 @@ impl Bot<'_> {
             );
         }
         let buffs = buffs_for(is_magical_class(self.class_now()));
-        let scroll_ids: Vec<u32> = data
-            .items
-            .items
-            .values()
-            .filter(|t| t.tradeable() && t.level <= level.max(10) && matches!(t.consumable(), Some(Consumable::Buff(b)) if buffs.contains(&b)))
-            .map(|t| t.id)
-            .collect();
-        if self.carried_scrolls() < BUFF_SCROLLS {
-            wants.extend(scroll_ids.into_iter().map(|id| (id, Want::Scroll)));
-        }
+        let (carried, running) = self.carried_scrolls();
+        wants.extend(data.items.items.values().filter(|t| t.tradeable() && t.level <= level.max(10)).filter_map(|t| match t.consumable() {
+            Some(Consumable::Buff(Buff::RunSpeed)) => (running < RUN_SCROLLS).then_some((t.id, Want::RunScroll)),
+            Some(Consumable::Buff(b)) if buffs.contains(&b) => (carried < BUFF_SCROLLS).then_some((t.id, Want::Scroll)),
+            _ => None,
+        }));
         wants
     }
 
-    fn carried_scrolls(&self) -> u64 {
-        let Some(brain) = self.brain.as_ref() else { return 0 };
+    /// Our class's buff scrolls for fights in the cube, and the running scrolls.
+    fn carried_scrolls(&self) -> (u64, u64) {
+        let Some(brain) = self.brain.as_ref() else { return (0, 0) };
         let buffs = buffs_for(is_magical_class(self.class_now()));
-        self.cube_stacks()
-            .filter(|(_, i, _)| matches!(brain.data().items.get(*i).and_then(|t| t.consumable()), Some(Consumable::Buff(b)) if buffs.contains(&b)))
-            .map(|(_, _, n)| n)
-            .sum()
+        self.cube_stacks().fold((0, 0), |(fight, run), (_, i, n)| match brain.data().items.get(i).and_then(|t| t.consumable()) {
+            Some(Consumable::Buff(Buff::RunSpeed)) => (fight, run + n),
+            Some(Consumable::Buff(b)) if buffs.contains(&b) => (fight + n, run),
+            _ => (fight, run),
+        })
     }
 
     /// SM_BROKER_SERVICE during a visit (and the settle icon any time).
@@ -1245,7 +1249,7 @@ mod tests {
             listing(8, 13, 901, 1, "Other", false),  // above its price limit
         ];
         let none = HashSet::new();
-        let ids = |budget, scrolls, taken: &HashSet<u32>| pick_buys(&listings, &wants, budget, scrolls, "Me", taken).iter().map(|b| (b.listing, b.count, b.cost)).collect::<Vec<_>>();
+        let ids = |budget, scrolls, taken: &HashSet<u32>| pick_buys(&listings, &wants, budget, (scrolls, 0), "Me", taken).iter().map(|b| (b.listing, b.count, b.cost)).collect::<Vec<_>>();
         assert_eq!(ids((4000, 2000), 3, &none), [(1, 1, 1000), (3, 1, 100), (6, 3, 300)]);
         // a small budget buys what fits
         assert_eq!(ids((200, 150), 0, &none), [(3, 1, 100)]);
@@ -1254,7 +1258,14 @@ mod tests {
         // a slot far behind goes first, whatever the others gain
         let mut cheaper = listings.to_vec();
         cheaper[7].total_price = 900;
-        assert_eq!(pick_buys(&cheaper, &wants, (4000, 2000), 0, "Me", &none)[0], Buy { listing: 8, item: 13, count: 1, cost: 900 });
+        assert_eq!(pick_buys(&cheaper, &wants, (4000, 2000), (0, 0), "Me", &none)[0], Buy { listing: 8, item: 13, count: 1, cost: 900 });
+        // running scrolls have their own count, and what the others leave of the money
+        let wants: HashMap<u32, Want> = [(50, Want::Scroll), (74, Want::RunScroll)].into();
+        let listings = [listing(1, 50, 500, 5, "Other", true), listing(2, 74, 250, 5, "Other", true)];
+        let counts = |budget, scrolls| pick_buys(&listings, &wants, budget, scrolls, "Me", &none).iter().map(|b| (b.item, b.count)).collect::<Vec<_>>();
+        assert_eq!(counts((4000, 2000), (5, 5)), [(50, 5), (74, 5)]);
+        assert_eq!(counts((4000, 2000), (0, 2)), [(74, 2)]);
+        assert_eq!(counts((4000, 400), (3, 5)), [(50, 3), (74, 2)]);
         assert_eq!((price_cap(1000, true), price_cap(1000, false), price_cap(0, true)), (1500, 1000, 0));
     }
 
