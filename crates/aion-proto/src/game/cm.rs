@@ -337,6 +337,14 @@ pub fn cast_spell(skill_id: u16, level: u8, target: u32, hit_time_ms: u16) -> Ve
     w.into_inner()
 }
 
+/// CM_TOGGLE_SKILL_DEACTIVATE (34): u16 skill, 2 × u16 the server skips. Ends one of our toggles
+/// (a mantra, a stance); SM_SKILL_ACTIVATION is the answer.
+pub fn toggle_off(skill_id: u16) -> Vec<u8> {
+    let mut w = client_packet(cm::TOGGLE_SKILL_DEACTIVATE);
+    w.u16(skill_id).u16(0).u16(0);
+    w.into_inner()
+}
+
 /// `SummonMode` (CM_SUMMON_COMMAND).
 pub mod summon_mode {
     pub const ATTACK: u8 = 0;

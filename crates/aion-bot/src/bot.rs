@@ -61,6 +61,7 @@ mod jobs;
 mod kisk;
 mod lift;
 mod lure;
+mod mantras;
 mod pace;
 mod pulls;
 mod pvp;
@@ -919,6 +920,8 @@ struct Bot<'a> {
     dodge: dodge::Dodge,
     /// Long buffs for others (`buffs`).
     buffs: buffs::BuffPlan,
+    /// Which mantras are on (`mantras`).
+    mantras: mantras::MantraPlan,
     /// Where and when to fight tough foes from (`stance`).
     stance: stance::Stance,
     /// Quest targets seen alive in the solo instance we are in, by object id: map, where, and
@@ -1154,6 +1157,7 @@ async fn play(
         pulled: None,
         dodge: Default::default(),
         buffs: Default::default(),
+        mantras: Default::default(),
         stance: Default::default(),
         seen_targets: HashMap::new(),
         cant_gather: Default::default(),
@@ -1584,6 +1588,9 @@ impl Bot<'_> {
             on_me: &on_me,
             hate,
             attacks: target.map_or(Attacks::Any, |(id, dist)| self.attacks_at(id, dist)),
+            party: self.party_near(),
+            tough: self.tough_fight(target.map(|(id, _)| id)),
+            keep_for_heals: self.keeps_mp_for_heals(),
         };
         let reach = self.attack_range() + 1.0;
         let Some(book) = self.skills.as_mut() else { return Ok(false) };
@@ -4222,9 +4229,9 @@ impl Bot<'_> {
             return self.descend(s);
         }
         // time out unanswered casts in every state, not only while fighting
-        // (a heal's refusal says nothing about the enemy we fight)
-        let refused = self.refusal.take().filter(|r| !self.heal_refused(*r) && !self.buff_refused(*r));
-        let unanswered = self.skills.as_mut().is_some_and(|b| b.tick().is_some()) && !self.heal_unanswered();
+        // (a heal's or a mantra's refusal says nothing about the enemy we fight)
+        let refused = self.refusal.take().filter(|r| !self.mantra_refused() && !self.heal_refused(*r) && !self.buff_refused(*r));
+        let unanswered = self.skills.as_mut().and_then(|b| b.tick()).is_some_and(|id| !self.is_mantra(id)) && !self.heal_unanswered();
         let bad_target = matches!(refused, Some(Refusal::Obstacle | Refusal::InvalidTarget));
         let range = self.attack_range();
         let engage = self.engage_range();
@@ -4269,6 +4276,10 @@ impl Bot<'_> {
             return Ok(());
         }
         if matches!(self.state, State::Idle { .. } | State::Moving { .. } | State::Attacking { .. } | State::Looting { .. }) && self.try_heal_group(s)? {
+            return Ok(());
+        }
+        // a Chanter's mantras, for what we do now (instant: a walk or a fight goes on this step)
+        if self.mantra_step(s, false)? {
             return Ok(());
         }
         // long buffs for whoever of our race is near without them

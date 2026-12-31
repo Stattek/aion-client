@@ -436,6 +436,12 @@ pub enum ServerPacket {
     /// every shown effect each time, `PlayerEffectController.updatePlayerEffectIcons`).
     /// `abnormals`: the `AbnormalState` bit set (stun, root, sleep, …).
     AbnormalState { abnormals: u64, slots: u8, effects: Vec<AbnormalEffect> },
+    /// SM_SKILL_ACTIVATION (46): one of our toggles went on or off (u16 skill, u32 1 for a removed
+    /// stigma, else 0, u8 on).
+    Toggled { skill: u16, on: bool },
+    /// SM_MANTRA_EFFECT (208): a mantra of a player or monster in sight worked again, every 6.5 s;
+    /// never one of ours (`broadcastPacket`). `aura` is its effect's skill, not the mantra's.
+    MantraEffect { effector: u32, aura: u16 },
     /// SM_ABNORMAL_EFFECT (50): the `AbnormalState` bits of a creature in sight (sent whenever one
     /// of its effects starts or ends), and its effects, by slot as in `AbnormalState`. Who cast
     /// them (`effector`) is only there for players, 0 otherwise.
@@ -756,6 +762,15 @@ impl ServerPacket {
             }
             sm::SUMMON_OWNER_REMOVE => ServerPacket::SummonRemoved { object_id: r.u32()? },
             sm::SUMMON_USESKILL => ServerPacket::SummonUseSkill { summon: r.u32()?, skill: r.u16()?, level: r.u8()?, target: r.u32()? },
+            sm::SKILL_ACTIVATION => {
+                let (skill, stigma) = (r.u16()?, r.u32()?);
+                // (a stigma's skill taken away comes as "on")
+                ServerPacket::Toggled { skill, on: r.u8()? != 0 && stigma == 0 }
+            }
+            sm::MANTRA_EFFECT => {
+                r.skip(4)?;
+                ServerPacket::MantraEffect { effector: r.u32()?, aura: r.u16()? }
+            }
             sm::ABNORMAL_STATE => {
                 // u64 abnormal mask, 4 bytes the client skips, u8 slot mask, i16 count, entries
                 let abnormals = r.u64()?;
@@ -1648,6 +1663,25 @@ mod tests {
         assert_eq!(player_info_speed(&packet(""), &at), Some(7.08));
         assert_eq!(player_info_speed(&packet("cheap potions"), &at), None);
         assert_eq!(player_info_speed(&at, &at), None);
+    }
+
+    #[test]
+    fn toggles_and_mantras() {
+        // SM_SKILL_ACTIVATION.writeImpl: H skill, D unk, C active
+        let toggled = |unk, active| {
+            let mut w = Writer::new();
+            w.u16(1809).u32(unk).u8(active);
+            match ServerPacket::decode(sm::SKILL_ACTIVATION, &w.into_inner()).unwrap() {
+                ServerPacket::Toggled { skill: 1809, on } => on,
+                p => panic!("{p:?}"),
+            }
+        };
+        assert_eq!([toggled(0, 1), toggled(0, 0), toggled(1, 1)], [true, false, false]);
+        // SM_MANTRA_EFFECT.writeImpl: D 0, D effector, H effect
+        let mut w = Writer::new();
+        w.u32(0).u32(77).u16(8998);
+        let p = ServerPacket::decode(sm::MANTRA_EFFECT, &w.into_inner()).unwrap();
+        assert!(matches!(p, ServerPacket::MantraEffect { effector: 77, aura: 8998 }), "{p:?}");
     }
 
     #[test]

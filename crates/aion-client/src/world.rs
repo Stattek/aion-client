@@ -325,6 +325,10 @@ pub struct World {
     pub effects: Vec<Effect>,
     /// The `AbnormalState` bit set from the last SM_ABNORMAL_STATE (stun, root, sleep, …).
     pub abnormals: u64,
+    /// Our toggles that are on (mantras, the mech), as SM_SKILL_ACTIVATION tells; none after a death.
+    pub toggles: std::collections::HashSet<u16>,
+    /// Others' mantras (SM_MANTRA_EFFECT): (whose, the aura's effect) → when it last worked.
+    mantras: HashMap<(u32, u16), Instant>,
     /// Our summon (a Spiritmaster's spirit), from SM_SUMMON_PANEL until SM_SUMMON_OWNER_REMOVE.
     pub summon: Option<OwnSummon>,
 }
@@ -545,7 +549,16 @@ const NO_GLIDE: u64 = HELD | 1 << 17 | 1 << 23 | 1 << 24;
 /// The server refuses to let anyone glide at this speed or less (`FlyController.MIN_GLIDE_SPEED`).
 const MIN_GLIDE_SPEED: f32 = 5.999;
 
+/// Someone's mantra counts as on for this long after SM_MANTRA_EFFECT, which comes every 6.5 s
+/// (one missed is no sign that it went off).
+const MANTRA_SEEN: Duration = Duration::from_millis(14_000);
+
 impl World {
+    /// Whether the mantra with this aura effect of a player in sight is on (ours: see `toggles`).
+    pub fn mantra_seen(&self, player: u32, aura: u16) -> bool {
+        self.mantras.get(&(player, aura)).is_some_and(|t| t.elapsed() < MANTRA_SEEN)
+    }
+
     /// Held where we are, or walked about by the server: no moves of our own.
     pub fn held(&self) -> bool {
         self.abnormals & HELD != 0
@@ -1270,6 +1283,18 @@ impl World {
                 self.abnormals = *abnormals;
                 apply_effects(&mut self.effects, *slots, effects, Instant::now());
             }
+            ServerPacket::Toggled { skill, on } => {
+                if *on {
+                    self.toggles.insert(*skill);
+                } else {
+                    self.toggles.remove(skill);
+                }
+            }
+            // (monsters have auras too)
+            ServerPacket::MantraEffect { effector, aura } if self.friends.contains_key(effector) => {
+                self.mantras.retain(|_, t| t.elapsed() < MANTRA_SEEN);
+                self.mantras.insert((*effector, *aura), Instant::now());
+            }
             ServerPacket::CreatureState { object_id, abnormals, slots, effects } => {
                 if let Some(n) = self.npcs.get_mut(object_id) {
                     n.abnormals = *abnormals;
@@ -1409,6 +1434,7 @@ impl World {
             ServerPacket::Emotion { sender, emotion: emotion::DIE, .. } => {
                 if *sender == self.me {
                     self.dead = true;
+                    self.toggles.clear();
                     // (the server takes us out of flight without a word; still "flying", 9 bots lay dead
                     // for the server's whole 30 min, 2026-12-25 and 26)
                     self.flying = false;
@@ -1431,6 +1457,7 @@ impl World {
             ServerPacket::Die { kisk_seconds, .. } => {
                 self.kisk_revive = *kisk_seconds;
                 self.dead = true;
+                self.toggles.clear();
                 self.flying = false;
                 self.resting = false;
                 return Some(WorldEvent::IDied);
@@ -2129,6 +2156,29 @@ mod tests {
         assert_eq!((w.position.x, w.npcs[&70].position.x, w.npcs[&70].destination), (5.0, 6.0, None));
         w.apply(&result(70, Some(at(8.0)), vec![]));
         assert_eq!((w.position.x, w.npcs[&70].position.x), (5.0, 8.0));
+    }
+
+    #[test]
+    fn toggles_and_others_mantras() {
+        let mut w = World::new(1, 1, Position::default());
+        let toggled = |skill, on| ServerPacket::Toggled { skill, on };
+        w.apply(&toggled(1809, true));
+        w.apply(&toggled(1657, true));
+        w.apply(&toggled(1809, false));
+        assert!(w.toggles.contains(&1657) && w.toggles.len() == 1);
+        // a death ends them, with or without a word
+        w.apply(&ServerPacket::Emotion { sender: 1, emotion: emotion::DIE, state: 0, speed: 0.0, target: None });
+        assert!(w.toggles.is_empty());
+        // another Chanter's, and nobody's we don't see
+        w.apply(&player(50, 0, false, 1));
+        for effector in [50, 51] {
+            w.apply(&ServerPacket::MantraEffect { effector, aura: 8998 });
+        }
+        assert!(w.mantra_seen(50, 8998) && !w.mantra_seen(50, 8979) && !w.mantra_seen(51, 8998));
+        if let Some(old) = Instant::now().checked_sub(MANTRA_SEEN) {
+            w.mantras.insert((50, 8998), old);
+            assert!(!w.mantra_seen(50, 8998));
+        }
     }
 
     /// The server's speed is ours as it is, on the ground and in the air.

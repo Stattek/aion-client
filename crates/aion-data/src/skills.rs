@@ -165,6 +165,9 @@ pub struct SkillTemplate {
     evade: bool,
     /// `<subeffect skill_id>`.
     subeffects: Vec<u16>,
+    /// Which mantra it is, if one (a toggle).
+    pub mantra: Option<Mantra>,
+    pub aura: Option<Aura>,
 }
 
 /// Whom an area skill's circle is around.
@@ -426,6 +429,8 @@ impl SkillTemplate {
             magical: false,
             evade: false,
             subeffects: Vec::new(),
+            mantra: None,
+            aura: None,
         }
     }
 
@@ -659,6 +664,50 @@ impl SkillTemplate {
     }
 }
 
+/// A Chanter's mantras: toggles whose aura works on the group (`AuraEffect`: every 6.5 s, on whoever
+/// is near enough). At most 3 are on at once, one more ends the oldest; they cost nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Mantra {
+    /// Speed.
+    Celerity,
+    /// Defence, parry, block, evasion.
+    Shield,
+    /// Some HP every 3 s, more from heals.
+    Revival,
+    /// Flying speed.
+    Wind,
+    /// Attack, magic boost, magical accuracy, some defence.
+    Invincibility,
+    /// Critical hits, and fewer of them taken.
+    Hit,
+}
+
+impl Mantra {
+    pub const ALL: [Mantra; 6] = [Mantra::Celerity, Mantra::Shield, Mantra::Revival, Mantra::Wind, Mantra::Invincibility, Mantra::Hit];
+
+    fn from_group(group: &str) -> Option<Self> {
+        Some(match group {
+            "CH_CHANT_IMPROVEDMOVE" => Self::Celerity,
+            "CH_CHANT_IMPROVEDDEFEND" => Self::Shield,
+            "CH_CHANT_REGENERATION" => Self::Revival,
+            "CH_CHANT_WINDYWINGS" => Self::Wind,
+            "CH_CHANT_INVINCIBLE" => Self::Invincibility,
+            "CH_CHANT_IMPROVEDCRITICAL" => Self::Hit,
+            _ => return None,
+        })
+    }
+}
+
+/// `<aura>`: what a toggle does to the group around its caster.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Aura {
+    /// The effect everyone gets (its caster is the receiver, not the Chanter: `applyAuraTo`).
+    pub skill: u16,
+    /// How far it reaches, and how far up or down, in metres.
+    pub range: f32,
+    pub altitude: f32,
+}
+
 /// Buffs lasting this long (ms) or more are kept up; shorter ones go out in fights.
 pub const LONG_BUFF_MS: u32 = 5 * 60 * 1000;
 
@@ -714,6 +763,7 @@ impl SkillData {
                             _ => Activation::Other,
                         };
                         s.sub_type = attr(&e, b"skillsubtype").unwrap_or_default();
+                        s.mantra = Mantra::from_group(&s.group).filter(|_| s.activation == Activation::Toggle);
                         s.slot = attr(&e, b"tslot").unwrap_or_default();
                         s.physical = attr(&e, b"skilltype").as_deref() == Some("PHYSICAL");
                         s.magical = attr(&e, b"skilltype").as_deref() == Some("MAGICAL");
@@ -848,6 +898,10 @@ impl SkillData {
                         b"petorderunsummon" if section == b"effects" => s.unsummons = true,
                         b"ride_robot" if section == b"useconditions" => s.ride_robot = true,
                         b"riderobot" if section == b"effects" => s.mounts_robot = true,
+                        b"aura" if section == b"effects" => {
+                            let metres = |key: &[u8]| attr(&e, key).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+                            s.aura = attr(&e, b"skill_id").and_then(|v| v.parse().ok()).map(|skill| Aura { skill, range: metres(b"distance"), altitude: metres(b"distance_z") });
+                        }
                         _ if section == b"useconditions" && tag == b"move_casting" => {
                             s.move_casting = attr(&e, b"allow").as_deref() != Some("false");
                         }
@@ -958,6 +1012,28 @@ mod tests {
         // Reverse Condition swaps HP and MP; Gain Mana is for oneself
         assert!(!s(3904).is_self_heal() && !s(3904).is_friend_heal() && !s(3904).is_mana_song());
         assert!(!s(1192).is_self_heal() && !s(1192).is_mana_song() && s(1192).mana_now > 0);
+    }
+
+    #[test]
+    fn mantras() {
+        let Some(data) = data() else { return };
+        let of = |id: u16| data.get(id).unwrap();
+        for (id, kind, aura) in [
+            (1809, Mantra::Celerity, 8998),
+            (1657, Mantra::Shield, 8979),
+            (1746, Mantra::Revival, 8990),
+            (1648, Mantra::Wind, 9038),
+            (1714, Mantra::Invincibility, 8989),
+            (4645, Mantra::Hit, 9107),
+        ] {
+            let t = of(id);
+            assert_eq!((t.mantra, t.aura.map(|a| a.skill)), (Some(kind), Some(aura)), "{}", t.name);
+            assert_eq!(t.aura.map(|a| (a.range, a.altitude)), Some((25.0, 10.0)), "{}", t.name);
+            assert_eq!((t.mp_cost, t.cast_ms), (0, 0), "{}", t.name);
+            // the effect itself is none, and no buff to cast
+            assert!(of(aura).mantra.is_none() && !t.is_self_buff(), "{}", t.name);
+        }
+        assert!(of(1758).mantra.is_none(), "Word of Quickness");
     }
 
     #[test]

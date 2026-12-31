@@ -674,6 +674,13 @@ impl Bot<'_> {
             self.pvp.run = Some(Run { from, since: now, returned: false });
         }
         self.stop_moving(s)?;
+        // (a Chanter's Celerity, before the first step)
+        self.stand_up(s)?;
+        self.mantra_step(s, true)?;
+        // (then what slows the chaser, unless Celerity is still on its way)
+        if !self.mantras.changing() {
+            self.shake_off(s, from)?;
+        }
         self.move_to(s, to, stop, Goal::Flee { from })?;
         Ok(matches!(self.state, State::Moving { goal: Goal::Flee { .. }, .. }))
     }

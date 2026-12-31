@@ -1593,3 +1593,15 @@ Bot behaviour still to build, in order.
     Check with `RUST_LOG=info,aion_bot=debug,aion_client::session=trace` (`move sent`): distance over time against `speed changed`.
     Live (2026-12-31, logs/aion-bots-20261231-004627.log, 26 min): walked speed within 0.5 % of the server's (median, most speeds from 0.6 to 12 m/s); Celerity
     Mantra and running scrolls count at once; 3 walks planned again after a knockback. Not seen yet: a root or stun in the middle of a walk, a glide ended by the server.
+72. **Chanters: mantras, Words, heals.** Built (unit/data-tested, NOT live-tested). Before, no mantra was ever cast (they are toggles, class 11).
+    1. **Mantras** (`bot/mantras.rs`): three at most, one step at a time: the least wanted off (CM_TOGGLE_SKILL_DEACTIVATE), then the new one. Invincibility and
+       Shield stay, the third is Celerity (walking, running away, players), Hit (monsters; Revival below 39), Revival (rest) or Wind (flights of 60 m or more). What is
+       on: SM_SKILL_ACTIVATION. Wind ends Celerity and blocks all mantras for 10 s.
+    2. **Two Chanters** of a group within 25 m: the one with the higher object id takes Revival as its third, once it sees the other's (SM_MANTRA_EFFECT).
+    3. **Words**: Quickness only in tough fights with a caster near; the group Words with a member within 20 m, or in tough fights; Instigation, Elemental Screen and
+       Block Curtain were never cast before; Word of Life is a heal, from two hurt on. Protective Ward waits for the first hit.
+    4. **Mana** for two heals is kept with members near. No direct heal while a heal over time covers the wound; the rest is left to a Cleric that can heal.
+    5. **Running from a player**: Celerity, then Binding Word, else Protective Ward (`shake_off`).
+    Live checks: `mantra` lines (on, off, situation, role) with few `mantra refused`; walking speed +1 m/s; fight length, deaths and mana of 405, 501, 513, 525, 543, 549,
+    570, 571 against logs/aion-bots-20261231-004627.log; `another Chanter in the group`. Open: Swiftwing still goes out on the ground; Binding Word may be
+    on cooldown when it is needed, fights use it too.
