@@ -1977,6 +1977,17 @@ impl Bot<'_> {
         self.air_route_by(from, to, false)
     }
 
+    /// How long one flight from `from` to `to` is, for anyone with the flight time everybody has: whether it gets there
+    /// says nothing about us or our flight time now.
+    fn flight_length(&self, from: Position, to: Position) -> Option<f32> {
+        let travel = self.travel.as_ref()?;
+        let nav = self.nav_map();
+        let sky = self.sky(nav.as_deref());
+        let route = plan_air_route_with(&travel.data.travel, self.world.world_id, from, to, BASE_FLY_TIME, BASE_FLY_TIME, FLY_SPEED, |a, b| sky.clear(a, b))?;
+        let AirRoute::Go(corners) = route else { return None };
+        Some(path_len([from.x, from.y, from.z], &corners.iter().map(|p| [p.x, p.y, p.z]).collect::<Vec<_>>()))
+    }
+
     /// `air_route`, else one through walls and rock (never through a shield): for when nothing else gets us there.
     /// Many offices in towns have no way in that we know of but through the roof (2026-12-27: 167 of 193 flights in
     /// the logs). Not where one may fly everywhere: there `air_hop` finds a way round.

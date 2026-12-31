@@ -1085,12 +1085,8 @@ mod tests {
         }
     }
 
-    fn sky_over<'a>(shields: &[&'a aion_nav::Shield], nav: &'a NavMap) -> Sky<'a> {
-        Sky { shields: shields.to_vec(), walls: nav.walls(), gates: Vec::new(), core: true }
-    }
-
     /// Against the server data and the navmeshes: which artifacts the bots could take before the siege of each
-    /// fortress, Balaur-held: ground for a kisk with a walk to the gate, and a place to gather. For the lower
+    /// fortress, Balaur-held: ground for a kisk with a walk or one flight to the gate, and a place to gather. For the lower
     /// fortresses also the way there from each race's landing.
     #[test]
     fn artifacts_before_the_sieges() {
@@ -1121,18 +1117,28 @@ mod tests {
                     foes.extend(siege::siege_foes(&data.quests, set));
                     let boss = [set.bosses[0].x, set.bosses[0].y, set.bosses[0].z];
                     let gates: Vec<_> = set.gates.iter().map(|g| [g.x, g.y, g.z]).collect();
+                    let clear = |a: [f32; 3], w: &[[f32; 3]]| shields.iter().all(|s| !s.crossed_by_path(a, w));
+                    let landings: Vec<_> = gates.iter().map(|g| siege::gather_spot(&nav, *g, boss, &foes, |q| siege::open_sky(&shields, q), clear)).collect();
+                    let landing = landings.iter().flatten().next().map_or(gates[0], |p| xyz(*p));
+                    let doors = data.siege.fortresses.values().flat_map(|f| f.sets.values()).flat_map(|s| &s.gates).filter_map(|g| g.static_id).collect();
+                    let sky = Sky { shields: shields.clone(), walls: nav.walls(), gates: doors, core: true };
+                    let flight = |a: [f32; 3], b: [f32; 3]| match plan_air_route_with(&data.travel, map, at(a), at(b), BASE_FLY_TIME, BASE_FLY_TIME, 9.0, |a, b| sky.clear(a, b)) {
+                        Some(AirRoute::Go(c)) => Some(aion_nav::query::path_len(a, &c.iter().map(|p| xyz(*p)).collect::<Vec<_>>())),
+                        _ => None,
+                    };
                     let started = std::time::Instant::now();
-                    let found = artifact::options(&data, &nav, &shields, f.id, boss, &gates, &foes, |_| SiegeRace::Balaur);
+                    let found = artifact::options(&data, &nav, &shields, f.id, boss, &gates, landing, &foes, |_| SiegeRace::Balaur, flight);
                     let ms = started.elapsed().as_millis();
                     eprintln!("{} {race:?}: {} artifacts ({ms} ms)", f.id, found.len());
                     for p in &found {
-                        eprintln!("    {}: kisk {:?}, {:.0} m to the gate, gather {:?}", p.id, p.kisk, p.walk, p.gather);
+                        eprintln!("    {}: kisk {:?}, {:.0} m to the gate{}, gather {:?}", p.id, p.kisk, p.way, if p.by_air { " by air" } else { "" }, p.gather);
                         let k = xyz(p.kisk);
                         assert!(!data.siege.kisk_forbidden(map, k[0], k[1], k[2]) && !forts.iter().any(|f| f.inside(k[0], k[1], k[2])));
                     }
                     if ![1131, 1132, 1141].contains(&f.id) {
                         continue;
                     }
+                    assert!(found.len() >= 2, "{} {race:?}: {found:?}", f.id);
                     // (why the others near it won't do)
                     for a in data.siege.artifacts.values().filter(|a| a.world == map && !found.iter().any(|p| p.id == a.id)) {
                         let b = &a.sets[&SiegeRace::Balaur].bosses[0];
@@ -1140,18 +1146,13 @@ mod tests {
                         let straight = gates.iter().map(|g| aion_nav::query::path_len(from, &[*g])).fold(f32::MAX, f32::min);
                         if straight <= 600.0 {
                             let walk = nav.nearest_ground(from).and_then(|p| gates.iter().filter_map(|g| Some(aion_nav::query::path_len(p, &nav.find_path(p, *g)?))).min_by(f32::total_cmp));
-                            let by_air = gates.iter().any(|g| sky_over(&shields, &nav).clear([from[0], from[1], from[2] + 30.0], [g[0], g[1], g[2] + 30.0]));
-                            eprintln!("    not {}: walk to a gate {walk:?}, {straight:.0} m straight, in open air {by_air}", a.id);
+                            let by_air = nav.nearest_ground(from).and_then(|p| flight(p, landing));
+                            eprintln!("    not {}: walk to a gate {walk:?}, by air {by_air:?}, {straight:.0} m straight", a.id);
                         }
                     }
-                    let clear = |a: [f32; 3], w: &[[f32; 3]]| shields.iter().all(|s| !s.crossed_by_path(a, w));
                     // (the artifacts' guards count among the foes: there must still be ground to land on)
-                    for g in &gates {
-                        assert!(siege::gather_spot(&nav, *g, boss, &foes, |q| siege::open_sky(&shields, q), clear).is_some(), "{}: nowhere to land off {g:?}", f.id);
-                    }
+                    assert!(landings.iter().all(|l| l.is_some()), "{}: nowhere to land off a gate: {landings:?}", f.id);
                     let graph = AirGraph::new(open_spots(&nav));
-                    let doors = data.siege.fortresses.values().flat_map(|f| f.sets.values()).flat_map(|s| &s.gates).filter_map(|g| g.static_id).collect();
-                    let sky = Sky { shields: shields.clone(), walls: nav.walls(), gates: doors, core: true };
                     let l = &data.travel.teleport_locations[if race == QuestRace::Elyos { &35 } else { &38 }];
                     let here = [l.x, l.y, l.z];
                     let mut starts = vec![(here, 0.0)];

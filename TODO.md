@@ -1270,24 +1270,25 @@ Bot behaviour still to build, in order.
     `siege: waiting for it to start` before a scheduled one.
     Still open: bots a player leads don't go early; with both kisks of a team gone new ones are bought only by who comes past a merchant.
 51. **Artifacts before a siege** (`bot/artifact.rs`, `siege.rs` `early_step`, `kisk.rs`; the user's own strategy, settled 2026-12-25). Built (NOT live-tested):
-    1. **Before**: bots set out 45 min before the start (`EARLY`). One artifact per race and siege, drawn from the 3 with the shortest walk from kisk ground to the
+    1. **Before**: bots set out 45 min before the start (`EARLY`). One artifact per race and siege, drawn from the 3 with the shortest way from kisk ground to the
        gate, the nearer the likelier. They gather out of notice until enough are there (8 at least, one per 25,000 HP; from level 65 the HP times 0.02, as the
        server's config has it), kill the guards, then the protector. Not begun 10 min before the start, or 10 deaths: the waiting place off the gate (50.2).
-    2. **Kisks** as near the artifact as zones allow, a walk of 900 m at most to the gate. Artifacts without such a walk are skipped.
+    2. **Kisks** as near the artifact as zones allow, a walk of 900 m at most to the gate, or one flight (60 s of flight
+       time) to where we land before it: by air is fine (the user, 2026-12-31).
     3. **Once the siege is on** the fight for an artifact is broken off, its guards are only fought by those they hit, and nobody retakes it. Deaths for it
        don't count towards `MAX_DEATHS`.
     4. **A destroyed kisk**: before the start the next carrier places its own there; with none left one bot fetches another on foot, if there is time. During the
        siege one carrier leaves the fight and places it where we land (`kisk_replace`). One by an artifact we lost is given up.
-    5. **Which ones** (test `artifacts_before_the_sieges`, all Balaur-held): Sulfur (1141) only 1142, 167 m from the gate, 11 to 12 min from the landings. **Siel's
-       (1131, 1132) none**: no walk leads from 1133 to 1135 to a gate. 1143 to 1146 likewise. 1011: 8, 1211: 4, 1251: none; 1221, 1231 and 1241: none (no-bind zone, or
-       no walk). Inggison, Gelkmaros: 3 to 5 each; Kaldor: 7012.
+    5. **Which ones** (test `artifacts_before_the_sieges`, all Balaur-held, first gate): Siel's Western (1131): 1135, 1133 by air (282, 356 m); Eastern (1132): 1134, 1135,
+       1133 by air (194 to 463 m); Sulfur (1141): 1142 on foot (167 m), 1143, 1146, 1144, 1145 by air (286 to 468 m). 8 to 16 min from the landings. 1011: 9, 1211: 4,
+       Inggison and Gelkmaros 3 to 5 each, Kaldor 7012. None for 1221, 1231, 1241 and 1251.
     6. **Server** (from its source): stand-alone artifacts are always vulnerable; most damage on the protector takes it; one that walks home forgets the damage.
        Their spawns are under `siege_mod` PEACE. The guards of ten in upper Reshanta (1222 to 1224, 1232, 1233, 1242, 1243, 1401 to 1403) have no `abyss_type`.
     7. **Left out for now**: the artifact's own power; taking more than one; defending it.
     Live checks, at a scheduled siege (`//siege start` skips all of it): `siege: the artifact we take` once per race (`drawn_from`), `enough of us, for the artifact`
     (`here`, `need`), `the artifact is ours, or lost again` (`starts_in_s`, `deaths`), `nobody fights for the artifact any more`, `it has started, leaving the
     artifact`; kisks by it at the start; `our kisk is gone`; protector HP from level 65 on; whether 8 are enough.
-    Open: artifacts reached by air only (all of Siel's).
+    By air: minutes from `back to life at our kisk` to `at the gate`, and waits for flight time after a death (`by_air` in the line of the draw).
 52. **Attacking enemy kisks** (not built): in a siege, destroy the other race's kisks near the fortress.
 53. **Sieges, third run: no waiting once it is on** (logs/aion-bots-20261224-032335.log, 1141 from 09:41; a build without 48 and 50). 91 of 150
     deaths in Reshanta were within 25 m of a gathering place, 76 by one guard (264740, 448,689 HP) 17 m from the Asmodians'. Built (NOT live-tested):

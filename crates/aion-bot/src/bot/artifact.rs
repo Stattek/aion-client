@@ -8,7 +8,8 @@
 //! home forgets who hit it. Guards come back after 295 s, so it is one push or none.
 //!
 //! One draw per race and siege (`DRAWS`), for all its bots: one of the `NEAREST` artifacts with ground for a kisk from where a
-//! walk leads to the gate (without one every death would cost a flight). They gather out of notice until
+//! walk leads to the gate, or one flight to where we land before it (the user, 2026-12-31: by air is fine; Siel's
+//! fortresses have no others). They gather out of notice until
 //! there are enough (`bots_needed`), kill the guards, then the protector. Not begun `LAST_START` before the siege, too
 //! many deaths, or no such artifact: they wait off the gate (`siege::waiting_spot`).
 
@@ -70,9 +71,10 @@ pub(super) struct Pick {
     protector: Position,
     /// Where we gather for the fight.
     pub gather: Position,
-    /// Where the kisks go, and how far it is from there to the gate.
+    /// Where the kisks go, and how far it is from there: on foot to the gate, or by air to where we land.
     pub kisk: Position,
-    pub walk: f32,
+    pub way: f32,
+    pub by_air: bool,
 }
 
 /// What the bots of a race do about an artifact before one siege.
@@ -185,8 +187,10 @@ fn rings(c: [f32; 3], step: f32, most: f32) -> impl Iterator<Item = Vec<[f32; 3]
     })
 }
 
-/// The artifacts our race could take before the siege of `loc`, the shortest walk from kisk to gate first. `gates`:
-/// the one we go for in front. `foes`: what attacks us on this map, artifacts and fortresses too.
+/// The artifacts our race could take before the siege of `loc`, the shortest way from kisk to gate first. `gates`:
+/// the one we go for in front, `landing`: where we land before it. `foes`: what attacks us on this map, artifacts and
+/// fortresses too. `flight`: how long one flight is, if one flight gets there.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn options(
     data: &GameData,
     nav: &NavMap,
@@ -194,8 +198,10 @@ pub(super) fn options(
     loc: u32,
     boss: [f32; 3],
     gates: &[[f32; 3]],
+    landing: [f32; 3],
     foes: &[([f32; 3], f32)],
     owner: impl Fn(u32) -> SiegeRace,
+    flight: impl Fn([f32; 3], [f32; 3]) -> Option<f32>,
 ) -> Vec<Pick> {
     let Some(map) = data.siege.fortresses.get(&loc).map(|f| f.world) else { return Vec::new() };
     let forts: Vec<&Prism> = data.siege.fortresses.values().filter(|f| f.world == map).filter_map(|f| f.zone.as_ref()).collect();
@@ -215,20 +221,24 @@ pub(super) fn options(
         let Some(set) = a.sets.get(&owner(a.id)) else { continue };
         let Some(protector) = set.bosses.first().map(|b| [b.x, b.y, b.z]).filter(|p| path_len(*p, &[boss]) <= FROM_BOSS) else { continue };
         let Some(ground) = nav.nearest_ground(protector) else { continue };
-        // (a look for each before the many: one on an island of its own is out)
-        let Some(gate) = gates.iter().find(|g| nav.find_path(ground, **g).is_some_and(|w| path_len(ground, &w) <= KISK_WALK + KISK_FROM)) else { continue };
+        // (a look for each before the many: from an island of its own only by air)
+        let gate = gates.iter().find(|g| nav.find_path(ground, **g).is_some_and(|w| path_len(ground, &w) <= KISK_WALK + KISK_FROM));
         let its = ranges_of(data, set);
         // (its guards are ours by then)
         let others: Vec<_> = foes.iter().filter(|(p, _)| !its.iter().any(|(q, _)| p == q)).copied().collect();
         let all: Vec<_> = others.iter().chain(&its).copied().collect();
-        let kisk = rings(ground, 10.0, KISK_FROM).find_map(|ring| {
-            ring.into_iter()
-                .filter(|q| outside(*q))
-                .filter_map(|q| nav.nearest_ground(q))
-                .filter(|q| outside(*q) && !data.siege.kisk_forbidden(map, q[0], q[1], q[2]) && open_sky(shields, q) && unseen(&others, *q))
-                .filter_map(|q| Some((q, walk(q, *gate, KISK_WALK)?)))
-                .min_by(|a, b| a.1.total_cmp(&b.1))
+        // (rings one by one: the nearest ground to the artifact that will do)
+        let mut spots = rings(ground, 10.0, KISK_FROM).map(|ring| {
+            let on_ground = ring.into_iter().filter(|q| outside(*q)).filter_map(|q| nav.nearest_ground(q));
+            let good = |q: &[f32; 3]| outside(*q) && !data.siege.kisk_forbidden(map, q[0], q[1], q[2]) && open_sky(shields, q) && unseen(&others, *q);
+            on_ground.filter(good).collect::<Vec<_>>()
         });
+        let shortest = |ways: Vec<([f32; 3], f32)>| ways.into_iter().min_by(|a, b| a.1.total_cmp(&b.1));
+        let kisk = match gate {
+            Some(g) => spots.find_map(|ring| shortest(ring.into_iter().filter_map(|q| Some((q, walk(q, *g, KISK_WALK)?))).collect())),
+            // (on the artifact's own island, as everyone comes to it from there)
+            None => spots.find_map(|ring| shortest(ring.into_iter().filter(|q| nav.find_path(ground, *q).is_some()).filter_map(|q| Some((q, flight(q, landing)?))).collect())),
+        };
         let gather = || {
             rings(ground, 10.0, GATHER_WALK).find_map(|ring| {
                 ring.into_iter()
@@ -238,10 +248,10 @@ pub(super) fn options(
                     .min_by(|a, b| a.1.total_cmp(&b.1))
             })
         };
-        let Some(((kisk, walk), (gather, _))) = kisk.and_then(|k| Some((k, gather()?))) else { continue };
-        found.push(Pick { id: a.id, protector: at(protector), gather: at(gather), kisk: at(kisk), walk });
+        let Some(((kisk, way), (gather, _))) = kisk.and_then(|k| Some((k, gather()?))) else { continue };
+        found.push(Pick { id: a.id, protector: at(protector), gather: at(gather), kisk: at(kisk), way, by_air: gate.is_none() });
     }
-    found.sort_by(|a, b| a.walk.total_cmp(&b.walk).then(a.id.cmp(&b.id)));
+    found.sort_by(|a, b| a.way.total_cmp(&b.way).then(a.id.cmp(&b.id)));
     found
 }
 
@@ -343,13 +353,13 @@ impl Bot<'_> {
             gates.swap(0, gate);
         }
         let foes = self.foes_here().map(|f| notice_ranges(&f)).unwrap_or_default();
-        let mut found = options(data, &nav, &self.enemy_shields(), loc, boss, &gates, &foes, |id| self.artifact_owner(id));
+        let mut found = options(data, &nav, &self.enemy_shields(), loc, boss, &gates, [landing.x, landing.y, landing.z], &foes, |id| self.artifact_owner(id), |a, b| self.flight_length(at(a), at(b)));
         // (`kisk` counts one farther from where we land as another siege's)
         found.retain(|p| p.kisk.distance(&landing) <= KISK_WALK);
         found.truncate(NEAREST);
         let pick = drawn(found.len(), rand::thread_rng().gen_range(0.0..1.0)).map(|i| found[i]);
-        let drawn_from: Vec<(u32, f32)> = found.iter().map(|p| (p.id, p.walk)).collect();
-        info!(loc, race = ?ours, artifact = pick.map(|p| p.id), ?drawn_from, owner = ?pick.map(|p| self.artifact_owner(p.id)), ms = started.elapsed().as_millis() as u64, "siege: the artifact we take");
+        let drawn_from: Vec<(u32, f32, bool)> = found.iter().map(|p| (p.id, p.way, p.by_air)).collect();
+        info!(loc, race = ?ours, artifact = pick.map(|p| p.id), by_air = pick.map(|p| p.by_air), ?drawn_from, owner = ?pick.map(|p| self.artifact_owner(p.id)), ms = started.elapsed().as_millis() as u64, "siege: the artifact we take");
         draws.insert((loc, ours), Draw { made: Instant::now(), pick, began: None, fought: None, deaths: 0, left: false, ours: false });
         pick
     }
@@ -406,15 +416,18 @@ impl Bot<'_> {
             return Ok(Step::Busy);
         }
         let there = me.distance(&pick.gather) <= GATHERED;
+        let far = me.distance(&pick.protector) > 15.0;
         if phase == Phase::Fight && (there || me.distance(&pick.protector) <= GATHER_WALK) {
             // (nothing in sight from here: up to it)
-            if me.distance(&pick.protector) > 15.0 {
+            if far {
                 self.move_to(s, pick.protector, 10.0, Goal::Siege { loc, on_foot: true })?;
                 if self.on_the_way() {
                     return Ok(Step::Busy);
                 }
             }
-        } else if !there {
+        }
+        // (near it, but on another island: by air as well)
+        if !there && far {
             debug!(loc, artifact = pick.id, spot = ?pick.gather, "siege: going to gather for the artifact");
             self.move_to(s, pick.gather, 0.0, Goal::Siege { loc, on_foot: false })?;
             return Ok(match (self.on_the_way(), self.dares.refused) {
