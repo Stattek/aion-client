@@ -674,10 +674,14 @@ impl Bot<'_> {
             self.pvp.run = Some(Run { from, since: now, returned: false });
         }
         self.stop_moving(s)?;
-        // (a Chanter's Celerity, before the first step)
-        self.stand_up(s)?;
+        // (`move_to` stands us up too, and sends nothing then: this is for the casts before it, which the
+        // server refuses while we sit. Held we can do neither.)
+        if !self.world.held() {
+            self.stand_up(s)?;
+        }
+        // (a Chanter's Celerity, before the first step; then what slows the chaser, unless Celerity is
+        // still on its way)
         self.mantra_step(s, true)?;
-        // (then what slows the chaser, unless Celerity is still on its way)
         if !self.mantras.changing() {
             self.shake_off(s, from)?;
         }

@@ -1593,8 +1593,7 @@ impl Bot<'_> {
             keep_for_heals: self.keeps_mp_for_heals(),
         };
         let reach = self.attack_range() + 1.0;
-        let Some(book) = self.skills.as_mut() else { return Ok(false) };
-        let Some(choice) = book.choose(&ctx) else { return Ok(false) };
+        let Some(choice) = self.skills.as_ref().and_then(|b| b.choose(&ctx)) else { return Ok(false) };
         let me = self.world.me;
         let target_id = match choice.target {
             SkillTarget::Me => self.world.me,
@@ -1604,10 +1603,7 @@ impl Bot<'_> {
             SkillTarget::Other(id) => id,
         };
         debug!(skill = choice.skill_id, name = choice.name, hit = choice.hit_time_ms, cast = choice.cast_ms, ?choice.target, distance = target.map(|(_, d)| d), mp = self.world.stats.mp, dp = self.world.dp, "cast");
-        if self.rest.sitting() {
-            s.send(cm::emotion(cm::emotion_type::STAND))?;
-            self.rest.stood_up();
-        }
+        self.stand_up(s)?;
         // the server casts at the selected target; `retarget` selects the enemy again afterwards
         if let SkillTarget::Other(id) = choice.target {
             debug!(id, skill = choice.name, "holding another monster");
@@ -1622,7 +1618,9 @@ impl Bot<'_> {
             self.retarget = target.map(|(t, _)| t);
         }
         s.send(cm::cast_spell(choice.skill_id, choice.level, target_id, choice.hit_time_ms))?;
-        book.on_sent(&choice);
+        if let Some(book) = self.skills.as_mut() {
+            book.on_sent(&choice);
+        }
         if matches!(choice.target, SkillTarget::Enemy | SkillTarget::Other(_)) {
             self.last_fight = Instant::now();
         }

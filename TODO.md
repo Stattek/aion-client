@@ -1601,6 +1601,7 @@ Bot behaviour still to build, in order.
     3. **Words**: Quickness only in tough fights with a caster near; the group Words with a member within 20 m, or in tough fights; Instigation, Elemental Screen and
        Block Curtain were never cast before; Word of Life is a heal, from two hurt on. Protective Ward waits for the first hit.
     4. **Mana** for two heals is kept with members near. No direct heal while a heal over time covers the wound; the rest is left to a Cleric that can heal.
+       Every healer: below half health no heal over time on itself while the same one runs (`choose`, as `choose_heal` always did).
     5. **Running from a player**: Celerity, then Binding Word, else Protective Ward (`shake_off`).
     Live checks: `mantra` lines (on, off, situation, role) with few `mantra refused`; walking speed +1 m/s; fight length, deaths and mana of 405, 501, 513, 525, 543, 549,
     570, 571 against logs/aion-bots-20261231-004627.log; `another Chanter in the group`. Open: Swiftwing still goes out on the ground; Binding Word may be

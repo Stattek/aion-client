@@ -404,10 +404,7 @@ impl Bot<'_> {
             }
             info!(item = obj, "soul-binding to equip");
             self.stop_moving(s)?;
-            if self.rest.sitting() {
-                s.send(cm::emotion(cm::emotion_type::STAND))?;
-                self.rest.stood_up();
-            }
+            self.stand_up(s)?;
             s.send(cm::emotion(cm::emotion_type::NEUTRALMODE_IN_STANDING))?;
             self.weapon_drawn = false;
             s.send(cm::equip_item(obj, bit))?;

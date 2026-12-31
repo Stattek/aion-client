@@ -873,8 +873,8 @@ impl SkillBook {
         if ctx.hp_percent < 50 && ctx.abnormals & DISEASE as u64 == 0 {
             // a heal with a cast time is cancelled by every hit taken: only out of a fight
             let castable = |t: &&&SkillTemplate| t.cast_ms == 0 || ctx.target_distance.is_none();
-            // (one that heals over time does so already: again it gives next to nothing; the group Words
-            // that heal have their own rules)
+            // (one that heals over time does so already: again it gives next to nothing, as in `choose_heal`;
+            // the group Words that heal have their own rules)
             let running = |t: &SkillTemplate| slowly(t) > t.heal_now && ctx.on_me.contains(&t.id);
             if let Some(t) = candidates.iter().filter(|t| t.is_self_heal() && !is_group_word(t) && !running(t)).find(castable) {
                 return Some(make(t, SkillTarget::Me, 0.0));
@@ -2154,6 +2154,29 @@ mod tests {
         assert!(book.snare_choice(20.0, 2.0, 5000, 1 << 12, &inv).is_none(), "stunned");
         answered(&mut book, 1575);
         assert_eq!(snare(&book, 20.0, 5000), None, "not ready");
+    }
+
+    /// Below half health: a heal over time that still runs on us doesn't go out again, whatever healer we
+    /// are; another one does. (The Bards' hymn heals more at once than over time: chosen all the same.)
+    #[test]
+    fn heals_over_time_run_out_first() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let (inv, none) = (HashMap::new(), |_: u16| None);
+        let chosen = |class, known: &[(u16, u16)], on: &[u16]| {
+            let mut book = SkillBook::new(data.clone(), false, false, class);
+            book.learn(known);
+            let ctx = Context { hp_percent: 40, mp: 5000, target_distance: None, in_fight: false, on_me: on, ..fight(&inv, &none, &[]) };
+            book.choose(&ctx).map(|c| c.skill_id)
+        };
+        // Word of Revival and Healing Light, Light of Rejuvenation and Flash of Recovery
+        for (class, slow, direct) in [(11, 1745, 1850), (10, 3939, 3951)] {
+            assert_eq!(chosen(class, &[(slow, 1)], &[]), Some(slow), "not on yet");
+            assert_eq!(chosen(class, &[(slow, 1)], &[slow]), None);
+            assert_eq!(chosen(class, &[(slow, 1), (direct, 1)], &[slow]), Some(direct));
+        }
+        // Hymn of Rejuvenation (Hymn of Thanksgiving only follows another skill)
+        assert_eq!((chosen(16, &[(4537, 1)], &[]), chosen(16, &[(4537, 1)], &[4537])), (Some(4537), Some(4537)));
     }
 
     fn data_skill(book: &SkillBook, id: u16) -> &SkillTemplate {

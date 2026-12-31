@@ -58,11 +58,6 @@ impl RestPlan {
     fn for_ourselves(&self) -> bool {
         self.sitting() && !self.with_leader
     }
-
-    /// STAND went out.
-    pub(super) fn stood_up(&mut self) {
-        self.sitting = None;
-    }
 }
 
 impl Bot<'_> {
