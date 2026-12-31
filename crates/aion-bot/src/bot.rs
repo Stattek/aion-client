@@ -34,6 +34,7 @@ use instance::{InstancePlan, Rally};
 
 mod aggro;
 mod airways;
+mod artifact;
 mod bags;
 mod bind;
 mod buffs;
@@ -4331,6 +4332,8 @@ impl Bot<'_> {
             State::Moving { goal: Goal::Attack(t), .. } => self.engage_range_for(*t),
             _ => engage,
         };
+        let looks = matches!(self.state, State::Moving { .. }) && self.last_threat_check.elapsed() >= THREAT_CHECK_EVERY;
+        let left_alone = if looks { self.left_alone() } else { Vec::new() };
         match &mut self.state {
             State::Dead { since, revive_sent, res_taken } => {
                 // give a cleric time to resurrect us first (and a resurrection we took time to land)
@@ -4398,6 +4401,8 @@ impl Bot<'_> {
                     let attacker = self.world.attacked_by.filter(|(_, t)| t.elapsed() < ATTACKED_FRESH).map(|(id, _)| id);
                     let mut avoid = self.blacklist.clone();
                     avoid.extend(self.killers.iter().filter(|(id, t)| !storming && t.elapsed() < KILLER_AVOID && Some(**id) != attacker).map(|(id, _)| (*id, now)));
+                    // (nor an artifact's guards once our siege is on)
+                    avoid.extend(left_alone.iter().copied().filter(|id| Some(*id) != attacker).map(|id| (id, now)));
                     let held = self.skills.as_ref().map(|b| b.held()).unwrap_or_default();
                     if let Some((id, pos)) = next_threat(&self.world, &held, &avoid, max_level.saturating_add(2), &ahead) {
                         debug!(target = id, ?goal, "monster on the way: fighting it first");

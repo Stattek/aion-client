@@ -582,6 +582,56 @@ fn lower_abyss_fortresses() {
     assert_eq!(lower, [1131, 1132, 1141]);
 }
 
+/// The artifacts bots can take before a siege: a protector and guards for whoever owns them, and which
+/// stand where a siege's start destroys kisks (FORT zones) or where none can be placed.
+#[test]
+fn stand_alone_artifacts() {
+    let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {
+        eprintln!("AION_STATIC_DATA not set, skipping");
+        return;
+    };
+    use aion_data::SiegeRace;
+    let data = GameData::load(&dir).unwrap();
+    let siege = &data.siege;
+    assert_eq!(siege.artifacts.len(), 49);
+    for (map, want) in [(400010000, 34), (210050000, 6), (220070000, 6), (600090000, 3)] {
+        assert_eq!(siege.artifacts.values().filter(|a| a.world == map).count(), want, "{map}");
+    }
+    // the guards of the upper Abyss ones have no abyss_type
+    let untyped = [1222, 1223, 1224, 1232, 1233, 1242, 1243, 1401, 1402, 1403];
+    let (mut in_fort, mut no_kisk) = (Vec::new(), Vec::new());
+    for (id, a) in &siege.artifacts {
+        assert_eq!(*id, a.id);
+        assert!(!siege.fortresses.contains_key(id), "{id} is a fortress too");
+        assert_eq!(a.sets.len(), 3, "{id}");
+        for (race, set) in &a.sets {
+            assert_eq!(set.bosses.len(), 1, "{id} {race:?}: {:?}", set.bosses);
+            assert!(set.gates.is_empty() && set.generators.is_empty(), "{id} {race:?}");
+            let others: Vec<_> = set.others.iter().filter_map(|o| data.quests.npc(o.npc)).collect();
+            assert_eq!(others.iter().filter(|t| t.abyss_type == "ARTIFACT").count(), 1, "{id} {race:?}: the stone");
+            assert!(others.iter().any(|t| t.ai == "aggressive"), "{id} {race:?}: no guards");
+            let typed = others.iter().any(|t| matches!(t.abyss_type.as_str(), "GUARD" | "DEFENDER"));
+            assert_eq!(typed, !untyped.contains(id), "{id} {race:?}");
+        }
+        // the protector stands at the same place whoever owns it
+        let b = a.sets[&SiegeRace::Balaur].bosses[0];
+        for set in a.sets.values() {
+            let o = set.bosses[0];
+            assert!((o.x - b.x).abs() < 1.0 && (o.y - b.y).abs() < 1.0 && (o.z - b.z).abs() < 1.0, "{id}: {b:?} {o:?}");
+        }
+        if siege.fortresses.values().any(|f| f.world == a.world && f.inside(b.x, b.y, b.z)) {
+            in_fort.push(*id);
+        }
+        if siege.kisk_forbidden(a.world, b.x, b.y, b.z) {
+            no_kisk.push(*id);
+        }
+    }
+    in_fort.sort();
+    no_kisk.sort();
+    assert_eq!(in_fort, [1142, 1212, 1213, 1223, 1233, 7012, 7013, 7014]);
+    assert_eq!(no_kisk, [1222, 1223, 1224, 1232, 1233, 1242, 1243, 1254, 1401, 1402, 1403, 7012, 7013, 7014]);
+}
+
 #[test]
 fn recipes_and_work_orders() {
     let Some(dir) = std::env::var_os("AION_STATIC_DATA").map(PathBuf::from) else {

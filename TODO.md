@@ -1262,60 +1262,32 @@ Bot behaviour still to build, in order.
 50. **Kisks for sieges** (`bot/kisk.rs`, `siege.rs` `early_step`; rules read from the server's code). Built (NOT live-tested):
     1. **Who**: two bots of a group bring a Group Kisk, two of an alliance an Alliance Kisk, a bot alone a Group Kisk (Personal ones aren't sold in
        Reshanta). Bought where they arrive, with 50,000 kinah left after it. Without one a bot goes to the siege all the same.
-    2. **Early**: SM_FORTRESS_STATUS announces sieges on the hour before. Bots set out 30 min before the start and wait outside every FORT zone
+    2. **Early**: SM_FORTRESS_STATUS announces sieges on the hour before. Bots set out 45 min before the start (51) and wait outside every FORT zone
        (enemy kisks inside are destroyed at the start), 120 to 650 m on foot from the gate; then all go (53).
     3. **Late** (also `//siege start`): placed where they land outside the gate (53), or at most 80 m from it where that is in a no-bind zone.
     4. **Deaths**: back at the kisk 17 s after dying, then straight to the gate. `MAX_DEATHS` doesn't count while it has revives left.
     Live checks: `siege: bought a kisk`, `siege: our kisk stands`, `bound to a kisk`, `back to life at our kisk`; `the kisk wasn't placed` by `why`;
     `siege: waiting for it to start` before a scheduled one.
     Still open: bots a player leads don't go early; with both kisks of a team gone new ones are bought only by who comes past a merchant.
-51. **Artifacts before a siege** (not built; the user's own strategy, settled 2026-12-25). How the user plays it: take an artifact near the fortress,
-    put the kisk at it, near its guards, begin the siege when it starts, and replace a kisk that goes down and call everyone to bind. In the run
-    of 2026-12-24 (logs/aion-bots-20261224-151341.log) no bot took one: there is no code for it. Build after the siege fixes of that run.
-    1. **All 49, from the server's data** (`SiegeData::load`, `aion-data/src/siege.rs`; no ids by hand): `siege_location type="ARTIFACT"`, with map,
-       protector (`abyss_type` BOSS), guards per owner race, and how near each is to the fortresses. **Their spawns are under `siege_mod` PEACE; SIEGE
-       is empty for all of them**, and the loader now keeps only SIEGE: it needs both, PEACE for artifacts. Keep them apart from `fortresses`,
-       or `pick_fortress` and `teleport_fortress` take them for some.
-    2. **Which ones** (fortress whose boss is nearest in a straight line; protector's level; highest template HP over the owner races):
-       - Reshanta (400010000), 34. 1011: 1012 to 1020, level 50, up to 155,157 (1012: 517,550 held by a player race; 1016: 1,650,327 held by the Elyos).
-         1131: 1133 (230 m), 1135 (266 m); 1132: 1134 (243 m); 1135 is 288 m and 1134 363 m from the other of the two. Level 40, up to 136,648.
-         1141: 1142 (129 m), 1143, 1145, 1144, 1146 (284 to 312 m), level 40, 130,278. 1211: 1212 to 1215, level 50, up to 145,024.
-         1221: 1222, 1223; 1231: 1224, 1232, 1233, 1402, 1403; 1241: 1242, 1243, 1401; all level 65, 1,650,327.
-         1251: 1252 to 1254, level 50, up to 155,157.
-       - Inggison (210050000), 6. 2011: 2012 to 2014; 2021: 2022 to 2024. Level 65 (2012 also 55, by owner), 1,650,327.
-       - Gelkmaros (220070000), 6. 3011: 3012 to 3014; 3021: 3022 to 3024. Level 65, 1,650,327.
-       - Kaldor (600090000), 3. 7011: 7012 to 7014. Level 65, 1,738,850.
-    3. **Capture** (aion-server): an artifact that belongs to no fortress (`ArtifactLocation.isStandAlone`; all 49 here) is always vulnerable, its siege
-       endless (`ArtifactSiege.isEndless`, started by `SiegeService`). Killing the protector ends it (`AbstractSiegeProtectorAI.handleDied`), and the race
-       with the most damage on it owns it (`SiegeCounter.getWinnerRaceCounter`). If the protector walks home its damage list is cleared. Then all
-       NPCs there are replaced by the new owner's: guards of ours, which don't attack us. `world.sieges` has artifacts too: `race` is the owner.
-       HP: `ArtifactProtectorAI` scales it only from **level 65** on (`gameserver.siege.health.multiplier.artifact`, 0.02 in the submodule's `my-server`
-       config: about 33,000); level 40 and 50 have the full template HP. The live server may differ: read it off the first fight.
-    4. **Who can**: a check of its own by level and force; the fortress limit (`LOWER_BOSS_LEVEL` 45) stays as it is. The bots were level 28 to 44 on
-       2026-12-24: the 8 around the lower fortresses (1133 to 1135, 1142 to 1146) first, the others as they level.
-    5. **Which one**: on the fortress's own map, among the 3 closest to it by the way there (on foot or by air, not the straight line). Drawn at random
-       for each siege, the closer ones likelier, without those out of reach or too strong for us. One draw per race, shared by all its bots (a static
-       like `APPROACHES`, by fortress, race and siege start). The Elyos and the Asmodians draw apart, so they mostly take different ones and meet at the
-       same one only now and then. Log both draws.
-       - Ours already: no fight, straight to placing the kisks.
-       - None of the 3 will do: no artifact. Kisks at the waiting place off the gate as now (`waiting_spot`, 50.2), and wait there.
-    6. **When** (`EARLY`, `sets_out_early`, `early_step`): set out 45 min before the start instead of 30. Gather out of notice of its guards, kill the guards,
-       then the protector. Not begun with 10 min or less left: then as if none would do. The siege's start ends all of it.
-    7. **Kisks there**: as near the artifact and its guards as zones allow, always outside every FORT zone (`SiegeLocation.clearLocation` destroys enemy kisks
-       inside when the siege starts) and outside no-bind zones (`kisk_forbidden`). `early_spot` from the artifact instead of the gate, the guards
-       no longer foes once it is ours. `kisk_step` takes the new spot; `KISK_NEAR` (900 m) must cover the way from there to the gate.
-       - **Inside a FORT zone**: 1142 (Sulfur's nearest), 1212, 1213, 1223, 1233, 7012, 7013, 7014. Take them, kisks just outside the zone.
-       - **Inside a no-bind zone**: 1222 to 1224, 1232, 1233, 1242, 1243, 1401 to 1403 (one zone over the upper layer), 1254, 7012 to 7014. No kisk at them:
-         the nearest allowed ground, or 5's waiting place if that is no nearer to the gate.
-       - The other 32 are in neither, among them 1133 to 1135 and 1143 to 1146.
-    8. **Left out for now**: the artifact's own power (`artifact_activation`: costs an item, has a cooldown); taking more than one; defending it.
-    Tests: 49 loaded (34, 6, 6, 3 per map), each with a protector and guards; the zones of 7; the draw (own map, only the 3 closest, closer ones more
-    often, one per race and siege, too strong and unreachable left out); ours means no fight; not begun at 10 min. A nav test over all 49, on foot
-    or by air from where we land, that lists those without a way.
-    Live checks: `siege: the artifact we take` for each race (`artifact`, `drawn_from`), `siege: the artifact is ours` with minutes to the start, kisks standing
-    near it at the start and still after it, deaths there by killer, minutes from revival to the gate against the kisks off the gate.
-    Not checked: whether each can be reached, and how (1143 to 1146 are about 180 m above Sulfur's courtyard); shields over artifact bases; how many of us
-    the guards take; how near each artifact the nearest allowed kisk ground is.
+51. **Artifacts before a siege** (`bot/artifact.rs`, `siege.rs` `early_step`, `kisk.rs`; the user's own strategy, settled 2026-12-25). Built (NOT live-tested):
+    1. **Before**: bots set out 45 min before the start (`EARLY`). One artifact per race and siege, drawn from the 3 with the shortest walk from kisk ground to the
+       gate, the nearer the likelier. They gather out of notice until enough are there (8 at least, one per 25,000 HP; from level 65 the HP times 0.02, as the
+       server's config has it), kill the guards, then the protector. Not begun 10 min before the start, or 10 deaths: the waiting place off the gate (50.2).
+    2. **Kisks** as near the artifact as zones allow, a walk of 900 m at most to the gate. Artifacts without such a walk are skipped.
+    3. **Once the siege is on** the fight for an artifact is broken off, its guards are only fought by those they hit, and nobody retakes it. Deaths for it
+       don't count towards `MAX_DEATHS`.
+    4. **A destroyed kisk**: before the start the next carrier places its own there; with none left one bot fetches another on foot, if there is time. During the
+       siege one carrier leaves the fight and places it where we land (`kisk_replace`). One by an artifact we lost is given up.
+    5. **Which ones** (test `artifacts_before_the_sieges`, all Balaur-held): Sulfur (1141) only 1142, 167 m from the gate, 11 to 12 min from the landings. **Siel's
+       (1131, 1132) none**: no walk leads from 1133 to 1135 to a gate. 1143 to 1146 likewise. 1011: 8, 1211: 4, 1251: none; 1221, 1231 and 1241: none (no-bind zone, or
+       no walk). Inggison, Gelkmaros: 3 to 5 each; Kaldor: 7012.
+    6. **Server** (from its source): stand-alone artifacts are always vulnerable; most damage on the protector takes it; one that walks home forgets the damage.
+       Their spawns are under `siege_mod` PEACE. The guards of ten in upper Reshanta (1222 to 1224, 1232, 1233, 1242, 1243, 1401 to 1403) have no `abyss_type`.
+    7. **Left out for now**: the artifact's own power; taking more than one; defending it.
+    Live checks, at a scheduled siege (`//siege start` skips all of it): `siege: the artifact we take` once per race (`drawn_from`), `enough of us, for the artifact`
+    (`here`, `need`), `the artifact is ours, or lost again` (`starts_in_s`, `deaths`), `nobody fights for the artifact any more`, `it has started, leaving the
+    artifact`; kisks by it at the start; `our kisk is gone`; protector HP from level 65 on; whether 8 are enough.
+    Open: artifacts reached by air only (all of Siel's).
 52. **Attacking enemy kisks** (not built): in a siege, destroy the other race's kisks near the fortress.
 53. **Sieges, third run: no waiting once it is on** (logs/aion-bots-20261224-032335.log, 1141 from 09:41; a build without 48 and 50). 91 of 150
     deaths in Reshanta were within 25 m of a gathering place, 76 by one guard (264740, 448,689 HP) 17 m from the Asmodians'. Built (NOT live-tested):

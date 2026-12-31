@@ -16,8 +16,9 @@
 //! No defending yet.
 //!
 //! Before (`early_step`): the server announces every hour which fortresses come under siege at the next
-//! (SM_FORTRESS_STATUS). Bots set out `EARLY` before that and wait outside the FORT zones, where their
-//! kisks survive the start (`kisk`); when it starts all go to the gate. Not with a player leading them.
+//! (SM_FORTRESS_STATUS). Bots set out `EARLY` before that, take an artifact near the fortress (`artifact`) and wait
+//! there, or off the gate, outside the FORT zones, where their kisks survive the start (`kisk`); when it starts all go
+//! to the gate, and artifacts are left alone. Not with a player leading them.
 //!
 //! Once it is on nobody waits for anybody (the user, 2026-12-24: it only costs time), but for the group's kisk
 //! while one is on its way, 90 s at most (`kisk::kisk_awaited`). `approach` picks the
@@ -57,6 +58,7 @@ use aion_proto::game::types::{Position, Race};
 use tracing::{debug, info, warn};
 
 use super::aggro::aggro_reach;
+use super::artifact;
 use super::danger::{notice_ranges, way_danger, Foe};
 use super::jobs::{Ask, JobKind};
 use super::kisk::{self, Carry};
@@ -96,7 +98,7 @@ const GAVE_UP_FOR: Duration = Duration::from_secs(70 * 60);
 const NO_WAY_FOR: Duration = Duration::from_secs(5 * 60);
 /// An announced siege: we set out this long before it starts (at once where we don't know when: we
 /// logged in after the announcement) …
-const EARLY: Duration = Duration::from_secs(30 * 60);
+const EARLY: Duration = Duration::from_secs(45 * 60);
 /// … and leave when it hasn't started this long after it should have, or after it was called off, or
 /// after this long in all (announced at most an hour before).
 const EARLY_GRACE: Duration = Duration::from_secs(5 * 60);
@@ -331,6 +333,10 @@ struct Early {
     off: Option<Instant>,
     /// At the waiting place.
     there: bool,
+    /// Our race, while we are after an artifact or wait by it.
+    taking: Option<SiegeRace>,
+    /// We can't get to it: off the gate for us.
+    skip: bool,
 }
 
 /// A fortress that somebody else holds after its siege, while we get away from it.
@@ -394,7 +400,11 @@ impl SiegePlan {
 
     pub(super) fn died(&mut self) {
         if let Some(j) = self.joined.as_mut() {
-            j.deaths += 1;
+            // (what it cost to take an artifact says nothing about the siege)
+            match j.early.and_then(|e| e.taking) {
+                Some(race) => artifact::died(j.loc, race),
+                None => j.deaths += 1,
+            }
             j.last_target = None;
             j.fighting = None;
             // (we come back to life far away: the way to the gate again)
@@ -413,7 +423,7 @@ impl SiegePlan {
 
 /// What a siege NPC is to us.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Role {
+pub(super) enum Role {
     Gate,
     Generator,
     Boss,
@@ -434,7 +444,7 @@ fn role(set: &SiegeSet, npc: u32) -> Option<Role> {
     }
 }
 
-fn our_siege_race(race: Race) -> SiegeRace {
+pub(super) fn our_siege_race(race: Race) -> SiegeRace {
     if race == Race::Asmodian {
         SiegeRace::Asmodians
     } else {
@@ -442,7 +452,7 @@ fn our_siege_race(race: Race) -> SiegeRace {
     }
 }
 
-fn race_id(r: SiegeRace) -> u8 {
+pub(super) fn race_id(r: SiegeRace) -> u8 {
     match r {
         SiegeRace::Elyos => 0,
         SiegeRace::Asmodians => 1,
@@ -520,7 +530,7 @@ fn holders(near: usize) -> usize {
 }
 
 /// Guards that kill from afar go first: mages, scouts, archers.
-fn shoots(name: &str) -> bool {
+pub(super) fn shoots(name: &str) -> bool {
     ["mage", "magus", "scout", "bow", "archer", "ranger", "sniper"].iter().any(|n| name.contains(n))
 }
 
@@ -564,7 +574,7 @@ fn is_guard(abyss_type: &str) -> bool {
 }
 
 /// What stands in the fortress and notices us.
-fn guards_of(quests: &QuestData, set: &SiegeSet) -> Vec<Foe> {
+pub(super) fn guards_of(quests: &QuestData, set: &SiegeSet) -> Vec<Foe> {
     set.others
         .iter()
         .chain(&set.bosses)
@@ -945,6 +955,17 @@ impl Bot<'_> {
         let report = self.report(loc);
         SIEGERS.lock().unwrap().insert(self.world.me, report);
         let race = our_siege_race(self.race);
+        // the siege is on: whatever we did before it ends here, the fight for an artifact above all
+        let started = self.siege_is_on() && self.siege_starts();
+        if self.artifact_tick(loc) && started {
+            info!(loc, "siege: it has started, leaving the artifact");
+            if let Some(j) = self.siege.joined.as_mut() {
+                j.fighting = None;
+            }
+            self.stop_moving(s)?;
+            self.state = State::Idle { until: Instant::now() };
+            return Ok(());
+        }
         if report.boss.is_some() {
             BOSS_FOUGHT.lock().unwrap_or_else(|e| e.into_inner()).insert((loc, race), Instant::now());
             REGROUPS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(loc, race));
@@ -958,7 +979,6 @@ impl Bot<'_> {
             State::Attacking { target, .. } => *target,
             State::Moving { goal: Goal::Attack(t), .. } => *t,
             State::Moving { goal: Goal::Siege { .. }, .. } if !self.world.flying => {
-                let started = self.siege.joined.as_ref().is_some_and(|j| j.early.is_some()) && self.world.sieges.get(&loc).is_some_and(|st| st.vulnerable);
                 if started {
                     self.stop_moving(s)?;
                     self.state = State::Idle { until: Instant::now() };
@@ -1336,7 +1356,7 @@ impl Bot<'_> {
     }
 
     /// The living siege NPCs in sight that we can attack.
-    fn siege_npcs(&self, set: &SiegeSet) -> Vec<(u32, Role, Position)> {
+    pub(super) fn siege_npcs(&self, set: &SiegeSet) -> Vec<(u32, Role, Position)> {
         let me = self.world.position;
         let fallen = FALLEN.lock().unwrap_or_else(|e| e.into_inner());
         self.world
@@ -1415,11 +1435,11 @@ impl Bot<'_> {
         (path_len(from, &way) <= GATE_WALK && !self.shield_on(me, &way)).then_some(way)
     }
 
-    /// What stands in the fortress of our siege, for the ways past it (`danger`).
+    /// What stands in the fortress of our siege and at artifacts that aren't ours, for the ways past it (`danger`).
     pub(super) fn siege_guards(&self) -> Vec<Foe> {
         let Some((fort, set)) = self.joined_siege().and_then(|loc| self.fortress(loc)) else { return Vec::new() };
         match self.travel.as_ref() {
-            Some(t) if fort.world == self.world.world_id => guards_of(&t.data.quests, &set),
+            Some(t) if fort.world == self.world.world_id => guards_of(&t.data.quests, &set).into_iter().chain(self.artifact_guards()).collect(),
             _ => Vec::new(),
         }
     }
@@ -1432,12 +1452,14 @@ impl Bot<'_> {
     }
 
     /// A guard or monster hitting a bot near us that we can walk to.
-    fn ally_foe(&self) -> Option<(u32, Position)> {
+    pub(super) fn ally_foe(&self) -> Option<(u32, Position)> {
         if self.world.hp_percent() < HELP_HP {
             return None;
         }
         let me = self.world.position;
         let start = [me.x, me.y, me.z];
+        // (an artifact's guards are no business of ours once the siege is on)
+        let on = self.siege_is_on();
         let mut foes: Vec<(u32, Position)> = self
             .siege_allies(HELP_RADIUS)
             .iter()
@@ -1445,7 +1467,7 @@ impl Bot<'_> {
             .filter_map(|id| self.world.npcs.get(&id))
             .filter(|n| !n.dead && !n.info.player && n.info.is_attackable() && n.position.distance(&me) <= HELP_RADIUS && !self.blacklisted(n.info.object_id))
             // (1141, 2026-12-24: 41 bots helped against a guard far too strong for those there, one after another)
-            .filter(|n| self.beatable(n.info.object_id))
+            .filter(|n| self.beatable(n.info.object_id) && !(on && self.artifact_npc(n.info.object_id)))
             .map(|n| (n.info.object_id, n.position))
             .collect();
         foes.sort_by(|a, b| a.1.distance(&me).total_cmp(&b.1.distance(&me)));
@@ -1480,6 +1502,41 @@ impl Bot<'_> {
         let j = self.siege.joined.as_ref()?;
         let st = self.world.sieges.get(&j.loc).filter(|st| (st.vulnerable || j.early.is_some()) && st.race != race_id(our_siege_race(self.race)))?;
         self.travel.as_ref()?.data.siege.fortresses.get(&st.id).map(|f| f.world)
+    }
+
+    /// Whether our siege goes on now.
+    pub(super) fn siege_is_on(&self) -> bool {
+        self.joined_siege().and_then(|loc| self.world.sieges.get(&loc)).is_some_and(|st| st.vulnerable)
+    }
+
+    /// Our siege is on: no more waiting for it. Whether we were.
+    fn siege_starts(&mut self) -> bool {
+        let Some(j) = self.siege.joined.as_mut().filter(|j| j.early.is_some()) else { return false };
+        info!(loc = j.loc, waited_min = j.joined.elapsed().as_secs() / 60, "siege: it has started");
+        j.early = None;
+        true
+    }
+
+    /// How long until the announced sieges start (zero: they should have), if we know.
+    pub(super) fn siege_starts_in(&self) -> Option<Duration> {
+        self.sieges_start().map(|t| t.saturating_duration_since(Instant::now()))
+    }
+
+    /// The gate our race goes for, and where we land.
+    pub(super) fn siege_gate(&self, loc: u32, set: &SiegeSet) -> Option<(usize, Position)> {
+        self.approach(loc, set).map(|a| (a.gate, a.spot))
+    }
+
+    /// How many other bots of our race on our siege are within `radius` of `at`.
+    pub(super) fn siege_near(&self, at: Position, radius: f32) -> usize {
+        self.siege_allies(f32::MAX).iter().filter(|(_, b)| b.at.distance(&at) <= radius).count()
+    }
+
+    /// We can't get to the artifact our race takes: off the gate then.
+    pub(super) fn skip_artifact(&mut self) {
+        if let Some(e) = self.siege.joined.as_mut().and_then(|j| j.early.as_mut()) {
+            (e.skip, e.taking) = (true, None);
+        }
     }
 
     /// When the announced sieges start, as far as any of our bots was told.
@@ -1532,7 +1589,13 @@ impl Bot<'_> {
         spot
     }
 
-    /// The siege hasn't started: to a place outside the FORT zones, a kisk there, and wait.
+    fn after_artifact(&mut self, race: Option<SiegeRace>) {
+        if let Some(e) = self.siege.joined.as_mut().and_then(|j| j.early.as_mut()) {
+            e.taking = race;
+        }
+    }
+
+    /// The siege hasn't started: takes an artifact (`artifact`), then to a place outside the FORT zones, a kisk there, and wait.
     fn early_step(&mut self, s: &Session, loc: u32, set: &SiegeSet, world: u32) -> Result<bool, ClientError> {
         let now = Instant::now();
         let announced = self.world.sieges.get(&loc).is_some_and(|st| st.next_state == 1);
@@ -1551,7 +1614,19 @@ impl Bot<'_> {
         if self.world.world_id != world {
             return self.travel_to_siege(s, world);
         }
-        let Some(spot) = self.waiting_spot(loc, set) else {
+        // the artifact first; its place is where we wait then
+        let mut by_artifact = None;
+        if self.siege.joined.as_ref().and_then(|j| j.early).is_some_and(|e| !e.skip) {
+            let ours = our_siege_race(self.race);
+            self.after_artifact(Some(ours));
+            match self.artifact_step(s, loc, set)? {
+                artifact::Step::Busy => return Ok(true),
+                artifact::Step::NotNow => return Ok(false),
+                artifact::Step::WaitAt(p) => by_artifact = Some(p),
+                artifact::Step::None => self.after_artifact(None),
+            }
+        }
+        let Some(spot) = by_artifact.or_else(|| self.waiting_spot(loc, set)) else {
             self.leave_siege("nowhere to wait for the siege");
             return Ok(false);
         };
@@ -1571,7 +1646,9 @@ impl Bot<'_> {
             if self.on_the_way() {
                 return Ok(true);
             }
-            if !self.dares.refused {
+            if by_artifact.is_some() && !self.dares.refused {
+                self.skip_artifact();
+            } else if !self.dares.refused {
                 self.leave_siege("the waiting place is out of reach");
             }
             return Ok(false);
@@ -1610,11 +1687,12 @@ impl Bot<'_> {
         self.siege.joined.as_ref().is_some_and(|j| j.fighting == Some(id))
     }
 
-    /// A guard or boss of a fortress (`stance`): not its gates, nor anything that can't hit back.
+    /// A guard or boss of a fortress or an artifact (`stance`): not its gates, nor anything that can't hit back.
     pub(super) fn siege_fighter(&self, id: u32) -> bool {
         let Some(n) = self.world.npcs.get(&id).filter(|n| !n.info.player) else { return false };
         let template = self.travel.as_ref().and_then(|t| t.data.quests.npc(n.info.template_id));
-        template.is_some_and(|t| matches!(t.abyss_type.as_str(), "BOSS" | "DEFENDER" | "GUARD" | "RAID") && n.info.is_attackable())
+        let fights = template.is_some_and(|t| matches!(t.abyss_type.as_str(), "BOSS" | "DEFENDER" | "GUARD" | "RAID"));
+        n.info.is_attackable() && (fights || self.artifact_fighter(id))
     }
 
     /// An enemy player hitting a bot near us, when the odds are with us (`--pvp`).
@@ -1653,9 +1731,8 @@ impl Bot<'_> {
             self.leave_siege("the fortress is ours");
             return Ok(false);
         }
-        if let (true, true, Some(j)) = (vulnerable, early, self.siege.joined.as_mut()) {
-            info!(loc, waited_min = j.joined.elapsed().as_secs() / 60, "siege: it has started");
-            j.early = None;
+        if vulnerable {
+            self.siege_starts();
         }
         // (back at a kisk we are in the fight again within a minute)
         let holds = self.kisk_holds();
@@ -1705,6 +1782,12 @@ impl Bot<'_> {
         }
         if !self.siege.joined.as_ref().is_some_and(|j| j.off) {
             return Ok(false);
+        }
+        // our team's kisk is gone: one of us goes and places the next
+        if let Some(a) = self.approach(loc, &set) {
+            if self.kisk_replace(s, loc, a.spot)? {
+                return Ok(true);
+            }
         }
         // (our group's kisk stands close by: bound to it a death costs a minute, not the siege)
         if !holds && self.boss_call(loc).is_none() {
@@ -1914,7 +1997,7 @@ impl Bot<'_> {
         self.travel.as_ref().and_then(|t| t.data.quests.npc(n.info.template_id)).is_some_and(|t| is_guard(&t.abyss_type))
     }
 
-    fn attack_siege_npc(&mut self, s: &Session, loc: u32, id: u32, role: Role, pos: Position) -> Result<bool, ClientError> {
+    pub(super) fn attack_siege_npc(&mut self, s: &Session, loc: u32, id: u32, role: Role, pos: Position) -> Result<bool, ClientError> {
         let j = self.siege.joined.as_mut().unwrap();
         if j.fighting != Some(id) {
             info!(loc, target = id, ?role, "siege: attacking");
@@ -2059,7 +2142,9 @@ impl Bot<'_> {
     /// A Goal::Siege walk or flight that found no way: give that siege up.
     /// (Not one inside the fortress, `march` goes on to something else.)
     pub(super) fn siege_unreachable(&mut self, loc: u32, on_foot: bool) {
-        if !on_foot && self.joined_siege() == Some(loc) {
+        if !on_foot && self.siege.joined.as_ref().and_then(|j| j.early).is_some_and(|e| e.taking.is_some()) {
+            self.skip_artifact();
+        } else if !on_foot && self.joined_siege() == Some(loc) {
             self.leave_siege("out of reach");
         }
     }
@@ -2156,10 +2241,26 @@ mod tests {
         assert_eq!(pick(&none, false), None, "none under siege");
         assert_eq!(pick(&none, true), Some(1141), "1132 is ours, 1131 not announced");
         assert_eq!(pick(&[(1141, now + min(5))].into(), true), None);
-        assert!(!sets_out_early(Some(now + min(31)), now) && sets_out_early(Some(now + min(30)), now) && sets_out_early(None, now));
+        assert!(!sets_out_early(Some(now + min(46)), now) && sets_out_early(Some(now + min(45)), now) && sets_out_early(None, now));
         assert!(sets_out_early(Some(now), now + min(1)) && !sets_out_early(Some(now), now + min(5)), "it should have started");
         assert!(!waited_in_vain(min(32), Some(min(0)), Some(min(1))));
         assert!(waited_in_vain(min(36), Some(min(6)), None) && waited_in_vain(min(20), None, Some(min(6))) && waited_in_vain(min(71), None, None));
+    }
+
+    /// Deaths on the way to an artifact or at it don't make us give up the siege, all others do.
+    #[test]
+    fn deaths_for_an_artifact_dont_count() {
+        let mut plan = SiegePlan::new(false);
+        let early = |taking| Some(Early { there: true, taking, ..Default::default() });
+        plan.joined = Some(Joined { loc: 9131, joined: Instant::now(), deaths: 0, last_target: None, off: false, fighting: Some(7), early: early(Some(SiegeRace::Elyos)), at_gate: None, missing: HashMap::new(), regroup: false });
+        (0..MAX_DEATHS).for_each(|_| plan.died());
+        let j = plan.joined.as_mut().unwrap();
+        assert!(j.deaths == 0 && j.fighting.is_none() && !j.early.unwrap().there);
+        j.early = early(None);
+        plan.died();
+        plan.joined.as_mut().unwrap().early = None;
+        plan.died();
+        assert_eq!(plan.joined.unwrap().deaths, 2, "waiting off the gate, and in the siege");
     }
 
     /// A race's bots stay together: another fortress only once theirs is won, or the hour is over.

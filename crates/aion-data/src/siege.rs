@@ -1,14 +1,18 @@
-//! Fortresses and their siege spawns: `siege/siege_locations.xml` (which locations are
-//! fortresses, on which map), `spawns/Sieges/*.xml` (what spawns per fortress, owner race and
+//! Fortresses, artifacts and their siege spawns: `siege/siege_locations.xml` (which locations are
+//! fortresses or artifacts, on which map), `spawns/Sieges/*.xml` (what spawns per location, owner race and
 //! mode) and the fortress zones (`zones/*.xml`, `zone_type="FORT"` with a `siege_id`).
 //!
 //! Server (`FortressSiege.onSiegeStart`): when a fortress turns vulnerable, the PEACE set of its
 //! owner race goes and the SIEGE set comes: the boss (`abyss_type="BOSS"`), the gates
 //! (`abyss_type="DOOR"`, `ai=fortressgate`, with the `static_id` of their geo door), the field
 //! generator (`ai=siege_shieldnpc`: while it lives a shield kills enemies flying through it) and
-//! guards. Only the SIEGE sets are kept here. The race whose players do the most damage to the
+//! guards. Of a fortress only the SIEGE sets are kept here. The race whose players do the most damage to the
 //! boss before it dies takes the fortress; siege rewards go by abyss points earned inside the
 //! FORT zone while the fortress is vulnerable.
+//!
+//! A stand-alone artifact (`ArtifactLocation.isStandAlone`: no fortress has its id) is always
+//! vulnerable, and its PEACE set always stands: its SIEGE sets are empty, so PEACE is kept. Who does the
+//! most damage to its protector (`abyss_type="BOSS"` too) takes it, and the new owner's set comes.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -57,7 +61,7 @@ pub struct SiegeSpawn {
     pub static_id: Option<u32>,
 }
 
-/// What spawns in a fortress during a siege, for one owner race.
+/// What spawns in a fortress during a siege, or at an artifact, for one owner race.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SiegeSet {
     pub bosses: Vec<SiegeSpawn>,
@@ -70,6 +74,17 @@ pub struct SiegeSet {
 impl SiegeSet {
     pub fn npc_ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.bosses.iter().chain(&self.gates).chain(&self.generators).chain(&self.others).map(|s| s.npc)
+    }
+
+    /// Files a spawn by what its NPC is in a siege.
+    fn add(&mut self, spawn: SiegeSpawn, npc: Option<&NpcTemplate>) {
+        let list = match (npc.map(|t| t.abyss_type.as_str()), npc.map(|t| t.ai.as_str())) {
+            (Some("BOSS"), _) => &mut self.bosses,
+            (Some("DOOR"), _) => &mut self.gates,
+            (_, Some("siege_shieldnpc")) => &mut self.generators,
+            _ => &mut self.others,
+        };
+        list.push(spawn);
     }
 }
 
@@ -89,6 +104,16 @@ impl Fortress {
     pub fn inside(&self, x: f32, y: f32, z: f32) -> bool {
         self.zone.as_ref().is_some_and(|p| p.contains(x, y, z))
     }
+}
+
+/// An artifact that belongs to no fortress.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Artifact {
+    pub id: u32,
+    pub world: u32,
+    /// PEACE spawn set per owner race: `bosses` is the protector, `others` its guards and the artifact
+    /// stone. The guards of the upper Abyss ones (1222 to 1243, 1401 to 1403) have no `abyss_type`.
+    pub sets: HashMap<SiegeRace, SiegeSet>,
 }
 
 /// The fortress a teleport destination belongs to (`SiegeService.getSiegeIdByLocId`): the
@@ -119,6 +144,7 @@ pub fn teleport_fortress(loc_id: u32) -> Option<u32> {
 #[derive(Debug, Clone, Default)]
 pub struct SiegeData {
     pub fortresses: HashMap<u32, Fortress>,
+    pub artifacts: HashMap<u32, Artifact>,
     /// Map → the zones no kisk may be placed in (`no_bind`).
     pub no_bind: HashMap<u32, Vec<Prism>>,
 }
@@ -132,24 +158,38 @@ fn no_bind(flags: i32) -> bool {
 impl SiegeData {
     pub fn load(static_data: &Path, npcs: &HashMap<u32, NpcTemplate>) -> Result<Self> {
         let mut fortresses: HashMap<u32, Fortress> = HashMap::new();
+        let mut artifacts: HashMap<u32, Artifact> = HashMap::new();
         each_element(&static_data.join("siege/siege_locations.xml"), |tag, e, _| {
-            if tag == b"siege_location" && attr(e, b"type").as_deref() == Some("FORTRESS") {
-                if let (Some(id), Some(world)) = (parse(e, b"id"), parse(e, b"world")) {
+            if tag != b"siege_location" {
+                return;
+            }
+            let (Some(id), Some(world)) = (parse(e, b"id"), parse(e, b"world")) else { return };
+            match attr(e, b"type").as_deref() {
+                Some("FORTRESS") => {
                     fortresses.insert(id, Fortress { id, world, zone: None, sets: HashMap::new(), boss_level: 0 });
                 }
+                Some("ARTIFACT") => {
+                    artifacts.insert(id, Artifact { id, world, sets: HashMap::new() });
+                }
+                _ => {}
             }
         })?;
         // spawns: <siege_spawn siege_id><siege_race race><siege_mod mod><spawn npc_id><spot …/>
         for path in xml_files(&static_data.join("spawns/Sieges")) {
-            let (mut siege, mut race, mut siege_mode, mut npc) = (None::<u32>, None::<SiegeRace>, false, None::<u32>);
+            let (mut siege, mut race, mut mode, mut npc) = (None::<u32>, None::<SiegeRace>, None::<String>, None::<u32>);
             each_element(&path, |tag, e, _| match tag {
                 b"siege_spawn" => siege = parse(e, b"siege_id"),
                 b"siege_race" => race = attr(e, b"race").as_deref().and_then(SiegeRace::parse),
-                b"siege_mod" => siege_mode = attr(e, b"mod").as_deref() == Some("SIEGE"),
+                b"siege_mod" => mode = attr(e, b"mod"),
                 b"spawn" => npc = parse(e, b"npc_id"),
                 b"spot" => {
                     let (Some(id), Some(race), Some(npc)) = (siege, race, npc) else { return };
-                    let Some(f) = fortresses.get_mut(&id).filter(|_| siege_mode) else { return };
+                    let sets = match mode.as_deref() {
+                        Some("SIEGE") => fortresses.get_mut(&id).map(|f| &mut f.sets),
+                        Some("PEACE") => artifacts.get_mut(&id).map(|a| &mut a.sets),
+                        _ => None,
+                    };
+                    let Some(sets) = sets else { return };
                     let spawn = SiegeSpawn {
                         npc,
                         x: parse(e, b"x").unwrap_or(0.0),
@@ -157,14 +197,7 @@ impl SiegeData {
                         z: parse(e, b"z").unwrap_or(0.0),
                         static_id: parse(e, b"static_id"),
                     };
-                    let t = npcs.get(&npc);
-                    let set = f.sets.entry(race).or_default();
-                    match (t.map(|t| t.abyss_type.as_str()), t.map(|t| t.ai.as_str())) {
-                        (Some("BOSS"), _) => set.bosses.push(spawn),
-                        (Some("DOOR"), _) => set.gates.push(spawn),
-                        (_, Some("siege_shieldnpc")) => set.generators.push(spawn),
-                        _ => set.others.push(spawn),
-                    }
+                    sets.entry(race).or_default().add(spawn, npcs.get(&npc));
                 }
                 _ => {}
             })?;
@@ -216,7 +249,7 @@ impl SiegeData {
             let boss = f.sets.get(&SiegeRace::Balaur).and_then(|s| s.bosses.first()).or_else(|| f.sets.values().find_map(|s| s.bosses.first()));
             f.boss_level = boss.and_then(|b| npcs.get(&b.npc)).map_or(0, |t| t.level);
         }
-        Ok(Self { fortresses, no_bind: no_bind_zones })
+        Ok(Self { fortresses, artifacts, no_bind: no_bind_zones })
     }
 
     /// Whether a zone there forbids placing a kisk.

@@ -29,7 +29,7 @@ use thiserror::Error;
 pub use motion::{weapon_key, BodyType, MotionData, Times};
 pub use quests::{EscortTo, GatherLimits, NpcTemplate, QuestData, QuestDrop, QuestKill, QuestProgress, QuestRace, QuestScript, QuestTemplate, Spot, StartCondition, ZoneCenter};
 pub use travel::{DialogTeleport, FlyPath, FlyRing, MapInfo, Point, PortalPath, Prism, QuestReq, TeleLocation, TeleportKind, TravelData, WindstreamPoint};
-pub use siege::{Fortress, SiegeData, SiegeRace, SiegeSet, SiegeSpawn};
+pub use siege::{Artifact, Fortress, SiegeData, SiegeRace, SiegeSet, SiegeSpawn};
 pub use decompose::{Decomposable, DecomposableData};
 pub use doors::{DoorData, DoorTemplate, Unlock};
 pub use recipes::{Recipe, RecipeData, WorkOrder};
