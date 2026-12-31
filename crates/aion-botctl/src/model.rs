@@ -357,6 +357,19 @@ pub fn short(n: f64) -> String {
     }
 }
 
+/// Every digit, in groups of three: `10,000,000`.
+pub fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// `1h02m`, `4m05s`, `12s`.
 pub fn duration(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
@@ -477,6 +490,11 @@ mod tests {
     #[test]
     fn short_numbers() {
         assert_eq!([0.0, 999.0, 999.9, 12_345.0, 999_999.0, 121_400_000.0].map(short), ["0", "999", "1.0k", "12.3k", "1.0M", "121.4M"]);
+    }
+
+    #[test]
+    fn grouped_numbers() {
+        assert_eq!([0, 999, 1_000, 123_456, 10_000_000].map(grouped), ["0", "999", "1,000", "123,456", "10,000,000"]);
     }
 
     #[test]

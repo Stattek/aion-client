@@ -12,7 +12,7 @@ use ratatui::Frame;
 
 use crate::http::Snapshot;
 use crate::logo::{ASMODIAN_LARGE, ASMODIAN_MEDIUM, ASMODIAN_MINI, ELYOS_LARGE, ELYOS_MEDIUM, ELYOS_MINI};
-use crate::model::{archetype, class_label, duration, group_times, short, GroupBy, SortKey, TimeGroup};
+use crate::model::{archetype, class_label, duration, grouped, group_times, short, GroupBy, SortKey, TimeGroup};
 use crate::theme::{bar, panel, pulse, rgb, selected, spark, Side, ACCENT, ASMODIAN, BAD, DIM, ELYOS, GOOD, KEY, KINAH, LEADER, MANA, MEMBER, WARN};
 use crate::tracker::{conn_text, name, Event, Trouble, What, METRICS};
 use crate::{world, App, DetailTab, Hit, Overlay, Tab};
@@ -785,7 +785,7 @@ fn overview_lines(d: &BotDetail) -> Vec<Line<'static>> {
         l.push(kv("spirit", sp.clone()));
     }
     l.push(Line::raw(""));
-    l.push(Line::from(vec![key("kinah"), Span::styled(d.kinah.to_string(), Style::new().fg(KINAH)), Span::raw(format!("  free slots {}  quests {}", d.free_slots, d.quests_active))]));
+    l.push(Line::from(vec![key("kinah"), Span::styled(grouped(d.kinah), Style::new().fg(KINAH)), Span::raw(format!("  free slots {}  quests {}", d.free_slots, d.quests_active))]));
     if let Some(s) = d.ground_speed {
         l.push(kv("speed", format!("{s:.1} m/s{}", d.fly_speed.map(|f| format!(", flying {f:.1}")).unwrap_or_default())));
     }
@@ -1212,7 +1212,7 @@ mod tests {
         assert!(text.contains(&format!("HP       ██████{}  30 %  30/100", " ".repeat(14))), "{text}");
         let name = lines.iter().flat_map(|l| &l.spans).find(|s| s.content == "Bot400").unwrap();
         assert_eq!(name.style.fg, Some(LEADER), "the name in its group color");
-        let kinah = lines.iter().flat_map(|l| &l.spans).find(|s| s.content == "123456").unwrap();
+        let kinah = lines.iter().flat_map(|l| &l.spans).find(|s| s.content == "123,456").unwrap();
         assert_eq!(kinah.style.fg, Some(KINAH));
     }
 
