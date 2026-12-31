@@ -1591,3 +1591,5 @@ Bot behaviour still to build, in order.
     5. **Running scrolls**: every class keeps and buys up to 5, and reads one with 200 m or more to walk (`RUN_SCROLL_WALK`, to be tuned).
     Ours differs from the client: START_TO_POINT where it sends a direction (0xC0), which the server takes for a jump when it points up.
     Check with `RUST_LOG=info,aion_bot=debug,aion_client::session=trace` (`move sent`): distance over time against `speed changed`.
+    Live (2026-12-31, logs/aion-bots-20261231-004627.log, 26 min): walked speed within 0.5 % of the server's (median, most speeds from 0.6 to 12 m/s); Celerity
+    Mantra and running scrolls count at once; 3 walks planned again after a knockback. Not seen yet: a root or stun in the middle of a walk, a glide ended by the server.
