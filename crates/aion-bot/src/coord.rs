@@ -63,6 +63,10 @@ const HOLD_STALE: Duration = Duration::from_secs(10);
 pub const MEET_MOST: Duration = Duration::from_secs(4 * 60);
 /// … and the next one is called this much later.
 const MEET_AGAIN: Duration = Duration::from_secs(5 * 60);
+/// One before elite guards may take longer (the place can be 6 km away), and is called again sooner: without
+/// it nobody passes them.
+pub const GUARDS_MEET_MOST: Duration = Duration::from_secs(15 * 60);
+const GUARDS_MEET_AGAIN: Duration = Duration::from_secs(2 * 60);
 /// A meeting its driver didn't keep up for this long is over (it went on an errand, or away).
 const MEET_STALE: Duration = Duration::from_secs(45);
 /// A member is aside for this long after it last said so.
@@ -82,6 +86,8 @@ pub enum Aside {
 pub struct Meeting {
     pub map: u32,
     pub at: Position,
+    /// Before elite guards: this many members besides the driver have to be there, and well.
+    pub need: Option<usize>,
     since: Instant,
     /// When the driver last kept it up.
     seen: Instant,
@@ -90,9 +96,23 @@ pub struct Meeting {
 }
 
 impl Meeting {
-    fn live(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.seen) < MEET_STALE && now.saturating_duration_since(self.since) < MEET_MOST
+    /// How long it may take.
+    pub fn most(&self) -> Duration {
+        if self.need.is_some() { GUARDS_MEET_MOST } else { MEET_MOST }
     }
+
+    fn live(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.seen) < MEET_STALE && now.saturating_duration_since(self.since) < self.most()
+    }
+}
+
+/// A flight transport a member took: where it lands, after how many seconds, and when it left.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ride {
+    pub map: u32,
+    pub end: Position,
+    pub seconds: f32,
+    pub since: Instant,
 }
 
 /// A bot's next quest goal.
@@ -193,6 +213,10 @@ struct GroupCoord {
     meeting: Option<Meeting>,
     /// When the last meeting was called or ended.
     met: Option<Instant>,
+    /// When the last meeting before guards was called or ended.
+    met_guards: Option<Instant>,
+    /// Member → the flight transport it took last.
+    rides: HashMap<u32, Ride>,
     /// Members that can't come along now, and when they last said so.
     aside: HashMap<u32, (Aside, Instant)>,
     /// Member → since when it takes part (for `STARVED`).
@@ -696,8 +720,35 @@ impl Coordinator {
         let mut groups = self.groups.lock().unwrap();
         let g = groups.entry(group).or_default();
         g.met = Some(now);
-        g.meeting = Some(Meeting { map, at, since: now, seen: now, counted: now });
+        g.meeting = Some(Meeting { map, at, need: None, since: now, seen: now, counted: now });
         g.meeting
+    }
+
+    /// The driver calls the group to `at`, before guards that take `need` members besides it; none when
+    /// that was tried just now.
+    pub fn call_guards_meeting(&self, group: u32, map: u32, at: Position, need: usize) -> Option<Meeting> {
+        self.call_guards_meeting_at(group, map, at, need, Instant::now())
+    }
+
+    fn call_guards_meeting_at(&self, group: u32, map: u32, at: Position, need: usize, now: Instant) -> Option<Meeting> {
+        let mut groups = self.groups.lock().unwrap();
+        let g = groups.entry(group).or_default();
+        if g.met_guards.is_some_and(|t| now.saturating_duration_since(t) < GUARDS_MEET_AGAIN) {
+            return None;
+        }
+        g.met_guards = Some(now);
+        g.meeting = Some(Meeting { map, at, need: Some(need), since: now, seen: now, counted: now });
+        g.meeting
+    }
+
+    /// `me` took a flight transport.
+    pub fn rides(&self, group: u32, me: u32, ride: Ride) {
+        self.groups.lock().unwrap().entry(group).or_default().rides.insert(me, ride);
+    }
+
+    /// The flight transport `member` took last.
+    pub fn ride(&self, group: u32, member: u32) -> Option<Ride> {
+        self.groups.lock().unwrap().get(&group).and_then(|g| g.rides.get(&member)).copied()
     }
 
     /// The driver still holds the meeting (one that ran out stays over).
@@ -715,8 +766,8 @@ impl Coordinator {
     pub fn end_meeting(&self, group: u32) {
         let mut groups = self.groups.lock().unwrap();
         if let Some(g) = groups.get_mut(&group).filter(|g| g.meeting.is_some()) {
-            g.meeting = None;
-            g.met = Some(Instant::now());
+            let guards = g.meeting.take().is_some_and(|m| m.need.is_some());
+            *(if guards { &mut g.met_guards } else { &mut g.met }) = Some(Instant::now());
         }
     }
 
@@ -930,6 +981,7 @@ impl Coordinator {
         if let Some(g) = groups.get_mut(&group) {
             g.wants.remove(&me);
             g.aside.remove(&me);
+            g.rides.remove(&me);
             if g.driver.is_some_and(|(d, _)| d == me) {
                 g.driver = None;
                 g.trip = None;
@@ -1383,6 +1435,24 @@ mod tests {
         c.end_meeting(9);
         let after = drive(&c, t0, 240..600, &goals);
         assert!(after[0].0 == 1 && (170..=190).contains(&after[0].1), "{after:?}");
+    }
+
+    /// A meeting before guards has its own clock, and may last longer.
+    #[test]
+    fn meetings_before_guards() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let spot = Position { x: 1.0, y: 2.0, z: 3.0, heading: 0 };
+        let c = Coordinator::default();
+        assert!(c.call_meeting_at(9, 5, spot, at(0)).is_some_and(|m| m.need.is_none()));
+        assert!(c.call_guards_meeting_at(9, 5, spot, 4, at(10)).is_some_and(|m| m.need == Some(4)));
+        assert!(c.call_guards_meeting_at(9, 5, spot, 4, at(129)).is_none());
+        for s in (10..900).step_by(10) {
+            c.keep_meeting_at(9, at(s));
+        }
+        let live = |s: u64| c.groups.lock().unwrap()[&9].meeting.is_some_and(|m| m.live(at(s)));
+        assert!(live(900) && !live(910));
+        assert!(c.call_guards_meeting_at(9, 5, spot, 4, at(910)).is_some());
     }
 
     #[test]

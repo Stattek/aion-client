@@ -72,6 +72,9 @@ const DEADLY_WEIGHT: f32 = 2.5;
 /// … and one more for each further death there, up to this. (2026-12-25: 523 died nine times at one spot
 /// whose 2.5 never reached a limit.)
 const DEADLY_MOST: f32 = 5.5;
+/// A group gathers this far (m along the way) before the guards, out of everybody's reach by `STAGE_ROOM`.
+const STAGE: f32 = 40.0;
+const STAGE_ROOM: f32 = 8.0;
 /// Refused ways only, for this long: go anyway, during `DARE_FOR`.
 const DARE_AFTER: Duration = Duration::from_secs(5 * 60);
 const DARE_FOR: Duration = Duration::from_secs(3 * 60);
@@ -113,6 +116,8 @@ pub(super) struct Worst {
     /// About how many monsters of our level it is worth.
     pub weight: f32,
     pub monsters: usize,
+    /// … of them elite.
+    pub elites: usize,
     /// How far along the way, and one of the monsters there.
     pub along: f32,
     pub npc: u32,
@@ -218,8 +223,8 @@ pub(super) fn worst_spot(foes: &[Foe], level: u8, start: f32, route: &[[f32; 3]]
         cells.entry(cell(p[0], p[1])).or_default().push((along, p));
     }
     let around = |f: &&Foe| (0..2).all(|i| f.at[i] >= min[i] && f.at[i] <= max[i]);
-    // where along the way each notices us first: (along, weight, npc)
-    let mut noticed: Vec<(f32, f32, u32)> = Vec::new();
+    // where along the way each notices us first: (along, weight, npc, elite)
+    let mut noticed: Vec<(f32, f32, u32, bool)> = Vec::new();
     for f in foes.iter().filter(around).filter(|f| f.fixed.is_some() || level.saturating_sub(f.level) < 10) {
         let (cx, cy) = cell(f.at[0], f.at[1]);
         let first = (cx - 1..=cx + 1)
@@ -230,16 +235,16 @@ pub(super) fn worst_spot(foes: &[Foe], level: u8, start: f32, route: &[[f32; 3]]
             .map(|(along, _)| *along)
             .min_by(f32::total_cmp);
         if let Some(along) = first.filter(|a| *a >= start) {
-            noticed.push((along, f.fixed.unwrap_or_else(|| weight(f.level, f.elite, level)), f.npc));
+            noticed.push((along, f.fixed.unwrap_or_else(|| weight(f.level, f.elite, level)), f.npc, f.elite));
         }
     }
     noticed.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
     (0..noticed.len())
         .map(|i| {
-            let (along, _, npc) = noticed[i];
+            let (along, _, npc, _) = noticed[i];
             let here = noticed[i..].iter().take_while(|n| n.0 - along <= STRETCH);
-            let (monsters, weight) = here.fold((0, 0.0), |(n, w), m| (n + 1, w + m.1));
-            Worst { weight, monsters, along, npc }
+            let (monsters, elites, weight) = here.fold((0, 0, 0.0), |(n, e, w), m| (n + 1, e + m.3 as usize, w + m.1));
+            Worst { weight, monsters, elites, along, npc }
         })
         .max_by(|a, b| a.weight.total_cmp(&b.weight))
 }
@@ -353,6 +358,33 @@ fn frailty(level: u8, max_hp: u32) -> f32 {
     }
 }
 
+/// A walk refused for its danger: what it takes to go all the same.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Refusal {
+    pub map: u32,
+    /// Where the worst spot begins …
+    pub spot: Position,
+    /// … a place on the way before it where nothing notices us …
+    pub stage: Position,
+    /// … and where the walk was going.
+    pub to: Position,
+    /// Members needed beside us.
+    pub need: usize,
+}
+
+/// Members needed beside us for a worst spot of `danger` (our `frailty` in it): the fewest `WALK_LIMIT` lets
+/// through.
+fn members_needed(danger: f32) -> usize {
+    if danger < WALK_LIMIT { 0 } else { (danger - WALK_LIMIT) as usize + 1 }
+}
+
+/// Where on `way` (`points`) a group gathers before what notices it from `along` on: the last point
+/// `STAGE` before that, out of reach of all `foes`. None when there is no such place.
+fn stage_before(way: &[(f32, [f32; 3])], along: f32, foes: &[Foe]) -> Option<[f32; 3]> {
+    let quiet = |p: &[f32; 3]| !foes.iter().any(|f| (p[2] - f.at[2]).abs() <= HEIGHT && (p[0] - f.at[0]).hypot(p[1] - f.at[1]) <= f.reach + STAGE_ROOM);
+    way.iter().rev().filter(|(a, _)| *a <= along - STAGE).map(|(_, p)| *p).find(quiet)
+}
+
 /// Where we died, and how long we have been offered nothing but dangerous ways.
 #[derive(Debug, Default)]
 pub(super) struct Dares {
@@ -363,9 +395,17 @@ pub(super) struct Dares {
     dare_until: Option<Instant>,
     /// The last `move_to` was refused for its danger.
     pub refused: bool,
+    /// … and why.
+    pub refusal: Option<Refusal>,
 }
 
 impl Dares {
+    /// Before the next walk is judged.
+    pub(super) fn clear(&mut self) {
+        self.refused = false;
+        self.refusal = None;
+    }
+
     pub(super) fn died(&mut self, map: u32, at: Position, now: Instant) {
         self.deaths.retain(|(_, _, t)| now.duration_since(*t) < DEADLY_FOR + DEADLY_WITHIN);
         self.deaths.push((map, [at.x, at.y, at.z], now));
@@ -568,12 +608,24 @@ impl Bot<'_> {
             self.dares.passed();
             return Some(path);
         };
-        let well = self.world.hp_percent() >= DARE_HP && !self.soul_sick();
+        // (nobody tries elite guards without the group: 2 of them weigh 6.8 at level 46)
+        let elites = goal.detour_quest().is_some_and(|q| q != 0) && w.elites > 0;
+        let well = self.world.hp_percent() >= DARE_HP && !self.soul_sick() && !elites;
         let refused = self.dares.refuse(well, Instant::now());
         let monster = self.travel.as_ref().and_then(|t| t.data.quests.npc(w.npc)).map_or("where we keep dying", |t| t.name.as_str());
         info!(?goal, refused, danger = w.weight, monsters = w.monsters, monster, after_m = w.along as i32, path_m = (end + GOAL_CAMP) as i32, max_hp, companions, "a dangerous way");
         if refused {
+            let at = |[x, y, z]: [f32; 3]| Position { x, y, z, heading: 0 };
+            let way = points(&route);
+            let spot = way.iter().find(|p| p.0 >= w.along).map_or(from, |p| at(p.1));
             self.dares.refused = true;
+            self.dares.refusal = Some(Refusal {
+                map: self.world.world_id,
+                spot,
+                stage: stage_before(&way, w.along, &foes).map_or(from, at),
+                to: path.last().map_or(from, |p| at(*p)),
+                need: members_needed(w.weight * frailty(level, max_hp)),
+            });
             return None;
         }
         Some(path)
@@ -666,6 +718,23 @@ impl Bot<'_> {
 mod tests {
     use super::*;
     use aion_data::quests::Spot;
+
+    #[test]
+    fn a_group_gathers_before_the_guards() {
+        // (as many as the limit lets through, and not one less)
+        for danger in [3.5, 4.4, 4.5, 6.8, 7.6, 13.35] {
+            let n = members_needed(danger);
+            assert!(danger < WALK_LIMIT + n as f32 && danger >= WALK_LIMIT + n as f32 - 1.0, "{danger}: {n}");
+        }
+        assert_eq!((members_needed(3.4), members_needed(6.8), members_needed(7.6)), (0, 4, 5));
+        let foe = |x: f32| Foe { npc: 1, at: [x, 0.0, 0.0], reach: 10.0, level: 44, elite: true, fixed: None };
+        let way = points(&[[0.0, 0.0, 0.0], [300.0, 0.0, 0.0]]);
+        // noticed from 190 on: 40 m before that, and out of reach of one that stands there
+        assert_eq!(stage_before(&way, 190.0, &[foe(200.0)]), Some([150.0, 0.0, 0.0]));
+        let p = stage_before(&way, 190.0, &[foe(200.0), foe(145.0)]).unwrap();
+        assert!(p[0] < 145.0 - 18.0 && p[0] > 115.0, "{p:?}");
+        assert_eq!(stage_before(&way, 30.0, &[foe(40.0)]), None);
+    }
 
     fn monster(level: u8, rating: &str, tribe: &str) -> NpcTemplate {
         NpcTemplate {
@@ -848,6 +917,36 @@ mod tests {
         let round = safer_route(&route, LIMIT, START, judge, |a, b| nav.find_path(a, b), |p| nav.snap(p)).unwrap();
         assert!(judge(&round, START).unwrap().weight < LIMIT);
         assert!(path_len(from, &round[1..]) < path_len(from, &route[1..]) * 1.1 + LONGER);
+    }
+
+    /// The guards before 802053 (2671 and three more) and 802050 (14054): a party passes them, one alone doesn't,
+    /// and there is a quiet place before them to gather at.
+    #[test]
+    fn a_party_passes_the_guards_of_the_level_45_quests() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = aion_data::GameData::load(std::path::Path::new(&dir)).unwrap();
+        for (map, race, from, to) in [
+            (220_040_000, QuestRace::Asmodians, [392.0, 404.0, 222.0], [1571.6, 2461.1, 653.3]),
+            (210_040_000, QuestRace::Elyos, [2541.0, 337.0, 411.9], [1919.2, 2535.2, 139.9]),
+        ] {
+            let Ok(file) = aion_nav::NavFile::read(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../nav/{map}.nav"))) else { return };
+            let nav = NavMap::new(file);
+            nav.load_all();
+            let f = foes(&data.quests, map, race);
+            let route: Vec<[f32; 3]> = std::iter::once(from).chain(nav.find_path(from, to).unwrap()).collect();
+            let judge = |r: &[[f32; 3]], start: f32| worst_spot(&f, 46, start, r);
+            let limit = LIMIT / frailty(46, 5700);
+            let round = safer_route(&route, limit, START, judge, |a, b| nav.find_path(a, b), |p| nav.snap(p)).unwrap_or(route);
+            let way = points(&round);
+            let end = way[way.len() - 1].0 - GOAL_CAMP;
+            let way: Vec<(f32, [f32; 3])> = way.into_iter().take_while(|p| p.0 <= end).collect();
+            let w = judge(&way.iter().map(|p| p.1).collect::<Vec<_>>(), START).unwrap();
+            let need = members_needed(w.weight * frailty(46, 5700));
+            let stage = stage_before(&way, w.along, &f);
+            eprintln!("{map}: {w:?} need {need} stage {stage:?}");
+            assert!((1..=5).contains(&need) && w.elites > 0, "{map}: {w:?} {need}");
+            assert!(stage.is_some(), "{map}");
+        }
     }
 
     /// A look holds a minute wherever we are, five from the same place.

@@ -59,7 +59,7 @@ use tracing::{debug, info, warn};
 
 use super::ways::Trip;
 use super::{AirRoute, Bot, Goal, State};
-use crate::coord::{Aside, BotName, HealAsk, QuestView, Want, COORD, MEET_MOST};
+use crate::coord::{Aside, BotName, HealAsk, QuestView, Ride, Want, COORD};
 use crate::quests::{Brain, Company, Location, Task, PARTY_MIN};
 use crate::Behavior;
 
@@ -93,6 +93,23 @@ const AIR_FOLLOW_STOP: f32 = 4.0;
 /// How long after the landing of a flight transport the leader took we still go after it (the
 /// walk to its NPC and our own flight take that long).
 const LEADER_FLIGHT_FOR: Duration = Duration::from_secs(120);
+/// A bot's flight transport: its landing still counts this long after it (then its own place does).
+const GUIDE_LANDS: Duration = Duration::from_secs(5);
+/// Before guards everyone comes this near to the meeting place (so they are in `HELP_RANGE` of each other).
+const GUARDS_MEET_NEAR: f32 = 12.0;
+/// … give or take this.
+const GUARDS_MEET_ROOM: f32 = 4.0;
+/// Members count as gathered before guards within this, with this much HP (%).
+const GUARDS_GATHERED: f32 = 28.0;
+const GUARDS_HP: u32 = 85;
+/// The group keeps together from this far before the guards until this far past them …
+const GUARDS_NEAR: f32 = 120.0;
+/// … where it has been at them once this near …
+const GUARDS_AT: f32 = 30.0;
+/// … for this long at most.
+const GUARDS_FOR: Duration = Duration::from_secs(15 * 60);
+/// We look for more members for a quest behind guards this long after they turned us back.
+const GUARDS_WANT: Duration = Duration::from_secs(30 * 60);
 /// The leader waits (at most `WAIT_FOR_GROUP`) for members on its map farther than this.
 const GROUP_SPREAD: f32 = 30.0;
 /// … and it goes on after this long without any of them getting nearer (or healthier).
@@ -1072,6 +1089,13 @@ pub(super) struct GroupPlan {
     wanted_party: bool,
     /// The flight transport the player leading us took (`LeaderFlight`).
     leader_flight: Option<LeaderFlight>,
+    /// When we last took a flight transport ourselves.
+    rode: Option<Instant>,
+    /// The elite guards we lead the group past now.
+    guards: Option<Guards>,
+    /// A quest behind guards our party is too small for, and when we last stood before them: we want more
+    /// members (`party_goal`).
+    guards_quest: Option<(u32, Instant)>,
     /// Leave requests sent: (group id, when the last went out, how many).
     leaving: Option<(u32, Instant, u8)>,
     /// Healing, in a group or not (`Bot::try_heal_group`).
@@ -1099,6 +1123,9 @@ pub(super) struct LeaderFlight {
     pub(super) end: Position,
     pub(super) seconds: f32,
     pub(super) since: Instant,
+    /// How long after the landing it still counts: a player's `LEADER_FLIGHT_FOR`; a bot, whose place we
+    /// always know, is followed itself once it has landed.
+    pub(super) late: Duration,
 }
 
 impl LeaderFlight {
@@ -1106,8 +1133,28 @@ impl LeaderFlight {
     fn target(&self, map: u32, now: Instant) -> Option<Position> {
         (self.map == map
             && now.duration_since(self.since)
-                < Duration::from_secs_f32(self.seconds) + LEADER_FLIGHT_FOR)
+                < Duration::from_secs_f32(self.seconds) + self.late)
             .then_some(self.end)
+    }
+}
+
+/// Elite guards on the way to a quest, which we (the driver) lead the group past.
+#[derive(Debug, Clone, Copy)]
+struct Guards {
+    map: u32,
+    spot: Position,
+    since: Instant,
+    /// We got to them.
+    reached: bool,
+}
+
+impl Guards {
+    /// Whether the group has to keep together at `here` (on `map`): None once it is past them.
+    fn step(&mut self, map: u32, here: &Position, now: Instant) -> Option<bool> {
+        let d = self.spot.distance(here);
+        self.reached |= d <= GUARDS_AT;
+        let over = map != self.map || now.saturating_duration_since(self.since) >= GUARDS_FOR || (self.reached && d > GUARDS_NEAR);
+        (!over).then_some(d <= GUARDS_NEAR)
     }
 }
 
@@ -1203,6 +1250,9 @@ impl GroupPlan {
             left_instance_at: None,
             wanted_party: false,
             leader_flight: None,
+            rode: None,
+            guards: None,
+            guards_quest: None,
             leaving: None,
             heal: HealPlan::default(),
             duty: DutyPlan::default(),
@@ -1344,12 +1394,36 @@ impl Bot<'_> {
             },
             seconds: t.seconds,
             since: Instant::now(),
+            late: LEADER_FLIGHT_FOR,
         });
     }
 
-    /// We are on a flight transport ourselves: the leader's is taken, or no longer the way.
-    pub(super) fn took_flight(&mut self) {
+    /// The bot we follow took a flight transport: its landing, not the bot in mid-air, is where we go (117
+    /// of 126 bots "stuck" in 2 h on 2027-01-01 were looking for a path up there). It says so itself
+    /// (`took_flight`), however far off we are.
+    fn guide_took_flight(&mut self, gid: u32, guide: u32) {
+        let Some(r) = COORD.ride(gid, guide) else { return };
+        // (the one we took too, or an old one)
+        if self.group_plan.rode.is_some_and(|t| t >= r.since) || self.group_plan.leader_flight.is_some_and(|f| f.since == r.since) {
+            return;
+        }
+        let f = LeaderFlight { map: r.map, end: r.end, seconds: r.seconds, since: r.since, late: GUIDE_LANDS };
+        if f.target(self.world.world_id, Instant::now()).is_some() {
+            debug!(secs = r.seconds, to = ?(r.end.x, r.end.y, r.end.z), "the driver took a flight transport: following to its landing");
+            self.group_plan.leader_flight = Some(f);
+        }
+    }
+
+    /// We are on a flight transport ourselves (`path`): the leader's is taken, or no longer the way. Those
+    /// who follow us learn where it lands.
+    pub(super) fn took_flight(&mut self, path: u32) {
+        let now = Instant::now();
         self.group_plan.leader_flight = None;
+        self.group_plan.rode = Some(now);
+        let end = self.brain.as_ref().and_then(|b| b.data().travel.flypath(path)).map(|t| (t.end.map_id, Position { x: t.end.x, y: t.end.y, z: t.end.z, heading: 0 }, t.seconds));
+        if let (Some((map, end, seconds)), Some(g)) = (end, self.world.group.as_ref()) {
+            COORD.rides(g.id, self.world.me, Ride { map, end, seconds, since: now });
+        }
     }
 
     /// Where the flight transport the leader took lands, while we still go after it.
@@ -2098,6 +2172,7 @@ impl Bot<'_> {
         if let Some(gid) = self.world.group.as_ref().map(|g| g.id) {
             self.share_quests(s, now)?;
             self.chase_tick(s, gid, now)?;
+            self.guards_tick(s, gid)?;
             self.take_off_check(s)?;
             if self.on_flight_trip() {
                 COORD.on_trip(gid, me);
@@ -2377,8 +2452,10 @@ impl Bot<'_> {
         };
         let here = self.world.position;
         // without a healer also for the dead (they revive and walk back) and for those resting
-        let healer = heals(self.class_now())
-            || g.members.values().any(|m| m.online && m.info.map_id == self.world.world_id && heals(m.info.class_id as u32));
+        // (and at elite guards, healer or not)
+        let healer = !self.at_guards()
+            && (heals(self.class_now())
+                || g.members.values().any(|m| m.online && m.info.map_id == self.world.world_id && heals(m.info.class_id as u32)));
         let waiting = self.group_plan.wait.since.is_some();
         let well = if waiting { MEMBER_WELL_HP } else { NO_HEALER_HP };
         let mut names: Vec<String> = Vec::new();
@@ -2511,19 +2588,37 @@ impl Bot<'_> {
         };
         COORD.keep_meeting(gid);
         let to_go = meeting.at.distance(&here);
+        let near = if meeting.need.is_some() { GUARDS_MEET_NEAR } else { MEET_NEAR };
         let mut behind: Vec<Behind> =
-            able.iter().map(|(id, p)| (*id, Some(p.distance(&meeting.at)))).filter(|(_, d)| d.is_some_and(|d| d > MEET_NEAR)).collect();
+            able.iter().map(|(id, p)| (*id, Some(p.distance(&meeting.at)))).filter(|(_, d)| d.is_some_and(|d| d > near + GUARDS_MEET_ROOM * meeting.need.is_some() as u8 as f32)).collect();
         let missing = behind.len();
-        let met = to_go <= MEET_NEAR && !most_missing(missing, able.len());
-        if to_go > MEET_NEAR {
+        // (before guards everyone who can come, and well; when that takes too long, those who make it enough)
+        let ready = self.gathered();
+        let met = match meeting.need {
+            Some(need) => to_go <= near && ready >= need.max(able.len()),
+            None => to_go <= near && !most_missing(missing, able.len()),
+        };
+        let too_few = meeting.need.is_some_and(|need| able.len() < need);
+        if meeting.need.is_some() && behind.is_empty() && !met {
+            // (here but not well yet: waited for too)
+            behind.extend(able.iter().map(|(id, _)| (*id, Some(100.0 - self.member_hp(*id) as f32))));
+        }
+        if to_go > near {
             behind.push((self.world.me, Some(to_go)));
         }
-        if met || !self.group_plan.meet.step(&behind, MEET_MOST, Instant::now()) {
-            info!(met, missing, able = able.len(), "the meeting is over");
+        if met || too_few || !self.group_plan.meet.step(&behind, meeting.most(), Instant::now()) {
+            info!(met, missing, able = able.len(), need = ?meeting.need, ready, "the meeting is over");
             COORD.end_meeting(gid);
+            let met = met || meeting.need.is_some_and(|need| to_go <= near && ready >= need);
+            if meeting.need.is_some() {
+                // (not met: no walk past them, which the next look at the way says too)
+                self.group_plan.guards = self.group_plan.guards.filter(|_| met).map(|g| Guards { since: Instant::now(), ..g });
+                // (a wait given up before this has nothing to do with them)
+                self.group_plan.wait = GroupWait::default();
+            }
             return Ok(false);
         }
-        if to_go > MEET_NEAR {
+        if to_go > near {
             self.group_plan.to_meeting = true;
             self.move_to(s, meeting.at, FOLLOW_DIST / 2.0, Goal::Rally)?;
             if !self.on_the_way() {
@@ -2537,6 +2632,113 @@ impl Bot<'_> {
         }
         self.state = State::Idle { until: Instant::now() + Duration::from_secs(1) };
         Ok(true)
+    }
+
+    /// How many members are gathered here, well enough for elites.
+    fn gathered(&self) -> usize {
+        let Some(g) = self.world.group.as_ref() else { return 0 };
+        g.members
+            .values()
+            .filter(|m| m.online && self.world.is_here(&m.info) && m.info.hp > 0 && m.hp_percent() >= GUARDS_HP)
+            .filter(|m| m.info.position.distance(&self.world.position) <= GUARDS_GATHERED && !COORD.away(g.id, m.info.object_id))
+            .count()
+    }
+
+    fn member_hp(&self, id: u32) -> u32 {
+        self.world.group.as_ref().and_then(|g| g.members.get(&id)).map_or(100, |m| m.hp_percent().min(100))
+    }
+
+    /// The way to `quest` was refused for its guards (`Dares::refusal`). When we drive and the members who
+    /// can come are enough for them, the group is called together before them, and goes on from there
+    /// (`meet_step`): true. Else we want a bigger party.
+    pub(super) fn gather_for_guards(&mut self, quest: u32) -> bool {
+        let Some(r) = self.dares.refusal.filter(|_| self.dares.refused && !self.player_led()) else { return false };
+        let Some(gid) = self.world.group.as_ref().map(|g| g.id) else {
+            self.want_more_for(quest, r.need);
+            return false;
+        };
+        let map = self.world.world_id;
+        let bots = |aside: bool| {
+            let g = self.world.group.as_ref();
+            g.map_or(0, |g| {
+                let can = |id: u32| COORD.is_bot(gid, id) && !COORD.away(gid, id) && (aside || !COORD.aside(gid, id));
+                g.members.values().filter(|m| m.online && m.info.map_id == map && (aside || m.info.hp > 0) && can(m.info.object_id)).count()
+            })
+        };
+        if bots(true) < r.need {
+            self.want_more_for(quest, r.need);
+            return false;
+        }
+        if self.guide.is_some() || bots(false) < r.need {
+            return false;
+        }
+        if COORD.call_guards_meeting(gid, map, r.stage, r.need).is_none() {
+            return false;
+        }
+        self.group_plan.meet = GroupWait::default();
+        self.group_plan.guards = Some(Guards { map, spot: r.spot, since: Instant::now(), reached: false });
+        info!(quest, need = r.need, at = ?r.stage, guards = ?r.spot, distance = r.stage.distance(&self.world.position), "elite guards on the way: gathering before them");
+        true
+    }
+
+    /// Our party is too small for the guards before `quest`: off to the board with it, unless no party is
+    /// big enough.
+    fn want_more_for(&mut self, quest: u32, need: usize) {
+        if need < GROUP_SIZE {
+            self.group_plan.guards_quest = Some((quest, Instant::now()));
+        }
+    }
+
+    /// The quest behind guards we want more members for.
+    pub(super) fn guards_quest(&self) -> Option<u32> {
+        self.group_plan.guards_quest.filter(|(_, t)| t.elapsed() < GUARDS_WANT).map(|(q, _)| q)
+    }
+
+    /// Leading the group past elite guards, and near them.
+    fn at_guards(&self) -> bool {
+        self.group_plan.guards.is_some_and(|mut g| g.step(self.world.world_id, &self.world.position, Instant::now()) == Some(true))
+    }
+
+    /// Leading the group past elite guards: nobody walks on while a member is behind, down or hurt
+    /// (`wait_for_group` waits, for a limited time; after that the way is judged again with those left).
+    fn guards_tick(&mut self, s: &Session, gid: u32) -> Result<(), ClientError> {
+        let Some(mut g) = self.group_plan.guards else { return Ok(()) };
+        // (still gathering)
+        if COORD.meeting(gid).is_some() {
+            return Ok(());
+        }
+        let near = g.step(self.world.world_id, &self.world.position, Instant::now());
+        if near.is_none() || self.guide.is_some() {
+            debug!(reached = g.reached, "no longer leading the group past guards");
+            self.group_plan.guards = None;
+            return Ok(());
+        }
+        self.group_plan.guards = Some(g);
+        COORD.on_trip(gid, self.world.me);
+        if near != Some(true) || !matches!(&self.state, State::Moving { goal: Goal::Reach { .. }, .. }) {
+            return Ok(());
+        }
+        let here = self.world.position;
+        let map = self.world.world_id;
+        let behind = self.world.group.as_ref().is_some_and(|g| {
+            g.members
+                .values()
+                .filter(|m| m.online && m.info.map_id == map && !COORD.away(gid, m.info.object_id) && !COORD.aside(gid, m.info.object_id))
+                .any(|m| m.info.hp == 0 || m.hp_percent() < NO_HEALER_HP || m.info.position.distance(&here) > GROUP_SPREAD)
+        });
+        if !behind {
+            return Ok(());
+        }
+        // (waited long enough: with fewer of us the way is refused again, and we gather or leave it)
+        if self.group_plan.wait.gave_up.is_some_and(|t| t.elapsed() < WAIT_AGAIN) {
+            info!("the group didn't keep together at the guards: looking at the way again");
+            self.group_plan.guards = None;
+        } else {
+            debug!("at the guards, and not all of us together: stopping");
+        }
+        self.stop_moving(s)?;
+        self.state = State::Idle { until: Instant::now() };
+        Ok(())
     }
 
     /// On the way to where a flight for a quest of ours starts, or on that flight (not after a player,
@@ -3731,18 +3933,18 @@ impl Bot<'_> {
         let gid = self.world.group.as_ref().map(|g| g.id);
         if let Some(m) = gid.and_then(|g| COORD.meeting(g)).filter(|m| !player && m.map == self.world.world_id) {
             let distance = m.at.distance(&self.world.position);
-            if distance <= MEET_NEAR / 2.0 {
+            if distance <= if m.need.is_some() { GUARDS_MEET_NEAR } else { MEET_NEAR / 2.0 } {
                 return Ok(FollowerTurn::WithLeader);
             }
             debug!(distance, "to the group's meeting");
             self.group_plan.to_meeting = true;
             return self.walk_to_group(s, m.at, Goal::Rally);
         }
-        // (a player who took a flight transport: to where it lands, by the same transport)
-        let to = self
-            .leader_flight_end()
-            .filter(|_| player)
-            .unwrap_or(leader.position);
+        // (whoever took a flight transport: to where it lands, by the same transport)
+        if let Some((gid, guide)) = gid.zip(guide).filter(|_| !player) {
+            self.guide_took_flight(gid, guide);
+        }
+        let to = self.leader_flight_end().unwrap_or(leader.position);
         if to.distance(&self.world.position) > FOLLOW_DIST {
             debug!(
                 distance = to.distance(&self.world.position),
@@ -4278,6 +4480,7 @@ mod tests {
             end,
             seconds: 40.0,
             since: t0,
+            late: LEADER_FLIGHT_FOR,
         };
         assert_eq!(f.target(210020000, t0), Some(end));
         // while they fly, and while we walk to the NPC and fly after them
@@ -4285,6 +4488,26 @@ mod tests {
         assert_eq!(f.target(210020000, t0 + Duration::from_secs(161)), None);
         // we are on another map
         assert_eq!(f.target(220020000, t0), None);
+        // a bot, once landed, is followed itself
+        let bot = LeaderFlight { late: GUIDE_LANDS, ..f };
+        assert_eq!(bot.target(210020000, t0 + Duration::from_secs(44)), Some(end));
+        assert_eq!(bot.target(210020000, t0 + Duration::from_secs(45)), None);
+    }
+
+    /// Together from 120 m before the guards until 120 m past them, and never for ever.
+    #[test]
+    fn the_group_keeps_together_at_the_guards() {
+        let t0 = Instant::now();
+        let at = |x: f32| Position { x, y: 0.0, z: 0.0, heading: 0 };
+        let mut g = Guards { map: 5, spot: at(500.0), since: t0, reached: false };
+        assert_eq!(g.step(5, &at(0.0), t0), Some(false));
+        assert_eq!(g.step(5, &at(400.0), t0), Some(true));
+        assert_eq!(g.step(5, &at(480.0), t0), Some(true));
+        assert_eq!(g.step(5, &at(610.0), t0), Some(true));
+        assert_eq!(g.step(5, &at(630.0), t0), None);
+        let mut g = Guards { reached: false, ..g };
+        assert_eq!(g.step(6, &at(400.0), t0), None);
+        assert_eq!(g.step(5, &at(400.0), t0 + GUARDS_FOR), None);
     }
 
     fn rec(id: u32, message: &str, size: u8, min: u8, max: u8) -> Recruitment {

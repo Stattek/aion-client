@@ -12,6 +12,10 @@ What the numbers mean:
   called off), whatever the bot fought on the way. Counted from the log line that sets out, so
   a trip the bot dropped without a line still counts, at most ERRAND_MAX.
 - nearest member: only in logs from 2026-12-23 on ("nearest_m" in the death line).
+- quests by level: by the level the bot had at that moment (from the login and "experience" lines, so
+  a new level counts up to 5 minutes late); a bot that changed band counts in both. "picked" and
+  "accepted" are different quests per bot (picks: all the lines), "accepted" the first update with
+  status 3 and no progress yet, "handed in" every update with status 5.
 """
 import argparse
 import re
@@ -40,6 +44,20 @@ def read(path, limit):
     r = defaultdict(Counter)
     r["level"], r["class"], r["max_hp"], r["xp"] = {}, {}, {}, {}
     errand, t0, group = {}, None, {}
+    level, booked, last, seen = {}, {}, {}, set()
+
+    def once(n, what, quest):
+        if (n, what, quest) not in seen:
+            seen.add((n, what, quest))
+            r[what][level.get(n, 0) // 5 * 5] += 1
+
+    def spent(n, t):
+        """Books the bot's time up to `t` on the level it had."""
+        if n in level:
+            once(n, "band_bots", level[n] // 5)
+            r["band_secs"][level[n] // 5 * 5] += t - booked[n]
+        booked[n] = t
+
     with open(path, errors="replace") as f:
         for l in f:
             m = LINE.match(ANSI.sub("", l))
@@ -54,15 +72,31 @@ def read(path, limit):
                 r["warn"][re.sub(r"\d+", "#", re.sub(r'\w+=("[^"]*"|\S+)', "", s)).strip()[:70]] += 1
             if n is None:
                 continue
+            last[n] = t
             if x := re.match(r"character .*level=(\d+).*class=(\d+)", s):
+                spent(n, t)
+                level[n] = int(x[1])
                 r["level"].setdefault(n, int(x[1]))
                 r["class"][n] = int(x[2])
-            elif x := re.match(r"experience .*xp_gained=(\d+)", s):
-                r["xp"][n] = int(x[1])
+            elif x := re.match(r"experience level=(\d+) xp_gained=(\d+)", s):
+                spent(n, t)
+                level[n] = int(x[1])
+                r["xp"][n] = int(x[2])
             elif s.startswith("group leader="):
                 group[n] = "members=[]" not in s
-            elif s.startswith("quest update") and "status=5" in s:
-                r["quests"][n] += 1
+            elif s.startswith("quest update"):
+                if "status=5" in s:
+                    r["quests"][n] += 1
+                    r["handed in"][level.get(n, 0) // 5 * 5] += 1
+                elif "status=3 var0=0 vars=0" in s:
+                    once(n, "accepted", re.search(r"quest=(\d+)", s)[1])
+            elif s.startswith("fastest: ") and (x := re.match(r"fastest: (?:next|the campaign fell behind, it goes first) quest=(\d+)", s)):
+                once(n, "picked", x[1])
+                r["picks"][level.get(n, 0) // 5 * 5] += 1
+            elif s.startswith("stuck on a small piece of navmesh"):
+                r["ways"]["stuck on a small piece of navmesh"] += 1
+            elif s.startswith("a dangerous way") and "refused=true" in s and level.get(n, 0) >= 45:
+                r["ways"]["dangerous way refused at level 45+"] += 1
             elif "going to the broker" in s:
                 errand[n] = ("broker", t)
                 r["trips"]["broker"] += 1
@@ -87,6 +121,8 @@ def read(path, limit):
                     key = "no group" if alone else "none on the map" if d is None else "<=30 m" if d <= 30 else "31-100 m" if d <= 100 else ">100 m"
                     r["nearest"][key] += 1
                     r["attackers"][min(4, len(re.findall(r"template=", s)))] += 1
+    for n in level:
+        spent(n, last[n])
     return r
 
 
@@ -108,9 +144,13 @@ def main():
         print(f"deaths {sum(d.values())} (level 40+ {sum(d[n] for n in old)}), quests handed in {sum(q.values())} (level 40+ {sum(q[n] for n in old)}), XP {sum(xp.values()) / 1e6:.1f}M")
         zero = sorted(n for n in lv if not xp.get(n))
         print(f"no XP: {len(zero)} {' '.join(zero)}")
-        for k in ("where", "nearest", "attackers", "trips", "waits"):
+        for k in ("where", "nearest", "attackers", "trips", "waits", "ways"):
             if r[k]:
                 print(f"{k}: " + ", ".join(f"{x} {c}" for x, c in (sorted(r[k].items()) if k == "attackers" else r[k].most_common())))
+        print("quests by level:  bots  picked (picks)  accepted  handed in  per bot-hour")
+        for b in sorted(r["band_bots"]):
+            hours = r["band_secs"][b] / 3600
+            print(f"  {f'{b}-{b + 4}':14}{r['band_bots'][b]:6}{r['picked'][b]:8}{'(%d)' % r['picks'][b]:>8}{r['accepted'][b]:10}{r['handed in'][b]:11}{r['handed in'][b] / max(hours, 1 / 60):14.2f}")
         print("most deaths: " + ", ".join(f"{n} (level {lv.get(n)}, class {r['class'].get(n)}) {c}" for n, c in d.most_common(10)))
         print("warnings: " + "; ".join(f"{c}x {k}" for k, c in r["warn"].most_common(8)))
     if a.bots:

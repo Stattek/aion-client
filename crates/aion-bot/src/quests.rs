@@ -9,7 +9,7 @@
 //! quest (SM_QUEST_ACTION) or shows another page.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use aion_client::world::Dialog;
@@ -570,6 +570,57 @@ impl Judged {
     }
 }
 
+/// A walk that ends this near to a spawn spot went to it (metres).
+const AT_SPOT: f32 = 5.0;
+/// No way to a spot has to be found from two places at least this far apart (metres) before it counts as having none.
+const NO_WAY_APART: f32 = 200.0;
+/// Quests whose way ends this near to where another's was refused for its guards are behind the same ones (metres).
+const SAME_GUARDS: f32 = 60.0;
+
+/// Spawn spots that no path, leap or flight leads to from the main ground of their map. Shared by the bots of a race
+/// until the program ends, whatever else is forgotten when one of them is stuck (`Brain::forget_unreachable`):
+/// 3038's NPC 798200, in a crater nobody walks into, was set out for 22 times by 4 bots (2026-12-31).
+#[derive(Debug, Default)]
+pub struct NoWays {
+    /// (Elyos, map, spot) and from where none was found first.
+    looked: Vec<(bool, u32, Position, Position)>,
+    spots: Vec<(bool, u32, Position)>,
+}
+
+pub type SharedNoWays = Arc<Mutex<NoWays>>;
+
+/// The one all bots of this process share.
+pub static NO_WAYS: LazyLock<SharedNoWays> = LazyLock::new(SharedNoWays::default);
+
+impl NoWays {
+    /// From where no way to `spot` was found first.
+    fn first_look(&self, elyos: bool, map: u32, spot: &Position) -> Option<Position> {
+        self.looked.iter().find(|(e, m, s, _)| (*e, *m) == (elyos, map) && s.distance(spot) < AT_SPOT).map(|(.., from)| *from)
+    }
+
+    /// No way to `spot` from `from`. Whether that settles it: none from somewhere else either.
+    fn note(&mut self, elyos: bool, map: u32, spot: Position, from: Position) -> bool {
+        match self.first_look(elyos, map, &spot) {
+            None => {
+                self.looked.push((elyos, map, spot, from));
+                false
+            }
+            Some(first) if first.distance_2d(&from) <= NO_WAY_APART => false,
+            Some(_) => {
+                // (another bot may have been as quick)
+                if !self.spots.iter().any(|(e, m, s)| (*e, *m) == (elyos, map) && s.distance(&spot) < 1.0) {
+                    self.spots.push((elyos, map, spot));
+                }
+                true
+            }
+        }
+    }
+}
+
+fn spot_position(s: &aion_data::quests::Spot) -> Position {
+    Position { x: s.x, y: s.y, z: s.z, heading: 0 }
+}
+
 /// Turns (2 s each) at an escort's end for the server to notice (it looks every second): after
 /// these nobody is following us, and the step's other ways are tried.
 const ESCORT_WAITS: u32 = 5;
@@ -704,9 +755,15 @@ pub struct Brain {
     /// Hunting spots that kept killing us, left alone for `SHELVE_LONG`, and the deaths at hunting spots.
     deadly_grind: Vec<(Position, Instant)>,
     grind_deaths: Vec<(Position, Instant)>,
-    /// `hold_for_group`: mission → members near us when its way was refused.
-    /// (since when: not before `GROUP_HOLD_MIN`, however many come by)
-    group_holds: HashMap<u32, (usize, Instant)>,
+    /// `hold_for_group`: quest → that many members near us aren't enough for its way, since when (not before
+    /// `GROUP_HOLD_MIN`, however many come by), and until when it is held (another reason may hold it longer).
+    group_holds: HashMap<u32, (usize, Instant, Instant)>,
+    /// Spots no way leads to (`set_no_ways`: the process-wide ones), and those of our race as of `sync_no_ways`.
+    no_ways: SharedNoWays,
+    lost_spots: Vec<(u32, Position)>,
+    /// Quests not worth starting for them, and those left out as we stand: these, and started ones that can't go on.
+    dead_ends: HashSet<u32>,
+    closed: HashSet<u32>,
     /// Quests → when a walk to their monsters or objects last found no way (`failed`, "unreachable").
     no_way: HashMap<u32, Instant>,
     /// Quests shelved because we found no way to their NPCs, or none that is safe enough → our level then
@@ -851,6 +908,10 @@ impl Brain {
             group_holds: HashMap::new(),
             out_of_reach: HashMap::new(),
             no_way: HashMap::new(),
+            no_ways: SharedNoWays::default(),
+            lost_spots: Vec::new(),
+            dead_ends: HashSet::new(),
+            closed: HashSet::new(),
             level: 0,
             last_grind: None,
             under_geared: false,
@@ -921,6 +982,10 @@ impl Brain {
 
     pub fn set_ledger(&mut self, ledger: SharedLedger) {
         self.ledger = ledger;
+    }
+
+    pub fn set_no_ways(&mut self, no_ways: SharedNoWays) {
+        self.no_ways = no_ways;
     }
 
     /// The group we are in now (the bot keeps this current).
@@ -1600,7 +1665,7 @@ impl Brain {
 
     fn shelved(&self, quest: u32) -> bool {
         let now = Instant::now();
-        self.shelved.get(&quest).is_some_and(|until| now < *until) || self.on_hold(quest)
+        self.shelved.get(&quest).is_some_and(|until| now < *until) || self.on_hold(quest) || self.closed.contains(&quest)
     }
 
     pub fn shelve(&mut self, quest: u32, why: &str) {
@@ -1677,30 +1742,87 @@ impl Brain {
         q.script.kill_npcs.iter().any(|n| self.data.quests.spots(*n, world.world_id).any(near)).then_some((at, lure.radius))
     }
 
-    /// A mission whose way was refused as too dangerous, with `helpers` members near: not again before
-    /// there are more of them (`more_helpers`), or for `d`.
-    pub fn hold_for_group(&mut self, quest: u32, helpers: usize, d: Duration) {
+    /// A quest whose way was refused as too dangerous, with `helpers` members near: not again before there are
+    /// enough of them (`more_helpers`; `need`, or more than now where that isn't known), or for `d`.
+    pub fn hold_for_group(&mut self, quest: u32, helpers: usize, need: Option<usize>, d: Duration) {
         self.hold(quest, "the way there is too dangerous", d);
         self.out_of_reach.insert(quest, (self.level, GEAR_GIVE_UPS));
         // (one passing by ended the hold 21 s later, and alone again the way was refused again:
         // 549's 24051, 2026-12-25. As many as that weren't enough either)
-        let most = self.group_holds.get(&quest).map_or(helpers, |(n, _)| helpers.max(*n));
-        self.group_holds.insert(quest, (most, Instant::now()));
+        let too_few = match need {
+            Some(need) => need.saturating_sub(1).max(helpers),
+            None => self.group_holds.get(&quest).map_or(helpers, |(n, ..)| helpers.max(*n)),
+        };
+        let now = Instant::now();
+        let until = self.holds.get(&quest).copied().unwrap_or(now);
+        self.group_holds.insert(quest, (too_few, now, until));
     }
 
+    /// Enough of us near now for the ways of some held quests: those behind the same guards come back together.
     pub fn more_helpers(&mut self, helpers: usize) {
         let over: Vec<u32> = self
             .group_holds
             .iter()
-            .filter(|(q, (n, since))| helpers > *n && since.elapsed() >= GROUP_HOLD_MIN && self.holds.contains_key(*q))
+            .filter(|(q, (n, since, until))| helpers > *n && since.elapsed() >= GROUP_HOLD_MIN && self.holds.get(*q) == Some(until))
             .map(|(q, _)| *q)
             .collect();
         for quest in over {
             debug!(quest, name = self.name(quest), helpers, "more of us now: the dangerous way again");
-            self.group_holds.insert(quest, (helpers, Instant::now()));
+            let now = Instant::now();
+            self.group_holds.insert(quest, (helpers, now, now));
             self.out_of_reach.remove(&quest);
             self.holds.remove(&quest);
             self.shelved.remove(&quest);
+        }
+    }
+
+    /// The other quests whose next NPC or spot for us is where the way was refused for its guards (`to`, on `map`):
+    /// in progress, or offered here. One look at what we have and are offered, at a refusal only.
+    pub fn behind_guards(&mut self, world: &World, quest: u32, map: u32, to: Position) -> Vec<u32> {
+        if map != world.world_id {
+            return Vec::new();
+        }
+        let active: Vec<QuestEntry> = world
+            .quests
+            .values()
+            .filter(|q| in_progress(q) && q.quest_id != quest && !self.shelved(q.quest_id) && !self.held(world, q.quest_id))
+            .filter(|q| self.data.quests.get(q.quest_id).is_some_and(|t| self.wanted(t) && !self.outgrown(world, t)))
+            .copied()
+            .collect();
+        let mut out: Vec<u32> = Vec::new();
+        for q in active {
+            if self.active_task(world, &q).is_some_and(|task| self.leads_near(world, &task, &to)) {
+                out.push(q.quest_id);
+            }
+        }
+        for (_, _, id, npc) in self.offers(world, &|_: &QuestTemplate| false, &|_: &QuestTemplate| true) {
+            if id != quest && self.leads_near(world, &Task::Talk { quest: id, npc, accept: true }, &to) {
+                out.push(id);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Whether `task` takes us within `SAME_GUARDS` of `to`: for monsters and objects, only where all their spots are.
+    fn leads_near(&self, world: &World, task: &Task, to: &Position) -> bool {
+        let near = |p: &Position| p.distance(to) <= SAME_GUARDS;
+        let npc_near = |npc: u32| match self.locate(world, npc) {
+            Some(Location::Visible { position, .. } | Location::Spot(position)) => near(&position),
+            // (the teleporter or portal on the way)
+            Some(Location::Travel { npc, .. }) => self.locate(world, npc).and_then(|l| l.position()).is_some_and(|p| near(&p)),
+            None => false,
+        };
+        match task {
+            Task::Talk { npc, .. } | Task::Approach { npc, .. } | Task::Travel { npc, .. } => npc_near(*npc),
+            Task::Kill { npcs, .. } | Task::Use { npcs, .. } | Task::Gather { npcs, .. } | Task::Buy { npcs, .. } => {
+                let mut spots = npcs.iter().flat_map(|&n| self.data.quests.spots(n, world.world_id)).map(spot_position).peekable();
+                spots.peek().is_some() && spots.all(|p| near(&p))
+            }
+            Task::Visit { at, .. } => near(at),
+            Task::Escort { to: end, .. } => near(end),
+            _ => false,
         }
     }
 
@@ -2196,8 +2318,136 @@ impl Brain {
         wanted.or_else(|| private(task).filter(here).map(|t| t.id))
     }
 
+    /// The spawn spot `task` took us to, when the walk went to `to`.
+    fn spot_of(&self, world: &World, task: &Task, to: &Position) -> Option<Position> {
+        let npcs = match task {
+            Task::Talk { npc, .. } | Task::Approach { npc, .. } => std::slice::from_ref(npc),
+            Task::Kill { npcs, .. } | Task::Use { npcs, .. } | Task::Gather { npcs, .. } | Task::Buy { npcs, .. } => npcs.as_slice(),
+            _ => return None,
+        };
+        npcs.iter().flat_map(|&n| self.data.quests.spots(n, world.world_id)).map(spot_position).find(|p| p.distance(to) < AT_SPOT)
+    }
+
+    /// Whether finding no way from `from` to `to`, where `task` took us, tells us anything new (`no_way_from`).
+    pub fn no_way_is_news(&self, world: &World, task: &Task, from: Position, to: Position) -> bool {
+        let Some(spot) = self.spot_of(world, task, &to) else { return false };
+        let first = self.no_ways.lock().unwrap().first_look(self.elyos(), world.world_id, &spot);
+        !self.no_way_to(world.world_id, &spot) && first.is_none_or(|f| f.distance_2d(&from) > NO_WAY_APART)
+    }
+
+    /// No path, leap or flight leads from `from`, on the main ground of this map, to `to`, where `task` took us. Found
+    /// from two places far apart, the spot is left out for good, and so are the quests that can't do without it.
+    pub fn no_way_from(&mut self, world: &World, task: &Task, from: Position, to: Position) {
+        let Some(spot) = self.spot_of(world, task, &to) else { return };
+        let (quest, map) = (task.quest(), world.world_id);
+        let settled = self.no_ways.lock().unwrap().note(self.elyos(), map, spot, from);
+        if !settled {
+            debug!(quest, name = self.name(quest), ?from, ?spot, "no way there from the map's main ground: to be seen from elsewhere too");
+            return;
+        }
+        let before: HashSet<u32> = self.dead_ends.union(&self.closed).copied().collect();
+        self.sync_no_ways(world);
+        let mut quests: Vec<u32> = self.dead_ends.union(&self.closed).copied().filter(|q| !before.contains(q)).collect();
+        quests.sort_unstable();
+        info!(quest, name = self.name(quest), map, ?spot, left_out = ?quests, "no way there from the map's main ground: left out until the next start");
+    }
+
+    /// What all bots of our race found out about spots without a way, and what it means for our quests as they stand.
+    fn sync_no_ways(&mut self, world: &World) {
+        let elyos = self.elyos();
+        let lost: Vec<(u32, Position)> = {
+            let known = self.no_ways.lock().unwrap();
+            let ours = known.spots.iter().filter(|(e, ..)| *e == elyos);
+            // (they only get more)
+            if ours.clone().count() == self.lost_spots.len() { Vec::new() } else { ours.map(|(_, m, p)| (*m, *p)).collect() }
+        };
+        if !lost.is_empty() {
+            self.lost_spots = lost;
+            let data = self.data.clone();
+            self.dead_ends = data
+                .quests
+                .quests
+                .values()
+                .filter(|t| self.wanted(t) && !comes_first(t.id))
+                .filter(|t| self.all_lost(&starters(t)) || self.needs_lost(t, None))
+                .map(|t| t.id)
+                .collect();
+        }
+        if self.lost_spots.is_empty() {
+            return;
+        }
+        let under_way = |quest: u32| world.quest(quest).is_some_and(in_progress);
+        let mut closed: HashSet<u32> = self.dead_ends.iter().copied().filter(|q| !under_way(*q)).collect();
+        for q in world.quests.values().filter(|q| in_progress(q) && !comes_first(q.quest_id)) {
+            if self.data.quests.get(q.quest_id).is_some_and(|t| self.needs_lost(t, Some((world, q)))) {
+                closed.insert(q.quest_id);
+            }
+        }
+        self.closed = closed;
+    }
+
+    /// Whether `t` needs something no way leads to: whom to hand it in to, what to kill or who drops what to bring, and
+    /// under way (`now`) whoever its step is about.
+    fn needs_lost(&self, t: &QuestTemplate, now: Option<(&World, &QuestEntry)>) -> bool {
+        let s = &t.script;
+        let hand_in: Vec<u32> = s.reward_npcs.iter().chain(&s.end_npcs).copied().collect();
+        if self.all_lost(&hand_in) && !(t.can_report && t.reward_choices(self.reward_group) == 0) {
+            return true;
+        }
+        if now.is_some_and(|(_, q)| q.status == quest_status::REWARD) {
+            return false;
+        }
+        let to_kill = |k: &aion_data::QuestKill| now.is_none_or(|(_, q)| k.left(q.vars) > 0);
+        if t.kills.iter().any(|k| to_kill(k) && self.all_lost(&k.npc_ids)) {
+            return true;
+        }
+        let to_bring = |item: u32, count: u32| now.is_none_or(|(world, _)| world.item_count(item) < count as u64);
+        let droppers = |item: u32| -> Vec<u32> { t.drops.iter().filter(|d| d.item == item).map(|d| d.npc).collect() };
+        if t.collect.iter().any(|&(item, count)| to_bring(item, count) && self.all_lost(&droppers(item))) {
+            return true;
+        }
+        // (kills first: they may take the step past that NPC)
+        now.is_some_and(|(_, q)| {
+            let hinted: Vec<u32> = s.npc_vars.iter().filter(|(_, v)| v.iter().any(|&step| q.at_step(step))).map(|(n, _)| *n).collect();
+            !t.kills.iter().any(|k| k.counts_now(t.data_driven, q.var(0)) && k.left(q.vars) > 0) && self.all_lost(&hinted)
+        })
+    }
+
+    /// Whether no way leads to any spawn spot of any of `npcs`, on any map. (Not when we don't know where one is.)
+    fn all_lost(&self, npcs: &[u32]) -> bool {
+        !npcs.is_empty() && npcs.iter().all(|&n| self.npc_lost(n, None))
+    }
+
+    /// Whether no way leads to any of `npc`'s spawn spots, on `map` or anywhere.
+    fn npc_lost(&self, npc: u32, map: Option<u32>) -> bool {
+        if self.lost_spots.is_empty() {
+            return false;
+        }
+        let mut spots = self.data.quests.spawns.get(&npc).into_iter().flatten().filter(|s| map.is_none_or(|m| s.map_id == m)).peekable();
+        spots.peek().is_some() && spots.all(|s| self.no_way_to(s.map_id, &spot_position(s)))
+    }
+
+    /// Whether `p` is a spot no way leads to (`no_way_from`).
+    pub fn no_way_to(&self, map: u32, p: &Position) -> bool {
+        self.lost_spots.iter().any(|(m, s)| *m == map && s.distance(p) < AT_SPOT)
+    }
+
+    /// Up to `n` spawn spots from all over `map`.
+    pub fn spawns_across(&self, map: u32, n: usize) -> Vec<Position> {
+        let mut all: Vec<Position> = self.data.quests.spawns.values().flatten().filter(|s| s.map_id == map).map(spot_position).collect();
+        all.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)).then(a.z.total_cmp(&b.z)));
+        let step = all.len().div_ceil(n.max(1)).max(1);
+        all.into_iter().step_by(step).collect()
+    }
+
+    /// Where teleports and portals put somebody down on `map`.
+    pub fn landings(&self, map: u32) -> Vec<Position> {
+        let t = &self.data.travel;
+        t.teleport_locations.values().chain(t.portal_locations.values()).filter(|p| p.map_id == map).map(|p| Position { x: p.x, y: p.y, z: p.z, heading: 0 }).collect()
+    }
+
     /// Out of reach was judged from a spot cut off from the rest of the map: forget unreachable
-    /// spots, NPCs given up on and shelved quests.
+    /// spots, NPCs given up on and shelved quests. (Not `no_ways`: those were judged from the main ground.)
     pub fn forget_unreachable(&mut self) {
         self.bad_spots.clear();
         self.no_way.clear();
@@ -2222,8 +2472,8 @@ impl Brain {
         self.data
             .quests
             .spots(npc, world.world_id)
-            .map(|s| Position { x: s.x, y: s.y, z: s.z, heading: 0 })
-            .filter(|p| !bad(p))
+            .map(spot_position)
+            .filter(|p| !bad(p) && !self.no_way_to(world.world_id, p))
             .min_by(|a, b| a.distance(&world.position).total_cmp(&b.distance(&world.position)))
     }
 
@@ -2271,7 +2521,8 @@ impl Brain {
 
     /// The visible NPC (or gatherable), its nearest spawn spot on this map, or the way to its map.
     pub fn locate(&self, world: &World, npc: u32) -> Option<Location> {
-        if let Some(n) = world.nearest_with_template(&[npc], 150.0, &|n| !n.dead) {
+        // (in sight, but no way there: 798200 down in its crater)
+        if let Some(n) = world.nearest_with_template(&[npc], 150.0, &|n| !n.dead && !self.no_way_to(world.world_id, &n.position)) {
             return Some(Location::Visible { object_id: n.info.object_id, position: n.position });
         }
         if let Some((&object_id, &(_, position))) =
@@ -2282,7 +2533,7 @@ impl Brain {
         if let Some(p) = self.spot_on_map(world, npc) {
             return Some(Location::Spot(p));
         }
-        let maps: Vec<u32> = self.data.quests.spawns.get(&npc).into_iter().flatten().map(|s| s.map_id).collect();
+        let maps: Vec<u32> = self.data.quests.spawns.get(&npc).into_iter().flatten().filter(|s| !self.no_way_to(s.map_id, &spot_position(s))).map(|s| s.map_id).collect();
         self.route(world, &maps).map(|(npc, hop)| Location::Travel { npc, hop })
     }
 
@@ -2309,6 +2560,7 @@ impl Brain {
     /// Picks the next thing to do: hand in finished quests, advance started ones (campaign
     /// first when both are wanted), else pick up an available quest on this map.
     pub fn next_task(&mut self, world: &World) -> Option<Task> {
+        self.sync_no_ways(world);
         let task = self.pick_task(world).or_else(|| self.leave_task(world));
         self.note_rare(world, task.as_ref());
         task
@@ -3161,7 +3413,7 @@ impl Brain {
                 continue;
             }
             let tried = self.attempts.get(&id).map(|a| a.skip(world)).unwrap_or_default();
-            for &(npc, map) in p.starters.iter().filter(|(n, m)| *m != world.world_id && !tried.contains(n) && !self.not_offered.contains_key(&(id, *m))) {
+            for &(npc, map) in p.starters.iter().filter(|(n, m)| *m != world.world_id && !tried.contains(n) && !self.not_offered.contains_key(&(id, *m)) && !self.npc_lost(*n, Some(*m))) {
                 let Some(n) = *hops.entry(map).or_insert_with(|| self.hops_to(world, map)) else { continue };
                 found.push((Task::Talk { quest: id, npc, accept: true }, map, n));
             }
@@ -6519,14 +6771,14 @@ mod tests {
             b.holds.clear();
             b.shelved.clear();
         };
-        brain.hold_for_group(81, 1, SHELVE_LONG);
+        brain.hold_for_group(81, 1, None, SHELVE_LONG);
         again(&mut brain);
         assert_eq!(quest(&mut brain, &world), None);
-        brain.hold_for_group(81, 1, SHELVE_LONG);
+        brain.hold_for_group(81, 1, None, SHELVE_LONG);
         brain.group_holds.get_mut(&81).unwrap().1 -= GROUP_HOLD_MIN;
         brain.more_helpers(2);
         assert_eq!(quest(&mut brain, &world), Some(81));
-        brain.hold_for_group(81, 1, SHELVE_LONG);
+        brain.hold_for_group(81, 1, None, SHELVE_LONG);
         again(&mut brain);
         world.stats.level = 11;
         assert_eq!(quest(&mut brain, &world), Some(81));
@@ -7060,7 +7312,7 @@ mod tests {
     #[test]
     fn dangerous_missions_wait_for_the_group() {
         let (mut brain, _) = leveling();
-        brain.hold_for_group(60, 1, SHELVE_LONG);
+        brain.hold_for_group(60, 1, None, SHELVE_LONG);
         let later = |b: &mut Brain| b.group_holds.get_mut(&60).unwrap().1 -= GROUP_HOLD_MIN;
         // somebody passing by just then
         brain.more_helpers(2);
@@ -7071,12 +7323,122 @@ mod tests {
         brain.more_helpers(2);
         assert!(!brain.shelved(60));
         // two weren't enough: refused again, it takes three
-        brain.hold_for_group(60, 0, SHELVE_LONG);
+        brain.hold_for_group(60, 0, None, SHELVE_LONG);
         later(&mut brain);
         brain.more_helpers(2);
         assert!(brain.shelved(60));
         brain.more_helpers(3);
         assert!(!brain.shelved(60));
+    }
+
+    /// Quests behind the same guards are held together, and come back together once enough of us are near.
+    #[test]
+    fn quests_behind_the_same_guards_wait_together() {
+        let p = |x, y| Position { x, y, z: 0.0, heading: 0 };
+        let (mut brain, mut world) = leveling();
+        // 50's NPC is at 10, 60's at 50, 51's at 300; 52's monsters are around (100, 100)
+        assert_eq!(brain.behind_guards(&world, 50, 1, p(10.0, 0.0)), [60]);
+        assert_eq!(brain.behind_guards(&world, 50, 2, p(10.0, 0.0)), [0u32; 0], "another map");
+        assert_eq!(brain.behind_guards(&world, 51, 1, p(300.0, 0.0)), [0u32; 0]);
+        world.quests.insert(52, started(52));
+        assert_eq!(brain.behind_guards(&world, 51, 1, p(100.0, 100.0)), [52]);
+        // (some of them stand farther off: there are others to hunt)
+        assert_eq!(brain.behind_guards(&world, 51, 1, p(100.0, 159.5)), [0u32; 0]);
+
+        for quest in [50, 60] {
+            brain.hold_for_group(quest, 1, Some(4), SHELVE_LONG);
+        }
+        assert_eq!(brain.behind_guards(&world, 51, 1, p(10.0, 0.0)), [0u32; 0], "held already");
+        for quest in [50, 60] {
+            brain.group_holds.get_mut(&quest).unwrap().1 -= GROUP_HOLD_MIN;
+        }
+        brain.more_helpers(3);
+        assert!(brain.shelved(50) && brain.shelved(60), "more than last time, but too few");
+        brain.more_helpers(4);
+        assert!(!brain.shelved(50) && !brain.shelved(60));
+        // enough by the count and refused all the same: one more
+        brain.hold_for_group(50, 4, Some(4), SHELVE_LONG);
+        brain.group_holds.get_mut(&50).unwrap().1 -= GROUP_HOLD_MIN;
+        brain.more_helpers(4);
+        assert!(brain.shelved(50));
+        // held longer for something else meanwhile: that hold stays
+        brain.hold(50, "keeps killing us", SHELVE_LONG * 2);
+        brain.more_helpers(5);
+        assert!(brain.shelved(50));
+    }
+
+    /// An NPC no way leads to from two places far apart: its quests are out, for all bots of the race and also after
+    /// "stuck".
+    #[test]
+    fn quests_without_a_way_stay_out() {
+        let p = |x, y| Position { x, y, z: 0.0, heading: 0 };
+        let (mut brain, world) = leveling_with(|data| data.quests.quests.get_mut(&52).unwrap().script.end_npcs = vec![530]);
+        let talk = |quest, npc| Task::Talk { quest, npc, accept: true };
+        let at = p(300.0, 0.0);
+        assert!(!brain.no_way_is_news(&world, &talk(51, 510), p(0.0, 0.0), p(200.0, 0.0)), "not at its spot: a portal on the way");
+        assert!(brain.no_way_is_news(&world, &talk(51, 510), p(0.0, 0.0), at));
+        brain.no_way_from(&world, &talk(51, 510), p(0.0, 0.0), at);
+        assert!(!brain.shelved(51));
+        assert!(!brain.no_way_is_news(&world, &talk(51, 510), p(150.0, 0.0), at), "too near to the first place");
+        brain.no_way_from(&world, &talk(51, 510), p(150.0, 0.0), at);
+        assert!(!brain.shelved(51));
+        brain.no_way_from(&world, &talk(51, 510), p(0.0, 250.0), at);
+        assert!(brain.shelved(51) && !brain.shelved(50) && !brain.shelved(60));
+        assert_eq!(brain.locate(&world, 510), None);
+        brain.forget_unreachable();
+        brain.set_pace(SLOW);
+        assert_ne!(brain.next_task(&world).map(|t| t.quest()), Some(51));
+        assert!(brain.shelved(51));
+        // the next bot knows, one of the other race doesn't
+        for (race, out) in [(Race::Elyos, true), (Race::Asmodian, false)] {
+            let mut other = Brain::new(brain.data.clone(), QuestFocus::Fastest, race, 0);
+            other.set_no_ways(brain.no_ways.clone());
+            other.sync_no_ways(&world);
+            assert_eq!(other.shelved(51), out, "{race:?}");
+        }
+
+        // under way: 52 can't be handed in, though its monsters are in reach
+        let mut world = world;
+        world.quests.insert(52, started(52));
+        for from in [p(0.0, 0.0), p(0.0, 250.0)] {
+            brain.no_way_from(&world, &talk(52, 530), from, p(120.0, 0.0));
+        }
+        assert!(brain.shelved(52));
+    }
+
+    /// One of two spots without a way: the other one is gone to.
+    #[test]
+    fn an_npc_with_another_spot_is_not_out() {
+        let p = |x, y| Position { x, y, z: 0.0, heading: 0 };
+        let (mut brain, world) =
+            leveling_with(|data| data.quests.spawns.get_mut(&510).unwrap().push(aion_data::Spot { map_id: 1, x: 300.0, y: 300.0, z: 0.0 }));
+        for from in [p(0.0, 0.0), p(0.0, 250.0)] {
+            brain.no_way_from(&world, &Task::Talk { quest: 51, npc: 510, accept: true }, from, p(300.0, 0.0));
+        }
+        assert!(brain.no_way_to(1, &p(300.0, 0.0)) && !brain.shelved(51));
+        assert_eq!(brain.locate(&world, 510), Some(Location::Spot(p(300.0, 300.0))));
+    }
+
+    /// Against the server data: 3038, in the log already (shared), with its NPC 798200 in a crater without a way in.
+    #[test]
+    fn the_doctor_in_the_crater_is_left_out() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let mut brain = Brain::new(data, QuestFocus::Fastest, Race::Elyos, 11);
+        let p = |x, y, z| Position { x, y, z, heading: 0 };
+        let mut world = World::new(1, 210060000, p(2231.0, 2264.6, 47.6));
+        world.stats.level = 47;
+        world.quests.insert(3038, started(3038));
+        let task = Task::Talk { quest: 3038, npc: 798200, accept: false };
+        let to = p(2707.04, 1655.61, 48.625);
+        brain.no_way_from(&world, &task, p(2231.0, 2264.6, 47.6), to);
+        assert!(!brain.shelved(3038));
+        brain.no_way_from(&world, &task, p(1396.1, 1559.9, 30.9), to);
+        assert!(brain.shelved(3038));
+        world.quests.clear();
+        brain.forget_unreachable();
+        brain.sync_no_ways(&world);
+        assert!(brain.shelved(3038) && !brain.shelved(3032));
     }
 
     #[test]

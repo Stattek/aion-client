@@ -566,6 +566,7 @@ async fn session(
             let mut brain = Brain::new(d.clone(), args.quests, character.race, character.class_id);
             brain.set_craft(args.craft.then(|| crafting::craft_of(index)));
             brain.set_ledger(crate::xp::LEDGER.clone());
+            brain.set_no_ways(crate::quests::NO_WAYS.clone());
             Some(brain)
         }
         _ => None,
@@ -1097,6 +1098,8 @@ struct Bot<'a> {
     forget_later: bool,
     no_way_there: bool,
     way_shut: Option<(u32, Position)>,
+    /// The last walk of this task found no way at all (`no_way_at_all`): from where, and to where.
+    no_way_at: Option<(Position, Position)>,
     /// The map the errand plans were made on.
     plans_map: u32,
     /// Alive again though `State::Dead`, since.
@@ -1224,6 +1227,7 @@ async fn play(
         forget_later: false,
         no_way_there: false,
         way_shut: None,
+        no_way_at: None,
         plans_map: 0,
         alive_since: None,
         solo_death_holds: HashMap::new(),
@@ -1433,7 +1437,7 @@ impl Bot<'_> {
             self.leader_took_flight(*sender, *path);
             return;
         }
-        self.took_flight();
+        self.took_flight(*path);
         let template = self.travel.as_ref().and_then(|t| t.data.travel.flypath(*path).cloned());
         info!(id = path, secs = template.as_ref().map(|t| t.seconds), "flight transport");
         // a sightseeing flight that ends where it began moves nothing on by itself, and the talk that started it
@@ -2607,6 +2611,60 @@ impl Bot<'_> {
         }
     }
 
+    /// Whether the walk from `from` to `to` that just found no path has no other way either: every search for a
+    /// flight, a leap and a straight last stretch was in vain. Not for who can't glide or take off yet, nor where
+    /// one flies everywhere: there is no main ground to judge from, and the next wings may reach further.
+    fn no_way_at_all(&self, from: Position, to: Position) -> bool {
+        if self.stuck() || !self.is_daeva() || self.world.flying || self.flies_everywhere() {
+            return false;
+        }
+        let (sky, now) = (self.sky_key(), Instant::now());
+        [Search::TakeOff, Search::Leap, Search::Stretch].into_iter().all(|what| self.air_plan.in_vain.has(what, sky, from, to, now))
+    }
+
+    /// `task`'s walk from `from` to `to` found no way at all: when `from` is on the map's main ground and nothing
+    /// that lands on this map gets there either, the spot counts as having none (`Brain::no_way_from`).
+    fn judge_no_way(&mut self, brain: &mut Brain, task: &Task, from: Position, to: Position) {
+        if !brain.no_way_is_news(&self.world, task, from, to) {
+            return;
+        }
+        let Some(nav) = self.nav_map() else { return };
+        // (our turn from the walk's searches; without it the next try says so again)
+        if !self.turn.ask() {
+            return;
+        }
+        let map = self.world.world_id;
+        let spawns = brain.spawns_across(map, MAIN_GROUND_LOOKS);
+        let mut landings = brain.landings(map);
+        landings.extend(self.travel.iter().flat_map(|t| t.flights_of_race(&self.world)).map(|f| f.end));
+        if searching("no way from the main ground", || on_main_ground(&nav, from, &spawns) && !leads_to(&nav, &landings, to)) {
+            brain.no_way_from(&self.world, task, from, to);
+        }
+    }
+
+    /// The way to `quest` was refused as too dangerous: it waits, and with it every other quest that starts or goes
+    /// on behind the same guards (2671, 2635, 2674 and 2676 all start at 802053, and were refused one by one).
+    /// Until enough of us are near (`Brain::more_helpers`), a mission for `MISSION_HOLD`, the others longer and longer.
+    fn hold_behind_guards(&mut self, brain: &mut Brain, quest: u32) {
+        let helpers = self.helpers_near(self.world.position);
+        let refusal = self.dares.refusal;
+        let others = refusal.map(|r| brain.behind_guards(&self.world, quest, r.map, r.to)).unwrap_or_default();
+        let need = refusal.map(|r| r.need);
+        if !others.is_empty() {
+            info!(quest, ?others, helpers, need, to = ?refusal.map(|r| r.to), "behind the same guards: these quests wait together");
+        }
+        for q in std::iter::once(quest).chain(others) {
+            let d = if brain.is_campaign(q) {
+                MISSION_HOLD
+            } else {
+                let n = self.way_refusals.entry(q).or_default();
+                *n += 1;
+                way_hold(*n)
+            };
+            brain.hold_for_group(q, helpers, need, d);
+        }
+    }
+
     /// Counts a path not found from `from`; on becoming stuck, the spots and quests given up as
     /// out of reach meanwhile get another chance (they were out of reach only from here).
     fn no_path_from(&mut self, from: Position) {
@@ -2667,7 +2725,7 @@ impl Bot<'_> {
     }
 
     fn move_to_at(&mut self, s: &Session, to: Position, stop_short: f32, goal: Goal, limit: Option<f32>) -> Result<(), ClientError> {
-        self.dares.refused = false;
+        self.dares.clear();
         // held: only a fight goes on (with what comes to us); anything else waits here until we are free
         if self.world.held() && !matches!(goal, Goal::Attack(_)) {
             self.stop_moving(s)?;
@@ -2689,6 +2747,8 @@ impl Bot<'_> {
             Some(nav) => {
                 let to = if matches!(goal, Goal::Follow | Goal::Rally) { self.off_the_lift(&nav, to) } else { to };
                 let mut raw = nav.find_path([from.x, from.y, from.z], [to.x, to.y, to.z]);
+                // (there is a way, though a shut door or a shield may be on it: `no_way_at_all`)
+                let mut walkable = raw.is_some();
                 // a straight walk onto (or off) a cut-off piece: only when no flight gets there
                 let mut stretch = None;
                 // around packs of aggressive monsters rather than through them
@@ -2712,7 +2772,9 @@ impl Bot<'_> {
                 // an NPC we only have to talk to: close enough is enough (a broker on a booth the
                 // navmesh doesn't reach was jumped at from 900 m away, ~600 times, 2026-11-22)
                 if raw.is_none() && goal.talks_to_npc() {
-                    if let Some(path) = within_reach(&nav, from, to, NPC_REACH).filter(|p| !self.route_blocked(from, p)) {
+                    let near = within_reach(&nav, from, to, NPC_REACH);
+                    walkable |= near.is_some();
+                    if let Some(path) = near.filter(|p| !self.route_blocked(from, p)) {
                         debug!(?goal, ?to, "no path to the NPC's spot: to the nearest point within reach");
                         raw = Some(path);
                     }
@@ -2983,8 +3045,11 @@ impl Bot<'_> {
                 let Some(corners) = corners else {
                     debug!(?goal, from = ?from, to = ?to, "no path");
                     Stats::inc(&self.stats.no_path);
-                    // (monsters and corpses out of reach don't say anything about where we stand)
-                    if goal.on_foot() {
+                    // (before this one counts: not while we are stuck ourselves)
+                    if !walkable && goal.detour_quest().is_some_and(|q| q != 0) && self.no_way_at_all(from, to) {
+                        self.no_way_at = Some((from, to));
+                    }
+                    if says_where_we_stand(&goal, nav.snap([to.x, to.y, to.z]).is_some()) {
                         self.no_path_from(from);
                     }
                     if goal.way_out() {
@@ -3835,9 +3900,10 @@ impl Bot<'_> {
     fn do_task(&mut self, s: &Session, brain: &mut Brain, task: Task) -> Result<bool, ClientError> {
         let now = Instant::now();
         // (only a walk of this task counts)
-        self.dares.refused = false;
+        self.dares.clear();
         self.no_way_there = false;
         self.way_shut = None;
+        self.no_way_at = None;
         self.visiting = None;
         if self.quest_task.as_ref() != Some(&task) {
             info!(quest = task.quest(), name = brain.name(task.quest()), ?task, "quest task");
@@ -4224,6 +4290,7 @@ impl Bot<'_> {
         npcs.iter()
             .flat_map(|&n| brain.data().quests.spots(n, self.world.world_id))
             .map(|s| Position { x: s.x, y: s.y, z: s.z, heading: 0 })
+            .filter(|p| !brain.no_way_to(self.world.world_id, p))
             .filter(|p| p.distance_2d(&me) > 10.0 && !self.visited_spots.iter().any(|(v, _)| v.distance_2d(p) < 15.0))
             .map(|p| (much(&p), p))
             .min_by(|a, b| a.0.cmp(&b.0).then(a.1.distance(&me).total_cmp(&b.1.distance(&me))))
@@ -5384,7 +5451,7 @@ impl Bot<'_> {
                     let Some(task) = brain.next_task(&self.world) else { break };
                     tasks += 1;
                     let quest = task.quest();
-                    let r = self.do_task(s, &mut brain, task);
+                    let r = self.do_task(s, &mut brain, task.clone());
                     if std::mem::take(&mut self.forget_later) {
                         brain.forget_unreachable();
                     }
@@ -5392,18 +5459,22 @@ impl Bot<'_> {
                         brain.spot_unreachable(&self.world, via, at);
                     }
                     let no_way = std::mem::take(&mut self.no_way_there);
+                    if let (Ok(false), Some((from, to))) = (&r, self.no_way_at.take()) {
+                        self.judge_no_way(&mut brain, &task, from, to);
+                    }
                     match r {
                         Ok(true) => {
                             started = true;
                             break;
                         }
-                        // (no failure: again later, or when somebody comes along)
-                        // (a mission: when more of the group are with us)
-                        Ok(false) if self.dares.refused && brain.is_campaign(quest) => brain.hold_for_group(quest, self.helpers_near(self.world.position), MISSION_HOLD),
+                        // (no failure: the group gathers before the guards, or again later, or when enough of us are near)
                         Ok(false) if self.dares.refused && quest != 0 => {
-                            let n = self.way_refusals.entry(quest).or_default();
-                            *n += 1;
-                            brain.hold(quest, "the way there is too dangerous", way_hold(*n));
+                            if self.gather_for_guards(quest) {
+                                self.state = State::Idle { until: Instant::now() + Duration::from_millis(500) };
+                                started = true;
+                                break;
+                            }
+                            self.hold_behind_guards(&mut brain, quest);
                         }
                         Ok(false) => brain.failed(quest, if no_way { crate::quests::UNREACHABLE } else { "no target" }),
                         Err(e) => {
@@ -5600,6 +5671,31 @@ fn within_reach(nav: &NavMap, from: Position, at: Position, reach: f32) -> Optio
         }
     }
     None
+}
+
+/// Spawn spots across a map that are tried for whether we stand on its main ground.
+const MAIN_GROUND_LOOKS: usize = 16;
+
+/// Whether `from` is on the main ground of its map: at least half of `spawns`, spots all over it, can be walked to.
+fn on_main_ground(nav: &NavMap, from: Position, spawns: &[Position]) -> bool {
+    let reached = spawns.iter().filter(|p| nav.find_path([from.x, from.y, from.z], [p.x, p.y, p.z]).is_some()).count();
+    !spawns.is_empty() && reached * 2 >= spawns.len()
+}
+
+/// Whether one can walk to `to` from one of `landings`, where flights, teleports and portals put us down.
+/// (Searched from `to`: on a small piece of navmesh that is over at once.)
+fn leads_to(nav: &NavMap, landings: &[Position], to: Position) -> bool {
+    // (off the navmesh: from the ground beside it)
+    let Some(start) = nav.snap([to.x, to.y, to.z]).or_else(|| stretch_points(nav, to).into_iter().next()) else { return false };
+    landings.iter().any(|p| nav.find_path(start, [p.x, p.y, p.z]).is_some())
+}
+
+/// Whether finding no path for `goal` says something about where we stand (`STUCK_AFTER`). Monsters and corpses out
+/// of reach don't, nor does somebody we follow who isn't on the navmesh (`there`) himself: 117 of 126 "stuck on a
+/// small piece of navmesh" were bots after a leader on a flight transport, and brought back the quests given up as
+/// out of reach (2026-12-31).
+fn says_where_we_stand(goal: &Goal, there: bool) -> bool {
+    goal.on_foot() && (there || !matches!(goal, Goal::Follow | Goal::Rally))
 }
 
 fn stretch_points(nav: &NavMap, at: Position) -> Vec<[f32; 3]> {
@@ -5937,6 +6033,40 @@ mod tests {
     fn dangerous_ways_wait_longer() {
         let mins = |n| way_hold(n).as_secs() / 60;
         assert_eq!([mins(1), mins(2), mins(3), mins(4), mins(5), mins(40)], [5, 10, 20, 40, 60, 60]);
+    }
+
+    /// A leader in mid-air, on a flight transport, doesn't make the ground we stand on a small piece.
+    #[test]
+    fn no_path_to_someone_in_the_air_is_not_stuck() {
+        let talk = Goal::Talk { object_id: 1, npc: 2, quest: 3 };
+        assert!(!says_where_we_stand(&Goal::Follow, false) && !says_where_we_stand(&Goal::Rally, false));
+        assert!(says_where_we_stand(&Goal::Follow, true) && says_where_we_stand(&Goal::Rally, true));
+        // an NPC off the navmesh does count, a monster never
+        assert!(says_where_we_stand(&talk, false) && says_where_we_stand(&Goal::Wander, false));
+        assert!(!says_where_we_stand(&Goal::Attack(1), true));
+    }
+
+    /// Theobomos: 798200 (3038) stands in a crater whose walls are too steep to walk. No way there from the land
+    /// around it or from a landing, and the crater isn't the map's main ground.
+    #[test]
+    fn a_crater_without_a_way_in() {
+        let navdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav");
+        let Ok(file) = aion_nav::NavFile::read(&aion_nav::NavFile::path(&navdir, 210060000)) else {
+            eprintln!("no nav/210060000.nav, skipping");
+            return;
+        };
+        let nav = NavMap::new(file);
+        nav.load_all();
+        let p = |x, y, z| Position { x, y, z, heading: 0 };
+        let (land, doctor) = (p(2542.9, 1590.9, 57.1), p(2707.04, 1655.61, 48.625));
+        // monsters around the crater, one in it
+        let spawns = [p(2636.0, 1882.95, 61.25), p(2669.28, 1629.96, 52.44), p(2673.8, 1512.95, 60.38), p(2854.66, 1437.5, 44.87)];
+        assert!(on_main_ground(&nav, land, &spawns) && !on_main_ground(&nav, doctor, &spawns));
+        assert!(!on_main_ground(&nav, land, &[]));
+        // (the flight to the town, and a made-up one into the crater)
+        let town = p(2234.9, 2284.5, 51.0);
+        assert!(!leads_to(&nav, &[town, land], doctor));
+        assert!(leads_to(&nav, &[town, p(2737.62, 1692.53, 53.43)], doctor));
     }
 
     #[test]

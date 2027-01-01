@@ -492,7 +492,8 @@ impl Bot<'_> {
         if let Some(map) = self.instance.first_target() {
             return Some((Some(map), map_name(map)));
         }
-        let (quest, instance) = brain.party_quest(&self.world)?;
+        // (or one behind elite guards, which takes more of us than we are)
+        let (quest, instance) = brain.party_quest(&self.world).or_else(|| self.guards_quest().map(|q| (q, None)))?;
         // (the quest's name without its `[Group]` tag)
         let quest_name = || brain.name(quest).rsplit(']').next().unwrap_or_default().trim().to_string();
         Some((instance, instance.map_or_else(quest_name, map_name)))

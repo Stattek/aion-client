@@ -1646,3 +1646,20 @@ Bot behaviour still to build, in order.
     Live checks: `putting on wings with more flight time` and a higher `max_fp` after it; `drinking a wind serum`, then `the wind serum gave flight time` (not `did nothing`); `only with wind serums`;
     nobody dying at the shell on the way to 1011 (near 2140,1925,2900).
     Open: a bot that has never flown counts with 9 m/s, so it may think 1011 too far until its first flight.
+
+77. **Level 45-48 quests.** Built, NOT live-tested. logs/aion-bots-20261231-180709.log (2 h): the 14 bots at 45-48 handed in 3 quests, the 55 at 35-39 handed in 135.
+    1. **A bot that takes a flight transport** is followed to its landing, as a player was already (`guide_took_flight`, `coord::Ride`; it says so itself, so it need not be in sight).
+       117 of 126 "stuck on a small piece of navmesh" were bots looking for a path to their driver in mid-air. Someone off the navmesh no longer counts for being stuck (`says_where_we_stand`).
+    2. **Elite guards only as a group** (the user). The ways to 14054 and to 2671, 2635, 2674 and 2676 pass two elites (6.8 to 7.6). The driver calls everybody to a quiet place 40 m before them
+       (`gather_for_guards`, `Coordinator::call_guards_meeting`) and waits up to 15 min for all who can come, at 85 % HP; the limits want 2 others at least (HP counts: 6.8 is 5.1 at 5,700 HP).
+       From 120 m before to 120 m past them it stops when one is behind, down or hurt (`guards_tick`). No more daring elites alone. Assisting and sharing quests were there already.
+       Too few in the party: the quest goes on the board (`party_goal`), and all quests behind the same guards wait together (`hold_behind_guards`) until enough are near.
+    3. **Spots without a way** (`NoWays`): no path, leap or flight, from two places 200 m apart on the main ground: left out until the next start, for all bots of the race. 3038's NPC stands in a
+       crater whose walls are too steep for the navmesh (48 degrees at the least; 45 is the limit). Whether the retail client gets up there wasn't checked.
+    4. `run_report.py`: quests picked, accepted and handed in by level.
+    Live checks: `elite guards on the way: gathering before them`, then `the meeting is over met=true` and no deaths there; 14054 moving on, 2671 accepted; few `stuck on a small piece of navmesh`;
+    `left out until the next start` only for 3038 and the like; `quests by level` at 45+; 24052, 14024 and 24014 (reset by the user) moving on.
+    Open:
+    - Two small parties that want the same guards don't merge; only single bots join one.
+    - Three bots against two elites at once is the least the limits allow: raise `need` if they die there.
+    - Time: at 45+ following, resting and fights on the way take most of it, quests of their own 3 to 9 %.
