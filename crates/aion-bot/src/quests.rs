@@ -179,6 +179,8 @@ const LEAVE_ALONE_MAX: Duration = Duration::from_secs(4 * 3600);
 const GRIND_REAL: f64 = 0.55;
 /// From this many quests in the log on, those far below our level are given up (`Brain::outgrown`).
 const LOG_TIDY: usize = 30;
+/// Quests this many levels below ours or more are given up however empty the log is (`Brain::old`; the user).
+const LOG_OLD: u8 = 10;
 /// Talks with the same NPC that end where one before ended: after this many the quest is left alone.
 const TALK_ROUNDS: u32 = 3;
 /// `fastest`: this many quests of each other map are rated, those with the most experience.
@@ -738,6 +740,11 @@ pub struct Brain {
     /// completed) that was worked out for (`note_needed`).
     needed: HashSet<u32>,
     needed_for: (u8, usize),
+    /// Quests that must never be given up for room, and what that was worked out for (`note_kept`).
+    kept: HashSet<u32>,
+    kept_for: (u8, usize),
+    /// `log_summary` was told.
+    log_told: bool,
     /// Repeatable quests worth doing (`repeats`).
     repeats: HashSet<u32>,
     /// Quest → the NPC we talk to for it, the states talks ended in, and how often one came again.
@@ -896,6 +903,9 @@ impl Brain {
             unreached_times: HashMap::new(),
             needed: HashSet::new(),
             needed_for: (0, usize::MAX),
+            kept: HashSet::new(),
+            kept_for: (0, usize::MAX),
+            log_told: false,
             repeats,
             talk_rounds: HashMap::new(),
             given_up: Vec::new(),
@@ -1631,8 +1641,10 @@ impl Brain {
     }
 
     /// Whether we would start `quest` if a group member shared it: one we do (`wanted`), fitting
-    /// our level (`LEVEL_FIT`), its prerequisites done, not done or active already, not shelved, not solo.
-    pub fn would_take(&self, world: &World, quest: u32) -> bool {
+    /// our level (`LEVEL_FIT`), its prerequisites done, not done or active already, not shelved, not solo. Into a log
+    /// of `LOG_TIDY` or more only what something needs or the group is at now (`driven`): shared ones kept 53
+    /// logs full, and pushed good quests out (2026-12-31).
+    pub fn would_take(&self, world: &World, quest: u32, driven: bool) -> bool {
         let Some(t) = self.data.quests.get(quest) else { return false };
         let level = world.stats.level.min(255) as u8;
         self.wanted(t)
@@ -1648,6 +1660,7 @@ impl Brain {
             && !self.lacks_party(world, quest)
             && !self.gathering_beyond_us(world, t)
             && Self::log_has_room(t, self.quests_in_log(world))
+            && (!t.counts_in_log() || driven || self.needed.contains(&quest) || self.quests_in_log(world) < LOG_TIDY)
     }
 
     /// Worth doing now at our level: Ascension, or a quest at most `LEVEL_FIT` levels below us.
@@ -1936,27 +1949,116 @@ impl Brain {
         self.log_full_at = None;
     }
 
-    /// A quest to give up so that others can start: only one we can give up that is in progress (a hand-in is
-    /// nearly done), and not one on the way to gear we need (`gear_task`). From `LOG_TIDY` on the ones we have
-    /// `outgrown`; where pickups stop (`log_has_room`) or the server says so, any: those first, then the
-    /// shelved ones, then the hopeless, then the lowest, and last what another quest needs. (Until 2026-12-26 at 39,
-    /// while pickups stopped at 38: nearly every bot sat at 38 with quests of 10 levels below for good.)
-    pub fn quest_to_drop(&self, world: &World) -> Option<u32> {
+    /// Works out `kept` anew after a level-up or a finished quest: what every mission still to do, every quest of
+    /// our level or higher, and every quest that opens a way (1636's portal) needs first, all the way back.
+    /// (`needed` is what we work on now, and looks no higher than our level.)
+    fn note_kept(&mut self, world: &World) {
+        let level = world.stats.level.min(255) as u8;
+        let key = (level, world.completed.len());
+        if self.kept_for == key {
+            return;
+        }
+        self.kept_for = key;
+        let quests = &self.data.quests;
+        let before = |t: &QuestTemplate| -> Vec<u32> {
+            let active = t.start_conditions.iter().flat_map(|c| &c.acquired);
+            t.requires.iter().chain(&t.script.pre_quests).chain(active).copied().filter(|q| !world.is_completed(*q)).collect()
+        };
+        let ours = |t: &QuestTemplate| (t.race == QuestRace::All || t.race == self.race) && (t.classes.is_empty() || t.classes.iter().any(|c| c == self.class_name));
+        let ahead = |t: &QuestTemplate| t.is_campaign() || tidied(t) && t.min_level.saturating_add(LEVEL_FIT) >= level && (t.max_level == 0 || level <= t.max_level);
+        let mut todo: Vec<u32> = quests.quests.values().filter(|t| !world.is_completed(t.id) && ours(t) && ahead(t)).flat_map(before).collect();
+        todo.extend(self.edges.values().flatten().flat_map(|e| &e.quest_reqs).map(|r| r.quest));
+        // (the ways within a map too, which are no `edges`: 1636's)
+        todo.extend(self.data.travel.portals.values().flatten().flat_map(|p| &p.quest_reqs).map(|r| r.quest));
+        todo.extend(self.data.travel.teleporters.values().flatten().filter_map(|l| l.required_quest));
+        todo.extend(self.flights.values().flatten().filter_map(|f| f.required_quest));
+        todo.extend(ASCENSION.iter().chain(&ABYSS_ENTRY));
+        let mut kept = HashSet::new();
+        while let Some(id) = todo.pop() {
+            if !world.is_completed(id) && kept.insert(id) {
+                todo.extend(quests.get(id).map(before).unwrap_or_default());
+            }
+        }
+        self.kept = kept;
+    }
+
+    /// Whether a quest is never given up for room, whatever its level: a mission, what something ahead of us needs
+    /// (`note_kept`), what leads to gear we need (`gear_task`) or opens a way we are after, and one that an item
+    /// started which we no longer have.
+    fn keeps(&self, world: &World, t: &QuestTemplate) -> bool {
+        t.is_campaign()
+            || t.cannot_giveup
+            || comes_first(t.id)
+            || self.kept.contains(&t.id)
+            || self.needed.contains(&t.id)
+            || self.campaign_prereqs.contains(&t.id)
+            // (`gear_steps` is only known once a task was looked for)
+            || self.gear_steps.contains(&t.id)
+            || self.under_geared && self.gear_ways.contains(&t.id)
+            || self.unlock.contains(&t.id)
+            || t.script.item_start && !t.script.use_items.iter().any(|i| !t.work_items.contains(i) && world.item_count(*i) > 0)
+    }
+
+    /// `LOG_OLD` levels or more below us, and nothing to keep.
+    fn old(&self, world: &World, t: &QuestTemplate) -> bool {
+        self.focus == QuestFocus::Fastest && tidied(t) && t.min_level > 0 && t.min_level as u32 + LOG_OLD as u32 <= world.stats.level as u32 && !self.keeps(world, t)
+    }
+
+    /// A quest to give up, and why: only one that is in progress (a hand-in is nearly done), and never one of those
+    /// `keeps` names. `LOG_OLD` levels below us always, whether it counts for the log's limit or not (the user); from
+    /// `LOG_TIDY` on the ones we have `outgrown`; where pickups stop (`log_has_room`) also the shelved and the
+    /// hopeless; and any, the lowest first, only when the next one would fill the log or the server says it is
+    /// full. (On 2026-12-31 339 of 440 given up still fitted our level: thrown out at 38 for the next shared one.)
+    pub fn quest_to_drop(&mut self, world: &World) -> Option<(u32, &'static str)> {
+        self.note_needed(world);
+        self.note_kept(world);
         let refused = self.log_full_at.is_some_and(|t| t.elapsed() < LOG_FULL_FRESH);
         let in_log = self.quests_in_log(world);
         let full = refused || in_log + QUEST_LOG_ROOM >= QUEST_LOG_LIMIT;
-        if !full && in_log < LOG_TIDY {
-            return None;
-        }
+        let tight = refused || in_log + 1 >= QUEST_LOG_LIMIT;
         let ledger = self.ledger.lock().unwrap();
         world
             .quests
             .values()
-            .filter(|q| q.status == quest_status::START && !comes_first(q.quest_id) && !self.gear_steps.contains(&q.quest_id))
-            .filter_map(|q| self.data.quests.get(q.quest_id).filter(|t| t.counts_in_log() && !t.cannot_giveup))
-            .filter(|t| full || self.outgrown(world, t))
-            .min_by_key(|t| (self.needed.contains(&t.id), !self.outgrown(world, t), !self.shelved(t.id), self.fits(world, t.id), !ledger.hopeless(t.id), t.min_level, t.id))
-            .map(|t| t.id)
+            .filter(|q| q.status == quest_status::START)
+            .filter_map(|q| self.data.quests.get(q.quest_id))
+            .filter(|t| !self.keeps(world, t))
+            .filter_map(|t| {
+                // (none but those that count make room for others)
+                let why = if self.old(world, t) {
+                    (!full || t.counts_in_log()).then_some((0, "far below our level"))
+                } else if !t.counts_in_log() {
+                    None
+                } else if self.outgrown(world, t) {
+                    (full || in_log >= LOG_TIDY).then_some((1, "below our level"))
+                } else if self.shelved(t.id) || ledger.hopeless(t.id) {
+                    full.then_some((2, "the log is full, and it gets nowhere"))
+                } else {
+                    tight.then_some((3, "the log is full"))
+                };
+                why.map(|(rank, why)| ((rank, !self.shelved(t.id), !ledger.hopeless(t.id), t.min_level, t.id), why))
+            })
+            .min_by_key(|(key, _)| *key)
+            .map(|(key, why)| (key.4, why))
+    }
+
+    /// Once, when we have our quests: how many are in progress, how many count for the limit, how many are `LOG_OLD`
+    /// levels or more below us, and how many of those are kept.
+    pub fn log_summary(&mut self, world: &World) -> Option<(usize, usize, usize, usize)> {
+        if self.log_told || world.quests.is_empty() || world.stats.level == 0 {
+            return None;
+        }
+        self.log_told = true;
+        self.note_needed(world);
+        self.note_kept(world);
+        let active: Vec<&QuestTemplate> = world.quests.values().filter(|q| in_progress(q)).filter_map(|q| self.data.quests.get(q.quest_id)).collect();
+        let below = active.iter().filter(|t| t.min_level as u32 + LOG_OLD as u32 <= world.stats.level as u32);
+        Some((active.len(), self.quests_in_log(world), below.clone().count(), below.filter(|t| self.keeps(world, t)).count()))
+    }
+
+    /// The level of a quest (its lowest).
+    pub fn quest_level(&self, quest: u32) -> u8 {
+        self.data.quests.get(quest).map_or(0, |t| t.min_level)
     }
 
     /// A started quest of the server's `ReportToMany` past its last step: nobody has anything for it any
@@ -3973,6 +4075,12 @@ fn startable(data: &GameData, world: &World, t: &QuestTemplate) -> bool {
     t.start_conditions_met(|q| start_progress(data, world, q))
 }
 
+/// Quests the log is cleared of: story and side quests and those for coins. Work orders, faction dailies and events
+/// have their own rules.
+fn tidied(t: &QuestTemplate) -> bool {
+    (t.is_side() || t.category == "COIN_QUEST") && !t.crafting && !t.faction
+}
+
 fn in_progress(q: &QuestEntry) -> bool {
     matches!(q.status, quest_status::START | quest_status::REWARD)
 }
@@ -4921,7 +5029,7 @@ mod tests {
         let mut brain = Brain::new(Arc::new(data), QuestFocus::All, Race::Elyos, 0);
         let mut world = World::new(1, 1, Position::default());
         world.stats.level = 20;
-        assert!(!brain.would_take(&world, 50));
+        assert!(!brain.would_take(&world, 50, false));
         world.quests.insert(50, QuestEntry { quest_id: 50, status: quest_status::START, vars: 0 });
         assert_eq!(brain.next_task(&world), None);
         assert!(brain.shelved(50));
@@ -4930,7 +5038,7 @@ mod tests {
         brain.shelved.clear();
         assert_eq!(brain.next_task(&world), Some(Task::Gather { quest: 50, npcs: vec![400453] }));
         world.quests.remove(&50);
-        assert!(brain.would_take(&world, 50));
+        assert!(brain.would_take(&world, 50, false));
 
         // at its last step: talk; past it: nothing to do, for a long while
         world.quests.insert(51, QuestEntry { quest_id: 51, status: quest_status::START, vars: 5 });
@@ -5106,13 +5214,13 @@ mod tests {
         }
         assert_eq!(brain.quests_in_log(&world), 37);
         assert!(Brain::log_has_room(&side, 37) && !Brain::log_has_room(&side, 38) && Brain::log_has_room(&mission, 39));
-        assert_eq!(brain.quest_to_drop(&world), None);
+        assert_eq!(brain.quest_to_drop(&world).map(|d| d.0), None);
         // the server says it's full: one goes, a shelved one first (1000 can't be given up)
         brain.log_full();
         brain.shelve(1020, "no target");
-        assert_eq!(brain.quest_to_drop(&world), Some(1020));
+        assert_eq!(brain.quest_to_drop(&world).map(|d| d.0), Some(1020));
         brain.made_room();
-        assert_eq!(brain.quest_to_drop(&world), None);
+        assert_eq!(brain.quest_to_drop(&world).map(|d| d.0), None);
         // 39 in the log: no mission could start, the lowest that may be given up goes
         for id in 1037..1039 {
             world.quests.insert(id, QuestEntry { quest_id: id, status: quest_status::START, vars: 0 });
@@ -5120,7 +5228,7 @@ mod tests {
         world.quests.remove(&1020);
         world.quests.insert(1039, QuestEntry { quest_id: 1039, status: quest_status::START, vars: 0 });
         assert_eq!(brain.quests_in_log(&world), 39);
-        assert_eq!(brain.quest_to_drop(&world), Some(1001));
+        assert_eq!(brain.quest_to_drop(&world).map(|d| d.0), Some(1001));
     }
 
     /// A hold outlasts quest progress, shelving doesn't (2947's var moves on a death or the
@@ -6011,7 +6119,7 @@ mod tests {
         assert_eq!(far(&brain, &world), Some((20, 2)));
         world.completed.insert(10, 1);
         assert_ne!(far(&brain, &world).map(|(q, _)| q), Some(20));
-        assert!(!brain.would_take(&world, 20));
+        assert!(!brain.would_take(&world, 20, false));
     }
 
     /// `world_quests` with quest 20 made a `[Group]` quest and quest 30 one in group instance 3
@@ -6094,13 +6202,13 @@ mod tests {
         brain.set_party(party(1, false));
         assert!(!brain.held(&world, 20) && brain.held(&world, 30) && !brain.held(&world, 10));
         assert_eq!(brain.party_quest(&world), None);
-        assert!(brain.would_take(&world, 20) && !brain.would_take(&world, 30));
+        assert!(brain.would_take(&world, 20, false) && !brain.would_take(&world, 30, false));
         // they do: alone, both wait and one is what we want a party for (the offered instance
         // quest before the open-world one); alliance quests are never taken
         brain.set_party(party(1, true));
         assert!(brain.held(&world, 20) && brain.held(&world, 30) && brain.held(&world, 10));
         assert_eq!(brain.party_quest(&world), Some((30, Some(3))));
-        assert!(!brain.would_take(&world, 20));
+        assert!(!brain.would_take(&world, 20, false));
         assert!(brain.next_task(&world).is_none(), "{:?}", brain.next_task(&world));
         // one in progress comes first
         world.quests.insert(20, QuestEntry { quest_id: 20, status: quest_status::START, vars: 0 });
@@ -6113,12 +6221,12 @@ mod tests {
         assert!(!brain.held(&world, 20) && !brain.held(&world, 30) && brain.held(&world, 10));
         assert_eq!(brain.party_quest(&world), None);
         assert!(matches!(brain.next_task(&world), Some(t) if t.quest() == 20));
-        assert!(brain.would_take(&world, 30));
+        assert!(brain.would_take(&world, 30, false));
         // in the party, but not with it: the open-world one waits, the instance one only when we are on our own
         brain.set_company(Company::Apart);
         assert!(brain.held(&world, 20) && !brain.held(&world, 30));
         brain.set_company(Company::OnOwn);
-        assert!(brain.held(&world, 20) && brain.held(&world, 30) && brain.would_take(&world, 30));
+        assert!(brain.held(&world, 20) && brain.held(&world, 30) && brain.would_take(&world, 30, false));
         brain.set_company(Company::Near);
         // the instance has a level range (11-12) and its door may have said no
         world.stats.level = 13;
@@ -6191,15 +6299,15 @@ mod tests {
     #[test]
     fn shared_quests_we_would_take() {
         let (brain, mut world) = world_quests();
-        assert!(brain.would_take(&world, 20));
+        assert!(brain.would_take(&world, 20, false));
         // 10 is 8 levels below us: outleveled
-        assert!(!brain.would_take(&world, 10));
+        assert!(!brain.would_take(&world, 10, false));
         // 40 needs 99 first; unknown quests never
-        assert!(!brain.would_take(&world, 40) && !brain.would_take(&world, 12345));
+        assert!(!brain.would_take(&world, 40, false) && !brain.would_take(&world, 12345, false));
         world.stats.level = 7;
-        assert!(!brain.would_take(&world, 20) && brain.would_take(&world, 10));
+        assert!(!brain.would_take(&world, 20, false) && brain.would_take(&world, 10, false));
         world.completed.insert(10, 1);
-        assert!(!brain.would_take(&world, 10));
+        assert!(!brain.would_take(&world, 10, false));
     }
 
     #[test]
@@ -7015,20 +7123,147 @@ mod tests {
         let add = |w: &mut World, ids: std::ops::Range<u32>| w.quests.extend(ids.map(|id| (id, started(id))));
         add(&mut world, 1011..1040);
         brain.note_needed(&world);
-        assert_eq!((brain.quests_in_log(&world), brain.quest_to_drop(&world)), (29, None));
+        assert_eq!((brain.quests_in_log(&world), brain.quest_to_drop(&world).map(|d| d.0)), (29, None));
         add(&mut world, 1010..1011);
-        assert_eq!(brain.quest_to_drop(&world), Some(1010));
+        assert_eq!(brain.quest_to_drop(&world).map(|d| d.0), Some(1010));
         // one that something needs goes last
         brain.needed.insert(1010);
-        assert_eq!(brain.quest_to_drop(&world), Some(1011));
-        // 38 quests that all fit
+        assert_eq!(brain.quest_to_drop(&world).map(|d| d.0), Some(1011));
+        // 38 quests that all fit: none goes, but for one that gets nowhere
         world.quests.clear();
         world.stats.level = 7;
         add(&mut world, 1002..1040);
         assert_eq!(brain.quests_in_log(&world), 38);
-        assert!(brain.quest_to_drop(&world).is_some());
+        assert_eq!(brain.quest_to_drop(&world), None);
+        brain.shelve(1030, "no target");
+        assert_eq!(brain.quest_to_drop(&world).map(|d| d.0), Some(1030));
         world.quests.remove(&1002);
         assert_eq!(brain.quest_to_drop(&world), None);
+    }
+
+    /// 10 levels below us: given up from an empty log too, whether they count or not; not a hand-in, a work order,
+    /// what a higher quest needs, nor what an item started that is gone.
+    #[test]
+    fn quests_far_below_us_go() {
+        let (mut brain, mut world) = leveling_with(|data| {
+            for (id, level, category) in [(3000, 10, "QUEST"), (3001, 11, "QUEST"), (3002, 10, "COIN_QUEST"), (3003, 10, "TASK"), (3004, 10, "MISSION"), (3005, 10, "QUEST"), (3006, 9, "QUEST"), (3007, 9, "QUEST"), (3008, 40, "QUEST")] {
+                let mut t = QuestTemplate::new(id);
+                (t.category, t.min_level) = (category.into(), level);
+                data.quests.quests.insert(id, t);
+            }
+            data.quests.quests.get_mut(&3005).unwrap().script.item_start = true;
+            data.quests.quests.get_mut(&3005).unwrap().script.use_items = vec![77];
+            // 3006 before 3007 before 3008, of level 40
+            data.quests.quests.get_mut(&3007).unwrap().requires = vec![3006];
+            data.quests.quests.get_mut(&3008).unwrap().requires = vec![3007];
+        });
+        world.stats.level = 20;
+        world.quests.clear();
+        let gone = |brain: &mut Brain, w: &mut World| {
+            let mut out = Vec::new();
+            while let Some((id, why)) = brain.quest_to_drop(w) {
+                assert_eq!(why, "far below our level");
+                w.quests.remove(&id);
+                out.push(id);
+            }
+            out
+        };
+        let fill = |w: &mut World| w.quests.extend((3000..3008).map(|id| (id, started(id))));
+        fill(&mut world);
+        assert_eq!(gone(&mut brain, &mut world), vec![3000, 3002]);
+        // under-geared, from the first moment on: what may lead to gear stays
+        fill(&mut world);
+        brain.under_geared = true;
+        brain.gear_ways.insert(3000);
+        assert_eq!(gone(&mut brain, &mut world), vec![3002]);
+        brain.under_geared = false;
+        // the item is in the bag again; 3008 is done
+        fill(&mut world);
+        world.inventory.insert(7, (77, 1));
+        world.completed.insert(3008, 1);
+        world.quests.insert(3000, QuestEntry { status: quest_status::REWARD, ..started(3000) });
+        assert_eq!(gone(&mut brain, &mut world), vec![3006, 3007, 3002, 3005]);
+    }
+
+    /// A shared quest goes into a log of 30 only when the group is at it or something needs it.
+    #[test]
+    fn shared_quests_leave_room() {
+        let (mut brain, mut world) = world_quests();
+        {
+            let data = &mut Arc::get_mut(&mut brain.data).expect("only the brain holds the data").quests;
+            for id in 1000..1040 {
+                let mut t = QuestTemplate::new(id);
+                t.category = "QUEST".into();
+                data.quests.insert(id, t);
+            }
+            data.quests.get_mut(&20).unwrap().category = "QUEST".into();
+        }
+        world.quests.extend((1000..1029).map(|id| (id, started(id))));
+        assert_eq!(brain.quests_in_log(&world), 29);
+        assert!(brain.would_take(&world, 20, false));
+        world.quests.insert(1029, started(1029));
+        assert!(!brain.would_take(&world, 20, false) && brain.would_take(&world, 20, true));
+        brain.needed.insert(20);
+        assert!(brain.would_take(&world, 20, false));
+        world.quests.extend((1030..1038).map(|id| (id, started(id))));
+        assert!(!brain.would_take(&world, 20, true));
+    }
+
+    /// The server's data, both races, levels 25 to 65, every quest in the log: no mission, no Abyss entry quest and
+    /// nothing that one of them, or a quest of our level or higher, needs first is ever given up.
+    #[test]
+    fn nothing_ahead_loses_its_way() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        for (race, ours, class) in [(Race::Elyos, QuestRace::Elyos, 1), (Race::Asmodian, QuestRace::Asmodians, 7)] {
+            let mut brain = Brain::new(data.clone(), QuestFocus::Fastest, race, class);
+            let own = |t: &&QuestTemplate| (t.race == QuestRace::All || t.race == ours) && (t.classes.is_empty() || t.classes.contains(&brain.class_name.to_string()));
+            let all: Vec<&QuestTemplate> = data.quests.quests.values().filter(own).collect();
+            for level in 25..=65u8 {
+                let mut world = World::new(1, 110010000, Position::default());
+                world.stats.level = level as _;
+                world.quests = all.iter().map(|t| (t.id, started(t.id))).collect();
+                // (worked out here in another way: from every quest forward to what it leads to)
+                let goal = |t: &QuestTemplate| t.is_campaign() || tidied(t) && t.min_level + LEVEL_FIT >= level && (t.max_level == 0 || level <= t.max_level);
+                let mut must: HashSet<u32> = all.iter().filter(|t| goal(t)).map(|t| t.id).collect();
+                loop {
+                    let n = must.len();
+                    for t in all.iter().filter(|t| must.contains(&t.id)).copied().collect::<Vec<_>>() {
+                        must.extend(t.requires.iter().chain(&t.script.pre_quests).chain(t.start_conditions.iter().flat_map(|c| &c.acquired)));
+                    }
+                    if must.len() == n {
+                        break;
+                    }
+                }
+                let fitting: HashSet<u32> = all.iter().filter(|t| goal(t) && !t.is_campaign()).map(|t| t.id).collect();
+                let needed_by_others: HashSet<u32> = all.iter().filter(|t| must.contains(&t.id)).flat_map(|t| t.requires.iter().chain(&t.script.pre_quests)).copied().collect();
+                let mut given_up = 0;
+                brain.quest_to_drop(&world);
+                for t in &all {
+                    let kept = brain.keeps(&world, t);
+                    given_up += brain.old(&world, t) as usize;
+                    assert!(kept || !(t.is_campaign() || comes_first(t.id) || needed_by_others.contains(&t.id)), "{ours:?} {level}: {} {}", t.id, t.name);
+                    assert!(!brain.old(&world, t) || !must.contains(&t.id) && !fitting.contains(&t.id), "{ours:?} {level}: {} {}", t.id, t.name);
+                }
+                for id in ABYSS_ENTRY.into_iter().chain(ASCENSION).chain([1636]) {
+                    if let Some(t) = all.iter().find(|t| t.id == id) {
+                        assert!(brain.keeps(&world, t), "{ours:?} {level}: {id}");
+                    }
+                }
+                // a full log with nothing done: what goes is never one of those
+                let mut left = 200;
+                while let Some((id, _)) = brain.quest_to_drop(&world).filter(|_| left > 0) {
+                    assert!(!needed_by_others.contains(&id) && !data.quests.get(id).unwrap().is_campaign(), "{ours:?} {level}: {id}");
+                    world.quests.remove(&id);
+                    left -= 1;
+                }
+                if level % 10 == 5 {
+                    let below = all.iter().filter(|t| tidied(t) && t.min_level + LOG_OLD <= level).count();
+                    eprintln!("{ours:?} {level}: {given_up} of {below} side quests {LOG_OLD}+ below may go");
+                    assert!(given_up * 2 > below);
+                }
+            }
+        }
     }
 
     /// Talks that end where they began (2989 without divine power).

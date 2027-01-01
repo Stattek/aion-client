@@ -1663,3 +1663,12 @@ Bot behaviour still to build, in order.
     - Two small parties that want the same guards don't merge; only single bots join one.
     - Three bots against two elites at once is the least the limits allow: raise `need` if they die there.
     - Time: at 45+ following, resting and fights on the way take most of it, quests of their own 3 to 9 %.
+78. **Old quests leave the log** (the user). Built, NOT live-tested. logs/aion-bots-20261231-180709.log (2 h): at least 53 of 107 logs at 37 or more of 40, 49 of them at level 35-39; 440 quests
+    given up, 339 of them less than 5 levels below the bot, 173 taken from a share in the same run: one out, the next share in.
+    1. **Never given up** (`Brain::keeps`, `note_kept`): missions, Ascension, the Abyss entry quests; what those, any quest of our level or higher, or a quest that opens a way (1636) needs first, all
+       the way back (`requires`, `pre_quests`, `acquired`); what leads to gear while under-geared; quests an item started that we no longer have; hand-ins.
+    2. **10 levels below us or more** (`LOG_OLD`): given up however empty the log is, coin quests and those that don't count for the limit too. Not work orders, faction dailies or events.
+       5 to 9 below: from 30 in the log on, as before. Ones that get nowhere: at 38. Any other: only at 39, or when the server says the log is full.
+    3. **Shared quests** only into a log of fewer than 30, but for what something needs and what the group's driver is at (`Coordinator::driven_quest`): those up to 38.
+    Tested on the server's data for both races, levels 25 to 65, with every quest in the log (`nothing_ahead_loses_its_way`).
+    Live checks: `quests in the log` (once per bot: `far_below`, `kept`), `giving a quest up to make room` with its `why`; `logs` and `given up` in `run_report.py`: few with "the log is full".

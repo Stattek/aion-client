@@ -93,6 +93,14 @@ def read(path, limit):
             elif s.startswith("fastest: ") and (x := re.match(r"fastest: (?:next|the campaign fell behind, it goes first) quest=(\d+)", s)):
                 once(n, "picked", x[1])
                 r["picks"][level.get(n, 0) // 5 * 5] += 1
+            elif x := re.match(r"(?:quest log full: )?giving a quest up to make room .*", s):
+                why = re.search(r'why="([^"]*)"', s)
+                r["given up"][why[1] if why else "the log is full (older build)"] += 1
+            elif x := re.match(r"quests in the log quests=(\d+) in_log=(\d+) far_below=(\d+) kept=(\d+)", s):
+                r["logs"]["bots"] += 1
+                r["logs"]["of 30 or more"] += int(x[2]) >= 30
+                r["logs"]["quests 10+ levels below"] += int(x[3])
+                r["logs"]["of these kept"] += int(x[4])
             elif s.startswith("stuck on a small piece of navmesh"):
                 r["ways"]["stuck on a small piece of navmesh"] += 1
             elif s.startswith("a dangerous way") and "refused=true" in s and level.get(n, 0) >= 45:
@@ -144,7 +152,7 @@ def main():
         print(f"deaths {sum(d.values())} (level 40+ {sum(d[n] for n in old)}), quests handed in {sum(q.values())} (level 40+ {sum(q[n] for n in old)}), XP {sum(xp.values()) / 1e6:.1f}M")
         zero = sorted(n for n in lv if not xp.get(n))
         print(f"no XP: {len(zero)} {' '.join(zero)}")
-        for k in ("where", "nearest", "attackers", "trips", "waits", "ways"):
+        for k in ("where", "nearest", "attackers", "trips", "waits", "ways", "logs", "given up"):
             if r[k]:
                 print(f"{k}: " + ", ".join(f"{x} {c}" for x, c in (sorted(r[k].items()) if k == "attackers" else r[k].most_common())))
         print("quests by level:  bots  picked (picks)  accepted  handed in  per bot-hour")

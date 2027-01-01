@@ -646,6 +646,14 @@ impl Coordinator {
         }
     }
 
+    /// The quest the group is at: its driver's.
+    pub fn driven_quest(&self, group: u32) -> Option<u32> {
+        let groups = self.groups.lock().unwrap();
+        let g = groups.get(&group)?;
+        let (driver, _) = g.driver?;
+        g.wants.get(&driver)?.0.as_ref().map(|w| w.quest)
+    }
+
     /// Whether `member` is one of our bots (it posts goals).
     pub fn is_bot(&self, group: u32, member: u32) -> bool {
         let groups = self.groups.lock().unwrap();

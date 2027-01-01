@@ -2034,11 +2034,12 @@ impl Bot<'_> {
                     .group
                     .as_ref()
                     .is_some_and(|g| g.members.contains_key(&sharer));
+                let driven = self.world.group.as_ref().and_then(|g| COORD.driven_quest(g.id)) == Some(quest);
                 let take = member
                     && self
                         .brain
                         .as_ref()
-                        .is_some_and(|b| b.would_take(&self.world, quest));
+                        .is_some_and(|b| b.would_take(&self.world, quest, driven));
                 let name = self
                     .brain
                     .as_ref()
@@ -2337,7 +2338,8 @@ impl Bot<'_> {
                 let started = |q: &&QuestEntry| q.status == aion_proto::game::sm::quest_status::START;
                 let active: HashSet<u32> = self.world.quests.values().filter(started).map(|q| q.quest_id).collect();
                 let mut takes = COORD.active_quests(g.members.values().filter_map(|m| m.info.name.as_deref()));
-                takes.retain(|q| !active.contains(q) && self.brain.as_ref().is_some_and(|b| b.would_take(&self.world, *q)));
+                let driven = COORD.driven_quest(g.id);
+                takes.retain(|q| !active.contains(q) && self.brain.as_ref().is_some_and(|b| b.would_take(&self.world, *q, driven == Some(*q))));
                 COORD.publish_quests(&self.group_plan.name, QuestView::new(active, takes));
                 self.group_plan.next_publish = now + QUEST_PUBLISH_EVERY;
             }

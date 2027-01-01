@@ -204,6 +204,8 @@ fn vars_went_back(before: u32, now: u32) -> bool {
 const MSG_QUEST_LOG_FULL: u32 = 1300622;
 /// A flight whose ends are this near to each other (metres) leads nowhere.
 const ROUND_TRIP: f32 = 30.0;
+/// No quest is given up before this long after the start: our gear, bag and finished quests must be known first.
+const LOG_DROP_FIRST: Duration = Duration::from_secs(30);
 /// Between two quests given up for room in the log.
 const LOG_DROP_EVERY: Duration = Duration::from_secs(5);
 /// A quest given up for room isn't picked up again for this long.
@@ -1233,7 +1235,7 @@ async fn play(
         solo_death_holds: HashMap::new(),
         summons: Default::default(),
         instance_run: None,
-        next_log_drop: Instant::now(),
+        next_log_drop: Instant::now() + LOG_DROP_FIRST,
         trap: escape::Trap::new(escape_now),
         siege: siege::SiegePlan::new(siege_now),
         kisk: Default::default(),
@@ -2510,7 +2512,7 @@ impl Bot<'_> {
         Ok(())
     }
 
-    /// With the quest log full (`Brain::quest_to_drop`), gives one quest up (CM_DELETE_QUEST), at
+    /// With an old quest in the log, or a full one (`Brain::quest_to_drop`), gives one up (CM_DELETE_QUEST), at
     /// most one every `LOG_DROP_EVERY` (the server's quest update comes in between).
     fn log_room_step(&mut self, s: &Session) -> Result<(), ClientError> {
         let now = Instant::now();
@@ -2524,8 +2526,11 @@ impl Bot<'_> {
             self.next_log_drop = now + LOG_DROP_EVERY;
             return Ok(());
         }
-        let Some(quest) = b.quest_to_drop(&self.world) else { return Ok(()) };
-        info!(quest, name = b.name(quest), in_log = b.quests_in_log(&self.world), "quest log full: giving a quest up to make room");
+        if let Some((quests, in_log, far_below, kept)) = b.log_summary(&self.world) {
+            info!(quests, in_log, far_below, kept, level = self.world.stats.level, "quests in the log");
+        }
+        let Some((quest, why)) = b.quest_to_drop(&self.world) else { return Ok(()) };
+        info!(quest, name = b.name(quest), quest_level = b.quest_level(quest), level = self.world.stats.level, in_log = b.quests_in_log(&self.world), why, "giving a quest up to make room");
         b.hold(quest, "given up for room in the quest log", LOG_DROP_HOLD);
         b.made_room();
         s.send(cm::delete_quest(quest))?;
