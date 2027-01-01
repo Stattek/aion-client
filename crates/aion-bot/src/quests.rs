@@ -1679,6 +1679,8 @@ impl Brain {
                 && !self.held(world, t.id)
                 && !not_yet(t.id, 0, level)
                 && !self.gathering_beyond_us(world, t)
+                // (`starters` sees to that for the others: 30264's hand-in and 3058's second step)
+                && !t.script.talk_npcs.iter().chain(&t.script.end_npcs).any(|n| NO_WAY_TO.contains(n))
                 && Self::log_has_room(t, in_log)
                 && crate::audit::needs(&self.data, t, self.race).iter().all(|n| n.supported())
         };
@@ -7227,6 +7229,14 @@ mod tests {
         // 1607 (level 40) is above us; 2847 is for Asmodians
         world.inventory.extend([(8, (182201744, 1)), (9, (182205678, 1))]);
         assert_eq!(brain.quest_from_item(&world), Some((of, diary, 7)));
+        // 3058 and 30264 need somebody in Sanctum's upper hall
+        for (level, item, quest) in [(49, 182208041, 3058), (50, 182209802, 30264)] {
+            assert_eq!(data.items.quest_starts.get(&item), Some(&quest));
+            let mut w = World::new(1, 210060000, Position::default());
+            w.stats.level = level;
+            w.inventory.insert(7, (item, 1));
+            assert_eq!(brain.quest_from_item(&w), None, "{quest}");
+        }
         // far below us, too low, done, shelved
         for level in [37, 50] {
             world.stats.level = level;

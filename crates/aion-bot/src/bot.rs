@@ -829,7 +829,8 @@ enum State {
     Dead { since: Instant, revive_sent: Option<Instant>, res_taken: Option<Instant> },
     Talking(TalkRun),
     /// Waiting for a quest object's use bar; done early when the quest or the inventory changes.
-    Using { quest: u32, until: Instant, items: u64 },
+    /// `starts`: an item that offers its quest (`item_quest_step`): done with the quest or the time only.
+    Using { quest: u32, until: Instant, items: u64, starts: bool },
     /// On a flight transport (SM_EMOTION START_FLYTELEPORT): CM_MOVE_IN_AIR along the path every
     /// second, then the landing (CM_MOVE_IN_AIR at the end + CM_EMOTION LAND_FLYTELEPORT).
     Flying { id: u32, started: Instant, last_update: Instant, path: Option<FlyPath> },
@@ -2556,7 +2557,7 @@ impl Bot<'_> {
         self.next_item_quest = now + ITEM_QUEST_EVERY;
         self.stop_moving(s)?;
         s.send(cm::use_item(object_id))?;
-        self.state = State::Using { quest, until: now + Duration::from_secs(6), items: self.inventory_total() };
+        self.state = State::Using { quest, until: now + Duration::from_secs(6), items: self.inventory_total(), starts: true };
         Ok(true)
     }
 
@@ -3687,7 +3688,7 @@ impl Bot<'_> {
                             b.object_used(&self.world, quest, target, n.position);
                         }
                         let items = self.inventory_total();
-                        self.state = State::Using { quest, until: now + Duration::from_millis(ms as u64 + 1500), items };
+                        self.state = State::Using { quest, until: now + Duration::from_millis(ms as u64 + 1500), items, starts: false };
                     }
                     (State::Using { until, .. }, Some(ms)) => *until = now + Duration::from_millis(ms as u64 + 1500),
                     // portal use bar: the teleport follows
@@ -4131,7 +4132,7 @@ impl Bot<'_> {
                     return Ok(false);
                 };
                 s.send(cm::use_item(object_id))?;
-                self.state = State::Using { quest, until: now + Duration::from_secs(6), items: self.inventory_total() };
+                self.state = State::Using { quest, until: now + Duration::from_secs(6), items: self.inventory_total(), starts: false };
             }
             Task::EquipItem { quest, item } => {
                 brain.item_used(&self.world, quest, item);
@@ -4790,7 +4791,7 @@ impl Bot<'_> {
                             if let (Some(b), Some(n)) = (self.brain.as_mut(), self.world.npcs.get(&object_id)) {
                                 b.object_used(&self.world, quest, object_id, n.position);
                             }
-                            State::Using { quest, until: now + USE_WAIT, items: self.inventory_total() }
+                            State::Using { quest, until: now + USE_WAIT, items: self.inventory_total(), starts: false }
                         }
                         // (the driver of a party waits at an instance's door for its members)
                         Goal::Hop { object_id, hop, quest } => match self.rally(object_id, hop, quest) {
@@ -5083,14 +5084,15 @@ impl Bot<'_> {
                 let step = run.tick(status);
                 self.talk_step(s, step)?;
             }
-            State::Using { quest, until, items } => {
-                let (quest, until, items) = (*quest, *until, *items);
+            State::Using { quest, until, items, starts } => {
+                let (quest, until, items, starts) = (*quest, *until, *items, *starts);
                 // objects that spawn the quest's monster (2004's tombstone) work too
                 let monsters = self.brain.as_ref().map(|b| b.quest_monsters(quest)).unwrap_or_default();
                 let spawned = self.world.npcs.values().any(|n| {
                     monsters.contains(&n.info.template_id) && !n.dead && n.seen.elapsed() < Duration::from_secs(10) && n.position.distance(&self.world.position) < 25.0
                 });
-                if self.inventory_total() != items || spawned {
+                // (an item's question is still to come, whatever else spawns or is looted)
+                if !starts && (self.inventory_total() != items || spawned) {
                     self.state = State::Idle { until: now + Duration::from_millis(500) };
                 } else if now >= until {
                     if let Some(b) = self.brain.as_mut() {
@@ -6017,7 +6019,7 @@ fn page_after_bar(state: &State, d: &Dialog) -> bool {
 
 /// The question whether we take the quest of the item we are using: page 4, from no NPC.
 fn offered_by_item(state: &State, d: &Dialog) -> bool {
-    matches!(state, State::Using { quest, .. } if *quest == d.quest_id) && d.page == 4 && d.object_id == 0
+    matches!(state, State::Using { quest, starts: true, .. } if *quest == d.quest_id) && d.page == 4 && d.object_id == 0
 }
 
 /// Whether a monster `straight` m away is worth a walk of `walk` m: not one far round (behind a wall,
@@ -6554,12 +6556,14 @@ mod tests {
     #[test]
     fn a_page_after_the_use_bar() {
         let now = Instant::now();
-        let using = State::Using { quest: 1141, until: now, items: 0 };
+        let using = State::Using { quest: 1141, until: now, items: 0, starts: false };
         let page = |page, quest_id| Dialog { object_id: 5, page, quest_id };
         assert!(page_after_bar(&using, &page(1352, 1141)));
         assert!(!page_after_bar(&using, &page(0, 1141)) && !page_after_bar(&using, &page(1011, 0)));
         assert!(!page_after_bar(&State::Idle { until: now }, &page(1352, 1141)));
         // an item's own question comes from no NPC
+        assert!(!offered_by_item(&using, &Dialog { object_id: 0, page: 4, quest_id: 1141 }));
+        let using = State::Using { quest: 1141, until: now, items: 0, starts: true };
         let asks = |object_id, page, quest_id| offered_by_item(&using, &Dialog { object_id, page, quest_id });
         assert!(asks(0, 4, 1141) && !asks(5, 4, 1141) && !asks(0, 4, 1142) && !asks(0, 0, 1141));
         // and the talk presses that page's button
