@@ -3682,7 +3682,12 @@ impl Brain {
                     }
                     // no way to one of them from here, or not now (`stay`): that is no dead end (3076's
                     // giver in Theobomos, from the Abyss: shelved as a GM's case by 6 bots, 2027-01-01)
-                    if open(&s.start_npcs).iter().chain(&open(&s.end_npcs)).chain(&open(&s.talk_npcs)).any(|n| !talked.contains(n)) {
+                    // (one that stands nowhere but in an instance, or where no way leads, is not waited for)
+                    let comes = |n: &u32| {
+                        let spots = self.data.quests.spawns.get(n).into_iter().flatten();
+                        spots.into_iter().any(|p| (p.map_id == world.world_id || !self.data.travel.is_instance(p.map_id)) && !self.no_way_to(p.map_id, &spot_position(p)))
+                    };
+                    if open(&s.start_npcs).iter().chain(&open(&s.end_npcs)).chain(&open(&s.talk_npcs)).any(|n| !talked.contains(n) && comes(n)) {
                         return None;
                     }
                 }
@@ -5091,7 +5096,8 @@ mod tests {
         giver.category = "MISSION".into();
         giver.script.kind = "java".into();
         giver.script.start_npcs = vec![203669];
-        giver.script.talk_npcs = vec![203668, 203669];
+        // (203670 has no spawn: nobody to wait for)
+        giver.script.talk_npcs = vec![203668, 203669, 203670];
         giver.script.npc_vars = vec![(203668, vec![0, 1, 2])];
         giver.script.max_step = Some(2);
         data.quests.quests.insert(52, giver);

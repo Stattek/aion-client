@@ -1707,3 +1707,12 @@ Bot behaviour still to build, in order.
     fewer). Open: backing off from a fight that gets too big; all 21 Adma runs given up ran into the 45 min, with two wipes at most (watch whether gathering makes them slower).
     Live checks: `the daily sell limit` with `left`, once or twice a day per bot, and hardly any `sale over sold=false`; 3076 handed in to 798155; `a tough monster: waiting for the party` in Adma, attackers per death
     down (168 of 213 deaths had two or more, 111 three or more); `cast` lines with `unpulled` 0 for area skills.
+82. **From the review of 81.** Built, NOT live-tested.
+    1. **Selling** (`bags.rs`): one more offer per sale after the limit's message, not one a second without end (only where a server pays more than `SELL_PERCENT`); a sale refused for another reason
+       counts as failed and its worth is still left of the limit; at the limit gear is thrown away before rare stacks and those the broker takes; no potion trips while we lack the fare off a map.
+    2. **Pulls** (`pulls.rs`): who comes along is counted from where we fight from (`come_along`), not from the target, and loose neighbours out of range don't count; no wait for a crowd without a
+       member on our map; a friend hurt by a stranger doesn't start the fight; the key is the pack's without the friends, and a crowd left be is left be under all its keys.
+    3. **Quests past their last step** wait only for an NPC that stands somewhere we can get to, else they are shelved for a GM again.
+    4. **Cones and lanes** (`aion-client` `crowd.rs`): only who stands in them counts, not everyone around us.
+    Open: after a sale for the fare off a map, half of the kinah above 1,000 still goes on potions (`restock`), as before 81.
+    Live checks: `selling what still fits in the daily limit` at most once per `selling`; no `a tough monster: waiting` with `expected: 0` for ordinary monsters; `quest stuck past its last step` not for 3076.

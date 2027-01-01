@@ -971,6 +971,13 @@ impl Coordinator {
         }
     }
 
+    /// The party leaves `ids` be too, whatever pack they are called with.
+    pub fn skip_pulls(&self, group: u32, ids: &[u32]) {
+        let mut groups = self.groups.lock().unwrap();
+        let now = Instant::now();
+        groups.entry(group).or_default().pulls_skipped.extend(ids.iter().map(|&id| (id, now)));
+    }
+
     /// The group's run in instance `map` is over, and the way out is leaving the group.
     pub fn end_run(&self, group: u32, map: u32) {
         let mut groups = self.groups.lock().unwrap();
@@ -1511,6 +1518,9 @@ mod tests {
         assert!(c.call_pull(7, 300, 300, 2, at).is_none());
         assert!(c.call_pull(7, 301, 301, 2, at).is_some());
         assert!(c.call_pull_at(7, 300, 300, 2, at, Instant::now() + PULL_SKIPPED_FOR).is_some());
+        // the others of a crowd left be, under their own keys
+        c.skip_pulls(9, &[400, 401]);
+        assert!(c.call_pull(9, 401, 401, 1, at).is_none() && c.call_pull(9, 402, 402, 1, at).is_some());
     }
 
     fn heal(healer: u32, target: u32, hp: u32) -> HealAsk {

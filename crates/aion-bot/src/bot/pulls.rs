@@ -27,9 +27,10 @@
 //! A pack is one pull: the monster and the aggressive ones standing with it (`pack_of`) come
 //! together, so the toughest of them decides, and each tough one asks for one more member.
 //!
-//! A crowd of ordinary monsters that come together (`CROWD`: the target and the friends it calls,
-//! `aggro::friends_called`) is pulled like an elite from `CROWD_LEVEL` on: with the party gathered and
+//! A crowd of ordinary monsters that come together (`CROWD`: the target and who comes along where we fight
+//! it from, `aggro::come_along`) is pulled like an elite from `CROWD_LEVEL` on: with the party gathered and
 //! rested, a member for every two of them (2027-01-01: three or more attackers in half of the deaths).
+//! Without a member on our map it is an ordinary fight (`aggro::too_many_at` has a say before).
 //!
 //! Healers (priests, clerics, artists, bards) stay `HEALER_RANGE` back in a tough fight and keep their mana
 //! for heals below `HEALER_MANA` %. Waiting members sit (`rest`), and so do the others of the
@@ -45,7 +46,7 @@ use tracing::{debug, info, warn};
 use aion_client::World;
 use aion_proto::game::types::Position;
 
-use super::{Bot, Goal, State, PACK_RADIUS};
+use super::{aggro, Bot, Goal, State, PACK_RADIUS};
 use crate::coord::COORD;
 use crate::quests::{EASY_BELOW, PARTY_MIN};
 
@@ -184,9 +185,10 @@ pub(super) struct PartyNow {
     pub player_led: bool,
 }
 
-/// A crowd of ordinary monsters: how many elites it counts for; `None`: no crowd, or below `CROWD_LEVEL`.
-fn crowd_count(tough: Toughness, pack: usize, level: u8) -> Option<usize> {
-    (tough == Toughness::Normal && pack >= CROWD && level >= CROWD_LEVEL).then_some(pack / 2)
+/// A crowd of `coming` ordinary monsters: how many elites it counts for; `None`: no crowd, below `CROWD_LEVEL`, or
+/// nobody of our party (`members` on our map) to wait for.
+fn crowd_count(tough: Toughness, coming: usize, level: u8, members: usize) -> Option<usize> {
+    (tough == Toughness::Normal && coming >= CROWD && level >= CROWD_LEVEL && members > 0).then_some(coming / 2)
 }
 
 /// How long the party is waited for.
@@ -336,15 +338,25 @@ impl Bot<'_> {
     /// Asked by `engage` before a fight starts.
     pub(super) fn pull_gate(&mut self, id: u32, at: Position) -> Pull {
         let mut pack = pack_of(&self.world, id);
-        let friends = self.friends_called(id, &at);
-        pack.extend(friends.into_iter().filter(|f| !pack.contains(f)).collect::<Vec<_>>());
-        let (mut tough, mut count) = self.pack_toughness(&pack);
-        let in_party = self.world.group.is_some() && !self.player_led() && !self.siege_fighter(id);
-        if let Some(n) = crowd_count(tough, pack.len(), self.my_level()).filter(|_| in_party) {
-            (tough, count) = (Toughness::Elite, n);
-        }
+        // (of the pack alone: which friends hear us depends on where we stand, and changes as they walk)
         let key = pack.iter().copied().min().unwrap_or(id);
-        if tough == Toughness::Normal || pack.iter().any(|&m| self.fight_is_on(m)) {
+        // (nor is a friend in a fight of its own, with a stranger say, this pack's fight)
+        let fight_on = pack.iter().any(|&m| self.fight_is_on(m));
+        let party = self.party_now();
+        let (mut tough, mut count) = (Toughness::Normal, 0);
+        if !fight_on {
+            let engage = self.engage_range_for(id);
+            let stand = self.pull_point(id, engage).unwrap_or_else(|| aggro::approach(at, self.world.position, engage));
+            let friends = self.friends_called(id, &stand);
+            pack.extend(friends.into_iter().filter(|f| !pack.contains(f)).collect::<Vec<_>>());
+            (tough, count) = self.pack_toughness(&pack);
+            let members = party.filter(|p| !p.player_led && !self.siege_fighter(id)).map_or(0, |p| p.expected);
+            // (not the whole pack: some of it may neither see us there nor help the target)
+            if let Some(n) = crowd_count(tough, 1 + self.come_along(id, &stand).len(), self.my_level(), members) {
+                (tough, count) = (Toughness::Elite, n);
+            }
+        }
+        if tough == Toughness::Normal {
             self.pulls.waiting = None;
             // a call for this pack is over too: resting members kept it alive past the fight, and
             // every later call waited behind it (TODO 34.29)
@@ -363,7 +375,6 @@ impl Bot<'_> {
             return Pull::Go;
         }
         let now = Instant::now();
-        let party = self.party_now();
         let first = self.pulls.waiting.is_none_or(|(k, _)| k != key);
         let mut since = match self.pulls.waiting {
             Some((k, since)) if k == key => since,
@@ -409,6 +420,10 @@ impl Bot<'_> {
         }
         if let (Some(group), true) = (bots, decision != Pull::Wait) {
             COORD.end_pull(group, key, decision == Pull::Skip);
+            if decision == Pull::Skip {
+                // (the next one of the same crowd may have another key: no second wait for it)
+                COORD.skip_pulls(group, &pack);
+            }
         }
         decision
     }
@@ -612,13 +627,14 @@ mod tests {
     /// Three ordinary monsters at once want two of us, four to five three, six and more four.
     #[test]
     fn crowds_are_a_partys_pull() {
-        assert_eq!([2, 3, 4, 6].map(|n| crowd_count(Toughness::Normal, n, 48)), [None, Some(1), Some(2), Some(3)]);
-        assert_eq!(crowd_count(Toughness::Normal, 5, 39), None);
-        assert_eq!(crowd_count(Toughness::Elite, 5, 48), None, "elites have their own rule");
+        assert_eq!([2, 3, 4, 6].map(|n| crowd_count(Toughness::Normal, n, 48, 1)), [None, Some(1), Some(2), Some(3)]);
+        assert_eq!(crowd_count(Toughness::Normal, 5, 39, 1), None);
+        assert_eq!(crowd_count(Toughness::Normal, 5, 48, 0), None, "the rest of the group is on another map");
+        assert_eq!(crowd_count(Toughness::Elite, 5, 48, 1), None, "elites have their own rule");
         let party = |near| Some(PartyNow { expected: 5, near, lowest_hp: 90, my_hp: 90, my_mp: 90, player_led: false });
         let waited = ELITE_WAIT;
-        assert_eq!(pull_decision(Toughness::Elite, crowd_count(Toughness::Normal, 6, 48).unwrap(), party(3), waited), Pull::Go);
-        assert_eq!(pull_decision(Toughness::Elite, crowd_count(Toughness::Normal, 6, 48).unwrap(), party(2), waited), Pull::Skip);
+        assert_eq!(pull_decision(Toughness::Elite, crowd_count(Toughness::Normal, 6, 48, 5).unwrap(), party(3), waited), Pull::Go);
+        assert_eq!(pull_decision(Toughness::Elite, crowd_count(Toughness::Normal, 6, 48, 5).unwrap(), party(2), waited), Pull::Skip);
     }
 
     #[test]

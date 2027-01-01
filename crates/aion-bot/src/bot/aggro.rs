@@ -109,7 +109,7 @@ fn too_many(others: usize, helpers: usize) -> bool {
 }
 
 /// The spot `engage` away from `target` on the straight line from `me` (`me` when nearer already).
-fn approach(target: Position, me: Position, engage: f32) -> Position {
+pub(super) fn approach(target: Position, me: Position, engage: f32) -> Position {
     let d = target.distance(&me).max(0.1);
     let k = (engage / d).min(1.0);
     Position { x: target.x + (me.x - target.x) * k, y: target.y + (me.y - target.y) * k, z: target.z, heading: 0 }
@@ -180,6 +180,15 @@ impl Bot<'_> {
             .collect()
     }
 
+    /// Who comes along when `id` is fought from `stand`: the friends it calls, and the aggressive monsters that
+    /// have `stand` in range, whichever way they face.
+    pub(super) fn come_along(&self, id: u32, stand: &Position) -> HashSet<u32> {
+        let Some(target) = self.world.npcs.get(&id) else { return HashSet::new() };
+        let level = self.world.stats.level.clamp(1, 255) as u8;
+        let see_us = self.neighbours_of(id, target.position).into_iter().filter(|(n, reach)| attackers_at(&[(n.position, n.info.level, *reach)], stand, level) > 0);
+        see_us.map(|(n, _)| n.info.object_id).chain(self.friends_called(id, stand)).collect()
+    }
+
     /// How much `ids` are to take on: an elite counts for two, a boss for three.
     fn weight_of(&self, ids: impl IntoIterator<Item = u32>) -> usize {
         ids.into_iter()
@@ -234,15 +243,12 @@ impl Bot<'_> {
         if !wary(self.under_geared(), self.world.stats.level as u32, helpers) {
             return false;
         }
-        let level = self.world.stats.level.clamp(1, 255) as u8;
         let engage = self.engage_range_for(id);
-        let neighbours = self.neighbours_of(id, target.position);
         let plain = approach(target.position, self.world.position, engage);
-        let mut others: HashSet<u32> = neighbours.iter().filter(|(n, reach)| attackers_at(&[(n.position, n.info.level, *reach)], &plain, level) > 0).map(|(n, _)| n.info.object_id).collect();
-        others.extend(self.friends_called(id, &plain));
-        if !too_many(self.weight_of(others), helpers) {
+        if !too_many(self.weight_of(self.come_along(id, &plain)), helpers) {
             return false;
         }
+        let neighbours = self.neighbours_of(id, target.position);
         // (from a clear point those who would see us stay; the friends next to it come all the same)
         self.clear_point(target.position, &neighbours, engage).is_none_or(|p| too_many(self.weight_of(self.friends_called(id, &p)), helpers))
     }

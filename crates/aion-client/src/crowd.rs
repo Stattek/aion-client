@@ -64,11 +64,34 @@ impl Crowd {
         on_us >= MANY || (on_us > 0 && hp_percent < LOW_HP)
     }
 
-    /// How many an area skill at the target would bring along.
+    /// How many an area skill at the target would bring along (`TargetRangeProperty.checkRange`; we face the
+    /// target).
     pub fn in_area(&self, shape: &AreaShape) -> usize {
         let centre = if shape.centre == Centre::Caster { self.me } else { self.target };
-        let reach = shape.radius.max(shape.dist) + AREA_MARGIN;
-        self.unpulled.iter().filter(|p| flat(p, &centre) <= reach && (p.z - centre.z).abs() <= shape.altitude + AREA_MARGIN).count()
+        let hit = |p: &Position| if shape.dist > 0.0 { self.in_front(shape, p) } else { flat(p, &centre) <= shape.radius + AREA_MARGIN };
+        self.unpulled.iter().filter(|p| hit(p) && (p.z - centre.z).abs() <= shape.altitude + AREA_MARGIN).count()
+    }
+
+    /// Whether `p` is in a cone or lane from us towards the target (`back`: away from it), or within
+    /// `AREA_MARGIN` of it.
+    fn in_front(&self, shape: &AreaShape, p: &Position) -> bool {
+        let (dx, dy) = (self.target.x - self.me.x, self.target.y - self.me.y);
+        let way = dx.hypot(dy);
+        let (x, y) = (p.x - self.me.x, p.y - self.me.y);
+        let far = x.hypot(y);
+        let length = shape.dist + AREA_MARGIN;
+        // (on top of the target: no telling where we look)
+        if far > length || way < 0.1 {
+            return far <= length;
+        }
+        let side = if shape.back { -1.0 } else { 1.0 };
+        let (along, across) = (side * (x * dx + y * dy) / way, (x * dy - y * dx).abs() / way);
+        if shape.angle <= 0.0 {
+            return along >= -AREA_MARGIN && across <= shape.radius / 2.0 + AREA_MARGIN;
+        }
+        // how far past the edge of the cone
+        let past = across.atan2(along) - (shape.angle / 2.0).to_radians();
+        past <= 0.0 || (if past < std::f32::consts::FRAC_PI_2 { far * past.sin() } else { far }) <= AREA_MARGIN
     }
 
     /// How many the target would run into, feared.
@@ -159,6 +182,23 @@ mod tests {
         let mut above = crowd(&[(10.0, 0.0)]);
         above.unpulled[0].z = 7.0;
         assert_eq!(above.in_area(&shape(Centre::Target)), 0, "on a ledge");
+    }
+
+    /// Cones and lanes start at us, towards the target, and hit nobody behind us.
+    #[test]
+    fn who_a_cone_or_lane_brings() {
+        let brings = |s: &AreaShape, x: f32, y: f32| crowd(&[(x, y)]).in_area(s) == 1;
+        let cone = AreaShape { dist: 15.0, angle: 120.0, ..shape(Centre::Target) };
+        assert!(brings(&cone, 14.0, 0.0) && brings(&cone, 5.0, 8.0), "in front, 58° aside");
+        assert!(!brings(&cone, -10.0, 0.0) && !brings(&cone, 0.0, 10.0), "behind and beside us");
+        assert!(!brings(&cone, 20.0, 0.0), "behind the target, out of its length");
+        assert!(brings(&cone, -1.0, 1.0), "too near to tell");
+        let back = AreaShape { back: true, ..cone.clone() };
+        assert!(brings(&back, -10.0, 0.0) && !brings(&back, 10.0, 0.0));
+        let all_round = AreaShape { angle: 360.0, ..cone.clone() };
+        assert!(brings(&all_round, -10.0, 0.0) && brings(&all_round, 0.0, 10.0));
+        let lane = AreaShape { dist: 20.0, angle: 0.0, radius: 4.0, ..shape(Centre::Target) };
+        assert!(brings(&lane, 18.0, 3.5) && !brings(&lane, 18.0, 4.5) && !brings(&lane, -5.0, 0.0), "4 m wide in all");
     }
 
     #[test]
