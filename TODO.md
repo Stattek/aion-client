@@ -1683,3 +1683,13 @@ Bot behaviour still to build, in order.
     4. **First what we rode up for** (`lift_errand_step`, 2 min at most): 6 of 20 bots went straight down again for a work order, a meeting or the group's next quest.
     The time of a ride was in the estimates already: the height counts as a walk (36 s for 28).
     Live checks: `taking a lift`, then talks with 203701 and 203704-203707; 3933 accepted and handed in; 4937 past step 6; hardly any ride down within 5 s.
+80. **Spiritmasters wake no others** (the user). Built, NOT live-tested. logs/aion-bots-20261231-212546.log: 17 % of Blade of Earth and 16 % of Sandblaster casts had a new monster on the bot within 8 s,
+    most other attacks 0 to 9 %; Fear was part of the rotation (460 casts). Only for class 8 (`bot/crowd.rs`, `aion-client` `crowd.rs`); in sieges only against players.
+    1. **Area skills** only when nobody who isn't in the fight (on us, the group or a spirit) is within their reach + 2 m.
+    2. **Fear, the Curses** at a monster: nobody within 30 m of it in the 60° it runs to; or overwhelmed (3 on us, or HP below 50 %), then first one we don't fight. With two or more in
+       15 m Fear Shriek before that (never cast until now: `TARGETORME`).
+    3. **A feared monster** is left alone, by the spirit too, while it or the way to it is within 12 m of others; another one on us meanwhile.
+    4. **Players** are feared first, and chased.
+    5. Open: monsters call friends of their tribe within their aggro range + 2 m when hit (`AggroEventHandler`), which `pull_point` and `too_many_at` (`aggro.rs`) don't know: for every class.
+       Needs the tribes' `<support>` from `tribe_relations.xml`.
+    Live checks: `cast` lines have `unpulled` for area skills (always 0) and `why` and `on_us` for fears; Fear Shriek goes out; `fear on the one we fight` with `waits`; the 16-17 % down to the others'.

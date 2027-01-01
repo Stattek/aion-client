@@ -241,7 +241,8 @@ impl Bot<'_> {
             }
         }
 
-        match self.fight_target() {
+        // (not after a feared one that runs to others)
+        match self.fight_target().filter(|t| !self.waits_out_fear(*t, &pos)) {
             Some(t) => {
                 if self.summons.target != Some(t) {
                     s.send(cm::summon_command(summon_mode::ATTACK, t))?;

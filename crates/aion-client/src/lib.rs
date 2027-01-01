@@ -4,6 +4,7 @@
 //! (`minimal-client.md`): packet order, timers and the values retail puts in each field.
 
 pub mod combat;
+pub mod crowd;
 pub mod error;
 pub mod frame;
 pub mod game;

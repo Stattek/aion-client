@@ -46,6 +46,7 @@ mod coins;
 mod commands;
 mod consumables;
 mod crafting;
+mod crowd;
 mod danger;
 mod dodge;
 mod doors;
@@ -982,6 +983,8 @@ struct Bot<'a> {
     /// (`heals_wasted`).
     heal_watch: HashMap<u32, group::HealWatch>,
     heal_skip: HashMap<u32, Instant>,
+    /// The one we fight is feared, since when (`note_fear`).
+    feared_since: Option<(u32, Instant)>,
     /// The fight going on, across re-approaches (`fight_clock`).
     fight: Option<FightClock>,
     /// Cutscene being "watched" and when to send CM_PLAY_MOVIE_END.
@@ -1203,6 +1206,7 @@ async fn play(
         leaps_done: Vec::new(),
         lift_rides: Vec::new(),
         lift_errand: None,
+        feared_since: None,
         heal_watch: HashMap::new(),
         heal_skip: HashMap::new(),
         fight: None,
@@ -1594,6 +1598,9 @@ impl Bot<'_> {
 
     /// Picks and sends a skill for the current situation. Returns true if one was cast.
     fn try_skill(&mut self, s: &Session, target: Option<(u32, f32)>) -> Result<bool, ClientError> {
+        // (a feared one we leave alone: only what is for us)
+        let target = target.filter(|(id, _)| !self.waits_out_fear(*id, &self.world.position));
+        let crowd = target.and_then(|(id, _)| self.crowd_at(id));
         // a fight on: a target engaged, or something hitting us or turned on us
         let in_fight = target.is_some()
             || matches!(self.state, State::Attacking { .. })
@@ -1635,6 +1642,7 @@ impl Bot<'_> {
             tough: self.tough_fight(target.map(|(id, _)| id)),
             rage: self.wants_rage(),
             keep_for_heals: self.keeps_mp_for_heals(),
+            crowd: crowd.as_ref(),
         };
         let reach = self.attack_range() + 1.0;
         let Some(choice) = self.skills.as_ref().and_then(|b| b.choose(&ctx)) else { return Ok(false) };
@@ -1646,7 +1654,17 @@ impl Bot<'_> {
             SkillTarget::Pet => self.world.summon.map_or(self.world.me, |s| s.object_id),
             SkillTarget::Other(id) => id,
         };
-        debug!(skill = choice.skill_id, name = choice.name, hit = choice.hit_time_ms, cast = choice.cast_ms, ?choice.target, distance = target.map(|(_, d)| d), mp = self.world.stats.mp, dp = self.world.dp, "cast");
+        // (a fear or an area skill: how many not in the fight it may bring, and why the fear goes out)
+        let template = self.skills.as_ref().and_then(|b| b.known().find(|t| t.id == choice.skill_id));
+        let (unpulled, why) = crowd.as_ref().zip(template).map_or((None, None), |(c, t)| match &t.shape {
+            _ if t.fears && c.player => (Some(c.in_its_way()), Some("a player")),
+            shape if t.fears && c.overwhelmed(ctx.hp_percent) => (Some(shape.as_ref().map_or(c.in_its_way(), |s| c.in_area(s))), Some("overwhelmed")),
+            _ if t.fears => (Some(c.in_its_way()), Some("nobody in its way")),
+            Some(s) => (Some(c.in_area(s)), None),
+            None => (None, None),
+        });
+        let on_us = why.and(crowd.as_ref()).map(|c| c.on_us.len() + usize::from(c.target_on_us));
+        debug!(skill = choice.skill_id, name = choice.name, hit = choice.hit_time_ms, cast = choice.cast_ms, ?choice.target, distance = target.map(|(_, d)| d), mp = self.world.stats.mp, dp = self.world.dp, unpulled, why, on_us, "cast");
         self.stand_up(s)?;
         // the server casts at the selected target; `retarget` selects the enemy again afterwards
         if let SkillTarget::Other(id) = choice.target {
@@ -2298,7 +2316,7 @@ impl Bot<'_> {
             .world
             .best_target(&npcs, 40.0, &|n| n.info.is_attackable() && !n.dead && n.hp_percent > 0 && n.info.level <= max_level && !self.blacklisted(n.info.object_id))
             .map(|n| (n.info.object_id, n.position))
-            .or_else(|| next_threat(&self.world, &self.skills.as_ref().map(|b| b.held()).unwrap_or_default(), &self.blacklist, 0, &[]));
+            .or_else(|| next_threat(&self.world, &self.out_of_it(), &self.blacklist, 0, &[]));
         match target {
             Some((id, pos)) => self.engage(s, id, pos),
             None => {
@@ -4567,6 +4585,15 @@ impl Bot<'_> {
         if self.lure_tick(s)? {
             return Ok(());
         }
+        // the one we go for runs in fear, to others: not after it
+        self.note_fear();
+        if let State::Moving { goal: Goal::Attack(t), .. } = &self.state {
+            let t = *t;
+            if self.waits_out_fear(t, &self.world.position) {
+                self.stop_moving(s)?;
+                self.start_attacking(s, t)?;
+            }
+        }
         // our spirit: after us, at our target, its orders
         self.summon_tick(s)?;
         // heal out: back to the enemy before the next attack or offensive skill
@@ -4603,9 +4630,10 @@ impl Bot<'_> {
         };
         let looks = matches!(self.state, State::Moving { .. }) && self.last_threat_check.elapsed() >= THREAT_CHECK_EVERY;
         let left_alone = if looks { self.left_alone() } else { Vec::new() };
+        let out_of_it = if looks { self.out_of_it() } else { Vec::new() };
         // (waiting for our turn to search we fight back at once, `choose_turn`)
         let hit_waiting = self.waits_for_turn() && {
-            let held = self.skills.as_ref().map(|b| b.held()).unwrap_or_default();
+            let held = self.out_of_it();
             next_threat(&self.world, &held, &self.blacklist, 0, &[]).is_some()
         };
         match &mut self.state {
@@ -4677,8 +4705,7 @@ impl Bot<'_> {
                     avoid.extend(self.killers.iter().filter(|(id, t)| !storming && t.elapsed() < KILLER_AVOID && Some(**id) != attacker).map(|(id, _)| (*id, now)));
                     // (nor an artifact's guards once our siege is on)
                     avoid.extend(left_alone.iter().copied().filter(|id| Some(*id) != attacker).map(|id| (id, now)));
-                    let held = self.skills.as_ref().map(|b| b.held()).unwrap_or_default();
-                    if let Some((id, pos)) = next_threat(&self.world, &held, &avoid, max_level.saturating_add(2), &ahead) {
+                    if let Some((id, pos)) = next_threat(&self.world, &out_of_it, &avoid, max_level.saturating_add(2), &ahead) {
                         debug!(target = id, ?goal, "monster on the way: fighting it first");
                         self.world.position = mover.position();
                         self.stop_moving(s)?;
@@ -5024,6 +5051,15 @@ impl Bot<'_> {
                     self.state = State::Idle { until: now + Duration::from_millis(500) };
                     return Ok(());
                 }
+                // feared, and it would bring others: another one on us meanwhile, else it comes back by itself
+                if self.waits_out_fear(target, &self.world.position) {
+                    if let Some((id, pos)) = self.meanwhile(target) {
+                        debug!(target, id, "the target runs in fear: another meanwhile");
+                        return self.engage(s, id, pos);
+                    }
+                    self.try_skill(s, None)?;
+                    return Ok(());
+                }
                 let dist = npc.position.distance(&self.world.position);
                 // a healer facing an elite or a boss stays back, and keeps its mana for heals
                 let stance = self.healer_stance_at(target);
@@ -5062,7 +5098,8 @@ impl Bot<'_> {
                         // closer for a shorter skill, right up to it only without any
                         // (2026-12-25: Templars stood 12 m from a guard for 30 s, until Aether Leash was ready again)
                         let from_afar = ranged_class(self.class_now());
-                        match self.skills.as_ref().filter(|_| from_afar).and_then(|b| b.next_range(dist, self.world.stats.mp, stance::WAIT_FOR_RANGED)) {
+                        let crowd = self.crowd_at(target);
+                        match self.skills.as_ref().filter(|_| from_afar).and_then(|b| b.next_range(dist, self.world.stats.mp, stance::WAIT_FOR_RANGED, crowd.as_ref())) {
                             Some(r) if r >= dist => return Ok(()),
                             Some(r) => return self.move_to(s, to, (r - 1.0).max(range * 0.7), Goal::Attack(target)),
                             // (against a tough one a caster has nothing to gain from up close)
@@ -5341,7 +5378,7 @@ impl Bot<'_> {
                 return Ok(());
             }
             // something is hitting us: fight it before resting, looting or walking off
-            let held = self.skills.as_ref().map(|b| b.held()).unwrap_or_default();
+            let held = self.out_of_it();
             if let Some((id, pos)) = next_threat(&self.world, &held, &self.blacklist, 0, &[]) {
                 debug!(target = id, "attacked: fighting back");
                 return self.engage(s, id, pos);

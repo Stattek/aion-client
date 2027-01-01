@@ -155,6 +155,8 @@ pub struct SkillTemplate {
     /// Takes its target out of action or holds it (stun, stumble, sleep, fear, root, pull, …), itself
     /// or by a `<subeffect>`.
     pub controls: bool,
+    /// `<fear>`: its target runs from whoever cast it, and may bring others.
+    pub fears: bool,
     /// `tslot`: only effects in the same slot get in each other's way.
     slot: String,
     /// A shield, protection or reflector: these conflict across slots (`Effects.CONFLICT_TYPES`).
@@ -426,6 +428,7 @@ impl SkillTemplate {
             guard: Guard::default(),
             shared_damage: false,
             controls: false,
+            fears: false,
             slot: String::new(),
             ward: false,
             physical: false,
@@ -452,6 +455,7 @@ impl SkillTemplate {
         }
         self.shared_damage |= is(b"shared");
         self.controls |= CONTROLS.contains(&tag);
+        self.fears |= tag == b"fear";
         self.ward |= matches!(tag, b"shield" | b"protect" | b"reflector" | b"mpshield");
         if INSTANT_DAMAGE.contains(&tag) {
             // (the first one decides: without it none of the others lands, `Effect.initialize`)
@@ -534,6 +538,11 @@ impl SkillTemplate {
     /// the next hit ends it. (Fear isn't one: the monster runs off and may bring others.)
     pub fn is_hold(&self) -> bool {
         self.is_offensive() && self.sub_type == "DEBUFF" && (self.sleep_ms > 0 || self.root_ms > 0) && !self.damages
+    }
+
+    /// Fears all around an enemy, or around ourselves without one (`TARGETORME`): Fear Shriek.
+    pub fn is_fear_shriek(&self) -> bool {
+        self.fears && self.area && self.target_relation == "ENEMY" && self.first_target == "TARGETORME"
     }
 
     /// A spirit command at an enemy: our spirit casts its skill at the target.

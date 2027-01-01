@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::crowd::{Crowd, Foe};
 use aion_data::skills::{cant_act, Attack};
 use aion_data::{weapon_key, Activation, BodyType, Counter, GameData, Mantra, SkillTemplate, Spirit};
 use tracing::debug;
@@ -428,6 +429,18 @@ pub struct Context<'a> {
     pub rage: bool,
     /// Members count on our heals: buffs and attacks leave the mana for two (`SkillBook::heal_reserve`).
     pub keep_for_heals: bool,
+    /// Who stands around the fight: fears and area skills go by it. `None`: they go out like any other attack.
+    pub crowd: Option<&'a Crowd>,
+}
+
+/// Whether an attack brings nobody along who isn't in the fight yet: an area skill hits nobody else, and one
+/// that is feared runs into nobody. At a player any may go out, but no fear on a fear.
+fn leaves_others_be(t: &SkillTemplate, crowd: Option<&Crowd>) -> bool {
+    let Some(c) = crowd else { return true };
+    if t.fears && (c.feared || (!c.player && c.in_its_way() > 0)) {
+        return false;
+    }
+    c.player || t.shape.as_ref().is_none_or(|s| c.in_area(s) == 0)
 }
 
 /// A long buff is cast again once it has less than this left.
@@ -620,7 +633,7 @@ impl SkillBook {
         t.activation == Activation::Active
             && condition_ok
             && t.weapons.as_ref().is_none_or(|w| w.iter().any(|g| g == weapon_group))
-            && (t.is_offensive() || t.is_self_heal() || t.is_self_buff() || t.is_friend_heal() || t.is_mana_song() || t.is_spirit_command() || t.is_pet_heal() || t.is_pet_buff())
+            && (t.is_offensive() || t.is_fear_shriek() || t.is_self_heal() || t.is_self_buff() || t.is_friend_heal() || t.is_mana_song() || t.is_spirit_command() || t.is_pet_heal() || t.is_pet_buff())
             // (giving the spirit up for an effect, or using it up: never; summons have their own
             // way, `summon_choice`)
             && !t.unsummons
@@ -635,7 +648,7 @@ impl SkillBook {
         }
         Some(if t.is_spirit_command() || t.is_pet_heal() || t.is_pet_buff() {
             SkillUse::Spirit
-        } else if t.is_offensive() {
+        } else if t.is_offensive() || t.is_fear_shriek() {
             SkillUse::Attack
         } else if t.is_self_heal() {
             SkillUse::SelfHeal
@@ -743,12 +756,12 @@ impl SkillBook {
     /// From how far to go on fighting a target `distance` away: `distance` itself while an attack
     /// that reaches it is ready within `wait`, else the reach of the longest one that is; `None`
     /// when there is none but the weapon.
-    pub fn next_range(&self, distance: f32, mp: u32, wait: Duration) -> Option<f32> {
+    pub fn next_range(&self, distance: f32, mp: u32, wait: Duration, crowd: Option<&Crowd>) -> Option<f32> {
         let by = Instant::now() + wait;
         let reach = self
             .known()
             .filter(|t| t.is_offensive() && !t.is_hold() && t.mp_cost <= mp && t.dp_cost == 0 && t.target_status == 0 && t.counter.is_none())
-            .filter(|t| t.chain.as_ref().is_none_or(|c| c.precategory.is_none()) && self.mech_ok(t) && self.ready(t, by))
+            .filter(|t| t.chain.as_ref().is_none_or(|c| c.precategory.is_none()) && self.mech_ok(t) && self.ready(t, by) && leaves_others_be(t, crowd))
             .filter_map(|t| t.range)
             .filter(|&r| r >= 10.0)
             .reduce(f32::max)?;
@@ -844,6 +857,21 @@ impl SkillBook {
         })
     }
 
+    /// A fear for one enemy and whom it is for: another on us before the target (`None`), which we go on
+    /// killing then. An instant one first while something hits us, else the one that is ready again soonest.
+    fn fear_choice<'t>(&self, candidates: &[&'t SkillTemplate], ctx: &Context, c: &Crowd) -> Option<(&'t SkillTemplate, Option<Foe>)> {
+        let fear = |distance: f32| {
+            candidates
+                .iter()
+                .copied()
+                .filter(|t| t.fears && t.is_offensive() && !t.area && t.target_status == 0 && t.chain.as_ref().is_none_or(|c| c.precategory.is_none()))
+                .filter(|t| distance <= skill_reach(t, ctx.attack_range))
+                .min_by_key(|t| (if ctx.hit_lately { t.cast_ms } else { 0 }, t.cooldown, t.id))
+        };
+        let other = (!c.player).then(|| c.on_us.iter().find_map(|f| Some((fear(f.at.distance(&c.me))?, Some(*f))))).flatten();
+        other.or_else(|| Some((fear(ctx.target_distance.filter(|_| c.player || c.target_on_us)?)?, None)))
+    }
+
     /// Picks the next skill, or `None` to keep auto-attacking.
     pub fn choose(&self, ctx: &Context) -> Option<Choice> {
         if self.busy() {
@@ -899,6 +927,22 @@ impl SkillBook {
         // often at 26 to 30 % mana while healing); without a skill we go on hitting
         let reserve = if ctx.keep_for_heals { self.heal_reserve() } else { 0 };
         let candidates: Vec<&SkillTemplate> = candidates.into_iter().filter(|t| t.mp_cost == 0 || ctx.mp >= t.mp_cost.saturating_add(reserve)).collect();
+        // a player: feared before anything else
+        if let Some(c) = ctx.crowd.filter(|c| c.player && !c.feared && ctx.attacks != Attacks::FollowUps) {
+            if let Some((t, None)) = self.fear_choice(&candidates, ctx, c) {
+                return Some(make(t, SkillTarget::Enemy, ctx.target_max_distance.unwrap_or(0.0)));
+            }
+        }
+        // too many on us, or too hurt: all of them feared at once, if there are two
+        let overwhelmed = ctx.crowd.filter(|c| ctx.target_distance.is_some() && !c.player && c.overwhelmed(ctx.hp_percent));
+        if let Some(c) = overwhelmed {
+            let all = candidates.iter().filter(|t| t.is_fear_shriek()).find_map(|t| Some((*t, c.fear_all_at(t.shape.as_ref()?, t.range.unwrap_or(0.0))?)));
+            match all {
+                Some((t, Some(foe))) => return Some(make(t, SkillTarget::Other(foe.id), foe.at.distance(&c.me))),
+                Some((t, None)) => return Some(make(t, SkillTarget::Enemy, c.target.distance(&c.me))),
+                None => {}
+            }
+        }
         // a second monster on us: asleep or rooted while we finish the first (2026-12-22: the
         // level 40+ Sorcerers cast Root and Curse of Roots at the monster they were fighting, and
         // 35 of 43 were followed by damage on it within 4 s, which ends them)
@@ -906,6 +950,13 @@ impl SkillBook {
             if let Some((t, other)) = self.hold_choice(&candidates, ctx) {
                 return Some(make(t, SkillTarget::Other(other.id), other.distance));
             }
+        }
+        // (those next to us can't be rooted) one of them feared, the target if there is no other
+        if let Some((t, foe)) = overwhelmed.and_then(|c| self.fear_choice(&candidates, ctx, c)) {
+            return Some(match foe {
+                Some(f) => make(t, SkillTarget::Other(f.id), f.at.distance(&ctx.crowd.map_or(f.at, |c| c.me))),
+                None => make(t, SkillTarget::Enemy, ctx.target_max_distance.unwrap_or(0.0)),
+            });
         }
         // in a fight one buff at a time, with an attack in between (2026-12-22: a Ranger with two
         // monsters on it cast nine in 8 s before its first attack, and died 8 s later); with
@@ -958,7 +1009,7 @@ impl SkillBook {
             Hate::Shed => t.threat < 0,
             _ => false,
         };
-        let attack = |t: &SkillTemplate| (t.is_offensive() && !t.is_hold() && !(t.area && holding) && hate_ok(t)) || (t.is_spirit_command() && ctx.summon_hp.is_some());
+        let attack = |t: &SkillTemplate| (t.is_offensive() && !t.is_hold() && !(t.area && holding) && hate_ok(t) && leaves_others_be(t, ctx.crowd)) || (t.is_spirit_command() && ctx.summon_hp.is_some());
         // chain follow-ups first (they expire), then, while something hits us, short casts before
         // long ones, then the skill with the longest cooldown
         // (an attack that needs the target stunned, stumbled, … only then, and at once, it doesn't
@@ -1444,6 +1495,8 @@ impl SkillBook {
 
 #[cfg(test)]
 mod tests {
+    use aion_proto::game::types::Position;
+
     /// Against the server data (`AION_STATIC_DATA`): Aethertech skills want the mech, Embark gets
     /// us in, and only with a keyblade in hand and while we aren't in already.
     #[test]
@@ -1510,6 +1563,7 @@ mod tests {
             tough: false,
             rage: false,
             keep_for_heals: false,
+            crowd: None,
         };
         assert!(book.choose(&hurt(0)).is_some());
         assert!(book.choose(&hurt(DISEASE as u64)).is_none());
@@ -1581,6 +1635,7 @@ mod tests {
             tough: false,
             rage: false,
             keep_for_heals: false,
+            crowd: None,
         };
         assert!(book.choose(&ctx(None)).is_none_or(|c| c.skill_id != 3643));
         assert_eq!(book.choose(&ctx(Some(100))).map(|c| c.skill_id), Some(3643));
@@ -1741,7 +1796,67 @@ mod tests {
             tough: false,
             rage: false,
             keep_for_heals: false,
+            crowd: None,
         }
+    }
+
+    /// Against the server data (TODO 80): a Spiritmaster's area skills and fears with others around, when it is
+    /// overwhelmed, and against a player.
+    #[test]
+    fn fears_and_area_skills_in_a_crowd() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        const FEAR: u16 = 3775;
+        const CURSE: u16 = 3591;
+        const SHRIEK: u16 = 3589;
+        const BLADE: u16 = 3848;
+        const SAND: u16 = 3744;
+        const BOLT: u16 = 1282;
+        for (id, fears, area) in [(FEAR, true, false), (CURSE, true, false), (SHRIEK, true, true), (BLADE, false, true), (SAND, false, true), (BOLT, false, false)] {
+            let t = data.skills.get(id).unwrap();
+            assert_eq!((t.fears, t.area, t.is_fear_shriek()), (fears, area, id == SHRIEK), "{id}");
+        }
+        assert_eq!(data.skills.iter().filter(|t| t.is_fear_shriek()).count(), 1, "nobody else's");
+        let inv = HashMap::new();
+        let none = |_: u16| None;
+        let pick = |skills: &[u16], crowd: &Crowd, hp_percent: u32| {
+            let mut book = SkillBook::new(data.clone(), false, false, 8);
+            book.learn(&skills.iter().map(|&s| (s, 1)).collect::<Vec<_>>());
+            book.choose(&Context { crowd: Some(crowd), hp_percent, ..fight(&inv, &none, &[]) }).map(|c| (c.skill_id, c.target))
+        };
+        let at = |x: f32| Position { x, y: 0.0, z: 0.0, heading: 0 };
+        let alone = Crowd { target: at(10.0), target_on_us: true, ..Crowd::default() };
+        let enemy = |id| Some((id, SkillTarget::Enemy));
+        // nobody else about: as before
+        assert_eq!(pick(&[BLADE, BOLT], &alone, 100), enemy(BLADE));
+        assert_eq!(pick(&[FEAR, BOLT], &alone, 100), enemy(FEAR));
+        // one it would run into, or that stands in the area
+        let ahead = Crowd { unpulled: vec![at(20.0)], ..alone.clone() };
+        assert_eq!(pick(&[BLADE, SAND, FEAR, CURSE, SHRIEK, BOLT], &ahead, 100), enemy(BOLT));
+        assert_eq!(pick(&[BLADE, SAND, BOLT], &ahead, 10), enemy(BOLT), "no area skill however hurt");
+        let behind = Crowd { unpulled: vec![at(-5.0)], ..alone.clone() };
+        assert_eq!(pick(&[BLADE, FEAR, BOLT], &behind, 100), enemy(FEAR), "15 m from the target, but not in its way");
+        // overwhelmed
+        assert_eq!(pick(&[FEAR, BOLT], &ahead, 49), enemy(FEAR));
+        assert_eq!(pick(&[FEAR, BOLT], &ahead, 50), enemy(BOLT));
+        let foe = |id, x| Foe { id, at: at(x) };
+        let two = Crowd { on_us: vec![foe(7, 3.0)], ..ahead.clone() };
+        assert_eq!(pick(&[FEAR, SHRIEK, BOLT], &two, 60), enemy(BOLT));
+        assert_eq!(pick(&[FEAR, SHRIEK, BOLT], &two, 40), enemy(SHRIEK));
+        assert_eq!(pick(&[FEAR, BOLT], &two, 40), Some((FEAR, SkillTarget::Other(7))), "the target is being killed");
+        let three = Crowd { on_us: vec![foe(7, 3.0), foe(8, 4.0)], ..ahead.clone() };
+        assert_eq!(pick(&[FEAR, SHRIEK, BOLT], &three, 100), enemy(SHRIEK));
+        let feared = Crowd { feared: true, target_on_us: false, ..alone.clone() };
+        assert_eq!(pick(&[FEAR, BOLT], &feared, 10), enemy(BOLT), "no fear on a fear");
+        // a player: first, whoever is about; area skills as ever
+        let player = Crowd { player: true, ..ahead.clone() };
+        assert_eq!(pick(&[BLADE, SAND, FEAR, BOLT], &player, 100), enemy(FEAR));
+        assert_eq!(pick(&[BLADE, FEAR, BOLT], &Crowd { feared: true, ..player.clone() }, 100), enemy(BLADE));
+        // … and no standing about for an area skill that can't go out
+        let mut book = SkillBook::new(data.clone(), false, false, 8);
+        book.learn(&[(BLADE, 1)]);
+        assert_eq!(book.next_range(20.0, 5000, Duration::ZERO, None), Some(20.0));
+        assert_eq!(book.next_range(20.0, 5000, Duration::ZERO, Some(&ahead)), None);
     }
 
     /// Against the server data: a Chanter's staff (2 m) comes on top of the 1 m of its melee skills

@@ -8,8 +8,10 @@
 //! broadcasts SM_LOOKATOBJECT (40) {npc, target, heading} (`NpcController.onTargetChanged`): the
 //! client sees the monster turn on it before its first hit (`World::targeted_by`).
 //!
-//! Monsters don't call others for help (only guards answer `CREATURE_NEEDS_SUPPORT`), so one pulled
-//! from where its neighbours' aggro ranges don't reach comes alone (`stand_point`).
+//! Monsters do help each other: one that is hit or turns on someone calls those of a friendly tribe within
+//! their aggro range + 2 m of it or of its enemy (`CREATURE_NEEDS_SUPPORT`, `AggroEventHandler.isInSupportRange`).
+//! `stand_point` and `too_many_at` don't count that yet (TODO 80): one pulled from where its neighbours'
+//! aggro ranges don't reach still brings its friends next to it.
 
 use std::time::Duration;
 
