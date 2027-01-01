@@ -66,6 +66,8 @@ pub struct SiegeSpawn {
 pub struct SiegeSet {
     pub bosses: Vec<SiegeSpawn>,
     pub gates: Vec<SiegeSpawn>,
+    /// Gates of another `abyss_type`, no way in of their own: the inner ones of 1221, the upper ones and pickets of 7011.
+    pub more_gates: Vec<SiegeSpawn>,
     pub generators: Vec<SiegeSpawn>,
     /// Everything else (guards, towers, mines, gate stones, …).
     pub others: Vec<SiegeSpawn>,
@@ -73,7 +75,7 @@ pub struct SiegeSet {
 
 impl SiegeSet {
     pub fn npc_ids(&self) -> impl Iterator<Item = u32> + '_ {
-        self.bosses.iter().chain(&self.gates).chain(&self.generators).chain(&self.others).map(|s| s.npc)
+        self.bosses.iter().chain(&self.gates).chain(&self.more_gates).chain(&self.generators).chain(&self.others).map(|s| s.npc)
     }
 
     /// Files a spawn by what its NPC is in a siege.
@@ -81,6 +83,7 @@ impl SiegeSet {
         let list = match (npc.map(|t| t.abyss_type.as_str()), npc.map(|t| t.ai.as_str())) {
             (Some("BOSS"), _) => &mut self.bosses,
             (Some("DOOR"), _) => &mut self.gates,
+            (_, Some("fortressgate")) => &mut self.more_gates,
             (_, Some("siege_shieldnpc")) => &mut self.generators,
             _ => &mut self.others,
         };

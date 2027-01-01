@@ -239,7 +239,8 @@ impl Bot<'_> {
     pub(super) fn toughness_of(&self, id: u32) -> Toughness {
         let Some(npc) = self.world.npcs.get(&id) else { return Toughness::Normal };
         let Some(t) = self.travel.as_ref().and_then(|t| t.data.quests.npc(npc.info.template_id)) else { return Toughness::Normal };
-        if !t.abyss_type.is_empty() {
+        // (the guards of some upper fortresses have no type)
+        if !t.abyss_type.is_empty() || self.siege_fighter(id) {
             return Toughness::Normal;
         }
         toughness(&t.rating, npc.info.level, self.my_level())

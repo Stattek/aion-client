@@ -3991,6 +3991,11 @@ fn travel_edges(data: &GameData, race: QuestRace) -> HashMap<u32, Vec<Edge>> {
         m
     };
     for (&npc, locs) in data.travel.teleporters.iter().filter(|(n, _)| serves(data, **n, race)) {
+        // (the aerolinks to Balaurea and back: listed as teleporters too, but they only take their portal's button,
+        // `PortalDialogAI.onDialogSelect`)
+        if data.quests.npc(npc).is_some_and(|t| t.ai == "portal_dialog") {
+            continue;
+        }
         for map in maps_of(npc) {
             for l in locs {
                 if let Some(to) = data.travel.teleport_locations.get(&l.loc_id).filter(|p| p.map_id != map) {
@@ -6351,6 +6356,90 @@ mod tests {
             world.completed.insert(last, 1);
             assert!(brain.route_following(&world, &[400010000]).is_some(), "{race:?}");
         }
+    }
+
+    /// The maps a siege trip (`route_errand_but`) goes through from `from` to `to`, hop by hop, with where the
+    /// last one lands. `None`: no way.
+    fn siege_trip(brain: &Brain, world: &mut World, from: u32, to: u32, closed: &[(u32, Hop)]) -> Option<(Vec<u32>, aion_data::Point)> {
+        world.world_id = from;
+        let (mut maps, mut land) = (Vec::new(), None);
+        while world.world_id != to {
+            let (npc, hop) = brain.route_errand_but(world, &[to], closed).filter(|_| maps.len() < 10)?;
+            let travel = &brain.data.travel;
+            land = match hop {
+                Hop::Teleporter { loc_id } => travel.teleport_locations.get(&loc_id).copied(),
+                Hop::Portal { dialog } => {
+                    let race = if brain.elyos() { "ELYOS" } else { "ASMODIANS" };
+                    let path = travel.portals[&npc].iter().find(|p| p.dialog == dialog && p.race.as_deref().is_none_or(|r| r == race));
+                    path.and_then(|p| travel.portal_locations.get(&p.loc_id)).copied()
+                }
+            };
+            world.world_id = land?.map_id;
+            eprintln!("    {npc} {hop:?} -> {land:?}");
+            maps.push(world.world_id);
+        }
+        land.map(|l| (maps, l))
+    }
+
+    /// The server's data: the ways to the sieges of Inggison, Gelkmaros and Kaldor, for both races, from the
+    /// capital and from Reshanta. The other race's map is reached through Silentera Canyon. The capitals'
+    /// teleporters ask for no quest (only the aerolinks next to them do), nor does Kaldor for a level.
+    /// (Map changes only: whether the walks between them can be walked is the navmesh's.)
+    #[test]
+    fn ways_to_the_sieges_of_balaurea() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        const CANYON: u32 = 600010000;
+        const KALDOR: u32 = 600090000;
+        const LEVINSHOR: u32 = 600100000;
+        let mut wrong = Vec::new();
+        // capital, its teleporter and aerolink, our map, theirs, the map the way to Kaldor goes by
+        for (race, capital, teleporter, aerolink, ours, theirs, by, first, entry) in [
+            (Race::Elyos, 110010000, 203726, 730218, 210050000, 220070000, 210070000, 1044, [10001, 10031]),
+            (Race::Asmodian, 120010000, 204191, 730219, 220070000, 210050000, 220080000, 2042, [20001, 20031]),
+        ] {
+            let brain = Brain::new(data.clone(), QuestFocus::Fastest, race, 0);
+            let mut world = World::new(1, capital, Position::default());
+            world.inventory.insert(7, (KINAH, 1_000_000));
+            world.completed.insert(first, 1);
+            let ways_of = |npcs: &[u32]| -> Vec<(u32, Hop)> { brain.edges.values().flatten().filter(|e| npcs.contains(&e.npc)).map(|e| (e.npc, e.hop)).collect() };
+            for quests in [false, true] {
+                if quests {
+                    world.completed.extend(entry.map(|q| (q, 1)));
+                }
+                for level in [58, 65] {
+                    world.stats.level = level;
+                    for from in [capital, 400010000] {
+                        for (to, last) in [(ours, vec![ours]), (theirs, vec![ours, CANYON, theirs]), (KALDOR, vec![by, KALDOR])] {
+                            eprintln!("{race:?} level {level}, entry quests {quests}: {from} to {to}");
+                            let trip = siege_trip(&brain, &mut world, from, to, &[]);
+                            if trip.as_ref().is_none_or(|(maps, _)| !maps.ends_with(&last)) {
+                                wrong.push(format!("{race:?} {level} {quests}: {from} to {to} by {trip:?}, not {last:?}"));
+                            }
+                        }
+                    }
+                    // with the teleporter out of reach: the aerolink, for the quests
+                    world.world_id = capital;
+                    let next = brain.route_errand_but(&world, &[ours], &ways_of(&[teleporter]));
+                    let wants = quests.then_some((aerolink, Hop::Portal { dialog: Some(10000) }));
+                    if next != wants {
+                        wrong.push(format!("{race:?} {level} {quests}: past the teleporter {next:?}, not {wants:?}"));
+                    }
+                    // with the ways out of the canyon shut: by Levinshor, whose portals want level 65
+                    eprintln!("{race:?} level {level}, entry quests {quests}: {capital} to {theirs}, not by the canyon");
+                    let canyon: Vec<_> = brain.edges[&CANYON].iter().map(|e| (e.npc, e.hop)).collect();
+                    let trip = siege_trip(&brain, &mut world, capital, theirs, &canyon).map(|(maps, _)| maps);
+                    let wants = (level >= 65).then(|| vec![by, LEVINSHOR, theirs]);
+                    if trip != wants {
+                        wrong.push(format!("{race:?} {level} {quests}: past the canyon {trip:?}, not {wants:?}"));
+                    }
+                }
+            }
+            // the aerolinks' buttons only: asked for the teleporters' map they say nothing
+            let asked = |npc: u32| brain.edges.values().flatten().any(|e| e.npc == npc && matches!(e.hop, Hop::Teleporter { .. }));
+            wrong.extend([730218, 730219, 730220, 730221, 730529, 730530].into_iter().filter(|n| asked(*n)).map(|n| format!("{race:?}: {n} as a teleporter")));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     const SLOW: PaceView = PaceView { dps: 10.0, overhead: 30.0, speed: 6.0 };

@@ -1611,3 +1611,27 @@ Bot behaviour still to build, in order.
        reach and the order (nearest first) are applied to what is kept. Limit how many places are kept.
     3. **Check**: a test over places in Reshanta and a map with fly zones compares old and new points, so that none gets lost (new ones between the 12 m steps are fine),
        and prints the times. `a_flight_to_the_roof_in_morheim` and `nothing_leads_out_of_the_room_under_1141` still pass.
+75. **Sieges of the other fortresses** (`bot/siege.rs`, `aion-data/src/siege.rs`). Built, NOT live-tested: Roah 1211 and Asteria 1251 (level 50), Krotan 1221, Kysis 1231 and Miren 1241
+    (65) in the upper Abyss; Inggison's 2011 and 2021 for Elyos, Gelkmaros's 3011 and 3021 for Asmodians (65).
+    1. **Who joins** (`joins_from`; the user): from 7 levels below the boss, so 43 and 58; the lower three from 30. The server takes 10 % off a player's damage per level the target is
+       above them but for the first two, all of it from 12. A group member's siege too.
+    2. **Which one** (`siege_ready`, `most_can`, `worth_it`): every bot says every 20 s what it could join (level, and a way to that map). 45 s after the first, the race settles on
+       the hardest one that at least half of those who can join any can join; of level 65 only with 24 bots (a guess).
+    3. **Ways in** (`entrances`): a gate with a way to the boss, not behind another one. Gates that aren't `DOOR` (`more_gates`: inner ones of 1221) are broken where they stand
+       in the way. Guards without an `abyss_type` (1221, 1231, 1241) count as guards.
+    4. **Shield** (`SHIELD_DOWN`): down once the generator fell. In Inggison and Gelkmaros the boss is behind it. At 2011 the way to the generator goes round its edge (`round_shield`).
+    5. **Towers** (`TOWERS`): the boss there can't be hurt until both are gone. A few hold it, the others take the towers, one after the other.
+    6. **Long fights**: a gate (24 million HP at level 65) isn't given up when it loses nothing for a minute, nor counts as `no target for 20 min`.
+    7. **From the capital** (`from_the_capital_to_the_fortresses`): a flight to the land, then a walk. `Goal::Siege` takes one where flying isn't allowed everywhere.
+    Live checks: `siege: our race goes for this fortress` once per race, and which; `at the gate` with `force`; minutes until `a gate is open`; `the shield of the fortress` `down=true`;
+    `attacking` with `role=Tower`, then the boss losing HP; deaths by guards of level 65 (`hp_each` is a guess).
+    Off for now (`NOT_FOR_US`, `gets_to`):
+    - **Divine 1011**: no flight of 60 s gets down the hole at the top of the core's shell, at 9 or 12.4 m/s. With more flight time (wings, titles) it may. Check: `abyss_landings_to_the_upper_fortresses`
+      fails once there is a way.
+    - **Kaldor 7011**: holes in the navmesh on the way from both settlements (near 576,1101 to 598,1127 and near 1068,1030), perhaps bridges the builder missed.
+    - **The other race's land**: in Silentera Canyon no walk leads from the entrance to the exits; glides of 24 and 60 m would (`GLIDE_LIMITS` is 45 wide, 16 down).
+    Open:
+    - **Kisks once the siege is on**: kisk ground is 250 to 540 m from the gates of 1221, 1231 and 1241, `LATE_REACH` is 80 m. So only those placed before the start.
+    - **Kisk merchants** in Inggison and Gelkmaros: not checked live; bought on the way there where one stands.
+    - **With a player leading** (`siege_with_leader`) only the map is compared: with several sieges in Reshanta a bot may be at another one than its player.
+    - The boss's skill 18009 does 100,000 damage to one target: who holds it will die.

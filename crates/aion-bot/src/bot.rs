@@ -2023,10 +2023,14 @@ impl Bot<'_> {
         self.air_route(from, to).or_else(|| self.through_walls_here().then(|| self.air_route_by(from, to, true))?)
     }
 
+    /// On a map where flying is allowed everywhere (Reshanta).
+    fn flies_everywhere(&self) -> bool {
+        self.travel.as_ref().and_then(|t| t.data.travel.maps.get(&self.world.world_id)).is_some_and(|m| m.fly)
+    }
+
     /// Whether `air_route_anyhow` can find more than `air_route` on this map.
     fn through_walls_here(&self) -> bool {
-        let everywhere = self.travel.as_ref().and_then(|t| t.data.travel.maps.get(&self.world.world_id)).is_some_and(|m| m.fly);
-        !everywhere && self.nav_map().is_some_and(|nav| nav.walls().is_some())
+        !self.flies_everywhere() && self.nav_map().is_some_and(|nav| nav.walls().is_some())
     }
 
     /// The flight from here to a goal no walk leads to: through a wall only when we can't walk to where a
@@ -2937,7 +2941,9 @@ impl Bot<'_> {
                 // joined to the land outside by flights (its lift goes to the Abyss gate);
                 // 2026-12-22: 186 "no path" lines following between the two)
                 // (to an obelisk also where it is only quicker: those walks lead past what killed us)
-                let cut_off = (raw.is_none() && (matches!(goal, Goal::Follow) || goal.errand_npc())) || matches!(goal, Goal::Bind { .. });
+                // (to a siege too where we can't fly: in Inggison and Gelkmaros the capital is joined to the land by flights only)
+                let siege = matches!(goal, Goal::Siege { .. }) && !self.flies_everywhere();
+                let cut_off = (raw.is_none() && (matches!(goal, Goal::Follow) || goal.errand_npc() || siege)) || matches!(goal, Goal::Bind { .. });
                 // (a follower far behind its group too, where that is quicker: TODO 40)
                 let catching_up = matches!(goal, Goal::Follow | Goal::Rally) && self.far_behind();
                 let detour = goal.detour_quest().or_else(|| (cut_off || catching_up || (matches!(goal, Goal::Follow) && self.player_led())).then_some(0));
@@ -4903,7 +4909,8 @@ impl Bot<'_> {
                 };
                 npc.position = npc.position_now();
                 if npc.dead || npc.hp_percent == 0 || since_t.elapsed() > TARGET_TIMEOUT {
-                    if !npc.dead {
+                    // (a gate loses less than 1 % a minute to few of us, and a boss nothing while its towers stand)
+                    if !npc.dead && !(self.siege_takes_long(target) && npc.position.distance(&self.world.position) <= self.reach() + 1.0) {
                         self.blacklist.insert(target, now);
                     }
                     self.state = State::Idle { until: now + Duration::from_millis(500) };

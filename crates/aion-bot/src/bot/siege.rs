@@ -1,5 +1,5 @@
-//! Abyss fortress sieges, as attackers: when a fortress our race doesn't hold is under siege
-//! (SM_SIEGE_LOCATION_STATE / SM_SIEGE_LOCATION_INFO), Daevas of level `MIN_LEVEL`+ go there
+//! Fortress sieges, as attackers: when a fortress our race doesn't hold is under siege
+//! (SM_SIEGE_LOCATION_STATE / SM_SIEGE_LOCATION_INFO), Daevas of a high enough level (`joins_from`) go there
 //! and break in: the gate, guards in the way, the shield's field generator, then the boss.
 //!
 //! Server (`FortressSiege`, `Siege`, `SiegeService`): at siege start everyone of another race
@@ -12,8 +12,12 @@
 //! through the broken gate (a dead gate despawns its geo door; the navmesh leaves doors out,
 //! so we must not walk past a living one). The race that did the most damage to the boss
 //! takes the fortress; rewards (mail) rank players by abyss points earned inside the FORT zone.
-//! Only the lower fortresses (boss level ≤ `LOWER_BOSS_LEVEL`: 1131, 1132, 1141) are joined.
-//! No defending yet.
+//! All fortresses of Reshanta but 1011, and those in our own race's land, Inggison or Gelkmaros (`NOT_FOR_US`,
+//! `gets_to`). No defending yet.
+//!
+//! The boss of an Inggison or Gelkmaros fortress calls two towers when it is attacked, and can't be hurt until they
+//! are gone (`TOWERS`): a few hold it, the others take the towers. With an inner gate behind the outer one (`entrances`)
+//! we come to the outer one, and `march` breaks one after the other.
 //!
 //! Before (`early_step`): the server announces every hour which fortresses come under siege at the next
 //! (SM_FORTRESS_STATUS). Bots set out `EARLY` before that, take an artifact near the fortress (`artifact`) and wait
@@ -35,6 +39,7 @@
 //! straight line and 231 m on foot, which the length rule for fights refused (`bot::walk_worth_it`).
 //!
 //! As one force (the user, 2026-12-25): the first bot of a race to join settles the fortress for all of them (`Force`),
+//! the hardest one that at least half of those online who can join a siege can join (`siege_ready`, `most_can`),
 //! and they go on to another only when it is won. The guards around the boss go before it, a few hold it meanwhile
 //! (`boss_or_guard`). It heals fully within half a minute of nobody fighting it: then, and only then, they gather
 //! before going in again, 5 min at most (`regroups`). A gate where too many die is left for another (`died_at_gate`).
@@ -66,8 +71,30 @@ use super::ways::Trip;
 use super::{Bot, Goal, State};
 use crate::stats::Stats;
 
+/// Players do 10 % less damage for every level a monster is above them, but for the first two, and none at all from
+/// 12 (`StatFunctions.getNpcLevelDiffMod`). We join from this many levels below the boss, at half our damage; the
+/// lower fortresses (boss level up to `LOWER_BOSS_LEVEL`) from `MIN_LEVEL`.
+const LEVELS_BELOW: u8 = 7;
 pub(super) const MIN_LEVEL: u8 = 30;
 const LOWER_BOSS_LEVEL: u8 = 45;
+/// Fortresses of this boss level are only worth it with so many of us who can join.
+const HIGH_BOSS_LEVEL: u8 = 65;
+const HIGH_FORCE: usize = 24;
+/// The Divine Fortress: its only way in is the hole at the top of the core's shell, out of reach with the flight time
+/// everybody has (`abyss_landings_to_the_upper_fortresses`). Kaldor's: no walk leads there from where we arrive
+/// (holes in the navmesh). Those of Panesterra: another kind of siege, and the
+/// server's schedule has them switched off.
+const NOT_FOR_US: [u32; 6] = [1011, 7011, 10111, 10211, 10311, 10411];
+/// How often a bot says which sieges it could join, how long that counts, and how long a siege is known before our race
+/// settles on one: all have said so by then.
+const READY_EVERY: Duration = Duration::from_secs(20);
+const READY_FRESH: Duration = Duration::from_secs(60);
+const SETTLE: Duration = Duration::from_secs(45);
+const INGGISON: u32 = 210050000;
+const GELKMAROS: u32 = 220070000;
+/// The protection towers that the boss of an Inggison or Gelkmaros fortress calls once it is attacked
+/// (`BalaureaFortressProtectorAI`): nothing hurts it until both are gone. Elyos, Asmodian, Balaur.
+const TOWERS: [u32; 6] = [297163, 297165, 297168, 297170, 297173, 297175];
 const MAX_DEATHS: u32 = 5;
 /// No siege target found (or reached) for this long: leave.
 const NO_TARGET_FOR: Duration = Duration::from_secs(20 * 60);
@@ -87,6 +114,14 @@ const AS_SAFE: f32 = 0.5;
 /// A guard with more HP than this for each of us near it is left alone unless it is on us or stands in the
 /// way. (Measured on 2026-12-24: about four bots at a time of level 30-43 took 36,000 HP off one in 50 s.)
 const HP_EACH: u32 = 25_000;
+/// … and more for us at a higher level, as guards have there (a guess: those of level 65 have 155,000 to 460,000).
+fn hp_each(level: u8) -> u32 {
+    match level {
+        0..=45 => HP_EACH,
+        46..=55 => HP_EACH * 2,
+        _ => HP_EACH * 3,
+    }
+}
 /// Fighting for another bot takes this much HP (percent).
 const HELP_HP: u32 = 50;
 const STAGE_OFFSET: f32 = 15.0;
@@ -94,7 +129,7 @@ const STAGE_OFFSET: f32 = 15.0;
 const STAGED: f32 = 25.0;
 /// A fortress left (or found out of reach) is not joined again for this long (a siege lasts 1 h).
 const GAVE_UP_FOR: Duration = Duration::from_secs(70 * 60);
-/// … after no way to the Abyss from where we stood: we may stand elsewhere soon.
+/// … after no way to its map from where we stood: we may stand elsewhere soon.
 const NO_WAY_FOR: Duration = Duration::from_secs(5 * 60);
 /// An announced siege: we set out this long before it starts (at once where we don't know when: we
 /// logged in after the announcement) …
@@ -153,6 +188,8 @@ const GATE_WHOLE: u8 = 95;
 const GATE_NEARLY: u8 = 20;
 /// This near a gate's place we would see it: not there for this long, it is broken.
 const GATE_SEEN: f32 = 50.0;
+/// The same for the field generator.
+const GENERATOR_SEEN: f32 = 30.0;
 const GATE_GONE: Duration = Duration::from_secs(5);
 /// The fortress our race goes for is kept in mind this long at most.
 const FORCE_FOR: Duration = Duration::from_secs(150 * 60);
@@ -215,8 +252,10 @@ struct Waiting {
     /// Monsters found there that the data doesn't have there.
     avoid: Vec<([f32; 3], f32)>,
 }
-/// (fortress, gate, our race) → waiting place, looked for once.
-static WAITING: LazyLock<Mutex<HashMap<(u32, usize, SiegeRace), Waiting>>> = LazyLock::new(Default::default);
+/// (fortress, its owner, gate, our race) → waiting place, looked for once. (The gates and guards of another owner are
+/// others.)
+type Waits = HashMap<(u32, SiegeRace, usize, SiegeRace), Waiting>;
+static WAITING: LazyLock<Mutex<Waits>> = LazyLock::new(Default::default);
 /// When the fortresses take on their announced state: what one bot was told holds for all (the server
 /// says it on the hour only).
 static NEXT_STATE_AT: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(Default::default);
@@ -235,6 +274,46 @@ struct Force {
     on: bool,
 }
 static FORCES: LazyLock<Mutex<HashMap<SiegeRace, Force>>> = LazyLock::new(Default::default);
+/// What a bot could join (`siege_ready`).
+#[derive(Debug, Clone)]
+struct Ready {
+    race: SiegeRace,
+    can: Vec<u32>,
+    seen: Instant,
+}
+/// Our bots online (one process), by object id.
+static READY: LazyLock<Mutex<HashMap<u32, Ready>>> = LazyLock::new(Default::default);
+/// (our race, fortress) → since when one of us could join it, and when one last said so.
+type Since = HashMap<(SiegeRace, u32), (Instant, Instant)>;
+static OPEN_SINCE: LazyLock<Mutex<Since>> = LazyLock::new(Default::default);
+/// (fortress, its owner) → the gates that lead in from outside (`entrances`), looked for once.
+type Entrances = HashMap<(u32, SiegeRace), Vec<usize>>;
+static ENTRANCES: LazyLock<Mutex<Entrances>> = LazyLock::new(Default::default);
+/// Fortress → when its field generator fell, or wasn't there any more: its shield is down for the rest of the siege
+/// (`PassByMaterialService`).
+static SHIELD_DOWN: LazyLock<Mutex<HashMap<u32, Instant>>> = LazyLock::new(Default::default);
+
+fn shield_down(loc: u32) -> bool {
+    SHIELD_DOWN.lock().unwrap_or_else(|e| e.into_inner()).get(&loc).is_some_and(|t| t.elapsed() < GAVE_UP_FOR)
+}
+
+fn set_shield(loc: u32, down: bool) {
+    let known = shield_down(loc);
+    if known == down {
+        return;
+    }
+    let mut fallen = SHIELD_DOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if down {
+        fallen.insert(loc, Instant::now());
+    } else {
+        fallen.remove(&loc);
+    }
+    info!(loc, down, "siege: the shield of the fortress");
+}
+
+/// (fortress, its owner) → where to go by on the way to its generator (`round_shield`), looked for once.
+type Rounds = HashMap<(u32, SiegeRace), Option<[f32; 3]>>;
+static ROUNDS: LazyLock<Mutex<Rounds>> = LazyLock::new(Default::default);
 /// Siege NPCs one of our bots saw die: another bot may have missed it.
 static FALLEN: LazyLock<Mutex<HashMap<u32, Instant>>> = LazyLock::new(Default::default);
 /// (fortress, our race) → when its boss last fought one of ours.
@@ -303,6 +382,7 @@ fn died_at_gate(loc: u32, race: SiegeRace, gate: usize) {
 /// bot starts without one (TODO 34.16).
 pub(super) fn session_over(me: u32) {
     SIEGERS.lock().unwrap_or_else(|e| e.into_inner()).remove(&me);
+    READY.lock().unwrap_or_else(|e| e.into_inner()).remove(&me);
 }
 
 #[derive(Debug)]
@@ -322,6 +402,8 @@ struct Joined {
     at_gate: Option<(SiegeRace, usize, u8)>,
     /// Gates we should see and don't, since when.
     missing: HashMap<usize, Instant>,
+    /// The same for the generator.
+    no_generator: Option<Instant>,
     /// Waiting for the others before the boss.
     regroup: bool,
 }
@@ -383,6 +465,8 @@ pub(super) struct SiegePlan {
     /// We gave up on one: none at all until then (our race stays together, the user).
     out_until: Option<Instant>,
     reported: Option<Instant>,
+    /// When we last said what we could join.
+    ready_at: Option<Instant>,
     /// Fortresses we saw under siege, ours to join or not.
     seen_on: HashSet<u32>,
     lost: Option<Lost>,
@@ -427,11 +511,20 @@ pub(super) enum Role {
     Gate,
     Generator,
     Boss,
+    /// What keeps the boss from harm (`TOWERS`).
+    Tower,
     Guard,
 }
 
+/// A tower of a fortress boss (its template has no `abyss_type`).
+pub(super) fn is_tower(npc: u32) -> bool {
+    TOWERS.contains(&npc)
+}
+
 fn role(set: &SiegeSet, npc: u32) -> Option<Role> {
-    if set.gates.iter().any(|g| g.npc == npc) {
+    if is_tower(npc) {
+        Some(Role::Tower)
+    } else if set.gates.iter().chain(&set.more_gates).any(|g| g.npc == npc) {
         Some(Role::Gate)
     } else if set.generators.iter().any(|g| g.npc == npc) {
         Some(Role::Generator)
@@ -460,9 +553,40 @@ pub(super) fn race_id(r: SiegeRace) -> u8 {
     }
 }
 
-/// The fortress to join: under siege, held by someone else, one we can take on (`test`: any),
+/// Whether bots of `race` get to the fortresses on `map`. Not to those in the other race's land: the way there is
+/// through Silentera Canyon, where no walk leads from the entrance to the exits.
+fn gets_to(map: u32, race: SiegeRace) -> bool {
+    match map {
+        INGGISON => race == SiegeRace::Elyos,
+        GELKMAROS => race == SiegeRace::Asmodians,
+        _ => true,
+    }
+}
+
+/// From which level we join the siege of a fortress whose boss is of `boss_level`.
+fn joins_from(boss_level: u8) -> u8 {
+    if boss_level <= LOWER_BOSS_LEVEL {
+        MIN_LEVEL
+    } else {
+        boss_level - LEVELS_BELOW
+    }
+}
+
+/// The fortresses most of our bots can join, of what each of them `can`; at a high level (`boss`) only with enough
+/// of us. (Who can join none doesn't count.)
+fn most_can(can: &[Vec<u32>], boss: impl Fn(u32) -> u8) -> HashSet<u32> {
+    let bots = can.iter().filter(|c| !c.is_empty()).count();
+    let mut count: HashMap<u32, usize> = HashMap::new();
+    for id in can.iter().flatten() {
+        *count.entry(*id).or_default() += 1;
+    }
+    count.into_iter().filter(|(id, n)| n * 2 >= bots && (*n >= HIGH_FORCE || boss(*id) < HIGH_BOSS_LEVEL)).map(|(id, _)| id).collect()
+}
+
+/// The fortress to join: under siege, held by someone else, one our level can take on (`test`: any),
 /// not given up lately; one a group member is on first, then one the other race's bots don't go for
-/// (`taken`: theirs) or can't, as it is their race's, else the nearest (same map first).
+/// (`taken`: theirs), then the one with the strongest boss, then one they can't go for, as it is their race's,
+/// else the nearest (same map first).
 /// `soon`: not one under siege, but one that comes under siege within the hour.
 #[allow(clippy::too_many_arguments)]
 fn pick_fortress(
@@ -483,24 +607,26 @@ fn pick_fortress(
         let (Some(s), Some(f)) = (sieges.get(&id), forts.get(&id)) else { return false };
         (if soon { !s.vulnerable && s.next_state == 1 } else { s.vulnerable })
             && s.race != race_id(race)
+            && !NOT_FOR_US.contains(&id)
+            && gets_to(f.world, race)
+            && (test || (f.boss_level > 0 && level >= joins_from(f.boss_level)))
             && f.sets.contains_key(&SiegeRace::from_id(s.race).unwrap_or(SiegeRace::Balaur))
             && gave_up.get(&id).is_none_or(|until| now >= *until)
     };
     if let Some(&id) = members_on.iter().find(|&&id| open(id)) {
         return Some(id);
     }
-    let fits = |f: &Fortress| test || (level >= MIN_LEVEL && f.boss_level > 0 && f.boss_level <= LOWER_BOSS_LEVEL);
     forts
         .values()
-        .filter(|f| open(f.id) && fits(f))
+        .filter(|f| open(f.id))
         .min_by(|a, b| {
             let d = |f: &Fortress| {
                 let boss = f.sets.values().find_map(|s| s.bosses.first()).map(|b| Position { x: b.x, y: b.y, z: b.z, heading: 0 });
                 let both = sieges.get(&f.id).is_some_and(|s| s.race == race_id(SiegeRace::Balaur));
-                (taken == Some(f.id), both, f.world != map, boss.map_or(f32::MAX, |p| p.distance(&at)))
+                (taken == Some(f.id), u8::MAX - f.boss_level, both, f.world != map, boss.map_or(f32::MAX, |p| p.distance(&at)))
             };
             let (da, db) = (d(a), d(b));
-            (da.0, da.1, da.2).cmp(&(db.0, db.1, db.2)).then(da.3.total_cmp(&db.3))
+            (da.0, da.1, da.2, da.3).cmp(&(db.0, db.1, db.2, db.3)).then(da.4.total_cmp(&db.4))
         })
         .map(|f| f.id)
 }
@@ -542,7 +668,7 @@ fn goes_in(since: Option<Duration>, hurt: bool, here: usize, all: usize, want: u
 
 /// Outside the gate nearest to `from`: `STAGE_OFFSET` m from it or more, away from the boss,
 /// the first spot `ground` accepts (navmesh there, under the open sky: not below the shield).
-fn staging_spot(set: &SiegeSet, from: Position, ground: impl Fn([f32; 3]) -> Option<[f32; 3]>) -> Option<Position> {
+pub(super) fn staging_spot(set: &SiegeSet, from: Position, ground: impl Fn([f32; 3]) -> Option<[f32; 3]>) -> Option<Position> {
     let p = |x: f32, y: f32, z: f32| Position { x, y, z, heading: 0 };
     let gate = set.gates.iter().min_by(|a, b| p(a.x, a.y, a.z).distance(&from).total_cmp(&p(b.x, b.y, b.z).distance(&from)))?;
     let boss = set.bosses.first().map_or(p(gate.x, gate.y, gate.z), |b| p(b.x, b.y, b.z));
@@ -569,8 +695,13 @@ fn waited_in_vain(joined: Duration, past: Option<Duration>, off: Option<Duration
     joined > EARLY_MOST || past.is_some_and(|d| d > EARLY_GRACE) || off.is_some_and(|d| d > EARLY_GRACE)
 }
 
-fn is_guard(abyss_type: &str) -> bool {
-    matches!(abyss_type, "GUARD" | "DEFENDER")
+/// What fights for the fortress. (The guards of 1221, 1231 and 1241 have no type; gates, wells and charges have `GUARD`.)
+fn is_guard(abyss_type: &str, ai: &str) -> bool {
+    match abyss_type {
+        "GUARD" | "DEFENDER" => !matches!(ai, "fortressgate" | "spring" | "noaction"),
+        "" => ai == "aggressive",
+        _ => false,
+    }
 }
 
 /// What stands in the fortress and notices us.
@@ -580,7 +711,7 @@ pub(super) fn guards_of(quests: &QuestData, set: &SiegeSet) -> Vec<Foe> {
         .chain(&set.bosses)
         .filter_map(|n| {
             let t = quests.npc(n.npc);
-            let watchful = t.is_none_or(|t| t.ai.starts_with("aggressive") || matches!(t.ai.as_str(), "siege_mine" | "fortress_protector"));
+            let watchful = t.is_none_or(|t| t.ai.starts_with("aggressive") || matches!(t.ai.as_str(), "siege_mine" | "fortress_protector" | "balaurea_fortress_protector"));
             watchful.then(|| Foe::new(n.npc, t, [n.x, n.y, n.z]))
         })
         .filter(|f| f.reach() > 0.0)
@@ -691,9 +822,9 @@ fn safer_gate(gates: &[(usize, f32, bool, f32)]) -> Option<usize> {
     gates.iter().filter(|g| g.1 < least + AS_SAFE).min_by(|a, b| a.2.cmp(&b.2).then(a.3.total_cmp(&b.3))).map(|g| g.0)
 }
 
-/// Whether `bots` of us can beat a guard with `percent` of `max_hp` left (0: unknown).
-fn can_beat(max_hp: u32, percent: u32, bots: usize) -> bool {
-    max_hp as u64 * percent as u64 / 100 <= HP_EACH as u64 * bots as u64
+/// Whether `bots` of us at `level` can beat a guard with `percent` of `max_hp` left (0: unknown).
+fn can_beat(max_hp: u32, percent: u32, bots: usize, level: u8) -> bool {
+    max_hp as u64 * percent as u64 / 100 <= hp_each(level) as u64 * bots as u64
 }
 
 /// What to go for first: the generator, unless it stands where the boss (`notice`: how near it notices
@@ -839,6 +970,61 @@ fn march_way(nav: &NavMap, from: [f32; 3], to: [f32; 3], leap: Option<Leap>) -> 
     Some(March { corners, leap: Some((before, leap)) })
 }
 
+/// A way from `from` to `to` by `via`, clear of the shields: what it leads over, and how many corners lead to `via`.
+fn way_by(nav: &NavMap, shields: &[&aion_nav::Shield], from: [f32; 3], via: [f32; 3], to: [f32; 3]) -> Option<(Vec<[f32; 3]>, usize)> {
+    let clear = |a: [f32; 3], w: &[[f32; 3]]| shields.iter().all(|s| !s.crossed_by_path(a, w));
+    let mut way = nav.find_path(from, via).filter(|w| clear(from, w))?;
+    let n = way.len();
+    way.extend(nav.find_path(via, to).filter(|w| clear(via, w))?);
+    Some((way, n))
+}
+
+/// The place to go by where the shortest way from `from` to `to` clips the shield (2011: between its inner gate and the
+/// generator, 3 m inside the edge of the dome). Away from the shield's edge, the shortest such way. Only where the
+/// `boss` is behind the shield: at 1131 in a player race's hands it isn't, and the generator is left alone.
+fn round_shield(nav: &NavMap, shields: &[&aion_nav::Shield], from: [f32; 3], to: [f32; 3], boss: [f32; 3]) -> Option<[f32; 3]> {
+    if nav.find_path(from, boss).is_none_or(|w| shields.iter().all(|s| !s.crossed_by_path(from, &w))) {
+        return None;
+    }
+    let way = nav.find_path(from, to)?;
+    let mut a = from;
+    let mut clips = Vec::new();
+    for &b in &way {
+        if shields.iter().any(|s| s.crossed_by_path(a, &[b])) {
+            clips.extend([a, b]);
+        }
+        a = b;
+    }
+    let around = clips.iter().flat_map(|c| (1..=6).flat_map(move |r| (0..12).map(move |i| (*c, r as f32 * 5.0, i as f32 * std::f32::consts::TAU / 12.0))));
+    around
+        .filter_map(|(c, r, a)| nav.nearest_ground([c[0] + r * a.cos(), c[1] + r * a.sin(), c[2]]))
+        .filter_map(|q| way_by(nav, shields, from, q, to).map(|(w, _)| (path_len(from, &w), q)))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, q)| q)
+}
+
+/// The gates that lead in from outside: with a way to the boss (the lower gate of 1251 has none), and not behind
+/// another one (1011 and the fortresses of Inggison and Gelkmaros have an inner gate). By index; all if none does.
+pub(super) fn entrances(nav: &NavMap, set: &SiegeSet) -> Vec<usize> {
+    let at = |b: &SiegeSpawn| [b.x, b.y, b.z];
+    let all = || (0..set.gates.len()).collect();
+    let (Some(first), Some(boss)) = (set.gates.first(), set.bosses.first()) else { return all() };
+    let leap = drop_in(nav, at(first), at(boss));
+    let ways: Vec<Option<Vec<[f32; 3]>>> = set.gates.iter().map(|g| march_way(nav, at(g), at(boss), leap).map(|m| m.corners)).collect();
+    let length = |i: usize| ways[i].as_ref().map(|w| path_len(at(&set.gates[i]), w));
+    let place = |i: usize| Position { x: set.gates[i].x, y: set.gates[i].y, z: set.gates[i].z, heading: 0 };
+    let behind = |i: usize, j: usize| {
+        let Some(way) = ways[j].as_ref().filter(|_| i != j && length(j) > length(i)) else { return false };
+        off_way(place(i), place(j), way, GATE_HEIGHT).is_some_and(|d| d <= GATE_NEAR)
+    };
+    let outer: Vec<usize> = (0..ways.len()).filter(|&i| ways[i].is_some() && !(0..ways.len()).any(|j| behind(i, j))).collect();
+    if outer.is_empty() {
+        all()
+    } else {
+        outer
+    }
+}
+
 /// The first `dist` m of the way.
 fn stretch(from: Position, corners: &[[f32; 3]], dist: f32) -> Vec<[f32; 3]> {
     let mut a = [from.x, from.y, from.z];
@@ -879,7 +1065,9 @@ impl Bot<'_> {
         let race = race_id(our_siege_race(self.race));
         let forts = &t.data.siege.fortresses;
         // (the siege is over, and its shield with it: out through it)
-        let down = |s: &aion_nav::Shield| self.siege.lost.as_ref().is_some_and(|l| shield_fortress(forts, map, s) == Some(l.loc));
+        // (and without its generator it is down during a siege already: at Inggison and Gelkmaros the boss is behind it)
+        let fell = |id: u32| self.world.sieges.get(&id).is_some_and(|l| l.vulnerable) && shield_down(id);
+        let down = |s: &aion_nav::Shield| shield_fortress(forts, map, s).is_some_and(|id| self.siege.lost.as_ref().is_some_and(|l| l.loc == id) || fell(id));
         shields.iter().filter(|s| shield_deadly(forts, &self.world.sieges, map, s, race) && !down(*s)).collect()
     }
 
@@ -905,7 +1093,7 @@ impl Bot<'_> {
         self.leave_siege(why);
     }
 
-    /// No way to the Abyss from here: another try before long.
+    /// No way to its map from here: another try before long.
     fn no_way_to_siege(&mut self, why: &str) {
         let loc = self.siege.joined.as_ref().filter(|j| j.early.is_none()).map(|j| j.loc);
         self.leave_siege(why);
@@ -947,11 +1135,18 @@ impl Bot<'_> {
         if self.leave_lost_fortress(s)? {
             return Ok(());
         }
+        self.siege_ready();
         let Some(loc) = self.joined_siege() else { return Ok(()) };
         if self.siege.reported.is_some_and(|t| t.elapsed() < REPORT_EVERY) {
             return Ok(());
         }
         self.siege.reported = Some(Instant::now());
+        // (a gate of 44 million HP keeps us busy for longer than `NO_TARGET_FOR`)
+        if matches!(&self.state, State::Attacking { target, .. } if self.siege_target(*target)) {
+            if let Some(j) = self.siege.joined.as_mut() {
+                j.last_target = Some(Instant::now());
+            }
+        }
         let report = self.report(loc);
         SIEGERS.lock().unwrap().insert(self.world.me, report);
         let race = our_siege_race(self.race);
@@ -999,13 +1194,58 @@ impl Bot<'_> {
         let Some(boss) = self.boss_call(loc) else { return Ok(()) };
         let guards = self.boss_guards(loc, boss.1);
         let (id, role, pos) = self.boss_or_guard(boss, &guards);
-        // (on one of its guards already: that one first)
+        // (on one of its guards already: that one first, unless there is a tower)
         if id == target || (role == Role::Guard && guards.iter().any(|g| g.0 == target)) {
             return Ok(());
         }
         self.stop_moving(s)?;
         self.attack_siege_npc(s, loc, id, role, pos)?;
         Ok(())
+    }
+
+    /// Now and then: tells the other bots which sieges, on or announced, we could join: our level, and a way to that map.
+    fn siege_ready(&mut self) {
+        if self.siege.ready_at.is_some_and(|t| t.elapsed() < READY_EVERY) {
+            return;
+        }
+        // (our quests are being chosen: in a moment)
+        let (Some(t), Some(brain)) = (self.travel.as_ref(), self.brain.as_ref()) else { return };
+        let now = Instant::now();
+        self.siege.ready_at = Some(now);
+        let race = our_siege_race(self.race);
+        let mut can = Vec::new();
+        if self.is_daeva() && !self.player_led() && self.siege.out_until.is_none_or(|t| now >= t) {
+            let (level, here, forts) = (self.my_level(), self.world.world_id, &t.data.siege.fortresses);
+            let mut ways: HashMap<u32, bool> = HashMap::new();
+            for id in self.world.sieges.keys() {
+                let Some(f) = forts.get(id) else { continue };
+                let one: HashMap<u32, SiegeLoc> = self.world.sieges.get(id).map(|l| (*id, *l)).into_iter().collect();
+                let open = |not, soon| pick_fortress(&one, forts, race, level, false, not, &[], None, here, self.world.position, now, soon).is_some();
+                if (open(&self.siege.gave_up, false) || open(&self.siege.no_early, true)) && *ways.entry(f.world).or_insert_with(|| f.world == here || brain.route_errand(&self.world, &[f.world]).is_some()) {
+                    can.push(*id);
+                }
+            }
+        }
+        let mut since = OPEN_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+        since.retain(|_, (_, last)| last.elapsed() < READY_FRESH * 5);
+        for id in &can {
+            since.entry((race, *id)).or_insert((now, now)).1 = now;
+        }
+        drop(since);
+        READY.lock().unwrap_or_else(|e| e.into_inner()).insert(self.world.me, Ready { race, can, seen: now });
+    }
+
+    /// The fortresses our race could settle on: known long enough, and most of us can join.
+    fn worth_it(&self, forts: &HashMap<u32, Fortress>) -> HashSet<u32> {
+        let ours = our_siege_race(self.race);
+        let can: Vec<Vec<u32>> = READY.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|r| r.race == ours && r.seen.elapsed() < READY_FRESH).map(|r| r.can.clone()).collect();
+        let since = OPEN_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+        // (settled at once, all of them: the first known long enough isn't the only one for the others' sake)
+        if !since.iter().any(|((r, _), (first, _))| *r == ours && first.elapsed() >= SETTLE) {
+            return HashSet::new();
+        }
+        drop(since);
+        most_can(&can, |id| forts.get(&id).map_or(u8::MAX, |f| f.boss_level))
     }
 
     /// Notices sieges that end with the fortress in other hands, whether we were on them or not.
@@ -1213,7 +1453,7 @@ impl Bot<'_> {
     fn can_take_on(&self, id: u32) -> bool {
         let Some(n) = self.world.npcs.get(&id) else { return false };
         let hp = self.travel.as_ref().and_then(|t| t.data.quests.npc(n.info.template_id)).map_or(0, |t| t.max_hp);
-        n.info.player || can_beat(hp, n.hp_percent as u32, self.helpers_near(self.world.position) + 1)
+        n.info.player || can_beat(hp, n.hp_percent as u32, self.helpers_near(self.world.position) + 1, self.my_level())
     }
 
     /// Whether a walk of at most `most` m leads to `to`, with no gate or shield in the way.
@@ -1252,6 +1492,17 @@ impl Bot<'_> {
                 set_gate(loc, i, true);
             }
         }
+        // (one alone: 1131 and the others have a single generator)
+        if let [g] = set.generators[..] {
+            if seen.iter().any(|(_, r, _)| *r == Role::Generator) {
+                j.no_generator = None;
+                set_shield(loc, false);
+            } else if me.distance(&Position { x: g.x, y: g.y, z: g.z, heading: 0 }) > GENERATOR_SEEN {
+                j.no_generator = None;
+            } else if j.no_generator.get_or_insert_with(Instant::now).elapsed() >= GATE_GONE {
+                set_shield(loc, true);
+            }
+        }
     }
 
     /// The gate we stand outside of while it holds, and what it has left (percent).
@@ -1270,7 +1521,7 @@ impl Bot<'_> {
         })
     }
 
-    /// The guards around the boss (at `boss`) that we can beat, those to kill first in front.
+    /// The towers the boss (at `boss`) called, then the guards around it that we can beat, those to kill first in front.
     fn boss_guards(&self, loc: u32, boss: Position) -> Vec<(u32, Role, Position)> {
         let Some((_, set)) = self.fortress(loc) else { return Vec::new() };
         let me = self.world.position;
@@ -1280,12 +1531,16 @@ impl Bot<'_> {
             .filter(|(_, r, p)| *r == Role::Guard && p.distance(&boss) <= BOSS_ROOM && (p.z - boss.z).abs() <= GUARD_HEIGHT)
             .filter(|(id, ..)| self.is_guard(*id) && !self.blacklisted(*id) && self.beatable(*id))
             .collect();
+        let mut towers: Vec<_> = self.siege_npcs(&set).into_iter().filter(|(id, r, _)| *r == Role::Tower && !self.blacklisted(*id)).collect();
         let far = |id: u32| {
             let t = self.world.npcs.get(&id).and_then(|n| self.travel.as_ref()?.data.quests.npc(n.info.template_id));
             !t.is_some_and(|t| shoots(&t.name))
         };
         found.sort_by(|a, b| far(a.0).cmp(&far(b.0)).then(a.2.distance(&me).total_cmp(&b.2.distance(&me))));
-        found
+        // (the boss can't be hurt while one stands; all on the same one)
+        towers.sort_by_key(|t| t.0);
+        towers.extend(found);
+        towers
     }
 
     /// The boss, or one of its `guards` while enough others hold it, or nobody fights it yet.
@@ -1299,7 +1554,9 @@ impl Bot<'_> {
         let on: Vec<u32> = near.iter().filter(|(_, b)| b.boss == Some(boss.0)).map(|(id, _)| *id).collect();
         // (too many went at once: those with the lowest ids stay)
         let ahead = if self.siege_target(boss.0) { on.iter().filter(|id| **id < self.world.me).count() } else { on.len() };
-        if !on.is_empty() && ahead < holders(near.len() + 1) {
+        // (with nobody on it the boss goes home, and calls new towers next time)
+        let holds = if guard.1 == Role::Tower { ahead < holders(near.len() + 1) } else { !on.is_empty() && ahead < holders(near.len() + 1) };
+        if holds {
             on_boss
         } else {
             guard
@@ -1398,8 +1655,10 @@ impl Bot<'_> {
         let at = |b: &SiegeSpawn| [b.x, b.y, b.z];
         let boss = at(set.bosses.first()?);
         let clear = |from: [f32; 3], way: &[[f32; 3]]| shields.iter().all(|s| !s.crossed_by_path(from, way));
-        let ways: Vec<(usize, Position, f32, f32)> = (0..set.gates.len())
-            .filter_map(|i| {
+        let doors = self.entrances(loc, set);
+        let ways: Vec<(usize, Position, f32, f32)> = doors
+            .iter()
+            .filter_map(|&i| {
                 let gate = at(&set.gates[i]);
                 let spot = gather_spot(&nav, gate, boss, &ranges, |g| open_sky(&shields, g), clear)?;
                 let danger = way_danger(&nav, &foes, self.my_level(), [spot.x, spot.y, spot.z], gate)?;
@@ -1413,15 +1672,23 @@ impl Bot<'_> {
         let found = best.and_then(|g| ways.iter().find(|w| w.0 == g)).map(|w| (w.0, w.1));
         // (nowhere is safe, as may be at an upper fortress: right outside the gate)
         let (gate, spot) = found.or_else(|| {
-            let spot = staging_spot(set, me, |p| nav.nearest_ground(p).filter(|g| open_sky(&shields, g)))?;
+            let outside = SiegeSet { gates: doors.iter().map(|&i| set.gates[i]).collect(), ..set.clone() };
+            let spot = staging_spot(&outside, me, |p| nav.nearest_ground(p).filter(|g| open_sky(&shields, g)))?;
             let near = |i: &usize| path_len([spot.x, spot.y, spot.z], &[at(&set.gates[*i])]);
-            Some(((0..set.gates.len()).min_by(|a, b| near(a).total_cmp(&near(b)))?, spot))
+            Some((doors.iter().copied().min_by(|a, b| near(a).total_cmp(&near(b)))?, spot))
         })?;
         let dangers: Vec<(usize, f32)> = ways.iter().map(|w| (w.0, w.2)).collect();
         info!(loc, gate, ?spot, safe = found.is_some(), ?dangers, "siege: the way our race takes");
         let a = Approach { gate, spot, made: Instant::now() };
         known.insert(key, a);
         Some(a)
+    }
+
+    /// The gates of `loc` that lead in from outside (`entrances`).
+    fn entrances(&self, loc: u32, set: &SiegeSet) -> Vec<usize> {
+        let owner = self.world.sieges.get(&loc).and_then(|s| SiegeRace::from_id(s.race)).unwrap_or(SiegeRace::Balaur);
+        let Some(nav) = self.nav_map() else { return (0..set.gates.len()).collect() };
+        ENTRANCES.lock().unwrap_or_else(|e| e.into_inner()).entry((loc, owner)).or_insert_with(|| entrances(&nav, set)).clone()
     }
 
     /// Whether a short walk leads to the boss from here with no gate in the way.
@@ -1456,7 +1723,7 @@ impl Bot<'_> {
     fn beatable(&self, id: u32) -> bool {
         let Some(n) = self.world.npcs.get(&id) else { return false };
         let hp = self.travel.as_ref().and_then(|t| t.data.quests.npc(n.info.template_id)).map_or(0, |t| t.max_hp);
-        can_beat(hp, n.hp_percent as u32, self.siege_allies(HELP_RADIUS).len() + 1)
+        can_beat(hp, n.hp_percent as u32, self.siege_allies(HELP_RADIUS).len() + 1, self.my_level())
     }
 
     /// A guard or monster hitting a bot near us that we can walk to.
@@ -1562,7 +1829,8 @@ impl Bot<'_> {
     fn waiting_spot(&self, loc: u32, set: &SiegeSet) -> Option<Position> {
         let gate = self.approach(loc, set)?.gate;
         let ours = our_siege_race(self.race);
-        let key = (loc, gate, ours);
+        let owner = self.world.sieges.get(&loc).and_then(|s| SiegeRace::from_id(s.race)).unwrap_or(SiegeRace::Balaur);
+        let key = (loc, owner, gate, ours);
         let mut places = WAITING.lock().unwrap_or_else(|e| e.into_inner());
         let mut avoid = Vec::new();
         if let Some(w) = places.get(&key) {
@@ -1591,7 +1859,7 @@ impl Bot<'_> {
                 |from, way| shields.iter().all(|s| !s.crossed_by_path(from, way)),
             )
         };
-        let spot = off(set.gates.get(gate)?).or_else(|| set.gates.iter().enumerate().filter(|(i, _)| *i != gate).find_map(|(_, g)| off(g)));
+        let spot = off(set.gates.get(gate)?).or_else(|| self.entrances(loc, set).into_iter().filter(|i| *i != gate).find_map(|i| off(&set.gates[i])));
         info!(loc, gate, ?spot, moved = avoid.len(), ms = started.elapsed().as_millis() as u64, "siege: where our race waits for it to start");
         places.insert(key, Waiting { spot, avoid });
         spot
@@ -1695,11 +1963,26 @@ impl Bot<'_> {
         self.siege.joined.as_ref().is_some_and(|j| j.fighting == Some(id))
     }
 
+    /// Whether it is no wonder that the siege NPC we are at loses no HP for a minute: a gate, or a boss while one of its
+    /// towers stands.
+    pub(super) fn siege_takes_long(&self, id: u32) -> bool {
+        let Some((_, set)) = self.joined_siege().filter(|_| self.siege_target(id)).and_then(|loc| self.fortress(loc)) else { return false };
+        let seen = self.siege_npcs(&set);
+        match seen.iter().find(|(n, ..)| *n == id).map(|(_, r, _)| *r) {
+            Some(Role::Gate) => true,
+            Some(Role::Boss) => seen.iter().any(|(_, r, _)| *r == Role::Tower),
+            _ => false,
+        }
+    }
+
     /// A guard or boss of a fortress or an artifact (`stance`): not its gates, nor anything that can't hit back.
     pub(super) fn siege_fighter(&self, id: u32) -> bool {
         let Some(n) = self.world.npcs.get(&id).filter(|n| !n.info.player) else { return false };
         let template = self.travel.as_ref().and_then(|t| t.data.quests.npc(n.info.template_id));
-        let fights = template.is_some_and(|t| matches!(t.abyss_type.as_str(), "BOSS" | "DEFENDER" | "GUARD" | "RAID"));
+        let fights = is_tower(n.info.template_id) || template.is_some_and(|t| matches!(t.abyss_type.as_str(), "BOSS" | "DEFENDER" | "GUARD" | "RAID") && t.ai != "fortressgate");
+        // (only those of our fortress: any monster is without a type)
+        let untyped = || template.is_some_and(|t| t.abyss_type.is_empty() && is_guard("", &t.ai)) && self.joined_siege().and_then(|loc| self.fortress(loc)).is_some_and(|(_, set)| set.others.iter().any(|o| o.npc == n.info.template_id));
+        let fights = fights || untyped();
         n.info.is_attackable() && (fights || self.artifact_fighter(id))
     }
 
@@ -1766,7 +2049,7 @@ impl Bot<'_> {
         if !vulnerable {
             return self.early_step(s, loc, &set, fort.world);
         }
-        // to Reshanta first, one teleport or portal per map
+        // to its map first, one teleport or portal per map
         if self.world.world_id != fort.world {
             return self.travel_to_siege(s, fort.world);
         }
@@ -1780,8 +2063,10 @@ impl Bot<'_> {
         }
         // our race takes another gate now
         if let Some((race, gate, left)) = self.siege.joined.as_ref().filter(|j| j.off).and_then(|j| j.at_gate) {
-            let other_open = left > GATE_NEARLY && (0..set.gates.len()).any(|g| g != gate && gate_open(loc, g));
-            if (other_open || gate_left(loc, race, gate)) && self.approach(loc, &set).is_some_and(|a| a.gate != gate) {
+            let doors = self.entrances(loc, &set);
+            let other_open = left > GATE_NEARLY && doors.iter().any(|&g| g != gate && gate_open(loc, g));
+            // (at an inner gate we are in already)
+            if doors.contains(&gate) && (other_open || gate_left(loc, race, gate)) && self.approach(loc, &set).is_some_and(|a| a.gate != gate) {
                 self.siege.joined.as_mut().unwrap().off = false;
             }
         }
@@ -1885,11 +2170,14 @@ impl Bot<'_> {
         let wait = |secs| State::Idle { until: now + Duration::from_secs(secs) };
         let open: Vec<(u32, Role, Position)> = seen.iter().filter(|(id, ..)| !self.blacklisted(*id)).copied().collect();
         let nav = self.nav_map();
-        let (mut goal, mut to, mut way) = (None, None, None);
+        let (mut goal, mut to, mut way, mut via) = (None, None, None, None);
         let notice = set.bosses.first().and_then(|b| self.travel.as_ref()?.data.quests.npc(b.npc)).map(|t| aggro_reach(Some(t)));
         for role in aims(set, notice) {
-            // (the boss isn't in sight from everywhere: its spot then)
-            let spot = || set.bosses.first().filter(|_| role == Role::Boss).map(|b| Position { x: b.x, y: b.y, z: b.z, heading: 0 });
+            // (neither is in sight from everywhere: its spot then, the generator's until it fell)
+            let spot = || {
+                let of = if role == Role::Boss { &set.bosses } else { &set.generators };
+                of.first().filter(|_| role == Role::Boss || !shield_down(loc)).map(|b| Position { x: b.x, y: b.y, z: b.z, heading: 0 })
+            };
             let seen = open.iter().filter(|(_, r, _)| *r == role).min_by(|a, b| a.2.distance(&me).total_cmp(&b.2.distance(&me))).copied();
             let Some(p) = seen.map(|(.., p)| p).or_else(spot) else { continue };
             (goal, to) = (seen, Some((role, p)));
@@ -1899,7 +2187,10 @@ impl Bot<'_> {
             });
             // (1131 in a player race's hands: the generator stands behind a shield, straight to the boss)
             if way.as_ref().is_some_and(|w| self.shield_on(me, &w.corners)) {
-                way = None;
+                // (or round its edge, 2011)
+                let round = nav.as_ref().filter(|_| role == Role::Generator).and_then(|n| self.round_to_generator(n, loc, set, [p.x, p.y, p.z]));
+                via = round.as_ref().map(|(_, v)| *v);
+                way = round.map(|(corners, _)| March { corners, leap: None });
             }
             if way.is_some() {
                 break;
@@ -1938,6 +2229,13 @@ impl Bot<'_> {
             let guard = self.guard_by(&open, &next, |_| true);
             if let Some((id, role, pos)) = guard {
                 return self.attack_siege_npc(s, loc, id, role, pos);
+            }
+            // (from there it is clear)
+            if let Some([x, y, z]) = via {
+                self.move_to(s, Position { x, y, z, heading: 0 }, 0.5, Goal::Siege { loc, on_foot: true })?;
+                if self.on_the_way() {
+                    return Ok(true);
+                }
             }
             let hall = drop.is_some();
             // (past the drop there is no going back)
@@ -1983,6 +2281,16 @@ impl Bot<'_> {
         }
     }
 
+    /// The way from here to the generator at `to` round the edge of the shield, and the place to go by.
+    fn round_to_generator(&self, nav: &NavMap, loc: u32, set: &SiegeSet, to: [f32; 3]) -> Option<(Vec<[f32; 3]>, [f32; 3])> {
+        let shields = self.enemy_shields();
+        let owner = self.world.sieges.get(&loc).and_then(|s| SiegeRace::from_id(s.race)).unwrap_or(SiegeRace::Balaur);
+        let (gate, boss) = (&set.gates[*self.entrances(loc, set).first()?], set.bosses.first()?);
+        let via = *ROUNDS.lock().unwrap_or_else(|e| e.into_inner()).entry((loc, owner)).or_insert_with(|| round_shield(nav, &shields, [gate.x, gate.y, gate.z], to, [boss.x, boss.y, boss.z]));
+        let me = self.world.position;
+        way_by(nav, &shields, [me.x, me.y, me.z], via?, to).map(|(way, _)| (way, via.unwrap_or_default()))
+    }
+
     fn drop_to_boss(&self, nav: &NavMap, loc: u32, set: &SiegeSet) -> Option<Leap> {
         let (gate, boss) = (set.gates.first()?, set.bosses.first()?);
         *DROPS.lock().unwrap().entry(loc).or_insert_with(|| drop_in(nav, [gate.x, gate.y, gate.z], [boss.x, boss.y, boss.z]))
@@ -2002,7 +2310,7 @@ impl Bot<'_> {
     /// spawn with them.
     fn is_guard(&self, id: u32) -> bool {
         let Some(n) = self.world.npcs.get(&id) else { return false };
-        self.travel.as_ref().and_then(|t| t.data.quests.npc(n.info.template_id)).is_some_and(|t| is_guard(&t.abyss_type))
+        self.travel.as_ref().and_then(|t| t.data.quests.npc(n.info.template_id)).is_some_and(|t| is_guard(&t.abyss_type, &t.ai))
     }
 
     pub(super) fn attack_siege_npc(&mut self, s: &Session, loc: u32, id: u32, role: Role, pos: Position) -> Result<bool, ClientError> {
@@ -2051,7 +2359,13 @@ impl Bot<'_> {
                 pick_fortress(sieges, forts, ours, self.my_level(), self.siege.test, not, on, taken, self.world.world_id, self.world.position, now, soon)
             };
             match only {
-                Choice::Free => any(&self.world.sieges, &members_on),
+                Choice::Free if self.siege.test || self.player_led() => any(&self.world.sieges, &members_on),
+                // (one for most of us)
+                Choice::Free => {
+                    let most = self.worth_it(forts);
+                    let some: HashMap<u32, SiegeLoc> = self.world.sieges.iter().filter(|(id, _)| most.contains(id) || members_on.contains(id)).map(|(id, l)| (*id, *l)).collect();
+                    any(&some, &members_on)
+                }
                 Choice::Only(loc) => {
                     let one: HashMap<u32, SiegeLoc> = self.world.sieges.get(&loc).map(|l| (loc, *l)).into_iter().collect();
                     any(&one, &members_on)
@@ -2071,7 +2385,7 @@ impl Bot<'_> {
         let Some(f) = forces.get_mut(&ours) else { return Choice::Free };
         let st = self.world.sieges.get(&f.loc);
         f.on |= st.is_some_and(|l| l.vulnerable);
-        let fits = |id: u32| self.siege.test || self.travel.as_ref().and_then(|t| t.data.siege.fortresses.get(&id)).is_some_and(|x| x.boss_level > 0 && x.boss_level <= LOWER_BOSS_LEVEL);
+        let fits = |id: u32| self.siege.test || self.travel.as_ref().and_then(|t| t.data.siege.fortresses.get(&id)).is_some_and(|x| x.boss_level > 0 && self.my_level() >= joins_from(x.boss_level));
         let others = self.world.sieges.values().any(|l| l.id != f.loc && l.vulnerable && l.race != race_id(ours) && fits(l.id));
         let c = choice(f.loc, st.is_some_and(|l| l.race == race_id(ours)), st.is_some_and(|l| l.vulnerable), f.on, st.is_some_and(|l| l.next_state == 1), others);
         if c == Choice::Free || now.duration_since(f.made) > FORCE_FOR {
@@ -2123,12 +2437,12 @@ impl Bot<'_> {
         info!(loc, level, test = self.siege.test, with_group, early, "joining the siege");
         self.kisk.new_siege();
         Stats::inc(&self.stats.siege_joins);
-        self.siege.joined = Some(Joined { loc, joined: now, deaths: 0, last_target: None, off: false, fighting: None, early: early.then(Early::default), at_gate: None, missing: HashMap::new(), regroup: false });
+        self.siege.joined = Some(Joined { loc, joined: now, deaths: 0, last_target: None, off: false, fighting: None, early: early.then(Early::default), at_gate: None, missing: HashMap::new(), no_generator: None, regroup: false });
         SIEGERS.lock().unwrap().insert(self.world.me, self.report(loc));
         true
     }
 
-    /// One teleport or portal towards the Abyss (`ways`).
+    /// One teleport or portal towards the fortress's map (`ways`).
     fn travel_to_siege(&mut self, s: &Session, map: u32) -> Result<bool, ClientError> {
         // (a kisk where a merchant stands by the way)
         if let Some(loc) = self.joined_siege().filter(|_| !self.world.flying && !self.player_led()) {
@@ -2146,7 +2460,7 @@ impl Bot<'_> {
             Trip::Going => return Ok(true),
             // (something else meanwhile)
             Trip::Dangerous => {}
-            Trip::NoWay { closed: false } => self.no_way_to_siege("no way to the Abyss (level 25 and the Abyss entry quests)"),
+            Trip::NoWay { closed: false } => self.no_way_to_siege("no way to its map (its entry quests, or our level)"),
             Trip::NoWay { closed: true } => self.no_way_to_siege("every teleporter or portal is out of reach"),
         }
         Ok(false)
@@ -2178,6 +2492,10 @@ impl Bot<'_> {
                 let mut fallen = FALLEN.lock().unwrap_or_else(|e| e.into_inner());
                 fallen.retain(|_, t| t.elapsed() < GAVE_UP_FOR);
                 fallen.insert(id, Instant::now());
+                drop(fallen);
+                if self.fortress(loc).is_some_and(|(_, set)| role(&set, template) == Some(Role::Generator)) {
+                    set_shield(loc, true);
+                }
             }
         }
         if let Some(j) = self.siege.joined.as_mut() {
@@ -2205,7 +2523,7 @@ mod tests {
 
     /// A square fortress 100 m wide around (0, 0), gates at x ±50, boss in the middle.
     fn fort(id: u32, boss_level: u8) -> Fortress {
-        let set = SiegeSet { bosses: vec![spawn(1, 0.0, 0.0)], gates: vec![spawn(2, 50.0, 0.0), spawn(2, -50.0, 0.0)], generators: vec![spawn(3, 10.0, 0.0)], others: vec![spawn(4, 20.0, 0.0)] };
+        let set = SiegeSet { bosses: vec![spawn(1, 0.0, 0.0)], gates: vec![spawn(2, 50.0, 0.0), spawn(2, -50.0, 0.0)], generators: vec![spawn(3, 10.0, 0.0)], others: vec![spawn(4, 20.0, 0.0)], ..Default::default() };
         Fortress {
             id,
             world: 400010000,
@@ -2232,13 +2550,36 @@ mod tests {
         assert!(pick(10, true, &none, &[]).is_some());
         assert_eq!(pick(40, false, &HashMap::from([(1131, now + GAVE_UP_FOR)]), &[]), None, "given up");
         assert_eq!(pick(40, false, &HashMap::from([(1131, now)]), &[]), Some(1131), "long enough ago");
-        // a group member's siege comes first, whatever our level
-        assert_eq!(pick(26, false, &none, &[1211]), Some(1211));
+        // from 7 levels below the boss: the harder one first, a group member's before that
+        assert_eq!((joins_from(40), joins_from(50), joins_from(65)), (30, 43, 58));
+        assert_eq!((pick(42, false, &none, &[]), pick(43, false, &none, &[])), (Some(1131), Some(1211)));
+        assert_eq!(pick(43, false, &none, &[1131]), Some(1131));
+        assert_eq!(pick(42, false, &none, &[1211]), Some(1131), "their siege is too hard for us");
+        assert!(gets_to(INGGISON, SiegeRace::Elyos) && !gets_to(GELKMAROS, SiegeRace::Elyos) && gets_to(GELKMAROS, SiegeRace::Asmodians));
         // not under siege, or ours already
         let closed = HashMap::from([(1131, loc(1131, 2, false))]);
         assert_eq!(pick_fortress(&closed, &forts, SiegeRace::Elyos, 40, false, &none, &[], None, 0, p(0.0, 0.0, 0.0), now, false), None);
         let ours = HashMap::from([(1131, loc(1131, 0, true))]);
         assert_eq!(pick_fortress(&ours, &forts, SiegeRace::Elyos, 40, false, &none, &[], None, 0, p(0.0, 0.0, 0.0), now, false), None);
+    }
+
+    /// The fortresses at least half of us can join, those of level 65 only with 24 of us.
+    #[test]
+    fn a_fortress_for_most_of_us() {
+        let boss = |id| match id {
+            1011 => 65,
+            1211 => 50,
+            _ => 40,
+        };
+        let bots = |low: usize, mid: usize, high: usize| -> HashSet<u32> {
+            let of = |n, can: &[u32]| vec![can.to_vec(); n];
+            most_can(&[of(low, &[1131]), of(mid, &[1131, 1211]), of(high, &[1131, 1211, 1011]), of(50, &[])].concat(), boss)
+        };
+        assert_eq!(bots(10, 9, 0), [1131].into());
+        assert_eq!(bots(10, 10, 0), [1131, 1211].into());
+        assert_eq!(bots(0, 0, 23), [1131, 1211].into(), "too few for a level 65 boss");
+        assert_eq!(bots(0, 24, 24), [1131, 1211, 1011].into());
+        assert!(bots(0, 0, 0).is_empty());
     }
 
     /// Announced sieges: only those, half an hour before (or at once, not knowing when), and not for ever.
@@ -2265,7 +2606,7 @@ mod tests {
     fn deaths_for_an_artifact_dont_count() {
         let mut plan = SiegePlan::new(false);
         let early = |taking| Some(Early { there: true, taking, ..Default::default() });
-        plan.joined = Some(Joined { loc: 9131, joined: Instant::now(), deaths: 0, last_target: None, off: false, fighting: Some(7), early: early(Some(SiegeRace::Elyos)), at_gate: None, missing: HashMap::new(), regroup: false });
+        plan.joined = Some(Joined { loc: 9131, joined: Instant::now(), deaths: 0, last_target: None, off: false, fighting: Some(7), early: early(Some(SiegeRace::Elyos)), at_gate: None, missing: HashMap::new(), no_generator: None, regroup: false });
         (0..MAX_DEATHS).for_each(|_| plan.died());
         let j = plan.joined.as_mut().unwrap();
         assert!(j.deaths == 0 && j.fighting.is_none() && !j.early.unwrap().there);
@@ -2439,9 +2780,10 @@ mod tests {
     #[test]
     fn guards_too_strong_for_us() {
         // the veteran guard of 1141, a crusader, a fighter
-        assert!(!can_beat(448_689, 100, 12) && can_beat(448_689, 100, 18) && can_beat(448_689, 20, 4));
-        assert!(!can_beat(66_633, 100, 2) && can_beat(66_633, 100, 3) && can_beat(11_743, 100, 1));
-        assert!(can_beat(0, 100, 1), "unknown");
+        assert!(!can_beat(448_689, 100, 12, 40) && can_beat(448_689, 100, 18, 40) && can_beat(448_689, 20, 4, 40));
+        assert!(!can_beat(66_633, 100, 2, 40) && can_beat(66_633, 100, 3, 40) && can_beat(11_743, 100, 1, 40));
+        assert!(can_beat(0, 100, 1, 40), "unknown");
+        assert!(!can_beat(448_689, 100, 5, 60) && can_beat(448_689, 100, 6, 60));
     }
 
     #[test]
@@ -2452,7 +2794,8 @@ mod tests {
         let before = up_to_gate(me, &[[80.0, 0.0, 100.0], [20.0, 0.0, 100.0], [0.0, 0.0, 100.0]], gate);
         assert_eq!(before, vec![[80.0, 0.0, 100.0], [50.0, 0.0, 100.0]]);
         assert_eq!(up_to_gate(me, &[], gate), vec![[50.0, 0.0, 100.0]]);
-        assert!(is_guard("GUARD") && is_guard("DEFENDER") && !is_guard("DOORREPAIR") && !is_guard("ETC"));
+        assert!(is_guard("GUARD", "aggressive") && is_guard("DEFENDER", "aggressive") && is_guard("", "aggressive"));
+        assert!(!is_guard("GUARD", "fortressgate") && !is_guard("GUARD", "spring") && !is_guard("DOORREPAIR", "siege_gaterepair") && !is_guard("ETC", "aggressive") && !is_guard("", "general"));
     }
 
     /// Against the server data: the boss first where the generator stands in its notice (1131 held by
@@ -2598,6 +2941,126 @@ mod tests {
         }
     }
 
+    /// Against the server data and the navmeshes: every fortress we join, whoever holds it. In by each gate that leads in
+    /// from outside (`entrances`): a place to land, a walk to the gate, and on to the boss and the generator, clear of the
+    /// shield, through no gate we don't see standing in the way.
+    #[test]
+    fn into_every_fortress() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let navdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav");
+        let data = aion_data::GameData::load(std::path::Path::new(&dir)).unwrap();
+        let Ok(all_shields) = std::panic::catch_unwind(|| aion_nav::shields::read_shields(&navdir)) else { return };
+        let at = |b: &SiegeSpawn| [b.x, b.y, b.z];
+        let pos = |q: [f32; 3]| p(q[0], q[1], q[2]);
+        let mut wrong: Vec<String> = Vec::new();
+        for map in [400010000u32, INGGISON, GELKMAROS] {
+            let Ok(file) = aion_nav::NavFile::read(&aion_nav::NavFile::path(&navdir, map)) else {
+                eprintln!("no nav/{map}.nav, skipping");
+                return;
+            };
+            let nav = aion_nav::NavMap::new(file);
+            nav.load_all();
+            let shields: Vec<&aion_nav::Shield> = all_shields.get(&map).into_iter().flatten().collect();
+            let mut forts: Vec<_> = data.siege.fortresses.values().filter(|f| f.world == map && !NOT_FOR_US.contains(&f.id)).collect();
+            forts.sort_by_key(|f| f.id);
+            for f in forts {
+                assert!(f.boss_level >= 40, "{}", f.id);
+                for owner in [SiegeRace::Elyos, SiegeRace::Asmodians, SiegeRace::Balaur] {
+                    let name = format!("{} {owner:?}", f.id);
+                    let set = &f.sets[&owner];
+                    let boss = at(&set.bosses[0]);
+                    let doors = entrances(&nav, set);
+                    let want = match f.id {
+                        1251 | 2011 | 2021 | 3011 | 3021 => 1,
+                        1221 => 4,
+                        _ => 2,
+                    };
+                    eprintln!("{name}: in by {doors:?} of {} gates", set.gates.len());
+                    if doors.len() != want {
+                        wrong.push(format!("{name}: in by {doors:?}"));
+                    }
+                    let gates: Vec<_> = set.gates.iter().chain(&set.more_gates).enumerate().map(|(i, g)| (i as u32, Role::Gate, pos(at(g)))).collect();
+                    let leap = drop_in(&nav, at(&set.gates[0]), boss);
+                    let mut foes = siege_foes(&data.quests, set);
+                    foes.extend(notice_ranges(&super::super::danger::foes(&data.quests, map, QuestRace::Elyos)));
+                    for &i in &doors {
+                        let gate = at(&set.gates[i]);
+                        let clear = |a: [f32; 3], w: &[[f32; 3]]| shields.iter().all(|s| !s.crossed_by_path(a, w));
+                        let safe = gather_spot(&nav, gate, boss, &foes, |g| open_sky(&shields, g), clear);
+                        let one = SiegeSet { gates: vec![set.gates[i]], ..set.clone() };
+                        let Some(spot) = safe.or_else(|| staging_spot(&one, pos(gate), |q| nav.nearest_ground(q).filter(|q| open_sky(&shields, q)))) else {
+                            wrong.push(format!("{name}, gate {i}: nowhere to land"));
+                            continue;
+                        };
+                        let from = [spot.x, spot.y, spot.z];
+                        let to_gate = nav.find_path(from, gate).map(|w| (path_len(from, &w), clear(from, &w)));
+                        if !to_gate.is_some_and(|t| t.1) {
+                            wrong.push(format!("{name}, gate {i}: from {spot:?} to it {to_gate:?}"));
+                        }
+                        eprintln!("    gate {i}: {spot:?}, {}, {:.0} m to the gate", if safe.is_some() { "safe" } else { "not safe" }, to_gate.map_or(f32::NAN, |t| t.0));
+                        // (`march` takes over this far before it)
+                        let walk = nav.find_path(from, gate).unwrap_or_default();
+                        let last = stretch(spot, &walk, path_len(from, &walk) - AT_GATE).last().copied().filter(|_| path_len(from, &walk) > AT_GATE);
+                        let (from, spot) = last.map_or((from, spot), |q| (q, pos(q)));
+                        for (what, to) in set.generators.first().map(|g| ("generator", at(g))).into_iter().chain([("boss", boss)]) {
+                            let way = march_way(&nav, from, to, leap).map(|w| {
+                                let round = (what == "generator" && !clear(from, &w.corners)).then(|| round_shield(&nav, &shields, gate, to, boss)).flatten();
+                                let by = round.and_then(|v| way_by(&nav, &shields, from, v, to));
+                                by.map_or(w, |(corners, _)| March { corners, leap: None })
+                            });
+                            let Some(way) = way else {
+                                wrong.push(format!("{name}, gate {i}: no way to the {what}"));
+                                continue;
+                            };
+                            // the gates on it, one after the other
+                            let on: Vec<u32> = gates.iter().filter(|(.., g)| off_way(*g, spot, &way.corners, GATE_HEIGHT).is_some_and(|d| d <= GATE_NEAR)).map(|g| g.0).collect();
+                            // (1211: from outside one gate there is a way to the boss through none)
+                            // (its shield goes with the generator, and the boss of an Inggison or Gelkmaros fortress is behind it)
+                            let shield = !clear(from, &way.corners);
+                            let near: Vec<f32> = gates.iter().filter_map(|(.., g)| off_way(*g, spot, &way.corners, GATE_HEIGHT)).map(f32::round).collect();
+                            eprintln!("        {what}: {:.0} m, gates {on:?} ({near:?} m), shield {shield}", path_len(from, &way.corners));
+                            // (a generator behind a shield of its own is left alone, `march`)
+                            if (what == "boss" && shield && map == 400010000) || (what == "generator" && shield && f.id != 1131) || (!shield && on.is_empty() && f.id != 1211) {
+                                wrong.push(format!("{name}, gate {i}: to the {what} by gates {on:?}, shield {shield}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Against the server data and the navmeshes: in Inggison and Gelkmaros from where the capital's teleporter puts us to
+    /// the fortresses, with a flight (`flight_detour`) and on foot. (Without `load_all`, as the bots look for ways.)
+    #[test]
+    fn from_the_capital_to_the_fortresses() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let navdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nav");
+        let data = aion_data::GameData::load(std::path::Path::new(&dir)).unwrap();
+        let mut wrong = Vec::new();
+        for (map, race, loc, forts) in [(INGGISON, QuestRace::Elyos, 313u32, [2011u32, 2021]), (GELKMAROS, QuestRace::Asmodians, 314, [3011, 3021])] {
+            let Ok(file) = aion_nav::NavFile::read(&aion_nav::NavFile::path(&navdir, map)) else { return };
+            let nav = aion_nav::NavMap::new(file);
+            let l = &data.travel.teleport_locations[&loc];
+            let here = [l.x, l.y, l.z];
+            let flights = crate::quests::flights(&data, race);
+            let xyz = |q: Position| [q.x, q.y, q.z];
+            let rides: Vec<_> = flights[&map].iter().filter(|f| f.fortress.is_none() && nav.find_path(here, xyz(f.start)).is_some()).collect();
+            for fort in forts {
+                let set = &data.siege.fortresses[&fort].sets[&SiegeRace::Balaur];
+                let g = &set.gates[entrances(&nav, set)[0]];
+                let gate = [g.x, g.y, g.z];
+                let best = rides.iter().filter_map(|f| Some((path_len(xyz(f.end), &nav.find_path(xyz(f.end), gate)?), f))).min_by(|a, b| a.0.total_cmp(&b.0));
+                match best {
+                    Some((walk, f)) => eprintln!("{fort} {race:?}: flight of {} to {}, then {walk:.0} m on foot", f.npc, f.loc_id),
+                    None => wrong.push(format!("{fort}: no flight from {here:?} leads there, of {}", rides.len())),
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     #[test]
     fn staging_outside_the_nearest_gate() {
         let f = fort(1131, 40);
@@ -2642,5 +3105,6 @@ mod tests {
         assert_eq!(role(&set, 3), Some(Role::Generator));
         assert_eq!(role(&set, 4), Some(Role::Guard));
         assert_eq!(role(&set, 5), None);
+        assert_eq!(role(&set, TOWERS[4]), Some(Role::Tower));
     }
 }
