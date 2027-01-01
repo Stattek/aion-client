@@ -26,7 +26,6 @@ use aion_proto::game::sm::GroupLoot;
 use rand::Rng;
 use tracing::{debug, info};
 
-use super::gear::worth_it;
 use super::Bot;
 use crate::stats::Stats;
 use crate::PlayerLoot;
@@ -72,7 +71,7 @@ impl Bot<'_> {
     /// An item we have a use for ourselves.
     fn wants_item(&self, item_id: u32) -> bool {
         let Some(t) = self.template(item_id) else { return false };
-        self.gear_gain(t).is_some_and(|(_, new, current)| worth_it(new, current)) || self.stigma_of_our_class(t) || self.quest_items().contains(&item_id)
+        self.would_wear(t) || self.stigma_of_our_class(t) || self.quest_items().contains(&item_id)
     }
 
     /// SM_GROUP_LOOT opened a roll or bid.

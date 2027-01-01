@@ -127,6 +127,8 @@ pub struct SkillTemplate {
     /// first tick comes after `every_ms`. (Saving Grace's `caseheal` heals at once only at half HP or
     /// less, else when the target gets there.)
     pub heal_now: u32,
+    /// Flight time it gives back at once, `value` and `delta` (wind serums): see [`SkillTemplate::flight_refill`].
+    pub flight_now: (u32, u32),
     pub heal_over_time: Option<HealOverTime>,
     /// Percent of the target's max HP it gives at once (0 = none); a tick's for one that gives a
     /// percentage over time (Acquittal).
@@ -411,6 +413,7 @@ impl SkillTemplate {
             target_status: 0,
             shape: None,
             heal_now: 0,
+            flight_now: (0, 0),
             heal_over_time: None,
             heal_percent: 0,
             mana_now: 0,
@@ -474,6 +477,7 @@ impl SkillTemplate {
             b"spellatk" | b"spellatkdrain" | b"poison" | b"bleed" => *dot = true,
             b"healinstant" | b"prochealinstant" if percent => self.heal_percent += amount,
             b"healinstant" | b"prochealinstant" => self.heal_now += amount,
+            b"procfphealinstant" if !percent => self.flight_now = (num(b"value").max(0) as u32, num(b"delta").max(0) as u32),
             b"caseheal" => match (attr(e, b"type").as_deref(), percent) {
                 (Some("HP"), true) => self.heal_percent += amount,
                 (Some("HP"), false) => self.heal_now += amount,
@@ -550,6 +554,12 @@ impl SkillTemplate {
     /// A buff that lasts 5 min or more: kept up, in fights or not.
     pub fn is_long_buff(&self) -> bool {
         self.buff_ms >= LONG_BUFF_MS
+    }
+
+    /// Seconds of flight time it gives back when used at `level` (items cast theirs at the level they name).
+    pub fn flight_refill(&self, level: u8) -> Option<u32> {
+        let (value, delta) = self.flight_now;
+        Some(value + delta * level as u32).filter(|secs| *secs > 0)
     }
 
     /// Gives HP, at once or over time.
@@ -992,6 +1002,9 @@ mod tests {
             assert_eq!((t.heal_now, t.heal_percent, t.heal_over_time, t.mana_now), (now, 0, None, 0), "{}", t.name);
             assert!(t.is_friend_heal() && t.is_self_heal() && !t.is_mana_song(), "{}", t.name);
         }
+        // wind serums, by the level their item casts them at
+        assert_eq!([(9911, 1), (9911, 5), (10201, 1), (10257, 12), (10661, 6)].map(|(id, l)| s(id).flight_refill(l)), [12, 60, 30, 70, 84].map(Some));
+        assert_eq!(s(1843).flight_refill(1), None);
         // Recovery Spell: at once, then every 2 s
         assert_eq!((s(1858).heal_now, s(1858).heal_over_time), (771, Some(HealOverTime { amount: 771, every_ms: 2000, for_ms: 6000 })));
         // Light of Rejuvenation heals over time only

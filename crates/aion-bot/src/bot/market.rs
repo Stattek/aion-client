@@ -40,7 +40,7 @@ use aion_proto::game::types::{Position, Race};
 use tracing::{debug, info, warn};
 
 use super::jobs::{Ask, JobKind, ERRAND_DETOUR};
-use super::bags::{buffs_for, KINAH, LOW_FREE, NEAR_FREE};
+use super::bags::{buffs_for, serums_short, Serum, KINAH, LOW_FREE, NEAR_FREE, SERUMS_FROM};
 use super::gear::{choose, gear_budget, kinah_reserve, GearOffer};
 use super::{within_reach, Bot, Goal, State, FLIGHT_OVERHEAD, NPC_REACH, RUN_SPEED};
 use crate::quests::Location;
@@ -384,12 +384,14 @@ fn merge_pick(stacks: &[(u32, u32, u64)], max_stack: impl Fn(u32) -> u64, skip: 
 }
 
 /// What we would buy: a gear upgrade for a slot (its gain, whether the slot is far behind, the most we
-/// pay), a buff scroll of ours for fights, or a running scroll.
+/// pay), a buff scroll of ours for fights, a running scroll, or wind serums: `need` more of `secs` or better, for
+/// at most `cap` each.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Want {
     Gear { slot: u64, gain: f32, behind: bool, cap: u64 },
     Scroll,
     RunScroll,
+    Serum { secs: u32, need: u64, cap: u64 },
 }
 
 /// A listing to buy.
@@ -407,13 +409,13 @@ fn price_cap(price: u64, behind: bool) -> u64 {
     price * percent / 100
 }
 
-/// The ids of `wants` in the order to search for them: scrolls, then gear for slots far behind, then
+/// The ids of `wants` in the order to search for them: scrolls and serums, then gear for slots far behind, then
 /// the rest, the biggest gains first; in lists one search takes.
 fn searches(wants: &HashMap<u32, Want>) -> Vec<Vec<u32>> {
     let mut ids: Vec<(u8, f32, u32)> = wants
         .iter()
         .map(|(&id, w)| match w {
-            Want::Scroll | Want::RunScroll => (0, 0.0, id),
+            Want::Scroll | Want::RunScroll | Want::Serum { .. } => (0, 0.0, id),
             Want::Gear { gain, behind: true, .. } => (1, *gain, id),
             Want::Gear { gain, .. } => (2, *gain, id),
         })
@@ -423,7 +425,8 @@ fn searches(wants: &HashMap<u32, Want>) -> Vec<Vec<u32>> {
 }
 
 /// Listings to buy within `budget` (`gear_budget`): gear first (`choose`, none above its price
-/// limit), then the cheapest buff scrolls up to `scrolls` pieces (for fights, for running). Never
+/// limit), then the cheapest buff scrolls up to `scrolls` pieces (for fights, for running), then the strongest
+/// wind serums. Never
 /// `me`'s own listings, nor the ones in `taken`.
 fn pick_buys(listings: &[Listing], wants: &HashMap<u32, Want>, budget: (u64, u64), scrolls: (u64, u64), me: &str, taken: &HashSet<u32>) -> Vec<Buy> {
     let listings: Vec<&Listing> = listings.iter().filter(|l| l.seller != me && l.count > 0 && !taken.contains(&l.id)).collect();
@@ -454,6 +457,25 @@ fn pick_buys(listings: &[Listing], wants: &HashMap<u32, Want>, budget: (u64, u64
                 scrolls -= n;
                 out.push(Buy { listing: l.id, item: l.item_id, count: n, cost: unit * n });
             }
+        }
+    }
+    let mut serums: Vec<(u32, u64, u64, &Listing)> = listings
+        .iter()
+        .filter_map(|l| match wants.get(&l.item_id) {
+            Some(&Want::Serum { secs, need, cap }) if l.total_price <= cap.saturating_mul(l.count) => Some((secs, need, l.total_price / l.count, *l)),
+            _ => None,
+        })
+        .collect();
+    serums.sort_by(|a, b| b.0.cmp(&a.0).then(a.2.cmp(&b.2)));
+    // (those picked so far are as strong or stronger)
+    let mut picked = 0;
+    for (_, need, unit, l) in serums {
+        let more = need.saturating_sub(picked);
+        let n = if l.split { more.min(l.count).min(budget / unit.max(1)) } else if l.count <= more && l.total_price <= budget { l.count } else { 0 };
+        if n > 0 {
+            budget = budget.saturating_sub(unit * n);
+            picked += n;
+            out.push(Buy { listing: l.id, item: l.item_id, count: n, cost: unit * n });
         }
     }
     out
@@ -934,8 +956,8 @@ impl Bot<'_> {
         self.market.out_of_reach() || self.market.lacks.get(&slot).is_some_and(|t| t.elapsed() < LACKS_FOR)
     }
 
-    /// What we would buy, by item id: gear upgrades for slots and our class's buff scrolls while we
-    /// carry few.
+    /// What we would buy, by item id: gear upgrades for slots, and our class's buff scrolls and wind serums
+    /// while we carry few.
     fn buy_wants(&self) -> HashMap<u32, Want> {
         let Some(brain) = self.brain.as_ref() else { return HashMap::new() };
         let data = brain.data();
@@ -968,6 +990,14 @@ impl Bot<'_> {
             Some(Consumable::Buff(b)) if buffs.contains(&b) => (carried < BUFF_SCROLLS).then_some((t.id, Want::Scroll)),
             _ => None,
         }));
+        if level >= SERUMS_FROM {
+            let held = self.serums();
+            wants.extend(data.items.items.values().filter(|t| t.tradeable() && t.price > 0 && t.level <= level).filter_map(|t| {
+                let secs = Serum::of(data, t, 0).filter(|s| !s.divine)?.secs;
+                let need = serums_short(&held, secs);
+                (need > 0).then_some((t.id, Want::Serum { secs, need, cap: price_cap(t.price, false) }))
+            }));
+        }
         wants
     }
 
@@ -1267,6 +1297,24 @@ mod tests {
         assert_eq!(counts((4000, 2000), (0, 2)), [(74, 2)]);
         assert_eq!(counts((4000, 400), (3, 5)), [(50, 3), (74, 2)]);
         assert_eq!((price_cap(1000, true), price_cap(1000, false), price_cap(0, true)), (1500, 1000, 0));
+    }
+
+    /// The strongest wind serums first, the weaker only for what is still missing, none above their price limit.
+    #[test]
+    fn buying_serums() {
+        let serum = |secs, need| Want::Serum { secs, need, cap: 100 * secs as u64 };
+        let wants: HashMap<u32, Want> = [(1, serum(12, 2)), (2, serum(60, 3)), (3, serum(48, 3))].into();
+        let listings = [
+            listing(1, 1, 5000, 10, "Other", true),
+            listing(2, 2, 4000, 1, "Other", false),
+            listing(3, 2, 6001, 1, "Other", false), // too dear
+            listing(4, 3, 3000, 1, "Other", true),
+        ];
+        let buys = |listings: &[Listing], budget| pick_buys(listings, &wants, (0, budget), (0, 0), "Me", &HashSet::new()).iter().map(|b| (b.listing, b.count, b.cost)).collect::<Vec<_>>();
+        // (one of 12 s or more is held: with the two better ones that makes three)
+        assert_eq!(buys(&listings, 10_000), [(2, 1, 4000), (4, 1, 3000)]);
+        assert_eq!(buys(&listings[..1], 10_000), [(1, 2, 1000)]);
+        assert_eq!(buys(&listings, 4600), [(2, 1, 4000), (1, 1, 500)]);
     }
 
     /// Every wanted id is searched for, slots far behind first, in lists one search takes.

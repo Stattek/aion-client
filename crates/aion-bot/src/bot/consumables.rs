@@ -1,6 +1,7 @@
 //! Potions and buff scrolls in fights: an HP potion when health runs low (sooner with several
 //! monsters on us), an MP potion for casters short on mana, and the class's buff scrolls when a
-//! fight looks hard. Running scrolls are for long walks instead (`run_scroll_step`).
+//! fight looks hard. Running scrolls are for long walks instead (`run_scroll_step`), and wind serums for
+//! flights that are longer than our flight time (`serum_step`).
 //!
 //! Using one is CM_USE_ITEM (type 0) with the item's object id; the item casts its
 //! `<skilluse>` skill. Items with the same `usedelayid` share a cooldown of `usedelay` ms
@@ -13,10 +14,10 @@ use aion_client::world::{Effect, World, DISEASE, HELD};
 use aion_client::{ClientError, Session};
 use aion_data::{is_magical_class, Buff, Consumable, SkillData};
 use aion_proto::game::cm;
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 use super::aggro::TARGETED_FRESH;
-use super::bags::{buffs_for, potion_strength};
+use super::bags::{buffs_for, potion_strength, Serum};
 use super::{Bot, State, ATTACKED_FRESH};
 
 /// Drink an HP potion below this (percent) with none or one, two, and more monsters on us. It was 35
@@ -33,6 +34,14 @@ const BUFF_EVERY: Duration = Duration::from_secs(120);
 /// A running scroll is read with at least this much of a walk on foot left, in metres. To be tuned:
 /// one lasts five minutes, about 2 000 m, so it is mostly wasted on a walk this short.
 const RUN_SCROLL_WALK: f32 = 200.0;
+/// A wind serum is due when the flight time left is less than this above what the way down takes (s). Less than
+/// `FP_MARGIN`: a flight that goes as planned needs none.
+const SERUM_MARGIN: f32 = 3.0;
+/// With so little flight time left one is drunk even if part of it is wasted.
+const SERUM_LAST: u32 = 8;
+/// One that gave nothing after this long was refused; then we plan without them for a while.
+const SERUM_WORKS: Duration = Duration::from_secs(4);
+const SERUM_REFUSED_FOR: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Default)]
 pub(super) struct ConsumablePlan {
@@ -40,6 +49,10 @@ pub(super) struct ConsumablePlan {
     ready_at: HashMap<u32, Instant>,
     /// Buff kind → when it was last read.
     buffed: HashMap<Buff, Instant>,
+    /// The wind serum drunk last: when, and the flight time then.
+    serum: Option<(Instant, u32)>,
+    /// Serums did nothing: not counted on until then.
+    serums_refused: Option<Instant>,
 }
 
 /// The HP percentage below which we drink with `attackers` monsters on us.
@@ -61,6 +74,39 @@ fn wanted(hp: u32, mp: u32, magical: bool, hard_fight: bool, attackers: usize) -
         out.extend(buffs_for(magical).iter().filter(|b| **b != Buff::RunSpeed).map(|b| vec![Consumable::Buff(*b)]));
     }
     out
+}
+
+/// Which of `serums` (flight time they give) to drink with `fp` of `max_fp` left and `need` seconds to fly: the weakest
+/// that gets us there, else the strongest; none while part of it would be wasted, unless there is hardly any time left.
+fn serum_due(serums: &[u32], fp: u32, max_fp: u32, need: f32) -> Option<usize> {
+    if fp as f32 >= need + SERUM_MARGIN {
+        return None;
+    }
+    let fits = |secs: u32| fp + secs <= max_fp || fp <= SERUM_LAST;
+    let enough = |secs: u32| (fp + secs).min(max_fp) as f32 >= need + SERUM_MARGIN;
+    let (mut best, all) = (None::<usize>, serums.iter().enumerate().filter(|(_, s)| fits(**s)));
+    for (i, &secs) in all {
+        let better = best.is_none_or(|b| match (enough(secs), enough(serums[b])) {
+            (true, true) => secs < serums[b],
+            (false, false) => secs > serums[b],
+            (e, _) => e,
+        });
+        if better {
+            best = Some(i);
+        }
+    }
+    best
+}
+
+/// Flight time that one serum of each kind (`divine` or not: two cooldowns) adds to a flight.
+fn serums_add(serums: impl Iterator<Item = (bool, u32)>, max_fp: u32) -> u32 {
+    let mut most = [0u32; 2];
+    for (divine, secs) in serums {
+        // (drunk with a few seconds left at the latest)
+        let m = &mut most[divine as usize];
+        *m = (*m).max(secs.min(max_fp.saturating_sub(SERUM_LAST)));
+    }
+    most.iter().sum()
 }
 
 /// Whether this is the time for a running scroll, with `left` metres of the walk to go: on foot and
@@ -112,6 +158,71 @@ impl Bot<'_> {
         self.consumables.ready_at.insert(t.use_delay_id, now + Duration::from_millis(t.use_delay_ms.max(1000) as u64));
         crate::stats::Stats::inc(&self.stats.consumables);
         Ok(true)
+    }
+
+    /// The wind serums in the cube that we can drink, now if `ready`, with their object ids.
+    fn serums_at_hand(&self, ready: bool) -> Vec<(u32, &aion_data::ItemTemplate, Serum)> {
+        let p = &self.consumables;
+        let now = Instant::now();
+        let Some(brain) = self.brain.as_ref().filter(|_| p.serums_refused.is_none_or(|t| now >= t)) else { return Vec::new() };
+        let data = brain.data();
+        let level = self.world.stats.level;
+        self.cube_stacks()
+            .filter_map(|(obj, item, n)| Some((obj, data.items.get(item)?, n)))
+            .filter(|(_, t, _)| t.level as u16 <= level && !(ready && p.ready_at.get(&t.use_delay_id).is_some_and(|r| now < *r)))
+            .filter_map(|(obj, t, n)| Some((obj, t, Serum::of(data, t, n)?)))
+            .collect()
+    }
+
+    /// Seconds our wind serums add to a flight that starts now (`ready`), or at some time.
+    pub(super) fn serum_extra(&self, ready: bool) -> u32 {
+        let max_fp = if self.world.max_fp > 0 { self.world.max_fp } else { super::BASE_FLY_TIME };
+        serums_add(self.serums_at_hand(ready).iter().map(|(.., s)| (s.divine, s.secs)), max_fp)
+    }
+
+    /// In the air: drink a wind serum when the flight time left doesn't last for the way ahead (or down, when we aren't
+    /// on one). Nothing stops for it: it has no cast time. A cast under way would end (`CM_USE_ITEM`), so then only
+    /// at the last moment.
+    pub(super) fn serum_step(&mut self, s: &Session) -> Result<(), ClientError> {
+        let (fp, max_fp, now) = (self.world.fp, self.world.max_fp, Instant::now());
+        if let Some((at, before)) = self.consumables.serum {
+            if fp > before {
+                info!(before, fp, max_fp, "the wind serum gave flight time");
+                self.consumables.serum = None;
+            } else if at.elapsed() >= SERUM_WORKS {
+                warn!(before, fp, max_fp, "the wind serum did nothing: not counting on them for now");
+                self.consumables.serum = None;
+                self.consumables.serums_refused = Some(now + SERUM_REFUSED_FOR);
+            } else {
+                return Ok(());
+            }
+        }
+        if !self.world.flying || max_fp == 0 || self.world.dead || (fp > SERUM_LAST && self.skills.as_ref().is_some_and(|b| b.busy())) {
+            return Ok(());
+        }
+        let way = match &self.state {
+            State::Moving { mover, goal: super::Goal::FlyTo { .. } } => mover.left(),
+            _ => {
+                let p = self.world.position;
+                self.landing_spot(p).map_or(60.0, |g| g.distance(&p))
+            }
+        };
+        let need = way / self.fly_speed();
+        // (most of the time: without a look at the cube)
+        if fp as f32 >= need + SERUM_MARGIN {
+            return Ok(());
+        }
+        let serums = self.serums_at_hand(true);
+        let secs: Vec<u32> = serums.iter().map(|(.., s)| s.secs).collect();
+        let Some(i) = serum_due(&secs, fp, max_fp, need) else { return Ok(()) };
+        let (object_id, t, _) = &serums[i];
+        info!(item = t.id, name = %t.name, secs = secs[i], fp, max_fp, need, "drinking a wind serum");
+        let (object_id, delay_id, delay) = (*object_id, t.use_delay_id, Duration::from_millis(t.use_delay_ms.max(1000) as u64));
+        s.send(cm::use_item(object_id))?;
+        self.consumables.ready_at.insert(delay_id, now + delay);
+        self.consumables.serum = Some((now, fp));
+        crate::stats::Stats::inc(&self.stats.consumables);
+        Ok(())
     }
 
     /// In a fight: use a potion or scroll if one is due. Returns true if one went out.
@@ -173,6 +284,25 @@ mod tests {
     use aion_proto::game::types::Position;
 
     use super::*;
+
+    /// Wind serums: none for a flight that our flight time lasts for; else the weakest that gets us there, when all of it
+    /// fits, and any when there is hardly time left.
+    #[test]
+    fn when_to_drink_a_wind_serum() {
+        let all = [12, 60, 36];
+        assert_eq!(serum_due(&all, 60, 110, 50.0), None);
+        assert_eq!(serum_due(&all, 60, 110, 90.0), Some(2));
+        assert_eq!(serum_due(&all, 50, 110, 100.0), Some(1));
+        // (none gets us all the way: the strongest that fits)
+        assert_eq!(serum_due(&all, 50, 110, 140.0), Some(1));
+        assert_eq!(serum_due(&all, 105, 110, 140.0), None);
+        assert_eq!(serum_due(&[84], 20, 60, 40.0), None);
+        assert_eq!(serum_due(&[84], 8, 60, 40.0), Some(0));
+        assert_eq!(serum_due(&[], 1, 60, 40.0), None);
+        // one of each kind a flight, never more than fits
+        assert_eq!(serums_add([(false, 12), (false, 60), (true, 30), (true, 45)].into_iter(), 110), 105);
+        assert_eq!((serums_add([(false, 84)].into_iter(), 60), serums_add(std::iter::empty(), 60)), (52, 0));
+    }
 
     #[test]
     fn what_to_use() {

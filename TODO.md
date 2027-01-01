@@ -1612,7 +1612,7 @@ Bot behaviour still to build, in order.
     3. **Check**: a test over places in Reshanta and a map with fly zones compares old and new points, so that none gets lost (new ones between the 12 m steps are fine),
        and prints the times. `a_flight_to_the_roof_in_morheim` and `nothing_leads_out_of_the_room_under_1141` still pass.
 75. **Sieges of the other fortresses** (`bot/siege.rs`, `aion-data/src/siege.rs`). Built, NOT live-tested: Roah 1211 and Asteria 1251 (level 50), Krotan 1221, Kysis 1231 and Miren 1241
-    (65) in the upper Abyss; Inggison's 2011 and 2021 for Elyos, Gelkmaros's 3011 and 3021 for Asmodians (65).
+    (65) in the upper Abyss; Divine 1011 (65) since 76; Inggison's 2011 and 2021 for Elyos, Gelkmaros's 3011 and 3021 for Asmodians (65).
     1. **Who joins** (`joins_from`; the user): from 7 levels below the boss, so 43 and 58; the lower three from 30. The server takes 10 % off a player's damage per level the target is
        above them but for the first two, all of it from 12. A group member's siege too.
     2. **Which one** (`siege_ready`, `most_can`, `worth_it`): every bot says every 20 s what it could join (level, and a way to that map). 45 s after the first, the race settles on
@@ -1626,8 +1626,6 @@ Bot behaviour still to build, in order.
     Live checks: `siege: our race goes for this fortress` once per race, and which; `at the gate` with `force`; minutes until `a gate is open`; `the shield of the fortress` `down=true`;
     `attacking` with `role=Tower`, then the boss losing HP; deaths by guards of level 65 (`hp_each` is a guess).
     Off for now (`NOT_FOR_US`, `gets_to`):
-    - **Divine 1011**: no flight of 60 s gets down the hole at the top of the core's shell, at 9 or 12.4 m/s. With more flight time (wings, titles) it may. Check: `abyss_landings_to_the_upper_fortresses`
-      fails once there is a way.
     - **Kaldor 7011**: holes in the navmesh on the way from both settlements (near 576,1101 to 598,1127 and near 1068,1030), perhaps bridges the builder missed.
     - **The other race's land**: in Silentera Canyon no walk leads from the entrance to the exits; glides of 24 and 60 m would (`GLIDE_LIMITS` is 45 wide, 16 down).
     Open:
@@ -1635,3 +1633,16 @@ Bot behaviour still to build, in order.
     - **Kisk merchants** in Inggison and Gelkmaros: not checked live; bought on the way there where one stands.
     - **With a player leading** (`siege_with_leader`) only the map is compared: with several sieges in Reshanta a bot may be at another one than its player.
     - The boss's skill 18009 does 100,000 damage to one target: who holds it will die.
+
+76. **Wings, wind serums and the Divine Fortress.** Built, NOT live-tested.
+    1. **Wings** (`gear.rs`; the user): the most flight time wins, nothing else counts; never skins, never changed in the air. Most get theirs from missions: +50 s from 14047 (Elyos, level 35)
+       and 24046 (Asmodians, 33); 14031 and 24031 give +30 s. Bought only with what other gear leaves of the budget (the user: quest wings are good enough, no saving up).
+    2. **Wind serums** (`consumables.rs` `serum_step`): up to 3 from level 30, the strongest from the broker, else the shop's (12 s). Flights over Reshanta are planned without them first, then with
+       one of each kind (normal and Divine: two cooldowns). Drunk in the air when the flight time left isn't enough for the way ahead or down, once all of it fits. One that gives nothing in 4 s:
+       not counted on for 10 minutes. On other maps they aren't planned with, only drunk when short.
+    3. **Into the core** (`core_ways`, `plan_flights`): the hole at the top is full of rock but for three shafts (`CORE_SHAFTS`). First to a rock at the hole, then one flight of up to 785 m (`CORE_FLIGHT`):
+       72 s at 12.4 m/s, 96 s at 9. From both races' landings 3 flights, 9 to 13 minutes. Out again the same way.
+    4. **Who goes to 1011** (`flies_into_core`): bots with that flight time, serums included; then the rules for level 65 (58 or higher, 24 of them).
+    Live checks: `putting on wings with more flight time` and a higher `max_fp` after it; `drinking a wind serum`, then `the wind serum gave flight time` (not `did nothing`); `only with wind serums`;
+    nobody dying at the shell on the way to 1011 (near 2140,1925,2900).
+    Open: a bot that has never flown counts with 9 m/s, so it may think 1011 too far until its first flight.

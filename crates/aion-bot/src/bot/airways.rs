@@ -72,6 +72,22 @@ const CORE: [f32; 3] = [2140.104, 1925.5823, 2303.9];
 const CORE_RADIUS: f32 = 600.8;
 const CORE_SIDES: usize = 28;
 const CORE_RIM: (f32, f32) = (122.2, 2897.3);
+/// The hole is full of rock but for a few shafts down to the fortress: these, from the middle, have 10 m of room on every
+/// side (`the_shafts_of_the_core`). Flown into at one of the heights above, and left below at one of the others, when
+/// what hangs there allows.
+const CORE_SHAFTS: [(f32, f32); 3] = [(-20.0, 0.0), (20.0, 20.0), (20.0, -10.0)];
+const CORE_ABOVE: [f32; 2] = [2945.0, 3000.0];
+const CORE_BELOW: [f32; 3] = [2600.0, 2500.0, 2420.0];
+/// And from there straight to the goal (0), or to this far above it first.
+const CORE_INSIDE: [f32; 2] = [0.0, 70.0];
+/// The rocks at the hole that the flights through it start from or end on: this many, so near it; and with how many of
+/// them a whole trip is looked for.
+const CORE_ROCKS: usize = 80;
+const CORE_ROCKS_WITHIN: f32 = 400.0;
+const CORE_TRIES: usize = 4;
+/// The flight from such a rock to where the bots gather at the fortress inside (1011), in metres: 724 and 738 to its
+/// two gates (`abyss_landings_to_the_upper_fortresses`), with something to spare for who stands on the nearest one.
+const CORE_FLIGHT: f32 = 785.0;
 
 static CORE_SHELL: LazyLock<aion_nav::Shield> = LazyLock::new(|| {
     let step = std::f32::consts::TAU / CORE_SIDES as f32;
@@ -107,6 +123,37 @@ pub(super) fn through_core(a: [f32; 3], b: [f32; 3]) -> bool {
     let k = (along / (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).max(0.01)).clamp(0.0, 1.0);
     let nearest = [a[0] + d[0] * k, a[1] + d[1] * k, a[2] + d[2] * k];
     dist(nearest, CORE) < CORE_RADIUS + 10.0 && CORE_SHELL.crossed_by(a, b)
+}
+
+/// Inside the core's shell (in Reshanta).
+fn in_core(p: [f32; 3]) -> bool {
+    dist(p, CORE) < CORE_RADIUS - 5.0
+}
+
+/// The ways through the hole at the top of the core's shell, for a flight into it or out of it: over one of its
+/// shafts, down it, and on to `to` (the other way round going out). Without the ends; none when both are on the same side.
+pub(super) fn core_ways(from: [f32; 3], to: [f32; 3]) -> Vec<Vec<[f32; 3]>> {
+    let (within, outside) = match (in_core(from), in_core(to)) {
+        (false, true) => (to, from),
+        (true, false) => (from, to),
+        _ => return Vec::new(),
+    };
+    let mut ways = Vec::new();
+    for (dx, dy) in CORE_SHAFTS {
+        let shaft = |z: f32| [CORE[0] + dx, CORE[1] + dy, z];
+        for above in CORE_ABOVE {
+            // (from below the top: up first)
+            let up = (outside[2] < above).then_some([outside[0], outside[1], above]);
+            for below in CORE_BELOW {
+                for h in CORE_INSIDE {
+                    let over = (h > 0.0).then_some([within[0], within[1], within[2] + h]);
+                    let way: Vec<[f32; 3]> = up.into_iter().chain([shaft(above), shaft(below)]).chain(over).collect();
+                    ways.push(if in_core(to) { way } else { way.into_iter().rev().collect() });
+                }
+            }
+        }
+    }
+    ways
 }
 
 /// What a flight has to stay clear of.
@@ -393,7 +440,62 @@ pub(super) fn plan_flights(
         _ => None,
     };
     let reach = (max_fp as f32 - FP_MARGIN) * speed;
-    plan_trip(graph, starts, to, reach, speed, FLY_REUSE.as_secs_f32(), flight)
+    let trip = |starts: &[([f32; 3], f32)], to: [f32; 3]| plan_trip(graph, starts, to, reach, speed, FLY_REUSE.as_secs_f32(), flight);
+    let all_in = starts.iter().all(|(p, _)| in_core(*p));
+    if map != CORE_MAP || starts.is_empty() || all_in == in_core(to) || (in_core(to) && starts.iter().any(|(p, _)| in_core(*p))) {
+        return trip(starts, to);
+    }
+    // into the core, or out of it: by a rock at the hole, and that flight is the one to find first. (Searched for like
+    // any other, all the rocks round the shell come first, and none of them leads in.)
+    let per_hop = |secs: f32| secs * REGEN_FACTOR + FLY_REUSE.as_secs_f32();
+    let mouth = [CORE[0], CORE[1], CORE_ABOVE[0]];
+    let rocks = || graph.nearest_first(mouth, CORE_ROCKS_WITHIN).into_iter().filter(|s| !in_core(*s)).take(CORE_ROCKS);
+    let mut why = NoTrip::NoEdges { places: 0, flights: 0 };
+    if in_core(to) {
+        let mut last: Vec<([f32; 3], f32)> = rocks().filter_map(|s| Some((s, flight(s, to)?))).collect();
+        last.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for (rock, secs) in spread(last) {
+            match trip(starts, rock) {
+                Ok(mut t) => {
+                    t.stops.push(to);
+                    t.secs += per_hop(secs);
+                    return Ok(t);
+                }
+                // (given up: from the next rock it would be the same)
+                Err(e @ (NoTrip::TooManyFlights { .. } | NoTrip::TooManyPlaces { .. })) => return Err(e),
+                Err(e) => why = e,
+            }
+        }
+    } else {
+        for (i, (from, head)) in starts.iter().enumerate() {
+            let mut first: Vec<([f32; 3], f32)> = rocks().filter_map(|s| Some((s, flight(*from, s)?))).collect();
+            first.sort_by(|a, b| a.1.total_cmp(&b.1));
+            for (rock, secs) in spread(first) {
+                match trip(&[(rock, head + per_hop(secs))], to) {
+                    Ok(mut t) => {
+                        t.stops.insert(0, rock);
+                        t.start = i;
+                        return Ok(t);
+                    }
+                    // (given up: from the next rock it would be the same)
+                    Err(e @ (NoTrip::TooManyFlights { .. } | NoTrip::TooManyPlaces { .. })) => return Err(e),
+                    Err(e) => why = e,
+                }
+            }
+        }
+    }
+    Err(why)
+}
+
+/// The first few of `rocks` that aren't next to each other.
+fn spread(rocks: Vec<([f32; 3], f32)>) -> Vec<([f32; 3], f32)> {
+    let mut out: Vec<([f32; 3], f32)> = Vec::new();
+    for r in rocks {
+        if out.len() < CORE_TRIES && out.iter().all(|o| dist(o.0, r.0) > 40.0) {
+            out.push(r);
+        }
+    }
+    out
 }
 
 /// The landing spots by map, built from the navmesh the first time a bot needs them.
@@ -433,6 +535,8 @@ pub(super) struct AirPlan {
     ahead: Vec<Position>,
     /// Where the hop we last took lands.
     landing: Option<Position>,
+    /// Flight time from wind serums the plan counts on: 0 when it does without.
+    extra: u32,
     /// Our searches that found no way.
     pub(super) in_vain: InVain,
     /// The last search found that no flight at all leaves from here, nor a teleport or flight transport.
@@ -483,9 +587,16 @@ impl Bot<'_> {
         h.finish()
     }
 
+    /// Whether we get to the fortress in Reshanta's core: in there already, or with the flight time for the way in, wind
+    /// serums included.
+    pub(super) fn flies_into_core(&self) -> bool {
+        let max_fp = if self.world.max_fp > 0 { self.world.max_fp } else { BASE_FLY_TIME } + self.serum_extra(false);
+        (self.world.world_id == CORE_MAP && in_core(xyz(self.world.position))) || (max_fp as f32 - FP_MARGIN) * self.fly_speed() >= CORE_FLIGHT
+    }
+
     /// Where we are, for `search::SHUT`.
     fn shut_here(&self, from: Position) -> Shut {
-        let max_fp = if self.world.max_fp > 0 { self.world.max_fp } else { BASE_FLY_TIME };
+        let max_fp = if self.world.max_fp > 0 { self.world.max_fp } else { BASE_FLY_TIME } + self.serum_extra(true);
         Shut { map: self.world.world_id, race: self.race, sky: self.sky_key(), at: from, reach: (max_fp as f32 - FP_MARGIN) * self.fly_speed() }
     }
 
@@ -617,7 +728,9 @@ impl Bot<'_> {
         let on_plan = self.air_plan.to.is_some_and(|t| t.distance(&to) < 5.0) && self.air_plan.landing.is_some_and(|l| l.distance(&from) < ON_PLAN);
         if on_plan {
             if let Some(stop) = self.air_plan.ahead.first().copied() {
-                if let Some(route) = self.air_route(from, stop) {
+                // (with the serums that are left)
+                let extra = self.air_plan.extra.min(self.serum_extra(true));
+                if let Some(route) = self.air_route(from, stop).or_else(|| (extra > 0).then(|| self.air_route_by(from, stop, false, extra))?) {
                     if matches!(route, AirRoute::Go(_)) {
                         self.air_plan.ahead.remove(0);
                         self.air_plan.landing = Some(stop);
@@ -635,16 +748,25 @@ impl Bot<'_> {
         if !self.turn.ask() {
             return Some(AirStep::Wait);
         }
-        searching("flights", || self.new_air_hop(nav, &travel, from, to, sky_key))
+        searching("flights", || {
+            // (without wind serums first)
+            let extra = self.serum_extra(true);
+            self.new_air_hop(nav, &travel, from, to, sky_key, 0, extra == 0).or_else(|| {
+                let step = (extra > 0).then(|| self.new_air_hop(nav, &travel, from, to, sky_key, extra, true))??;
+                info!(extra, max_fp = self.world.max_fp, "only with wind serums");
+                Some(step)
+            })
+        })
     }
 
-    /// `air_hop` without a plan to go on with.
-    fn new_air_hop(&mut self, nav: &NavMap, travel: &crate::quests::Travel, from: Position, to: Position, sky_key: u64) -> Option<AirStep> {
+    /// `air_hop` without a plan to go on with, with `extra` flight time from wind serums. `last`: no other try follows.
+    #[allow(clippy::too_many_arguments)]
+    fn new_air_hop(&mut self, nav: &NavMap, travel: &crate::quests::Travel, from: Position, to: Position, sky_key: u64, extra: u32, last: bool) -> Option<AirStep> {
         // (another bot found out while we waited for our turn)
         if self.shut_in(nav, from) {
             return None;
         }
-        let max_fp = if self.world.max_fp > 0 { self.world.max_fp } else { BASE_FLY_TIME };
+        let max_fp = if self.world.max_fp > 0 { self.world.max_fp } else { BASE_FLY_TIME } + extra;
         let speed = self.fly_speed();
         let graph = graph_of(nav);
         // (the first ride to take, where the last one lands, and the seconds until then)
@@ -694,6 +816,7 @@ impl Bot<'_> {
         });
         let trip = match trip {
             Ok(trip) => trip,
+            Err(_) if !last => return None,
             Err(why) => {
                 info!(?from, ?to, ?why, max_fp, speed, rides = rides.len(), "no way through the air");
                 self.air_plan.in_vain.add(Search::Flights, sky_key, from, to, Instant::now());
@@ -712,7 +835,8 @@ impl Bot<'_> {
             return Some(AirStep::Ride(rides[trip.start - 1].0));
         }
         let stop = at(trip.stops[0]);
-        let route = self.air_route(from, stop)?;
+        let route = self.air_route_by(from, stop, false, extra)?;
+        self.air_plan.extra = extra;
         self.air_plan.to = Some(to);
         self.air_plan.ahead = trip.stops.iter().skip(1).map(|p| at(*p)).collect();
         if matches!(route, AirRoute::Go(_)) {
@@ -1273,8 +1397,22 @@ mod tests {
         }
     }
 
+    /// Against the server's geodata: the shafts in the core's hole are free from top to bottom, with room around them.
+    #[test]
+    fn the_shafts_of_the_core() {
+        let Some(r) = Reshanta::load() else { return };
+        let sky = r.sky();
+        for (dx, dy) in CORE_SHAFTS {
+            for (x, y) in [(0.0, 0.0), (8.0, 0.0), (-8.0, 0.0), (0.0, 8.0), (0.0, -8.0)] {
+                let at = |z: f32| [CORE[0] + dx + x, CORE[1] + dy + y, z];
+                assert!(sky.clear(at(CORE_ABOVE[1]), at(CORE_BELOW[2])), "shaft {dx},{dy} at {x},{y}");
+            }
+        }
+    }
+
     /// The same for the upper fortresses and the one in the core: to every gate that leads in from outside, without
-    /// wings (9 m/s) and with those most bots had in the runs of 2026-12-31. All that fails is told at the end.
+    /// anything that makes one faster (9 m/s) and at the speed most bots had in the runs of 2026-12-31. To 1011 with the
+    /// least flight time the bots go there with, and out again. All that fails is told at the end.
     #[test]
     fn abyss_landings_to_the_upper_fortresses() {
         use super::super::siege::{entrances, gather_spot, open_sky, siege_foes, staging_spot};
@@ -1317,7 +1455,7 @@ mod tests {
                         Some(walk) if !r.clear_walk(xyz(spot), &walk) => fail("the walk to the gate goes through the shield".into()),
                         Some(_) => {}
                     }
-                    for (max_fp, speed) in [(BASE_FLY_TIME, 9.0), (BASE_FLY_TIME, 12.42)] {
+                    for (max_fp, speed) in [9.0f32, 12.42].map(|speed| (if fort == 1011 { (CORE_FLIGHT / speed + FP_MARGIN).ceil() as u32 } else { BASE_FLY_TIME }, speed)) {
                         // (`Bot::new_air_hop` takes it for a hall when none of the nearest ground has a flight to it)
                         let near: Vec<[f32; 3]> = r.graph.nearest_first(xyz(spot), LANDS_WITHIN).into_iter().filter(|s| open_above(nav.walls(), *s, ROOF)).take(LANDS_FROM).collect();
                         let flies = |s: &[f32; 3]| plan_air_route_with(&data.travel, CORE_MAP, at(*s), spot, max_fp, max_fp, speed, |a, b| sky.clear(a, b)).is_some();
@@ -1329,9 +1467,20 @@ mod tests {
                         if slowest >= 5000 {
                             fail(format!("at {speed} m/s planning took {slowest} ms"));
                         }
+                        // out of the core again
+                        if fort == 1011 {
+                            let (out, took) = r.journey(&rides, xyz(spot), here, max_fp, speed);
+                            match out {
+                                Ok((parts, secs)) => {
+                                    line.push(format!("out {:.0} min ({} ms)", secs / 60.0, took.iter().sum::<u128>()));
+                                    parts.iter().filter_map(|p| r.check_hops(p, max_fp, speed).err()).for_each(|e| fail(format!("out at {speed} m/s: {e}")));
+                                }
+                                Err(e) => fail(format!("no way out at {speed} m/s: {e} ({took:?} ms)")),
+                            }
+                        }
                         match way {
                             Ok((parts, secs)) => {
-                                line.push(format!("{speed} m/s: {} flights, {:.0} min ({all} ms)", parts.iter().map(|p| p.1.len()).sum::<usize>(), secs / 60.0));
+                                line.push(format!("{max_fp} s {speed} m/s: {} flights, {:.0} min ({all} ms)", parts.iter().map(|p| p.1.len()).sum::<usize>(), secs / 60.0));
                                 for part in &parts {
                                     if let Err(e) = r.check_hops(part, max_fp, speed) {
                                         fail(format!("at {speed} m/s: {e}"));
@@ -1339,7 +1488,7 @@ mod tests {
                                 }
                             }
                             Err(e) => {
-                                line.push(format!("{speed} m/s: no way ({all} ms)"));
+                                line.push(format!("{max_fp} s {speed} m/s: no way ({all} ms)"));
                                 fail(format!("at {speed} m/s: {e}"));
                             }
                         }
@@ -1348,10 +1497,6 @@ mod tests {
                 eprintln!("{name} -> {fort}: {}", line.join(", "));
             }
         }
-        // (no flight gets down the hole in the core's shell: `siege::NOT_FOR_US`)
-        let eye = |f: &String| f.contains("-> 1011 ");
-        assert!(failed.iter().any(eye), "there is a way to 1011 now: bots could join there");
-        failed.retain(|f| !eye(f));
         assert!(failed.is_empty(), "{} failed:\n{}", failed.len(), failed.join("\n"));
     }
 

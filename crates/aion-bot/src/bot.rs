@@ -2002,7 +2002,7 @@ impl Bot<'_> {
     /// cruise, landing at most `SAFE_DROP` above `to`), clear of walls and shields, and fits the flight time.
     /// Right after a landing (`FLY_REUSE`) a route that would do comes back as a wait.
     fn air_route(&self, from: Position, to: Position) -> Option<AirRoute> {
-        self.air_route_by(from, to, false)
+        self.air_route_by(from, to, false, 0)
     }
 
     /// How long one flight from `from` to `to` is, for anyone with the flight time everybody has: whether it gets there
@@ -2020,7 +2020,7 @@ impl Bot<'_> {
     /// Many offices in towns have no way in that we know of but through the roof (2026-12-27: 167 of 193 flights in
     /// the logs). Not where one may fly everywhere: there `air_hop` finds a way round.
     fn air_route_anyhow(&self, from: Position, to: Position) -> Option<AirRoute> {
-        self.air_route(from, to).or_else(|| self.through_walls_here().then(|| self.air_route_by(from, to, true))?)
+        self.air_route(from, to).or_else(|| self.through_walls_here().then(|| self.air_route_by(from, to, true, 0))?)
     }
 
     /// On a map where flying is allowed everywhere (Reshanta).
@@ -2046,7 +2046,8 @@ impl Bot<'_> {
         })
     }
 
-    fn air_route_by(&self, from: Position, to: Position, through_walls: bool) -> Option<AirRoute> {
+    /// `extra`: flight time from wind serums on the way (`serum_extra`).
+    fn air_route_by(&self, from: Position, to: Position, through_walls: bool, extra: u32) -> Option<AirRoute> {
         let travel = self.travel.as_ref()?;
         if !self.is_daeva() || self.world.flying {
             return None;
@@ -2065,7 +2066,7 @@ impl Bot<'_> {
         let nav = self.nav_map();
         let sky = self.sky(nav.as_deref().filter(|_| !through_walls));
         let clear = |a: [f32; 3], b: [f32; 3]| sky.clear(a, b);
-        let route = plan_air_route_with(&travel.data.travel, self.world.world_id, from, to, fp.saturating_sub(reserve), max_fp - reserve, self.fly_speed(), clear)?;
+        let route = plan_air_route_with(&travel.data.travel, self.world.world_id, from, to, (fp + extra).saturating_sub(reserve), max_fp + extra - reserve, self.fly_speed(), clear)?;
         let cooldown = self.fly_ready_at.saturating_duration_since(Instant::now());
         if cooldown.is_zero() {
             return Some(route);
@@ -4378,6 +4379,8 @@ impl Bot<'_> {
             self.summon_tick(s)?;
             return self.lift_tick(s);
         }
+        // a wind serum when the flight time runs short (instant: what we do goes on)
+        self.serum_step(s)?;
         // flying: keep the flight time for the way down (a fight up there ends early for it)
         if self.world.flying
             && !matches!(self.state, State::TakingOff { .. } | State::Leaping { .. } | State::Moving { goal: Goal::FlyTo { .. }, .. })
@@ -5851,6 +5854,13 @@ fn plan_air_route_with(t: &aion_data::TravelData, map: u32, from: Position, to: 
             let halfway = [from.x + dx / 2.0 - dy / len * side, from.y + dy / 2.0 + dx / len * side, cruise];
             routes.push(vec![[from.x, from.y, cruise], halfway, [to.x, to.y, cruise], [to.x, to.y, land_z]]);
         }
+    }
+    if map == airways::CORE_MAP {
+        let end = [to.x, to.y, land_z];
+        let mut ways = airways::core_ways(start, end);
+        ways.iter_mut().for_each(|w| w.push(end));
+        ways.sort_by(|a, b| path_len(start, a).total_cmp(&path_len(start, b)));
+        routes.extend(ways);
     }
     for corners in routes {
         // (the length first: looking for walls takes longer)

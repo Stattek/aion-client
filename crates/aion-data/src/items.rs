@@ -28,6 +28,7 @@ pub mod slot {
     pub const NECKLACE: u64 = 1 << 10;
     pub const SHOULDER: u64 = 1 << 11;
     pub const PANTS: u64 = 1 << 12;
+    pub const WINGS: u64 = 1 << 15;
     pub const WAIST: u64 = 1 << 16;
     /// Stigma slots (`ItemSlot.STIGMA1..3`, `ADV_STIGMA1..3`), filled in this order.
     pub const STIGMAS: [u64; 3] = [1 << 30, 1 << 31, 1 << 32];
@@ -43,6 +44,8 @@ pub enum Gear {
     /// `armor`: the mastery it needs (`CLOTHES`, `LEATHER`, …), none for any-armour pieces.
     Armor { armor: Option<&'static str> },
     Accessory,
+    /// Wings: worth their flight time alone (`ItemTemplate::flight_time`).
+    Wings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -70,6 +73,8 @@ pub enum Consumable {
     Hp,
     Mp,
     HpMp,
+    /// A wind serum: flight time back at once.
+    FlightTime,
     Buff(Buff),
 }
 
@@ -91,9 +96,14 @@ impl Consumable {
     /// `potion_a_mp_…`, `remedy_hp_mp_…`; `scroll_speed_atk_…`, `scroll_speed_casting_…`,
     /// `scroll_speed_run_…`, `scroll_alchemy_NN…` (stat scrolls), `scroll_shield_all_…`. PvP, arena
     /// and instance-only potions and scrolls (`scroll_pvp_t_speed_run_…`, `scroll_l_speed_run_…`),
-    /// event ones, cures and fly-time potions, and return/form/quest scrolls are not.
+    /// event ones, cures, and return/form/quest scrolls are not. Wind serums are `potion_flytime_…` and
+    /// `potion_a_flytime_…` (Divine), the events' too (not the arena's, `potion_pvp_flytime_…`).
     pub fn from_cname(cname: &str) -> Option<Self> {
         let c = cname.to_ascii_lowercase();
+        let serum = ["shop_", "event_", "world_event_"].iter().find_map(|p| c.strip_prefix(p)).unwrap_or(&c);
+        if serum.starts_with("potion_flytime_") || serum.starts_with("potion_a_flytime_") {
+            return Some(Consumable::FlightTime);
+        }
         // the shops' own elixirs and panaceas, `shop_remedy_hp_30a`, `shop_potion_mp_40a` (not
         // known before 2026-12-23: no bot had ever bought a potion)
         let c = c.strip_prefix("shop_").filter(|r| r.starts_with("remedy_") || r.starts_with("potion_")).unwrap_or(&c);
@@ -183,7 +193,7 @@ pub struct StigmaInfo {
 }
 
 /// Slot mask and kind of an item group (`ItemGroup`); `None` for what bots don't equip
-/// (wings, plumes, stigmas, costumes, tools, non-equipment).
+/// (plumes, stigmas, costumes, tools, non-equipment).
 pub fn group_gear(group: &str) -> Option<(u64, Gear)> {
     use slot::*;
     let armor = |kind: &'static str, part: &str| -> Option<(u64, Gear)> {
@@ -212,6 +222,7 @@ pub fn group_gear(group: &str) -> Option<(u64, Gear)> {
         "RING" => (RING_LEFT | RING_RIGHT, Gear::Accessory),
         "NECKLACE" => (NECKLACE, Gear::Accessory),
         "BELT" => (WAIST, Gear::Accessory),
+        "WING" => (WINGS, Gear::Wings),
         "HEAD" | "LT_HEADS" | "CL_HEADS" => (HELMET, Gear::Accessory),
         g => {
             let (prefix, part) = g.split_once('_')?;
@@ -302,9 +313,17 @@ impl ItemTemplate {
         self.modifiers.iter().filter(|(n, _)| n == name).map(|(_, v)| v).sum()
     }
 
+    /// Seconds of flight the item adds.
+    pub fn flight_time(&self) -> u32 {
+        self.modifier("FLY_TIME").max(0.0) as u32
+    }
+
     /// How good the item is for a class (`magical`: mage, priest, artist lines); comparable only
-    /// within one slot.
+    /// within one slot. For wings the flight time, whatever else they give.
     pub fn score(&self, magical: bool) -> f32 {
+        if matches!(self.gear(), Some((_, Gear::Wings))) {
+            return self.flight_time() as f32;
+        }
         let defence = self.modifier("PHYSICAL_DEFENSE")
             + 0.4 * self.modifier("MAGICAL_RESIST")
             + 0.25 * self.modifier("MAXHP")
@@ -459,7 +478,12 @@ mod tests {
         assert_eq!(Consumable::from_cname("shop_potion_mp_40a"), Some(Consumable::Mp));
         assert_eq!(Consumable::from_cname("potion_pvp_t_hp_01"), None);
         assert_eq!(Consumable::from_cname("potion_cure_hp_10a"), None);
-        assert_eq!(Consumable::from_cname("potion_a_flytime_10a"), None);
+        for serum in ["potion_flytime_20a", "potion_flytime_60A", "potion_a_flytime_01a", "shop_potion_flytime_20a", "event_potion_flytime_20a", "world_event_potion_flytime_70a"] {
+            assert_eq!(Consumable::from_cname(serum), Some(Consumable::FlightTime), "{serum}");
+        }
+        for other in ["potion_pvp_flytime_01a", "rec_l_al_potion_flytime_20a", "matter_option_r_flytime_30"] {
+            assert_eq!(Consumable::from_cname(other), None, "{other}");
+        }
         assert_eq!(Consumable::from_cname("scroll_speed_atk_30a"), Some(Consumable::Buff(Buff::AttackSpeed)));
         assert_eq!(Consumable::from_cname("scroll_speed_run_30a"), Some(Consumable::Buff(Buff::RunSpeed)));
         // the arenas' and the events' own, and the recipe
@@ -477,7 +501,7 @@ mod tests {
         assert_eq!(group_gear("CH_TORSO"), Some((slot::TORSO, Gear::Armor { armor: Some("CHAIN") })));
         assert_eq!(group_gear("RING"), Some((slot::RING_LEFT | slot::RING_RIGHT, Gear::Accessory)));
         assert_eq!(group_gear("GREATSWORD"), Some((slot::MAIN_HAND, Gear::Weapon { two_hand: true })));
-        assert_eq!(group_gear("WING"), None);
+        assert_eq!(group_gear("WING"), Some((slot::WINGS, Gear::Wings)));
         assert_eq!(group_gear("STIGMA"), None);
         let mut t = ItemTemplate {
             id: 1,
@@ -509,5 +533,10 @@ mod tests {
         let mut u = t.clone();
         u.modifiers = vec![("MAGICAL_RESIST".into(), 50.0)];
         assert!(u.score(true) > t.score(true));
+        // wings: only the flight time counts
+        u.group = "WING".into();
+        assert_eq!((u.flight_time(), u.score(true)), (0, 0.0));
+        u.modifiers = vec![("MAXHP".into(), 430.0), ("FLY_TIME".into(), 85.0)];
+        assert_eq!((u.flight_time(), u.score(false)), (85, 85.0));
     }
 }

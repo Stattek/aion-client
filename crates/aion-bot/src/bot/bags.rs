@@ -56,6 +56,9 @@ const ERRAND_WINDOW: Duration = Duration::from_secs(60);
 /// Potions to carry of each kind (HP, and MP for casters); restock below `RESTOCK_BELOW`.
 const POTIONS: u64 = 20;
 const RESTOCK_BELOW: u64 = 10;
+/// Wind serums to carry (not counting Divine ones), from this level.
+const SERUMS: u64 = 3;
+pub(super) const SERUMS_FROM: u8 = 30;
 /// Stacks kept for the broker at most; past that the merchant gets them.
 const BROKER_HOLD: usize = 6;
 /// Kinah kept back from potion buying (travel, binding).
@@ -328,9 +331,9 @@ struct Potion {
 }
 
 impl Potion {
-    /// `None`: not a potion (scrolls neither).
+    /// `None`: not one for HP or MP.
     fn of(t: &ItemTemplate, count: u64) -> Option<Self> {
-        let sort = t.consumable().filter(|c| !matches!(c, Consumable::Buff(_)))?;
+        let sort = t.consumable().filter(|c| matches!(c, Consumable::Hp | Consumable::Mp | Consumable::HpMp))?;
         Some(Self { item: t.id, sort, level: t.level, strength: potion_strength(&t.cname, t.level), count })
     }
 }
@@ -360,6 +363,48 @@ fn potions_to_keep(level: u8, held: impl Iterator<Item = Potion>) -> HashSet<u32
 /// would sell us 20 more at every visit).
 fn potions_held(level: u8, sort: Consumable, offered: u32, held: impl Iterator<Item = Potion>) -> u64 {
     held.filter(|p| p.sort == sort && p.level <= level.max(10) && (potion_suits(p.level, level) || p.strength >= offered)).map(|p| p.count).sum()
+}
+
+/// A stack of wind serums.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Serum {
+    item: u32,
+    /// One for abyss points: another cooldown than the others, kept when found and never bought.
+    pub(super) divine: bool,
+    /// Flight time it gives back.
+    pub(super) secs: u32,
+    count: u64,
+}
+
+impl Serum {
+    /// `None`: not a wind serum.
+    pub(super) fn of(data: &aion_data::GameData, t: &ItemTemplate, count: u64) -> Option<Self> {
+        if t.consumable() != Some(Consumable::FlightTime) {
+            return None;
+        }
+        let (skill, level) = t.use_skill?;
+        let secs = data.skills.get(u16::try_from(skill).ok()?)?.flight_refill(level)?;
+        Some(Self { item: t.id, divine: t.cname.to_ascii_lowercase().starts_with("potion_a_"), secs, count })
+    }
+}
+
+/// Of the wind serums we hold, the ones to keep: the strongest until there are `SERUMS`, and the Divine ones.
+fn serums_to_keep(mut held: Vec<Serum>) -> HashSet<u32> {
+    held.sort_unstable_by_key(|s| std::cmp::Reverse((s.secs, s.item)));
+    let mut have = 0;
+    held.iter()
+        .filter(|s| {
+            let keep = s.divine || have < SERUMS;
+            have += if s.divine { 0 } else { s.count };
+            keep
+        })
+        .map(|s| s.item)
+        .collect()
+}
+
+/// How many more serums of `secs` to get: weaker ones don't count, so a better kind is still bought.
+pub(super) fn serums_short(held: &[Serum], secs: u32) -> u64 {
+    SERUMS.saturating_sub(held.iter().filter(|s| !s.divine && s.secs >= secs).map(|s| s.count).sum())
 }
 
 /// A stigma one of whose skill groups we wear already: `spare_stigmas` never puts it on (it was
@@ -520,6 +565,8 @@ impl Bot<'_> {
             level,
             self.cube_stacks().filter_map(|(_, item, n)| Potion::of(items.get(item)?, n)),
         );
+        let serums = serums_to_keep(self.serums());
+        let later = self.wings_for_later();
         // one of each stigma, and none for skill groups we already wear
         let worn_groups = self.worn_stigma_groups();
         let mut stigmas_seen: HashSet<u32> = HashSet::new();
@@ -554,15 +601,17 @@ impl Bot<'_> {
                     t.and_then(|t| match t.consumable() {
                         Some(Consumable::Buff(b)) => (!tight && buffs.contains(&b)).then_some("buff"),
                         Some(Consumable::Mp) if tight => (magical && potions.contains(&t.id)).then_some("potion"),
+                        Some(Consumable::FlightTime) => serums.contains(&t.id).then_some("serum"),
                         Some(_) => potions.contains(&t.id).then_some("potion"),
+                        None if later == Some(object_id) => Some("wings"),
                         // (what `gear_tick` would put on, not every small gain it never swaps for)
                         // (nor one the server keeps refusing: it held a slot for good, TODO 34.32)
-                        None => (!self.gear.refused.contains_key(&object_id) && self.gear_gain(t).is_some_and(|(_, new, current)| super::gear::worth_it(new, current))).then_some("upgrade"),
+                        None => (!self.gear.refused.contains_key(&object_id) && self.would_wear(t)).then_some("upgrade"),
                     })
                 };
                 let keep = why.is_some();
                 let soul_bound = self.world.item_states.get(&object_id).is_some_and(|st| st.soul_bound);
-                let weak_potion = !keep && t.is_some_and(|t| t.level <= level.max(10) && matches!(t.consumable(), Some(Consumable::Hp | Consumable::Mp | Consumable::HpMp)));
+                let weak_potion = !keep && t.is_some_and(|t| t.level <= level.max(10) && matches!(t.consumable(), Some(Consumable::Hp | Consumable::Mp | Consumable::HpMp | Consumable::FlightTime)));
                 let broker = !keep && !soul_bound && !self.market.merchant_only(item_id) && t.is_some_and(|t| broker_worthy(t, buffs));
                 Stack {
                     object_id,
@@ -892,6 +941,14 @@ impl Bot<'_> {
         }
     }
 
+    /// The wind serums in the cube that we can drink.
+    pub(super) fn serums(&self) -> Vec<Serum> {
+        let Some(brain) = self.brain.as_ref() else { return Vec::new() };
+        let data = brain.data();
+        let (class, level, asmodian) = (self.class_now(), self.world.stats.level.min(255) as u8, self.race == Race::Asmodian);
+        self.cube_stacks().filter_map(|(_, i, n)| Some((data.items.get(i)?, n))).filter(|(t, _)| t.wearable_by(class, level, asmodian)).filter_map(|(t, n)| Serum::of(data, t, n)).collect()
+    }
+
     /// The potion sorts we restock: HP, and MP for casters.
     fn potion_sorts(&self) -> Vec<Consumable> {
         let mut sorts = vec![Consumable::Hp];
@@ -930,6 +987,18 @@ impl Bot<'_> {
                 if n > 0 {
                     rows.push((t.id, n));
                     spend -= n * t.price;
+                }
+            }
+        }
+        // (shops have only the weakest: a stronger one from the broker takes its place later, `serums_short`)
+        if level >= SERUMS_FROM {
+            let sold = data.quests.sold_by.iter().filter(|(item, npcs)| **item / 1_000_000 == 162 && npcs.contains(&npc)).filter_map(|(item, _)| data.items.get(*item));
+            let best = sold.filter(|t| t.level <= level && t.price > 0).filter_map(|t| Some((Serum::of(data, t, 0).filter(|s| !s.divine)?.secs, t))).max_by_key(|(secs, t)| (*secs, t.id));
+            if let Some((secs, t)) = best {
+                let n = serums_short(&self.serums(), secs).min(spend / t.price);
+                if n > 0 {
+                    debug!(item = t.id, name = %t.name, n, secs, max_fp = self.world.max_fp, "buying wind serums");
+                    rows.push((t.id, n));
                 }
             }
         }
@@ -1089,6 +1158,17 @@ mod tests {
     /// A stack of plain potions (`remedy_*`).
     fn potion(item: u32, sort: Consumable, level: u8, count: u64) -> Potion {
         Potion { item, sort, level, strength: potion_strength("remedy_hp_", level), count }
+    }
+
+    /// The three strongest wind serums stay, and every Divine one; weaker ones don't keep us from better.
+    #[test]
+    fn wind_serums() {
+        let serum = |item, divine, secs, count| Serum { item, divine, secs, count };
+        let held = vec![serum(1, false, 12, 3), serum(2, false, 60, 2), serum(3, true, 30, 5), serum(4, false, 36, 1)];
+        assert_eq!(serums_to_keep(held.clone()), HashSet::from([2, 3, 4]));
+        assert_eq!(serums_to_keep(vec![serum(1, false, 12, 9)]), HashSet::from([1]));
+        assert_eq!([12, 36, 60, 84].map(|secs| serums_short(&held, secs)), [0, 0, 1, 3]);
+        assert_eq!(serums_short(&[], 12), SERUMS);
     }
 
     /// Per sort the two strongest potions we can drink stay; weaker and too-high ones go.

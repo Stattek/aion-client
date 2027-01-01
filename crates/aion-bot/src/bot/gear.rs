@@ -15,6 +15,10 @@
 //!   SM_QUESTION_WINDOW 95006, and after a yes the server binds for 5 s and then equips the item
 //!   itself. Unanswered, the question stays open and every later bind is refused (1300488). It
 //!   needs the weapon put away and the bot standing.
+//!
+//! Wings are chosen by their flight time alone (the user, 2027-01-01): a second more is enough, on a tie what
+//! is worn stays, and those without any (skins) are never worn. Their seconds aren't compared with the scores of other
+//! gear: `gear_gain` leaves wings out, and money goes to the rest first (`choose`).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -168,6 +172,7 @@ impl Wearer<'_> {
             Gear::Shield => (self.knows)(&Mastery::Shield) && main() != Some(Gear::Weapon { two_hand: true }),
             Gear::Armor { armor: Some(kind) } => (self.knows)(&Mastery::Armor(kind.to_string())),
             Gear::Armor { armor: None } | Gear::Accessory => true,
+            Gear::Wings => t.flight_time() > 0,
         };
         ok.then_some(mask)
     }
@@ -220,7 +225,7 @@ impl Wearer<'_> {
         let mut best: Option<Equip<'t>> = None;
         for (object_id, t) in owned {
             let Some((slot, score, current)) = self.gain(t) else { continue };
-            if !worth_it(score, current) {
+            if !worth_wearing(t, score, current) {
                 continue;
             }
             let gain = score - current.unwrap_or(0.0);
@@ -229,6 +234,35 @@ impl Wearer<'_> {
             }
         }
         best
+    }
+
+    /// Of the owned wings `(object id, template)`, the pair we can only wear at a higher level and that beats
+    /// what we have until then: not for sale.
+    fn wings_for_later<'t>(&self, owned: impl IntoIterator<Item = (u32, &'t ItemTemplate)>) -> Option<u32> {
+        let mut now = (self.worn)(slot::WINGS).map_or(0, |w| w.flight_time());
+        let mut later: Option<(u32, u32)> = None;
+        for (object_id, t) in owned.into_iter().filter(|(_, t)| is_wings(t)) {
+            let from = t.restrict.get(self.class as usize).copied().unwrap_or(0);
+            if self.wear_slots(t).is_some() {
+                now = now.max(t.flight_time());
+            } else if from > self.level && t.wearable_by(self.class, from, self.asmodian) && later.is_none_or(|(secs, _)| t.flight_time() > secs) {
+                later = Some((t.flight_time(), object_id));
+            }
+        }
+        later.filter(|(secs, _)| *secs > now).map(|(_, object_id)| object_id)
+    }
+}
+
+pub(super) fn is_wings(t: &ItemTemplate) -> bool {
+    matches!(t.gear(), Some((_, Gear::Wings)))
+}
+
+/// Whether to put `t` on over what is worn (the scores of `Wearer::gain`).
+fn worth_wearing(t: &ItemTemplate, new: f32, current: Option<f32>) -> bool {
+    if is_wings(t) {
+        new > current.unwrap_or(0.0)
+    } else {
+        worth_it(new, current)
     }
 }
 
@@ -275,11 +309,11 @@ pub(super) struct GearOffer {
 }
 
 /// Which offers to buy within `budget` (`gear_budget`), one per slot: slots far behind first, then by
-/// gain per kinah. A tenth of the budget is added to each price, so that among pieces that are small
+/// gain per kinah, and wings with what is left. A tenth of the budget is added to each price, so that among pieces that are small
 /// change for us the better one wins, not the cheapest.
 pub(super) fn choose(mut offers: Vec<GearOffer>, budget: (u64, u64)) -> Vec<GearOffer> {
     let value = |o: &GearOffer| o.gain / (o.cost + budget.0 / 10).max(1) as f32;
-    offers.sort_by(|a, b| b.behind.cmp(&a.behind).then(value(b).total_cmp(&value(a))));
+    offers.sort_by(|a, b| b.behind.cmp(&a.behind).then((a.slot == slot::WINGS).cmp(&(b.slot == slot::WINGS))).then(value(b).total_cmp(&value(a))));
     let (mut spent, mut slots) = (0u64, 0u64);
     offers.retain(|o| {
         let limit = if o.behind { budget.0 } else { budget.1 };
@@ -304,9 +338,16 @@ fn upgrades_for<'t>(w: &Wearer, items: impl IntoIterator<Item = &'t ItemTemplate
                 (None, None) => None,
                 (a, b) => Some(a.unwrap_or(0.0).max(b.copied().unwrap_or(0.0))),
             };
-            worth_it(score, current).then(|| Upgrade { item: t.id, slot, gain: score - current.unwrap_or(0.0), behind: behind & slot != 0, price: t.price })
+            worth_wearing(t, score, current).then(|| Upgrade { item: t.id, slot, gain: score - current.unwrap_or(0.0), behind: behind & slot != 0, price: t.price })
         })
         .collect()
+}
+
+/// Which of the rewards `(index, wings, gain)` to take: the biggest gain, wings only when nothing else helps.
+fn pick_reward(gains: impl Iterator<Item = (u16, bool, f32)>) -> u16 {
+    let better = gains.filter(|(_, _, gain)| *gain > 0.0);
+    // (of equals the first)
+    better.min_by(|a, b| a.1.cmp(&b.1).then(b.2.total_cmp(&a.2)).then(a.0.cmp(&b.0))).map_or(0, |(i, ..)| i)
 }
 
 /// Whether what a main slot holds (its item level, none: empty) is far behind `level`.
@@ -489,26 +530,28 @@ impl Bot<'_> {
 
     /// Gear to buy from merchant `npc`, `(item id, 1)`, with `spent` kinah of the visit already going
     /// elsewhere: only for slots far behind the broker had nothing for lately (`broker_lacks`), as
-    /// shop gear is plain and costs twice what bots ask on the broker.
+    /// shop gear is plain and costs twice what bots ask on the broker. And wings (the capitals' shops), out of the
+    /// share for what isn't urgent.
     pub(super) fn merchant_gear(&self, npc: u32, spent: u64) -> Vec<(u32, u64)> {
         let wanted = MAIN_SLOTS.iter().filter(|s| self.slots_behind() & **s != 0 && self.broker_lacks(**s)).fold(0u64, |mask, s| mask | s);
         let level = self.world.stats.level;
-        let budget = (gear_budget(self.world.item_count(super::bags::KINAH).saturating_sub(spent), level).0, 0);
-        let Some(brain) = self.brain.as_ref().filter(|_| wanted != 0 && budget.0 > 0) else { return Vec::new() };
+        let budget = gear_budget(self.world.item_count(super::bags::KINAH).saturating_sub(spent), level);
+        let Some(brain) = self.brain.as_ref().filter(|_| budget.0 > 0) else { return Vec::new() };
         let data = brain.data();
         let sold = data
             .quests
             .sold_by
             .iter()
-            .filter(|(_, npcs)| npcs.contains(&npc))
+            // (wings are 187…: the cheap check first, several merchants are asked a step)
+            .filter(|(item, npcs)| (wanted != 0 || **item / 1_000_000 == 187) && npcs.contains(&npc))
             .filter_map(|(item, _)| data.items.get(*item))
             // (rented pieces, "Spiritual Sphere (14 days)", are gone again soon)
             .filter(|t| t.price > 0 && t.gear().is_some() && !t.name.ends_with(" days)"));
         let offers = self
             .upgrades(sold)
             .into_iter()
-            .filter(|u| u.slot & wanted != 0)
-            .map(|u| GearOffer { id: u.item, slot: u.slot, gain: u.gain, behind: true, cost: self.world.service_price(u.price) })
+            .filter(|u| u.slot & (wanted | slot::WINGS) != 0)
+            .map(|u| GearOffer { id: u.item, slot: u.slot, gain: u.gain, behind: u.slot != slot::WINGS, cost: self.world.service_price(u.price) })
             .collect();
         choose(offers, budget).into_iter().map(|o| (o.id, 1)).collect()
     }
@@ -542,9 +585,23 @@ impl Bot<'_> {
     }
 
     /// For an item we could wear: the slot to put it in, and (its score, the score of what it
-    /// replaces).
+    /// replaces). Not for wings, whose seconds don't compare with other gear (`would_wear`).
     pub(super) fn gear_gain(&self, t: &ItemTemplate) -> Option<(u64, f32, Option<f32>)> {
+        if is_wings(t) {
+            return None;
+        }
         self.with_wearer(|w| w.gain(t))
+    }
+
+    /// Whether `gear_tick` would put `t` on over what we wear, wings too.
+    pub(super) fn would_wear(&self, t: &ItemTemplate) -> bool {
+        self.with_wearer(|w| w.gain(t)).is_some_and(|(_, new, current)| worth_wearing(t, new, current))
+    }
+
+    /// The pair of wings in the cube to keep for a higher level (`Wearer::wings_for_later`).
+    pub(super) fn wings_for_later(&self) -> Option<u32> {
+        let owned = self.cube_stacks().filter_map(|(obj, item, _)| Some((obj, self.template(item)?)));
+        self.with_wearer(|w| w.wings_for_later(owned))
     }
 
     /// Every `CHECK_EVERY` out of a fight: put on the owned item that improves its slot most.
@@ -611,10 +668,16 @@ impl Bot<'_> {
             .iter()
             .filter(|(obj, _)| !self.world.equipped.contains_key(obj) && !self.gear.refused.contains_key(obj))
             .filter_map(|(&obj, &(item_id, _))| self.template(item_id).map(|t| (obj, t)))
+            // (never in the air)
+            .filter(|(_, t)| !(self.world.flying && is_wings(t)))
             .collect();
         let best = self.with_wearer(|w| w.best(owned.iter().copied()).map(|e| (e.object_id, e.slot, e.score, e.current, e.name.to_string())));
         if let Some((obj, bit, score, current, name)) = best {
-            info!(item = %name, slot = bit, score, ?current, "equipping");
+            if bit == slot::WINGS {
+                info!(item = %name, flight_time = score, worn = ?current, max_fp = self.world.max_fp, "putting on wings with more flight time");
+            } else {
+                info!(item = %name, slot = bit, score, ?current, "equipping");
+            }
             self.start_equip(s, obj, bit, now)?;
         } else {
             self.stigma_step(s, now)?;
@@ -627,16 +690,11 @@ impl Bot<'_> {
     pub(super) fn best_reward(&self, quest: u32) -> u16 {
         let Some(brain) = self.brain.as_ref() else { return 0 };
         let list = brain.reward_list(quest);
-        let mut best = (0u16, 0.0f32);
-        for (i, &item) in list.iter().enumerate() {
-            let Some(t) = self.template(item) else { continue };
-            let Some((_, score, current)) = self.gear_gain(t) else { continue };
-            let gain = score - current.unwrap_or(0.0);
-            if gain > best.1 {
-                best = (i as u16, gain);
-            }
-        }
-        best.0
+        pick_reward(list.iter().enumerate().filter_map(|(i, &item)| {
+            let t = self.template(item)?;
+            let (_, score, current) = self.with_wearer(|w| w.gain(t))?;
+            Some((i as u16, is_wings(t), score - current.unwrap_or(0.0)))
+        }))
     }
 }
 
@@ -694,6 +752,50 @@ mod tests {
         assert_eq!(ids(both(10_000), budget), [2, 1]);
         assert_eq!(ids(both(10_001), budget), [2]);
         assert!(ids(vec![offer(1, slot::TORSO, 90.0, true, 70_001)], budget).is_empty());
+    }
+
+    /// The most flight time wins, a second is enough, nothing else counts; never skins, nor another race's or a
+    /// higher level's.
+    #[test]
+    fn wings_by_flight_time() {
+        let wings = |id, level, secs: f32, hp: f32| item(id, "WING", level, &[("FLY_TIME", secs), ("MAXHP", hp)]);
+        let (worn, same, more) = (wings(1, 30, 88.0, 0.0), wings(2, 30, 88.0, 430.0), wings(3, 30, 89.0, 0.0));
+        let (skin, high) = (item(4, "WING", 30, &[("MAXHP", 900.0)]), wings(5, 50, 90.0, 0.0));
+        let theirs = ItemTemplate { race: Some("ASMODIANS".into()), ..wings(6, 30, 90.0, 0.0) };
+        let best = |on: &[(u64, &ItemTemplate)], owned: &[&ItemTemplate]| wearing(46, &[], on, |w| w.best(owned.iter().map(|t| (t.id, *t))).map(|e| (e.object_id, e.slot)));
+        assert_eq!(best(&[], &[&skin, &theirs, &high]), None);
+        assert_eq!(best(&[], &[&skin, &worn]), Some((1, slot::WINGS)));
+        assert_eq!(best(&[(slot::WINGS, &worn)], &[&same, &skin]), None);
+        assert_eq!(best(&[(slot::WINGS, &worn)], &[&same, &more, &high]), Some((3, slot::WINGS)));
+        assert_eq!(best(&[(slot::WINGS, &skin)], &[&worn]), Some((1, slot::WINGS)));
+        // kept until we can wear them, if nothing we have is as good
+        let later = |on: &[(u64, &ItemTemplate)], owned: &[&ItemTemplate]| wearing(46, &[], on, |w| w.wings_for_later(owned.iter().map(|t| (t.id, *t))));
+        assert_eq!(later(&[(slot::WINGS, &worn)], &[&high, &theirs, &skin]), Some(5));
+        let good = wings(7, 30, 90.0, 0.0);
+        assert_eq!((later(&[(slot::WINGS, &good)], &[&high]), later(&[], &[&high, &good])), (None, None));
+    }
+
+    /// Against the server data: the wings of the missions from level 33 (24046) and 35 (14047), worn at once.
+    #[test]
+    fn wings_of_the_missions() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = aion_data::GameData::load(std::path::Path::new(&dir)).unwrap();
+        for (quest, id, asmodian) in [(14047, 187000035, false), (24046, 187000036, true)] {
+            let t = data.items.get(id).unwrap();
+            assert!(data.quests.get(quest).unwrap().reward_item_ids("").any(|i| i == id), "{quest}");
+            assert!(is_wings(t) && t.flight_time() == 50 && t.wearable_by(1, 35, asmodian), "{t:?}");
+        }
+    }
+
+    /// Wings get what the other gear leaves of the money, and are a quest's reward only when nothing else helps.
+    #[test]
+    fn wings_come_after_other_gear() {
+        let offer = |id, slot, gain, cost| GearOffer { id, slot, gain, behind: false, cost };
+        let ids = |budget| choose(vec![offer(1, slot::WINGS, 70.0, 100), offer(2, slot::NECKLACE, 2.0, 900)], budget).iter().map(|o| o.id).collect::<Vec<_>>();
+        assert_eq!((ids((0, 1000)), ids((0, 999)), ids((0, 500))), (vec![2, 1], vec![2], vec![1]));
+        assert_eq!(pick_reward([(0, false, 0.0), (1, true, 50.0), (2, false, 3.0), (3, false, 7.0), (4, false, 7.0)].into_iter()), 3);
+        assert_eq!(pick_reward([(0, false, -1.0), (1, true, 50.0)].into_iter()), 1);
+        assert_eq!(pick_reward([(1, false, -1.0), (2, true, -5.0)].into_iter()), 0);
     }
 
     /// What waits in the cube or a gear quest gives counts as worn.

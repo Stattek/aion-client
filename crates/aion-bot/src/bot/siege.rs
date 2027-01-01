@@ -12,7 +12,7 @@
 //! through the broken gate (a dead gate despawns its geo door; the navmesh leaves doors out,
 //! so we must not walk past a living one). The race that did the most damage to the boss
 //! takes the fortress; rewards (mail) rank players by abyss points earned inside the FORT zone.
-//! All fortresses of Reshanta but 1011, and those in our own race's land, Inggison or Gelkmaros (`NOT_FOR_US`,
+//! All fortresses of Reshanta (1011 for bots with the flight time for it), and those in our own race's land, Inggison or Gelkmaros (`NOT_FOR_US`,
 //! `gets_to`). No defending yet.
 //!
 //! The boss of an Inggison or Gelkmaros fortress calls two towers when it is attacked, and can't be hurt until they
@@ -80,11 +80,13 @@ const LOWER_BOSS_LEVEL: u8 = 45;
 /// Fortresses of this boss level are only worth it with so many of us who can join.
 const HIGH_BOSS_LEVEL: u8 = 65;
 const HIGH_FORCE: usize = 24;
-/// The Divine Fortress: its only way in is the hole at the top of the core's shell, out of reach with the flight time
-/// everybody has (`abyss_landings_to_the_upper_fortresses`). Kaldor's: no walk leads there from where we arrive
+/// The Divine Fortress: its only way in is the hole at the top of the core's shell. For those with the flight time
+/// for it, serums included (`Bot::flies_into_core`).
+const IN_THE_CORE: u32 = 1011;
+/// Kaldor's: no walk leads there from where we arrive
 /// (holes in the navmesh). Those of Panesterra: another kind of siege, and the
 /// server's schedule has them switched off.
-const NOT_FOR_US: [u32; 6] = [1011, 7011, 10111, 10211, 10311, 10411];
+const NOT_FOR_US: [u32; 5] = [7011, 10111, 10211, 10311, 10411];
 /// How often a bot says which sieges it could join, how long that counts, and how long a siege is known before our race
 /// settles on one: all have said so by then.
 const READY_EVERY: Duration = Duration::from_secs(20);
@@ -1218,7 +1220,7 @@ impl Bot<'_> {
             let (level, here, forts) = (self.my_level(), self.world.world_id, &t.data.siege.fortresses);
             let mut ways: HashMap<u32, bool> = HashMap::new();
             for id in self.world.sieges.keys() {
-                let Some(f) = forts.get(id) else { continue };
+                let Some(f) = forts.get(id).filter(|f| f.id != IN_THE_CORE || self.flies_into_core()) else { continue };
                 let one: HashMap<u32, SiegeLoc> = self.world.sieges.get(id).map(|l| (*id, *l)).into_iter().collect();
                 let open = |not, soon| pick_fortress(&one, forts, race, level, false, not, &[], None, here, self.world.position, now, soon).is_some();
                 if (open(&self.siege.gave_up, false) || open(&self.siege.no_early, true)) && *ways.entry(f.world).or_insert_with(|| f.world == here || brain.route_errand(&self.world, &[f.world]).is_some()) {
@@ -2356,7 +2358,11 @@ impl Bot<'_> {
         let only = if self.player_led() { Choice::Free } else { self.race_choice(now) };
         let pick = |not: &HashMap<u32, Instant>, soon| {
             let any = |sieges: &HashMap<u32, SiegeLoc>, on: &[u32]| {
-                pick_fortress(sieges, forts, ours, self.my_level(), self.siege.test, not, on, taken, self.world.world_id, self.world.position, now, soon)
+                let mut sieges = sieges.clone();
+                if sieges.contains_key(&IN_THE_CORE) && !self.flies_into_core() {
+                    sieges.remove(&IN_THE_CORE);
+                }
+                pick_fortress(&sieges, forts, ours, self.my_level(), self.siege.test, not, on, taken, self.world.world_id, self.world.position, now, soon)
             };
             match only {
                 Choice::Free if self.siege.test || self.player_led() => any(&self.world.sieges, &members_on),
