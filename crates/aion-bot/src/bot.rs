@@ -206,6 +206,8 @@ const MSG_QUEST_LOG_FULL: u32 = 1300622;
 const ROUND_TRIP: f32 = 30.0;
 /// No quest is given up before this long after the start: our gear, bag and finished quests must be known first.
 const LOG_DROP_FIRST: Duration = Duration::from_secs(30);
+/// Between two tries to start a quest with an item.
+const ITEM_QUEST_EVERY: Duration = Duration::from_secs(20);
 /// Between two quests given up for room in the log.
 const LOG_DROP_EVERY: Duration = Duration::from_secs(5);
 /// A quest given up for room isn't picked up again for this long.
@@ -1115,6 +1117,8 @@ struct Bot<'a> {
     instance_run: Option<InstanceRun>,
     /// No quest given up for room in the log before then (`log_room_step`).
     next_log_drop: Instant,
+    /// No item used to start a quest before then (`item_quest_step`).
+    next_item_quest: Instant,
     /// How long no way out has been found (`escape`).
     trap: escape::Trap,
     /// The fortress siege we take part in (`siege`).
@@ -1236,6 +1240,7 @@ async fn play(
         summons: Default::default(),
         instance_run: None,
         next_log_drop: Instant::now() + LOG_DROP_FIRST,
+        next_item_quest: Instant::now() + LOG_DROP_FIRST,
         trap: escape::Trap::new(escape_now),
         siege: siege::SiegePlan::new(siege_now),
         kisk: Default::default(),
@@ -2538,6 +2543,23 @@ impl Bot<'_> {
         Ok(())
     }
 
+    /// Uses an item in the bag that starts a quest worth doing (`Brain::quest_from_item`); the server then asks whether
+    /// we take it (page 4 of no NPC, see `on_event`). At most one try every `ITEM_QUEST_EVERY`.
+    fn item_quest_step(&mut self, s: &Session) -> Result<bool, ClientError> {
+        let now = Instant::now();
+        if now < self.next_item_quest || self.world.flying {
+            return Ok(false);
+        }
+        let Some(b) = self.brain.as_ref() else { return Ok(false) };
+        let Some((quest, item, object_id)) = b.quest_from_item(&self.world) else { return Ok(false) };
+        info!(quest, name = b.name(quest), item, "taking a quest from an item");
+        self.next_item_quest = now + ITEM_QUEST_EVERY;
+        self.stop_moving(s)?;
+        s.send(cm::use_item(object_id))?;
+        self.state = State::Using { quest, until: now + Duration::from_secs(6), items: self.inventory_total() };
+        Ok(true)
+    }
+
     /// Died in a solo instance on a quest: the `SOLO_DEATHS`th time within `SOLO_DEATHS_WITHIN`, the
     /// quest is held for `SOLO_DEATHS_HOLD` (2026-11-27: 24 of 34 tries at 2947's arena ended in
     /// death, bots going straight back in after each). Gear for under-geared bots: TODO 24.
@@ -3593,6 +3615,13 @@ impl Bot<'_> {
             ev @ WorldEvent::DialogPage(_) if self.movie.is_some() && matches!(self.state, State::Talking(_)) => {
                 // retail shows the page once the cutscene is over
                 self.movie_page = Some(ev);
+            }
+            // an item we used offers its quest (`item_quest_step`): yes
+            WorldEvent::DialogPage(d) if offered_by_item(&self.state, &d) => {
+                s.send(cm::dialog_select(0, dialog_action::QUEST_ACCEPT_1, 1, d.page, d.quest_id))?;
+                if let State::Using { until, .. } = &mut self.state {
+                    *until = Instant::now() + Duration::from_secs(3);
+                }
             }
             WorldEvent::DialogPage(d) => {
                 let items = self.inventory_total();
@@ -5395,6 +5424,9 @@ impl Bot<'_> {
             }
             // room in the quest log first: with it full nothing starts, missions and work orders neither
             self.log_room_step(s)?;
+            if self.item_quest_step(s)? {
+                return Ok(());
+            }
             // work orders while at our craft's master (the quest loop below carries them out)
             if errands && self.craft_step(s)? {
                 return Ok(());
@@ -5983,6 +6015,11 @@ fn page_after_bar(state: &State, d: &Dialog) -> bool {
     matches!(state, State::Using { .. }) && d.page != 0 && d.quest_id != 0
 }
 
+/// The question whether we take the quest of the item we are using: page 4, from no NPC.
+fn offered_by_item(state: &State, d: &Dialog) -> bool {
+    matches!(state, State::Using { quest, .. } if *quest == d.quest_id) && d.page == 4 && d.object_id == 0
+}
+
 /// Whether a monster `straight` m away is worth a walk of `walk` m: not one far round (behind a wall,
 /// on another floor), unless it is what we came for (`wanted`: in a siege, a guide's step).
 fn walk_worth_it(walk: f32, straight: f32, wanted: bool) -> bool {
@@ -6522,6 +6559,9 @@ mod tests {
         assert!(page_after_bar(&using, &page(1352, 1141)));
         assert!(!page_after_bar(&using, &page(0, 1141)) && !page_after_bar(&using, &page(1011, 0)));
         assert!(!page_after_bar(&State::Idle { until: now }, &page(1352, 1141)));
+        // an item's own question comes from no NPC
+        let asks = |object_id, page, quest_id| offered_by_item(&using, &Dialog { object_id, page, quest_id });
+        assert!(asks(0, 4, 1141) && !asks(5, 4, 1141) && !asks(0, 4, 1142) && !asks(0, 0, 1141));
         // and the talk presses that page's button
         let (mut run, _) = TalkRun::start(5, 700000, 1141, 0, vec![(dialog_action::SETPRO1 + 1, vec![1])], 1);
         assert!(matches!(run.on_page(page(1352, 1141), &|_| quest_status::START), TalkStep::Send(_)));

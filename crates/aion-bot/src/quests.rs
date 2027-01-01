@@ -1663,6 +1663,35 @@ impl Brain {
             && (!t.counts_in_log() || driven || self.needed.contains(&quest) || self.quests_in_log(world) < LOG_TIDY)
     }
 
+    /// An item in the bag that starts a quest we would pick up from an NPC too (`offers`) and can do: `(quest, item,
+    /// object id)`, the one with the most experience first.
+    pub fn quest_from_item(&self, world: &World) -> Option<(u32, u32, u32)> {
+        let level = world.stats.level.min(255) as u8;
+        let in_log = self.quests_in_log(world);
+        let good = |t: &QuestTemplate| {
+            self.wanted(t)
+                && level_ok(t, level)
+                && !self.outgrown(world, t)
+                && startable(&self.data, world, t)
+                && !self.is_done(world, t.id)
+                && world.quest(t.id).is_none_or(|q| q.status == quest_status::NONE || q.status == quest_status::LOCKED)
+                && !self.shelved(t.id)
+                && !self.held(world, t.id)
+                && !not_yet(t.id, 0, level)
+                && !self.gathering_beyond_us(world, t)
+                && Self::log_has_room(t, in_log)
+                && crate::audit::needs(&self.data, t, self.race).iter().all(|n| n.supported())
+        };
+        world
+            .inventory
+            .iter()
+            .filter(|(_, (_, n))| *n > 0)
+            .filter_map(|(&object, &(item, _))| Some((self.data.quests.get(*self.data.items.quest_starts.get(&item)?)?, item, object)))
+            .filter(|(t, ..)| good(t))
+            .max_by_key(|(t, _, object)| (t.reward_exp, t.id, *object))
+            .map(|(t, item, object)| (t.id, item, object))
+    }
+
     /// Worth doing now at our level: Ascension, or a quest at most `LEVEL_FIT` levels below us.
     /// Outleveled quests (old missions of the starting zone, say) wait until nothing fitting is left.
     fn fits(&self, world: &World, quest: u32) -> bool {
@@ -1983,9 +2012,9 @@ impl Brain {
     }
 
     /// Whether a quest is never given up for room, whatever its level: a mission, what something ahead of us needs
-    /// (`note_kept`), what leads to gear we need (`gear_task`) or opens a way we are after, and one that an item
-    /// started which we no longer have.
-    fn keeps(&self, world: &World, t: &QuestTemplate) -> bool {
+    /// (`note_kept`), what leads to gear we need (`gear_task`) or opens a way we are after. (Not those an item started,
+    /// though the item goes with them: none leads to a mission or a way, 2027-01-01; the user.)
+    fn keeps(&self, t: &QuestTemplate) -> bool {
         t.is_campaign()
             || t.cannot_giveup
             || comes_first(t.id)
@@ -1996,12 +2025,11 @@ impl Brain {
             || self.gear_steps.contains(&t.id)
             || self.under_geared && self.gear_ways.contains(&t.id)
             || self.unlock.contains(&t.id)
-            || t.script.item_start && !t.script.use_items.iter().any(|i| !t.work_items.contains(i) && world.item_count(*i) > 0)
     }
 
     /// `LOG_OLD` levels or more below us, and nothing to keep.
     fn old(&self, world: &World, t: &QuestTemplate) -> bool {
-        self.focus == QuestFocus::Fastest && tidied(t) && t.min_level > 0 && t.min_level as u32 + LOG_OLD as u32 <= world.stats.level as u32 && !self.keeps(world, t)
+        self.focus == QuestFocus::Fastest && tidied(t) && t.min_level > 0 && t.min_level as u32 + LOG_OLD as u32 <= world.stats.level as u32 && !self.keeps(t)
     }
 
     /// A quest to give up, and why: only one that is in progress (a hand-in is nearly done), and never one of those
@@ -2022,7 +2050,7 @@ impl Brain {
             .values()
             .filter(|q| q.status == quest_status::START)
             .filter_map(|q| self.data.quests.get(q.quest_id))
-            .filter(|t| !self.keeps(world, t))
+            .filter(|t| !self.keeps(t))
             .filter_map(|t| {
                 // (none but those that count make room for others)
                 let why = if self.old(world, t) {
@@ -2053,7 +2081,7 @@ impl Brain {
         self.note_kept(world);
         let active: Vec<&QuestTemplate> = world.quests.values().filter(|q| in_progress(q)).filter_map(|q| self.data.quests.get(q.quest_id)).collect();
         let below = active.iter().filter(|t| t.min_level as u32 + LOG_OLD as u32 <= world.stats.level as u32);
-        Some((active.len(), self.quests_in_log(world), below.clone().count(), below.filter(|t| self.keeps(world, t)).count()))
+        Some((active.len(), self.quests_in_log(world), below.clone().count(), below.filter(|t| self.keeps(t)).count()))
     }
 
     /// The level of a quest (its lowest).
@@ -3810,7 +3838,7 @@ impl Brain {
         let work_items = t.work_items.iter().filter(|i| works(i));
         // (on another map than the item's zone: travel there first, below; used here it was refused and
         // counted as used, 2026-12-26)
-        let held: Vec<u32> = s.use_items.iter().chain(work_items).copied().filter(|i| world.item_count(*i) > 0 && !used_items.contains(i)).collect();
+        let held: Vec<u32> = s.use_items.iter().chain(work_items).copied().filter(|i| world.item_count(*i) > 0 && !used_items.contains(i) && !self.data.items.quest_starts.contains_key(i)).collect();
         let elsewhere = |i: u32| {
             let maps = self.use_zone_maps(s, i);
             if maps.contains(&world.world_id) { Vec::new() } else { maps }
@@ -7142,7 +7170,7 @@ mod tests {
     }
 
     /// 10 levels below us: given up from an empty log too, whether they count or not; not a hand-in, a work order,
-    /// what a higher quest needs, nor what an item started that is gone.
+    /// nor what a higher quest needs. One that an item started goes like any other.
     #[test]
     fn quests_far_below_us_go() {
         let (mut brain, mut world) = leveling_with(|data| {
@@ -7152,7 +7180,6 @@ mod tests {
                 data.quests.quests.insert(id, t);
             }
             data.quests.quests.get_mut(&3005).unwrap().script.item_start = true;
-            data.quests.quests.get_mut(&3005).unwrap().script.use_items = vec![77];
             // 3006 before 3007 before 3008, of level 40
             data.quests.quests.get_mut(&3007).unwrap().requires = vec![3006];
             data.quests.quests.get_mut(&3008).unwrap().requires = vec![3007];
@@ -7170,19 +7197,54 @@ mod tests {
         };
         let fill = |w: &mut World| w.quests.extend((3000..3008).map(|id| (id, started(id))));
         fill(&mut world);
-        assert_eq!(gone(&mut brain, &mut world), vec![3000, 3002]);
+        assert_eq!(gone(&mut brain, &mut world), vec![3000, 3002, 3005]);
         // under-geared, from the first moment on: what may lead to gear stays
         fill(&mut world);
         brain.under_geared = true;
         brain.gear_ways.insert(3000);
-        assert_eq!(gone(&mut brain, &mut world), vec![3002]);
+        assert_eq!(gone(&mut brain, &mut world), vec![3002, 3005]);
         brain.under_geared = false;
-        // the item is in the bag again; 3008 is done
+        // 3008 is done
         fill(&mut world);
-        world.inventory.insert(7, (77, 1));
         world.completed.insert(3008, 1);
         world.quests.insert(3000, QuestEntry { status: quest_status::REWARD, ..started(3000) });
         assert_eq!(gone(&mut brain, &mut world), vec![3006, 3007, 3002, 3005]);
+    }
+
+    /// The server's data: an item starts a quest when we would pick it up from an NPC too, and isn't used again for it.
+    #[test]
+    fn quests_from_items() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        assert!(data.items.quest_starts.len() > 150);
+        let mut brain = Brain::new(data.clone(), QuestFocus::Fastest, Race::Elyos, 1);
+        let mut world = World::new(1, 210040000, Position::default());
+        world.stats.level = 39;
+        let (diary, of) = (182201770, 1670); // "Invisible Bridges", level 38
+        assert_eq!(brain.quest_from_item(&world), None);
+        world.inventory.insert(7, (diary, 1));
+        assert_eq!(brain.quest_from_item(&world), Some((of, diary, 7)));
+        // 1607 (level 40) is above us; 2847 is for Asmodians
+        world.inventory.extend([(8, (182201744, 1)), (9, (182205678, 1))]);
+        assert_eq!(brain.quest_from_item(&world), Some((of, diary, 7)));
+        // far below us, too low, done, shelved
+        for level in [37, 50] {
+            world.stats.level = level;
+            assert!(brain.quest_from_item(&world).is_none_or(|(q, ..)| q != of), "{level}");
+        }
+        world.stats.level = 39;
+        world.completed.insert(of, 1);
+        assert_eq!(brain.quest_from_item(&world), None);
+        world.completed.clear();
+        brain.shelve(of, "test");
+        assert_eq!(brain.quest_from_item(&world), None);
+        brain.shelved.clear();
+        // in the log: not again, and no use of the item for it
+        let q = started(of);
+        world.quests.insert(of, q);
+        assert_eq!(brain.quest_from_item(&world), None);
+        let task = brain.active_task(&world, &q);
+        assert!(task.is_some() && !matches!(task, Some(Task::UseItem { .. })), "{task:?}");
     }
 
     /// A shared quest goes into a log of 30 only when the group is at it or something needs it.
@@ -7240,14 +7302,14 @@ mod tests {
                 let mut given_up = 0;
                 brain.quest_to_drop(&world);
                 for t in &all {
-                    let kept = brain.keeps(&world, t);
+                    let kept = brain.keeps(t);
                     given_up += brain.old(&world, t) as usize;
                     assert!(kept || !(t.is_campaign() || comes_first(t.id) || needed_by_others.contains(&t.id)), "{ours:?} {level}: {} {}", t.id, t.name);
                     assert!(!brain.old(&world, t) || !must.contains(&t.id) && !fitting.contains(&t.id), "{ours:?} {level}: {} {}", t.id, t.name);
                 }
                 for id in ABYSS_ENTRY.into_iter().chain(ASCENSION).chain([1636]) {
                     if let Some(t) = all.iter().find(|t| t.id == id) {
-                        assert!(brain.keeps(&world, t), "{ours:?} {level}: {id}");
+                        assert!(brain.keeps(t), "{ours:?} {level}: {id}");
                     }
                 }
                 // a full log with nothing done: what goes is never one of those

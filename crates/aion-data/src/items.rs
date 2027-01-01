@@ -348,6 +348,8 @@ impl ItemTemplate {
 #[derive(Debug, Default)]
 pub struct ItemData {
     pub items: HashMap<u32, ItemTemplate>,
+    /// Item → the quest that using it offers (`<actions><queststart questid/>`).
+    pub quest_starts: HashMap<u32, u32>,
 }
 
 fn levels(v: &str) -> Option<[u8; 17]> {
@@ -402,6 +404,11 @@ impl ItemData {
                         if let Some(t) = cur.as_mut() {
                             let groups = [b"gain_skill_group1".as_slice(), b"gain_skill_group2"].iter().filter_map(|k| attr(&e, k)).collect();
                             t.stigma = Some(StigmaInfo { groups, chargeable: attr(&e, b"chargeable").as_deref() == Some("true") });
+                        }
+                    }
+                    b"queststart" => {
+                        if let (Some(t), Some(quest)) = (cur.as_ref(), attr(&e, b"questid").and_then(|v| v.parse().ok())) {
+                            data.quest_starts.insert(t.id, quest);
                         }
                     }
                     b"skilluse" => {
