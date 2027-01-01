@@ -12,7 +12,7 @@
 //! Whispers starting with `\\` are commands (`commands`), handled with or without `--chat`.
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aion_client::{ClientError, Session};
 use aion_proto::game::cm::{self, chat};
@@ -20,7 +20,7 @@ use aion_proto::game::sm::ServerPacket;
 use rand::Rng;
 use tracing::{debug, info};
 
-use super::chat_lines::{Topic, DIED, DING, GROUP_HI, IDLE, MENTIONED, RESSED, TOPICS, WHISPERED};
+use super::chat_lines::{Topic, DIED, DING, GROUP_HI, IDLE, MENTIONED, NEW_YEAR, NEW_YEARS_EVE, RESSED, TOPICS, WHISPERED};
 use super::commands::{self, WHISPER_LEVEL};
 use super::Bot;
 use crate::coord::COORD;
@@ -56,6 +56,10 @@ const GROUP_HI_CHANCE: f64 = 0.7;
 const RESSED_CHANCE: f64 = 0.8;
 /// Unprompted lines on the group channel this often while grouped.
 const IDLE_IN_GROUP: f64 = 1.0 / 3.0;
+/// Around New Year: a bot's first unprompted line is about it, and this many of the others.
+const SEASON_CHANCE: f64 = 0.25;
+/// "Happy new year" is said until this day of January.
+const NEW_YEAR_UNTIL: u32 = 7;
 
 #[derive(Debug)]
 struct Line {
@@ -79,6 +83,8 @@ pub(super) struct ChatPlan {
     group_seen: Option<u32>,
     /// The player talking to us, until when.
     talking_to: Option<(String, Instant)>,
+    /// We said something about New Year.
+    season_said: bool,
 }
 
 impl ChatPlan {
@@ -92,6 +98,7 @@ impl ChatPlan {
             level_seen: None,
             group_seen: None,
             talking_to: None,
+            season_said: false,
         }
     }
 
@@ -126,9 +133,41 @@ fn topic_for(text: &str) -> Option<&'static Topic> {
     TOPICS.iter().find(|t| t.triggers.iter().any(|tr| has_trigger(&lower, tr)))
 }
 
+/// Year, month and day, `days` after 1970-01-01 (Howard Hinnant's `civil_from_days`).
+fn date_of(days: u64) -> (u64, u32, u32) {
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + u64::from(month <= 2), month, day)
+}
+
+/// Today, UTC (the standard library knows no time zone).
+fn today() -> (u64, u32, u32) {
+    date_of(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86_400))
+}
+
+/// The unprompted lines of the season, around New Year.
+fn season((_, month, day): (u64, u32, u32)) -> Option<&'static [&'static str]> {
+    match (month, day) {
+        (12, 31) => Some(NEW_YEARS_EVE),
+        (1, 1..=NEW_YEAR_UNTIL) => Some(NEW_YEAR),
+        _ => None,
+    }
+}
+
+/// `{year}`: the new one, in December the next.
+fn new_year((year, month, _): (u64, u32, u32)) -> u64 {
+    year + u64::from(month == 12)
+}
+
 /// Fills in the placeholders.
 fn fill(line: &str, name: &str, me: &str, level: u8) -> String {
-    line.replace("{name}", name).replace("{me}", me).replace("{level}", &level.to_string())
+    line.replace("{year}", &new_year(today()).to_string()).replace("{name}", name).replace("{me}", me).replace("{level}", &level.to_string())
 }
 
 /// How long typing `chars` characters takes: 1.5 s to read and start, 60-120 ms a character, at
@@ -160,6 +199,11 @@ fn reply_chance(topic_chance: f32, from_bot: bool, addressed: bool, depth: u8) -
         (false, false) => topic_chance * FROM_PLAYER,
     };
     base * 0.5f32.powi(depth as i32)
+}
+
+/// A player who wishes everyone a happy new year gets an answer for sure, as if they had said our name.
+fn wished(topic: &str, from_bot: bool) -> bool {
+    topic == "newyear" && !from_bot
 }
 
 /// Whether a line speaks to us: it has our name in it (`named`), or comes from the player we are
@@ -235,7 +279,7 @@ impl Bot<'_> {
         let mut rng = rand::thread_rng();
         let line = {
             let mut board = COORD.chat();
-            if !board.claim(name, text, now) || rng.gen::<f32>() >= reply_chance(topic_chance, from_bot, to_us, depth) {
+            if !board.claim(name, text, now) || rng.gen::<f32>() >= reply_chance(topic_chance, from_bot, to_us || wished(topic, from_bot), depth) {
                 return;
             }
             pick(pool, &mut rng, |l| board.is_recent(l))
@@ -342,7 +386,9 @@ impl Bot<'_> {
             let mut rng = rand::thread_rng();
             if COORD.chat().idle_slot(now) {
                 plan.next_idle = now + Duration::from_secs(rng.gen_range(IDLE_EVERY));
-                let line = pick(IDLE, &mut rng, |l| COORD.chat().is_recent(l));
+                let pool = season(today()).filter(|_| !plan.season_said || rng.gen_bool(SEASON_CHANCE));
+                plan.season_said |= pool.is_some();
+                let line = pick(pool.unwrap_or(IDLE), &mut rng, |l| COORD.chat().is_recent(l));
                 let text = fill(line, "", &plan.me, level);
                 let channel = if group.is_some() && rng.gen_bool(IDLE_IN_GROUP) { chat::GROUP } else { chat::SAY };
                 plan.queue(channel, line, text, 0, Duration::ZERO, &mut rng);
@@ -385,7 +431,7 @@ mod tests {
     use rand::SeedableRng;
 
     fn all_lines() -> impl Iterator<Item = &'static str> {
-        [IDLE, DING, DIED, GROUP_HI, MENTIONED, WHISPERED, CANT_FOLLOW, ABYSS_LOCKED, ABYSS_UNLOCKING, QUEST_LOCKED, QUEST_UNLOCKING, RESSED].into_iter().chain(TOPICS.iter().map(|t| t.replies)).flatten().copied()
+        [IDLE, NEW_YEARS_EVE, NEW_YEAR, DING, DIED, GROUP_HI, MENTIONED, WHISPERED, CANT_FOLLOW, ABYSS_LOCKED, ABYSS_UNLOCKING, QUEST_LOCKED, QUEST_UNLOCKING, RESSED].into_iter().chain(TOPICS.iter().map(|t| t.replies)).flatten().copied()
     }
 
     #[test]
@@ -411,6 +457,21 @@ mod tests {
     }
 
     #[test]
+    fn new_years() {
+        assert_eq!((date_of(0), date_of(11_016), date_of(20_453), date_of(20_454)), ((1970, 1, 1), (2000, 2, 29), (2025, 12, 31), (2026, 1, 1)));
+        let on = |month, day| season((2026, month, day)).map(|p| p[0]);
+        assert_eq!((on(12, 31), on(1, 1), on(1, 7)), (Some(NEW_YEARS_EVE[0]), Some(NEW_YEAR[0]), Some(NEW_YEAR[0])));
+        assert_eq!((on(12, 30), on(1, 8), on(7, 1)), (None, None, None));
+        assert_eq!((new_year((2026, 12, 31)), new_year((2027, 1, 1))), (2027, 2027));
+        for t in ["Happy New Year!!", "hny all", "happy new years", "Happy New Year's everyone", "happy newyears", "happy new yrs lol", "hi, happy new years :D"] {
+            let topic = topic_for(t).unwrap();
+            assert_eq!(topic.name, "newyear", "{t}");
+            assert_eq!(reply_chance(topic.chance, false, wished(topic.name, false), 0), 1.0, "a player always gets an answer");
+        }
+        assert!(!wished("newyear", true) && !wished("greeting", false));
+    }
+
+    #[test]
     fn lines_follow_the_rules() {
         let forbidden = ["dam", "stfu", "rape", "dik", "fuk", "fuq", "jew", "kkk", "suckit", "biteme", "lickit", "snatch", "screwyou", "nipple"];
         for l in all_lines() {
@@ -423,7 +484,7 @@ mod tests {
             assert!(!rest.contains('{') && !rest.contains('}'), "unknown placeholder: {l}");
         }
         // no speaker to name in lines nobody prompted
-        for l in [IDLE, DING, DIED, GROUP_HI].into_iter().flatten() {
+        for l in [IDLE, NEW_YEARS_EVE, NEW_YEAR, DING, DIED, GROUP_HI].into_iter().flatten() {
             assert!(!l.contains("{name}"), "{l}");
         }
         assert!(TOPICS.iter().all(|t| !t.replies.is_empty() && !t.triggers.is_empty()));
@@ -431,7 +492,7 @@ mod tests {
 
     #[test]
     fn no_line_twice_in_a_pool() {
-        for pool in [IDLE, DING, DIED, GROUP_HI, MENTIONED, WHISPERED, RESSED].into_iter().chain(TOPICS.iter().map(|t| t.replies)) {
+        for pool in [IDLE, NEW_YEARS_EVE, NEW_YEAR, DING, DIED, GROUP_HI, MENTIONED, WHISPERED, RESSED].into_iter().chain(TOPICS.iter().map(|t| t.replies)) {
             let mut seen = std::collections::HashSet::new();
             for l in pool {
                 assert!(seen.insert(l), "twice: {l}");

@@ -1,6 +1,7 @@
 //! What the bots say: MMO chat of the 2000s and early 2010s, all static.
 //!
-//! Placeholders: `{name}` the player we answer, `{me}` our own name, `{level}` our level.
+//! Placeholders: `{name}` the player we answer, `{me}` our own name, `{level}` our level, `{year}`
+//! the year that begins or has just begun.
 //! Rules (checked by the tests in `chat.rs`): no line starts with `/` or `.` (the server takes those
 //! as commands), no word the server's chat filter masks (`name.properties` forbidden_words, matched
 //! per space-separated word), under 255 characters, no `{name}` in lines nobody prompted.
@@ -680,6 +681,83 @@ pub(super) const IDLE: &[&str] = &[
     "who wants 2 sit and watch the sky w/ me",
 ];
 
+/// Out of the blue on New Year's Eve (`chat::Season`).
+pub(super) const NEW_YEARS_EVE: &[&str] = &[
+    "almost new year!!!",
+    "any1 else spending new years eve in aion lol",
+    "new years eve and im grinding mobs. no regrets",
+    "cant believe its almost {year}",
+    "{year} is so close omg",
+    "last day of the year, gonna hit 1 more lvl",
+    "last quest of the year lol",
+    "last death of the year i promise",
+    "whos staying up till midnight",
+    "my mom says i have to log off b4 midnight :(",
+    "no party 4 me tonite, just aion and pizza",
+    "got my snacks ready 4 midnight",
+    "where r we meeting 4 the countdown",
+    "we should all go to the plaza at midnight and jump",
+    "10... 9... 8... jk too early",
+    "is there gonna be fireworks in game??",
+    "any1 kno if theres a new years event",
+    "my new years resolution is to stop dying so much",
+    "gonna quit wow 4 good in {year}",
+    "see u all next year lol",
+    "brb next year",
+    "if i dont log on 2moro see u next year haha",
+    "this year went by so fast",
+    "what was ur best drop this year",
+    "hope {year} has better drops",
+];
+
+/// Out of the blue in the first days of January.
+pub(super) const NEW_YEAR: &[&str] = &[
+    "happy new year!!!",
+    "HAPPY NEW YEAR EVERY1",
+    "happy new year all :D",
+    "happy new year guys <3",
+    "happy {year}!!!",
+    "HAPPY {year}!!!!!1",
+    "omg its {year}",
+    "its {year} and i still get lost in this game lol",
+    "hny every1 ^_^",
+    "happy new year from me and my cat",
+    "\\o/ happy new year \\o/",
+    "*throws confetti*",
+    "*fireworks* pew pew boom",
+    "happy new year, may ur drops be gold",
+    "happy new year! may the rng b with u",
+    "new year new me. same gear tho",
+    "new year same lag lol",
+    "first post of {year}!!",
+    "first lol of {year}",
+    "first grind of the year",
+    "first death of the year, calling it now",
+    "new years resolution: get to max lvl",
+    "new years resolution: more sleep, less aion. jk",
+    "my new years resolution is 2 actually read the quest text",
+    "my resolution was no games. lasted 4 minutes",
+    "any1 make a new years resolution?",
+    "so tired, stayed up way 2 late 4 new years",
+    "i fell asleep b4 midnight lol so lame",
+    "still eating leftover party food",
+    "my ears r still ringing from the fireworks",
+    "my dog hates fireworks :(",
+    "did any1 else play thru midnight",
+    "i was in a fight at midnight and missed the countdown lol",
+    "i keep typing the wrong year",
+    "{year} sounds so futuristic",
+    "where is my flying car its {year} already",
+    "i have wings in {year}. irl still no",
+    "{year} is gonna b our year, i can feel it",
+    "lvl {level} in {year}, not bad",
+    "starting {year} at lvl {level} lol",
+    "gz every1, we made it 2 {year}",
+    "who else is hiding from their family in here lol",
+    "happy new year to every1 except the mob that just killed me",
+    "wishing every1 good loot in {year}",
+];
+
 /// After a level up.
 pub(super) const DING: &[&str] = &[
     "ding!",
@@ -1226,6 +1304,38 @@ pub(super) const WHISPERED: &[&str] = &[
 /// A line matching no topic gets no answer, unless it is said to us (our name, or the player we
 /// are talking with): then a `MENTIONED` line.
 pub(super) const TOPICS: &[Topic] = &[
+    Topic {
+        name: "newyear",
+        triggers: &["new year", "newyear", "newyears", "new yr", "hny"],
+        replies: &[
+            "happy new year {name}!!",
+            "happy new year 2 u 2!",
+            "happy new year :D",
+            "hny {name} ^_^",
+            "u 2!!",
+            "thx u 2 {name}",
+            "aww ty, same 2 u",
+            "same 2 u!",
+            "yay happy {year}!!",
+            "happy {year} {name}!",
+            "woot {year}!!",
+            "\\o/ \\o/ \\o/",
+            "*hands u a party hat*",
+            "*throws confetti at {name}*",
+            "cheers {name}!",
+            "hope u get good drops this year",
+            "may ur year b full of epics",
+            "may all ur crits b big this year",
+            "gl 4 the new year {name}",
+            "did u make a resolution?",
+            "did u stay up till midnight?",
+            "u 2, dont party 2 hard lol",
+            "wooooo",
+            "best wishes from {me} :)",
+            "ty! its gonna b a good 1",
+        ],
+        chance: 0.9,
+    },
     Topic {
         name: "asl",
         triggers: &["a/s/l", "asl"],
