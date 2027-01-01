@@ -131,6 +131,9 @@ pub fn needs(data: &GameData, t: &QuestTemplate, race: QuestRace) -> BTreeSet<Ne
             Need::GetItem
         });
     }
+    if t.step_buys.iter().any(|(i, _)| q.sold_by.contains_key(i)) {
+        n.insert(Need::Buy);
+    }
     // items with a get event: covered by the collect logic when dropped, gathered or handed out
     let covered = |i: &u32| t.work_items.contains(i) || t.drops.iter().any(|d| d.item == *i) || q.gather_sources.contains_key(i);
     if s.get_items.iter().any(|i| !covered(i)) {

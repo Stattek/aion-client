@@ -1465,7 +1465,7 @@ Bot behaviour still to build, in order.
     `take=true` and `in_log`; `no way through the air` with `why`; quests handed in per hour (53 in 69 min).
     Open, about quests:
     - 24022 (245 min) needs portal 730052, within Morheim, with title 58 worn: neither is supported. 24046 falls back from step 5 to 3, cause unknown.
-    - Sanctum's upper hall (z 806) has no path: 3910, 3922, 3923, 3927, 1926, 19075, 14047.
+    - Sanctum's upper hall (z 806) has no path, only a lift (66, 79): 3910, 3922, 3923, 3927, 1926, 19075, 14047.
     - Kromede's Trial (18602, 28602): 145 min, 10 bots, 5 deaths inside, never done; under-geared bots are sent there first.
     - Quests on other maps are chosen and dropped at once to follow the group (4924-4929 26 times).
     - A bot on its way to a flight accepts a group invite and turns round (17 of 38 trips cut short). 33 waits for members begin within 5 s of a meeting's
@@ -1496,7 +1496,7 @@ Bot behaviour still to build, in order.
        (needs 4,000 divine power), now left alone after 3 rounds; 24024 at 2 goes to the altar in Morheim, not to 278004 in Reshanta; quests that
        start from an item are no longer fetched from an NPC; [Gather] quests beyond our skill are skipped.
     8. **On hold** (`NOT_YET`): 24022 from step 4, 2951, 1352, 2373, 18602 and 28602 with their repeats 18605-18607 and 28605-28607, 24046 until 44, 24051 until 39, 14047 from step 2 until 43.
-       Givers in Sanctum's upper hall are left out (`NO_WAY_TO`).
+       Givers in Sanctum's upper hall were left out (`NO_WAY_TO`) until 79.
     Live checks: `came here for it and got nowhere`, `talks go round in circles`, `a round trip`, `leaving it`; hand-ins on other maps; quests given up for room;
     XP per hour at 30-34; repeatables taken again; quests in the log after an hour.
     Open: starting quests from an item in the bag; what groups cost (at 30-34 solo 0.87M XP/h, driving 0.42M, following 0.31M, not
@@ -1510,7 +1510,7 @@ Bot behaviour still to build, in order.
     tries, the spirit let go after 3 in a row, no such heal below half of our own HP. Live check: `the spirit is out of reach`.
     Open: a follower waits for a driver that does nothing.
 66. **Lifts** (logs/aion-bots-20261225-195108.log: 803 "no path" lines to Sanctum's upper hall, 35 NPC spots with the quests of Fasimedes, Jumentis,
-    Thrasymedes, ...). The server knows no lifts and takes the height we report. Built (unit/data-tested, NOT live-tested): `crates/aion-nav/lifts.txt` (shaft,
+    Thrasymedes, ...). The server knows no lifts and takes the height we report. Built and live (20 rides up to Sanctum's hall on 2026-12-31, talks with 203703 there): `crates/aion-nav/lifts.txt` (shaft,
     floors, speed) and `NavMap::find_lift`; `bot/lift.rs` rides where no walk leads or the walk is far longer, on its own schedule, reporting every 0.5 s;
     nothing interrupts a ride; followers go to the floor their leader is nearer to. In the file: Sanctum (590-805) and the shaft from Eltnen's town (264) down
     to the Abyss gate (143).
@@ -1674,3 +1674,12 @@ Bot behaviour still to build, in order.
        none leads to a mission, an Abyss entry quest or a way, so they are given up like any other. Nobody goes out to farm the items. Live check: `taking a quest from an item`, then `quest update`.
     Tested on the server's data for both races, levels 25 to 65, with every quest in the log (`nothing_ahead_loses_its_way`).
     Live checks: `quests in the log` (once per bot: `far_below`, `kept`), `giving a quest up to make room` with its `why`; `logs` and `given up` in `run_report.py`: few with "the log is full".
+79. **Sanctum's upper hall** (the user). Built, NOT live-tested. `NO_WAY_TO` left out the quests of seven NPCs there, from ten hours before the bots could ride lifts (66); it is gone.
+    1. Back for Elyos: 3933 and 3934 (level 45, 5.4M XP each), 3058 and 30264 from their items, 1460, the preceptors' quests 3922-3925, 3928, 3929, 19074, 19075 (level 31).
+    2. **Bought at a step** (`QuestTemplate::step_buys`): 3933 and 3934 take an Oath Stone, 4937 and 4938 a Pure Holy Water, which only their Java handlers name; merchants sell both (base price 3.4M
+       kinah). Bought at that step; the quest is only taken when it costs at most a quarter of our kinah. Asmodians had got stuck at 4937's.
+    3. Left out in `NOT_YET`: 3910, 3912, 3926, 3927 and their twins 4931, 4933, 4926, 4927 (casts of a skill nobody has, on the dead, or on an enemy). 3935 wants ten medals from nowhere we know, and
+       3938-3940 come after it.
+    4. **First what we rode up for** (`lift_errand_step`, 2 min at most): 6 of 20 bots went straight down again for a work order, a meeting or the group's next quest.
+    The time of a ride was in the estimates already: the height counts as a walk (36 s for 28).
+    Live checks: `taking a lift`, then talks with 203701 and 203704-203707; 3933 accepted and handed in; 4937 past step 6; hardly any ride down within 5 s.

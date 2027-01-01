@@ -208,7 +208,17 @@ mod tests {
         // from Sanctum's hall to Fasimedes, and back
         let Some(nav) = nav(110010000) else { return };
         let hall = [1843.9, 1539.2, 590.2];
-        for npc in [[1876.29, 1511.2, 812.675], [1856.42, 1521.3, 805.5178], [1879.99, 1515.26, 805.518]] {
+        let npcs = [
+            [1876.29, 1511.2, 812.675],
+            [1878.26, 1513.74, 812.675],
+            [1856.5, 1500.79, 805.5178],
+            [1856.42, 1521.3, 805.5178],
+            [1880.06, 1506.87, 805.518],
+            [1879.99, 1515.26, 805.518],
+            [1867.6, 1526.85, 805.5178],
+            [1867.6, 1494.21, 805.5178],
+        ];
+        for npc in npcs {
             assert!(nav.find_path(hall, npc).is_none());
             assert!(nav.find_lift(hall, npc).is_some() && nav.find_lift(npc, hall).is_some(), "{npc:?}");
         }

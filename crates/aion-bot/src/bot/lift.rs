@@ -27,6 +27,17 @@ const LONGEST_STEP: Duration = Duration::from_millis(900);
 const MANY_RIDES: usize = 8;
 const RIDES_WITHIN: Duration = Duration::from_secs(10 * 60);
 
+/// So long after a ride for a talk nothing but that talk is begun (`lift_errand_step`).
+const ERRAND_MAX: Duration = Duration::from_secs(120);
+
+/// The talk we ride a lift for; `until` from the moment we are off it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LiftErrand {
+    quest: u32,
+    map: u32,
+    until: Option<Instant>,
+}
+
 fn position([x, y, z]: [f32; 3], heading: u8) -> Position {
     Position { x, y, z, heading }
 }
@@ -55,6 +66,35 @@ impl Bot<'_> {
         }
         info!(?goal, from = ?ride.on, to = ?ride.off, walk = ?walk.map(|w| w as i32), cost = cost as i32, "taking a lift");
         Some((path, ride))
+    }
+
+    /// What the ride is for: a talk, or nothing that has to be done before all else.
+    pub(super) fn note_lift_errand(&mut self, goal: &Goal) {
+        self.lift_errand = match goal {
+            Goal::Reach { quest, npc: Some(_) } | Goal::Talk { quest, .. } if *quest != 0 => Some(LiftErrand { quest: *quest, map: self.world.world_id, until: None }),
+            _ => None,
+        };
+    }
+
+    /// Off the lift: the talk we came for first, before a job, a meeting or the group's next quest (6 of 20 bots rode up to
+    /// Sanctum's hall and straight down again, 2026-12-31). Not with a player leading us.
+    pub(super) fn lift_errand_step(&mut self, s: &Session) -> Result<bool, ClientError> {
+        let Some(LiftErrand { quest, map, until: Some(until) }) = self.lift_errand else { return Ok(false) };
+        self.lift_errand = None;
+        if Instant::now() >= until || map != self.world.world_id || self.player_led() {
+            return Ok(false);
+        }
+        let Some(mut brain) = self.brain.take() else { return Ok(false) };
+        let done = match brain.talk_at_hand(&self.world, quest) {
+            Some(task) => self.do_task(s, &mut brain, task),
+            None => Ok(false),
+        };
+        self.brain = Some(brain);
+        let started = done?;
+        if started {
+            self.lift_errand = Some(LiftErrand { quest, map, until: Some(until) });
+        }
+        Ok(started)
     }
 
     fn rode_enough(&mut self) -> bool {
@@ -118,6 +158,9 @@ impl Bot<'_> {
             s.send(cm::move_packet(&here, move_type::STOP, None))?;
             self.home = here;
             debug!(at = ?here, "off the lift");
+            if let Some(e) = &mut self.lift_errand {
+                e.until = Some(Instant::now() + ERRAND_MAX);
+            }
             self.state = State::Idle { until: Instant::now() + Duration::from_millis(400) };
         } else if new_leg {
             return self.ride_leg(s, p, ride.end_of(now_at));

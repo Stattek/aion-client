@@ -974,6 +974,7 @@ struct Bot<'a> {
     lure: Option<lure::Lured>,
     /// When we last rode lifts (`lift`).
     lift_rides: Vec<Instant>,
+    lift_errand: Option<lift::LiftErrand>,
     /// Leaps carried out (rounded ends, when): one needed again soon after didn't get us
     /// anywhere (`leap_refused`).
     leaps_done: Vec<([i32; 6], Instant)>,
@@ -1201,6 +1202,7 @@ async fn play(
         lure: None,
         leaps_done: Vec::new(),
         lift_rides: Vec::new(),
+        lift_errand: None,
         heal_watch: HashMap::new(),
         heal_skip: HashMap::new(),
         fight: None,
@@ -2811,6 +2813,7 @@ impl Bot<'_> {
                 if limit.is_none() {
                     let walk = raw.as_ref().map(|c| path_len([from.x, from.y, from.z], c));
                     if let Some((path, ride)) = self.lift_on_the_way(&nav, from, to, walk, &goal) {
+                        self.note_lift_errand(&goal);
                         return self.walk_then_ride(s, &nav, from, path, ride, goal.fly_quest());
                     }
                 }
@@ -5389,6 +5392,10 @@ impl Bot<'_> {
                     // (no follower now: we pull and fight as on our own)
                     self.guide = None;
                 }
+                return Ok(());
+            }
+            // what a lift just took us up for
+            if self.lift_errand_step(s)? {
                 return Ok(());
             }
             // a full cube: the merchant first, wherever the broker is (bots crossed the map to a

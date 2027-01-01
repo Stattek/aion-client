@@ -298,6 +298,9 @@ pub struct QuestTemplate {
     /// Items a Java handler checks for that only drop at one step (`collecting_step`) and aren't in
     /// `collect`: one of each is hunted at that step (24022: the meat for the Dead Fire).
     pub step_items: Vec<u32>,
+    /// `(item, var 0)`: one of it that a Java handler takes at that step and the quest data doesn't name (the Oath Stone of
+    /// 3933 and 3934, the Holy Water of 4937 and 4938). Only good to know where a merchant sells it.
+    pub step_buys: Vec<(u32, u8)>,
     /// Who drops the collected items.
     pub drops: Vec<QuestDrop>,
     /// Items given at the start to be used somewhere.
@@ -362,6 +365,7 @@ impl QuestTemplate {
             kills: Vec::new(),
             collect: Vec::new(),
             step_items: Vec::new(),
+            step_buys: Vec::new(),
             drops: Vec::new(),
             work_items: Vec::new(),
             selectable_rewards: 0,
@@ -951,6 +955,14 @@ static RE_NPC_EVENT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"registerQuestNpc\(\s*([\w.]+(?:\[\d+\])?)\s*\)\s*\.\s*addOn(\w+?)(?:Event)?\(").unwrap());
 static RE_ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"registerQuestItem\(\s*([\w.]+)\s*,").unwrap());
 static RE_ITEM_CHECK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"getItemCountByItemId\(\s*(\w+)\s*\)").unwrap());
+/// `if (..getItemCountByItemId(X) >= 1) { removeQuestItem(env, X, 1); return defaultCloseDialog(env, step, ..` or
+/// `checkItemExistence(env, step, next, reward, X, 1, true, ..`.
+static RE_ITEM_TAKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"getItemCountByItemId\(\s*(\w+)\s*\)\s*>=\s*1\s*\)\s*\{\s*removeQuestItem\([^;]*;\s*return defaultCloseDialog\(\s*env,\s*(\d+)|checkItemExistence\(\s*env,\s*(\d+),\s*\d+,\s*\w+,\s*(\w+),\s*1,\s*true",
+    )
+    .unwrap()
+});
 static RE_REGISTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"qe\.register(\w+)\(([^;]*)\)\s*;").unwrap());
 static RE_STR_ARRAY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"String\s*\[\]\s*(\w+)\s*=\s*\{([^}]*)\}").unwrap());
 static RE_FOLLOW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"defaultStartFollowEvent\([^,]+,[^,]+,\s*(\w+)").unwrap());
@@ -1393,6 +1405,16 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
         for d in q.drops.iter().filter(|d| d.step.is_some() && checked.contains(&d.item)) {
             if !q.step_items.contains(&d.item) && q.collect.iter().all(|(item, _)| *item != d.item) {
                 q.step_items.push(d.item);
+            }
+        }
+        for c in RE_ITEM_TAKEN.captures_iter(&text) {
+            let (item, step) = if let Some(i) = c.get(1) { (i.as_str(), &c[2]) } else { (&c[4], &c[3]) };
+            let Ok(step) = step.parse() else { continue };
+            for item in resolve(item, &consts, &arrays, &loops) {
+                let named = q.collect.iter().any(|(i, _)| *i == item) || q.drops.iter().any(|d| d.item == item) || q.work_items.contains(&item);
+                if !named && !q.step_buys.contains(&(item, step)) {
+                    q.step_buys.push((item, step));
+                }
             }
         }
         let s = &mut q.script;

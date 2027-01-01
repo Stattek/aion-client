@@ -113,10 +113,20 @@ const NOTHING_LEFT: &str = "nothing left to try";
 /// or exit, 22 bots; its repeats 18605-18607 and 28605-28607 are in there too. 24046 (6): solo instance 320120000,
 /// level 43 monsters, 50 deaths at 33. 24051 (20): the walk through the mine to 700359, 71 deaths at 33-36.
 /// 14047 (5): from step 2 on alone in Azoturan (310100000), its boss 233877 is level 45: 37 deaths at 35-38. Leaving
-/// the instance puts it back to step 2.
+/// the instance puts it back to step 2. 3910, 4931: a hundred casts of 9912, a
+/// soulstone's skill. 3912, 4933: twenty resurrections. 3926, 3927, 4926, 4927: ten casts on an enemy, and `Task::CastSkill` has
+/// only ourselves for a target.
 ///
 /// (quest, from this step on, until we are this level; 0: at any)
-const NOT_YET: [(u32, u8, u8); 19] = [
+const NOT_YET: [(u32, u8, u8); 27] = [
+    (3910, 0, 0),
+    (4931, 0, 0),
+    (3912, 0, 0),
+    (4933, 0, 0),
+    (3926, 0, 0),
+    (3927, 0, 0),
+    (4926, 0, 0),
+    (4927, 0, 0),
     (14023, 0, 0),
     (24023, 0, 0),
     (14045, 0, 0),
@@ -143,9 +153,9 @@ fn not_yet(quest: u32, step: u8, level: u8) -> bool {
     NOT_YET.iter().any(|&(q, from, until)| q == quest && step >= from && (until == 0 || level < until))
 }
 
-/// Quest givers in Sanctum's upper hall (z 806), which no path, portal or teleporter we know of leads to: nobody
-/// spoke to one in 16 h, and their quests (3910, 3922-3927, 3929, 1926, 19074, 19075) were chosen 2,200 times (2026-12-26).
-const NO_WAY_TO: [u32; 7] = [203701, 203704, 203705, 203706, 203707, 801214, 801215];
+/// How near a talk is that we finish before anything else after a lift ride (`talk_at_hand`, metres).
+const AT_HAND: f32 = 120.0;
+const SAME_FLOOR: f32 = 30.0;
 
 /// `Brain::failed`: no way to where the quest's monsters or objects are.
 pub const UNREACHABLE: &str = "unreachable";
@@ -1526,8 +1536,13 @@ impl Brain {
     /// An item of the quest still to bring is only gathered (no quest drop, no shop), from
     /// gatherables all beyond our gathering skill, or that need an item we don't hold and that the
     /// quest itself doesn't give.
+    /// Or a step wants something from a shop (`QuestTemplate::step_buys`) that is more than a quarter of our kinah.
     fn gathering_beyond_us(&self, world: &World, t: &QuestTemplate) -> bool {
         let q = &self.data.quests;
+        let dear = |item: u32| world.item_count(item) == 0 && self.price_of(item).saturating_mul(4) > world.item_count(KINAH);
+        if t.step_buys.iter().any(|&(item, _)| q.sold_by.contains_key(&item) && dear(item)) {
+            return true;
+        }
         let given = |item: u32| {
             t.work_items.contains(&item) || t.drops.iter().any(|d| d.item == item) || t.script.item_buttons.iter().any(|&(_, _, i, _)| i == item)
         };
@@ -1539,6 +1554,27 @@ impl Brain {
                 && !q.sold_by.get(&item).is_some_and(|npcs| npcs.iter().any(|n| q.spawns.contains_key(n) && serves(&self.data, *n, self.race)))
                 && q.gather_sources.get(&item).is_some_and(|g| !g.is_empty() && g.iter().all(|&g| !possible(g)))
         })
+    }
+
+    fn price_of(&self, item: u32) -> u64 {
+        self.data.items.get(item).map_or(0, |t| t.price)
+    }
+
+    /// The talk `quest` has for us on this floor: what a lift took us up (or down) for (`Bot::lift_errand_step`).
+    pub fn talk_at_hand(&mut self, world: &World, quest: u32) -> Option<Task> {
+        if self.shelved(quest) || self.held(world, quest) {
+            return None;
+        }
+        let task = match world.quest(quest).filter(|q| in_progress(q)).copied() {
+            Some(q) => self.active_task(world, &q),
+            None => self.offer(world, &|_| false, &|t| t.id == quest),
+        }?;
+        let Task::Talk { npc, .. } = task else { return None };
+        let here = &world.position;
+        match self.locate(world, npc)? {
+            Location::Visible { position: p, .. } | Location::Spot(p) => ((p.z - here.z).abs() < SAME_FLOOR && p.distance(here) < AT_HAND).then_some(task),
+            Location::Travel { .. } => None,
+        }
     }
 
     pub fn reward_choices(&self, quest: u32) -> u8 {
@@ -1679,8 +1715,6 @@ impl Brain {
                 && !self.held(world, t.id)
                 && !not_yet(t.id, 0, level)
                 && !self.gathering_beyond_us(world, t)
-                // (`starters` sees to that for the others: 30264's hand-in and 3058's second step)
-                && !t.script.talk_npcs.iter().chain(&t.script.end_npcs).any(|n| NO_WAY_TO.contains(n))
                 && Self::log_has_room(t, in_log)
                 && crate::audit::needs(&self.data, t, self.race).iter().all(|n| n.supported())
         };
@@ -3719,7 +3753,9 @@ impl Brain {
             }
         }
         let mut objectives_done = true;
-        for (item, count) in t.collect.iter().copied().chain(t.step_items.iter().map(|&i| (i, 1))) {
+        // (bought at the step that asks for it, no earlier: the quest may be given up before)
+        let to_buy = t.step_buys.iter().filter(|(i, step)| *step == var0 && data.quests.sold_by.contains_key(i)).map(|&(i, _)| (i, 1));
+        for (item, count) in t.collect.iter().copied().chain(t.step_items.iter().map(|&i| (i, 1))).chain(to_buy) {
             if world.item_count(item) >= count as u64 {
                 continue;
             }
@@ -4296,7 +4332,7 @@ pub fn flights(data: &GameData, race: QuestRace) -> HashMap<u32, Vec<Flight>> {
 fn starters(t: &QuestTemplate) -> Vec<u32> {
     let s = &t.script;
     if !s.start_npcs.is_empty() {
-        return s.start_npcs.iter().copied().filter(|n| !NO_WAY_TO.contains(n)).collect();
+        return s.start_npcs.clone();
     }
     if s.item_start || auto_started(t) || (s.kind == "java" && !s.starts_on_enter) {
         return Vec::new();
@@ -7229,13 +7265,12 @@ mod tests {
         // 1607 (level 40) is above us; 2847 is for Asmodians
         world.inventory.extend([(8, (182201744, 1)), (9, (182205678, 1))]);
         assert_eq!(brain.quest_from_item(&world), Some((of, diary, 7)));
-        // 3058 and 30264 need somebody in Sanctum's upper hall
+        // 3058 and 30264 need somebody in Sanctum's upper hall: a lift goes there
         for (level, item, quest) in [(49, 182208041, 3058), (50, 182209802, 30264)] {
-            assert_eq!(data.items.quest_starts.get(&item), Some(&quest));
             let mut w = World::new(1, 210060000, Position::default());
             w.stats.level = level;
             w.inventory.insert(7, (item, 1));
-            assert_eq!(brain.quest_from_item(&w), None, "{quest}");
+            assert_eq!(brain.quest_from_item(&w), Some((quest, item, 7)));
         }
         // far below us, too low, done, shelved
         for level in [37, 50] {
@@ -7255,6 +7290,51 @@ mod tests {
         assert_eq!(brain.quest_from_item(&world), None);
         let task = brain.active_task(&world, &q);
         assert!(task.is_some() && !matches!(task, Some(Task::UseItem { .. })), "{task:?}");
+    }
+
+    /// The server's data: Lavirintos in Sanctum's upper hall has 3933 for a level-45 Elyos who can pay for its Oath Stone,
+    /// which is bought at the last step; and what we rode up for is at hand only up there.
+    #[test]
+    fn the_upper_hall() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let buys = |q: u32| data.quests.get(q).unwrap().step_buys.clone();
+        assert_eq!((buys(3933), buys(3934)), (vec![(186000080, 6)], vec![(186000080, 8)]));
+        assert_eq!((buys(4937), buys(4938)), (vec![(186000084, 6)], vec![(186000084, 8)]));
+        let all: Vec<_> = data.quests.quests.values().filter(|t| t.step_buys.iter().any(|(i, _)| data.quests.sold_by.contains_key(i))).map(|t| t.id).collect();
+        eprintln!("something to buy at a step: {all:?}");
+
+        let mut brain = Brain::new(data.clone(), QuestFocus::Fastest, Race::Elyos, 1);
+        let hall = Position { x: 1868.75, y: 1515.76, z: 805.6, heading: 0 };
+        let mut world = World::new(1, 110010000, hall);
+        world.stats.level = 45;
+        world.nearby_quests = vec![(3933, true)];
+        world.inventory.insert(1, (KINAH, 5_000_000));
+        assert_eq!(brain.offer(&world, &|_| false, &|t| t.id == 3933), None, "too dear");
+        world.inventory.insert(1, (KINAH, 50_000_000));
+        let ask = Some(Task::Talk { quest: 3933, npc: 203701, accept: true });
+        assert_eq!(brain.offer(&world, &|_| false, &|t| t.id == 3933), ask);
+        assert_eq!(brain.talk_at_hand(&world, 3933), ask);
+        world.position = Position { x: 1860.5, y: 1511.0, z: 590.6, heading: 0 };
+        assert_eq!(brain.talk_at_hand(&world, 3933), None, "from the lower hall");
+        // the signatures up there, then the stone, then Jucleas with it
+        world.position = hall;
+        let at = |var: u32| QuestEntry { quest_id: 3933, status: quest_status::START, vars: var };
+        for (var, npc) in [(1, 203705), (2, 203706), (3, 203707), (4, 801214), (5, 801215)] {
+            world.quests.insert(3933, at(var));
+            assert_eq!(brain.talk_at_hand(&world, 3933), Some(Task::Talk { quest: 3933, npc, accept: false }), "{var}");
+        }
+        world.quests.insert(3933, at(6));
+        let task = brain.active_task(&world, &at(6));
+        assert!(matches!(task, Some(Task::Buy { quest: 3933, item: 186000080, count: 1, .. })), "{task:?}");
+        world.inventory.insert(2, (186000080, 1));
+        assert_eq!(brain.active_task(&world, &at(6)), Some(Task::Talk { quest: 3933, npc: 203752, accept: false }));
+        // quests we have no target or no item for
+        for quest in [3910, 3912, 3926, 3927] {
+            assert!(not_yet(quest, 0, 45));
+        }
+        assert!(!brain.pickups.iter().any(|p| p.quest == 3935), "its ten medals come from nowhere");
+        assert!(brain.pickups.iter().any(|p| p.quest == 3933) && brain.pickups.iter().any(|p| p.quest == 3934));
     }
 
     /// A shared quest goes into a log of 30 only when the group is at it or something needs it.
@@ -7409,9 +7489,11 @@ mod tests {
         let elyos = Brain::new(data.clone(), QuestFocus::Fastest, Race::Elyos, 1);
         let asmodian = Brain::new(data.clone(), QuestFocus::Fastest, Race::Asmodian, 1);
         let picks = |b: &Brain, q: u32| b.pickups.iter().any(|p| p.quest == q);
-        for q in [1355, 1514, 1391, 1845, 1644, 1559, 2670, 2846, 2343, 3910] {
+        for q in [1355, 1514, 1391, 1845, 1644, 1559, 2670, 2846, 2343] {
             assert!(!picks(&elyos, q) && !picks(&asmodian, q), "{q}");
         }
+        // (up a lift: theirs again, but for the casts 3910 wants)
+        assert!(picks(&elyos, 3922) && not_yet(3910, 0, 17));
         assert!(picks(&elyos, 1385) && picks(&asmodian, 2950));
         assert!(picks(&elyos, 1767) && picks(&elyos, 3303) && picks(&asmodian, 4303), "repeatable hunts");
         eprintln!("repeatable: {} Elyos, {} Asmodians", elyos.repeats.len(), asmodian.repeats.len());
