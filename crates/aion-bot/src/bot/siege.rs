@@ -1988,6 +1988,12 @@ impl Bot<'_> {
         n.info.is_attackable() && (fights || self.artifact_fighter(id))
     }
 
+    /// One of a fortress's or an artifact's NPCs, gates too (`crowd`).
+    pub(super) fn siege_npc(&self, n: &aion_client::world::Npc) -> bool {
+        let typed = self.travel.as_ref().and_then(|t| t.data.quests.npc(n.info.template_id)).is_some_and(|t| !t.abyss_type.is_empty());
+        typed || self.siege_target(n.info.object_id) || self.siege_fighter(n.info.object_id)
+    }
+
     /// An enemy player hitting a bot near us, when the odds are with us (`--pvp`).
     fn ally_attacker(&self) -> Option<(u32, Position)> {
         if !self.pvp.enabled() {

@@ -10,8 +10,8 @@ use aion_proto::game::types::Position;
 
 /// On top of an area skill's reach: distances are between the bound radii, and monsters walk.
 pub const AREA_MARGIN: f32 = 2.0;
-/// Whoever stands this near the way a feared monster runs …
-pub const RUNS: f32 = 30.0;
+/// Whoever stands this near the way a feared monster runs (15 s and more at 4 to 5 m/s, the fear's -40 % taken off) …
+pub const RUNS: f32 = 60.0;
 /// … and at most this many degrees to either side of it, is run into.
 const RUNS_ASIDE: f32 = 30.0;
 /// Farther above or below than this is another floor.
@@ -23,12 +23,16 @@ const WAKES: f32 = 12.0;
 const MANY: usize = 3;
 /// … or by fewer below this HP percent.
 const LOW_HP: u32 = 50;
+/// Below this HP percent a monster is killed, not feared.
+pub const DYING: u32 = 20;
 
 /// A monster on us.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Foe {
     pub id: u32,
     pub at: Position,
+    /// Nearly dead (`DYING`): not worth a fear.
+    pub dying: bool,
 }
 
 /// A fight and who stands around it.
@@ -40,6 +44,8 @@ pub struct Crowd {
     pub player: bool,
     /// The target is feared already.
     pub feared: bool,
+    /// The target is nearly dead (`DYING`).
+    pub dying: bool,
     /// The target is on us (and not feared).
     pub target_on_us: bool,
     /// The other monsters on us, but those feared, asleep or rooted: whom to fear first.
@@ -81,6 +87,19 @@ impl Crowd {
                 d < 1.0 || way < 0.1 || (x * dx + y * dy) / (d * way) >= RUNS_ASIDE.to_radians().cos()
             })
             .count()
+    }
+
+    /// Whether the target can be feared and fought on: it runs into nobody, and nobody stands so near it or its
+    /// way that we would have to leave it alone then (`may_chase`).
+    pub fn may_fear(&self) -> bool {
+        let (dx, dy) = (self.target.x - self.me.x, self.target.y - self.me.y);
+        let way = dx.hypot(dy).max(0.1);
+        let beside_its_way = |p: &Position| {
+            let (x, y) = (p.x - self.target.x, p.y - self.target.y);
+            let ahead = (x * dx + y * dy) / way;
+            (0.0..=RUNS).contains(&ahead) && (x * dy - y * dx).abs() / way <= WAKES && (p.z - self.target.z).abs() <= SAME_FLOOR
+        };
+        self.may_chase(&self.me) && !self.unpulled.iter().any(beside_its_way)
     }
 
     /// Whether going after the feared target, or hitting it from here, brings nobody along: nobody ahead
@@ -144,11 +163,21 @@ mod tests {
 
     #[test]
     fn who_a_feared_monster_runs_into() {
-        assert_eq!(crowd(&[(39.0, 0.0)]).in_its_way(), 1);
-        assert_eq!(crowd(&[(41.0, 0.0)]).in_its_way(), 0, "30 m");
+        assert_eq!(crowd(&[(69.0, 0.0)]).in_its_way(), 1);
+        assert_eq!(crowd(&[(71.0, 0.0)]).in_its_way(), 0, "60 m");
         assert_eq!(crowd(&[(30.0, 11.0)]).in_its_way(), 1, "29° aside");
         assert_eq!(crowd(&[(30.0, 12.0)]).in_its_way(), 0, "31° aside");
         assert_eq!(crowd(&[(10.0, 5.0), (0.0, 3.0), (-10.0, 0.0)]).in_its_way(), 0, "beside and behind");
+    }
+
+    /// Feared only when we can go on fighting it: nobody beside it or its way either.
+    #[test]
+    fn whom_to_fear() {
+        assert!(crowd(&[]).may_fear() && crowd(&[(-13.0, 0.0), (71.0, 0.0)]).may_fear());
+        assert!(!crowd(&[(10.0, 8.0)]).may_fear(), "beside it");
+        assert!(!crowd(&[(24.0, 11.0)]).may_fear(), "beside its way, 38° aside");
+        assert!(!crowd(&[(55.0, 0.0)]).may_fear(), "a pack 45 m behind it");
+        assert!(crowd(&[(10.0, 13.0)]).may_fear());
     }
 
     #[test]
@@ -166,7 +195,7 @@ mod tests {
 
     #[test]
     fn too_many_or_too_hurt() {
-        let foes = |n: u32| (0..n).map(|id| Foe { id, at: at(1.0, 0.0) }).collect::<Vec<_>>();
+        let foes = |n: u32| (0..n).map(|id| Foe { id, at: at(1.0, 0.0), dying: false }).collect::<Vec<_>>();
         let with = |n, target_on_us| Crowd { on_us: foes(n), target_on_us, ..crowd(&[]) };
         assert!(with(2, true).overwhelmed(100) && with(3, false).overwhelmed(100), "three");
         assert!(!with(1, true).overwhelmed(50) && with(1, true).overwhelmed(49), "two");
@@ -177,7 +206,7 @@ mod tests {
     #[test]
     fn where_to_fear_them_all() {
         let s = shape(Centre::Target);
-        let foe = |id, x| Foe { id, at: at(x, 0.0) };
+        let foe = |id, x| Foe { id, at: at(x, 0.0), dying: false };
         let with = |on_us: Vec<Foe>| Crowd { on_us, ..crowd(&[]) };
         assert_eq!(with(vec![]).fear_all_at(&s, 15.0), None, "one alone: Fear");
         assert_eq!(with(vec![foe(1, 2.0)]).fear_all_at(&s, 15.0), Some(None));

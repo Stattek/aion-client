@@ -3765,6 +3765,11 @@ impl Bot<'_> {
 
     /// An NPC a member fights or is hit by (the leader's target first), alive and in reach.
     pub(super) fn group_enemy(&self) -> Option<(u32, Position)> {
+        self.group_enemy_but(&[])
+    }
+
+    /// `group_enemy`, none of `skip`.
+    pub(super) fn group_enemy_but(&self, skip: &[u32]) -> Option<(u32, Position)> {
         let g = self.world.group.as_ref()?;
         let fresh = |t: &Option<(u32, Instant)>| {
             t.filter(|(_, at)| at.elapsed() < FIGHT_FRESH)
@@ -3792,7 +3797,7 @@ impl Bot<'_> {
         candidates.extend(g.members.values().filter_map(|m| fresh_for(m, &m.attacked_by)));
         candidates.extend(g.members.values().filter_map(|m| fresh_for(m, &m.target)));
         candidates.extend(fresh(&self.world.attacked_by));
-        candidates.into_iter().find_map(|id| {
+        candidates.into_iter().filter(|id| !skip.contains(id)).find_map(|id| {
             let n = self.world.npcs.get(&id)?;
             // (a player of the other race who attacks one of us, or whom one of us attacks, is
             // fought by all of us, unless `--pvp off`)

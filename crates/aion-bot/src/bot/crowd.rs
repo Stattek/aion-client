@@ -1,10 +1,10 @@
 //! A Spiritmaster's fears and area skills (TODO 80): who stands around the fight, and leaving a feared
 //! monster alone that would bring others. What to cast is `SkillBook::choose`'s (`Context::crowd`).
-//! Other classes, and sieges but for the players in them, know nothing of this.
+//! Other classes know nothing of this, nor do fights with the fortress's own NPCs on a siege.
 
 use std::time::{Duration, Instant};
 
-use aion_client::crowd::{Crowd, Foe};
+use aion_client::crowd::{Crowd, Foe, DYING};
 use aion_client::world::Npc;
 use aion_client::World;
 use aion_proto::game::types::Position;
@@ -15,8 +15,8 @@ use super::{aggro, Bot, State, FIGHT_FRESH};
 const SPIRITMASTER: u32 = 8;
 /// `AbnormalState.FEAR`.
 const FEARED: u32 = 1 << 9;
-/// Who stands farther from us than this doesn't matter: 25 m to the target, 30 m of its way.
-const LOOKS: f32 = 90.0;
+/// Who stands farther from us than this doesn't matter: 25 m to the target, 60 m of its way.
+const LOOKS: f32 = 100.0;
 /// No fear lasts longer (Fear Shriek: 18 s and up to 7 more): we missed its end.
 const FEAR_MOST: Duration = Duration::from_secs(26);
 
@@ -33,12 +33,15 @@ fn on_ours(world: &World, n: &Npc) -> bool {
 fn look(world: &World, target: u32, held: &[u32], on_us: &dyn Fn(u32) -> bool, on_members: &dyn Fn(u32) -> bool) -> Option<Crowd> {
     let t = world.npcs.get(&target)?;
     let me = world.position;
+    // (`on_us` knows who turned on us in the last 20 s and who hit us last: in a longer fight the others that
+    // beat on us too)
+    let on_us = |id: u32| on_us(id) || world.npcs.get(&id).is_some_and(|n| n.target.is_some_and(|(t, at)| t == world.me && at.elapsed() < aggro::TARGETED_FRESH));
     let monsters = || world.npcs.values().filter(|n| n.info.object_id != target && n.info.is_attackable() && !n.dead && n.hp_percent > 0);
     let mut foes: Vec<(bool, f32, Foe)> = monsters()
         .filter(|n| n.abnormals & FEARED == 0 && on_us(n.info.object_id) && !held.contains(&n.info.object_id))
         .map(|n| {
             let at = n.position_now();
-            (on_members(n.info.object_id), at.distance(&me), Foe { id: n.info.object_id, at })
+            (on_members(n.info.object_id), at.distance(&me), Foe { id: n.info.object_id, at, dying: (n.hp_percent as u32) < DYING })
         })
         .collect();
     // those no member is busy with first, then the nearest
@@ -50,6 +53,7 @@ fn look(world: &World, target: u32, held: &[u32], on_us: &dyn Fn(u32) -> bool, o
         target: t.position_now(),
         player: t.info.player,
         feared,
+        dying: (t.hp_percent as u32) < DYING,
         target_on_us: !feared && on_us(target),
         on_us: foes.into_iter().map(|(_, _, f)| f).collect(),
         // (not someone's spirit, trap or servant)
@@ -60,7 +64,7 @@ fn look(world: &World, target: u32, held: &[u32], on_us: &dyn Fn(u32) -> bool, o
 impl Bot<'_> {
     /// Whether the rules here are for us, against `target`.
     fn minds_crowd(&self, target: &Npc) -> bool {
-        self.class_now() == SPIRITMASTER && (target.info.player || !self.on_a_siege())
+        self.class_now() == SPIRITMASTER && (target.info.player || !self.on_a_siege() || !self.siege_npc(target))
     }
 
     /// The fight with `target` and who stands around it; `None` when it is none of our business.
@@ -98,12 +102,16 @@ impl Bot<'_> {
         out
     }
 
-    /// Another monster on us to fight while the target runs.
+    /// Another monster to fight while the target runs: one on us, else one the group fights.
     pub(super) fn meanwhile(&self, target: u32) -> Option<(u32, Position)> {
         let hit_by = self.world.attacked_by.filter(|(_, at)| at.elapsed() < FIGHT_FRESH).map(|(id, _)| id);
         let crowd = self.crowd_at(target)?;
         let free = || crowd.on_us.iter().filter(|f| !self.blacklisted(f.id));
-        free().find(|f| Some(f.id) == hit_by).or_else(|| free().next()).map(|f| (f.id, f.at))
+        free().find(|f| Some(f.id) == hit_by).or_else(|| free().next()).map(|f| (f.id, f.at)).or_else(|| {
+            let mut out = self.out_of_it();
+            out.push(target);
+            self.group_enemy_but(&out)
+        })
     }
 }
 
@@ -148,6 +156,12 @@ mod tests {
         assert_eq!(unpulled(&w, &[12]), [13], "on a stranger");
         w.npcs.get_mut(&13).unwrap().dead = true;
         assert!(unpulled(&w, &[12]).is_empty());
+        // one that has beaten on us for long: not in `on_us`, but it still hits
+        w.npcs.get_mut(&12).unwrap().target = Some((99, Instant::now()));
+        w.apply(&ServerPacket::Attack { attacker: 12, target: 1, target_hp_percent: 90, attacker_hp_percent: 100, counter: 0 });
+        let c = look(&w, 10, &[], &|_| false, &|_| false).unwrap();
+        assert_eq!(c.on_us.iter().map(|f| f.id).collect::<Vec<_>>(), [12]);
+        w.npcs.get_mut(&12).unwrap().dead = true;
         // feared or held: not one more on us
         w.npcs.get_mut(&14).unwrap().abnormals = FEARED;
         w.npcs.get_mut(&10).unwrap().abnormals = FEARED;

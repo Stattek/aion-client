@@ -5051,11 +5051,18 @@ impl Bot<'_> {
                     self.state = State::Idle { until: now + Duration::from_millis(500) };
                     return Ok(());
                 }
-                // feared, and it would bring others: another one on us meanwhile, else it comes back by itself
+                // feared, and it would bring others: another one on us or the group meanwhile, else it comes back by itself
                 if self.waits_out_fear(target, &self.world.position) {
                     if let Some((id, pos)) = self.meanwhile(target) {
                         debug!(target, id, "the target runs in fear: another meanwhile");
                         return self.engage(s, id, pos);
+                    }
+                    // (the target isn't given up for this)
+                    if let State::Attacking { since, .. } = &mut self.state {
+                        *since = now;
+                    }
+                    if let Some(f) = self.fight.as_mut().filter(|f| f.target == target) {
+                        f.since = now;
                     }
                     self.try_skill(s, None)?;
                     return Ok(());

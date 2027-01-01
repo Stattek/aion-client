@@ -434,10 +434,11 @@ pub struct Context<'a> {
 }
 
 /// Whether an attack brings nobody along who isn't in the fight yet: an area skill hits nobody else, and one
-/// that is feared runs into nobody. At a player any may go out, but no fear on a fear.
+/// that is feared runs into nobody and can be fought on (`Crowd::may_fear`); one nearly dead isn't feared. At a
+/// player any may go out, but no fear on a fear.
 fn leaves_others_be(t: &SkillTemplate, crowd: Option<&Crowd>) -> bool {
     let Some(c) = crowd else { return true };
-    if t.fears && (c.feared || (!c.player && c.in_its_way() > 0)) {
+    if t.fears && (c.feared || (!c.player && (c.dying || !c.may_fear()))) {
         return false;
     }
     c.player || t.shape.as_ref().is_none_or(|s| c.in_area(s) == 0)
@@ -858,7 +859,7 @@ impl SkillBook {
     }
 
     /// A fear for one enemy and whom it is for: another on us before the target (`None`), which we go on
-    /// killing then. An instant one first while something hits us, else the one that is ready again soonest.
+    /// killing then; none that is nearly dead. An instant one first while something hits us, else the one that is ready again soonest.
     fn fear_choice<'t>(&self, candidates: &[&'t SkillTemplate], ctx: &Context, c: &Crowd) -> Option<(&'t SkillTemplate, Option<Foe>)> {
         let fear = |distance: f32| {
             candidates
@@ -868,8 +869,8 @@ impl SkillBook {
                 .filter(|t| distance <= skill_reach(t, ctx.attack_range))
                 .min_by_key(|t| (if ctx.hit_lately { t.cast_ms } else { 0 }, t.cooldown, t.id))
         };
-        let other = (!c.player).then(|| c.on_us.iter().find_map(|f| Some((fear(f.at.distance(&c.me))?, Some(*f))))).flatten();
-        other.or_else(|| Some((fear(ctx.target_distance.filter(|_| c.player || c.target_on_us)?)?, None)))
+        let other = (!c.player).then(|| c.on_us.iter().filter(|f| !f.dying).find_map(|f| Some((fear(f.at.distance(&c.me))?, Some(*f))))).flatten();
+        other.or_else(|| Some((fear(ctx.target_distance.filter(|_| c.player || (c.target_on_us && !c.dying))?)?, None)))
     }
 
     /// Picks the next skill, or `None` to keep auto-attacking.
@@ -1836,10 +1837,14 @@ mod tests {
         assert_eq!(pick(&[BLADE, SAND, BOLT], &ahead, 10), enemy(BOLT), "no area skill however hurt");
         let behind = Crowd { unpulled: vec![at(-5.0)], ..alone.clone() };
         assert_eq!(pick(&[BLADE, FEAR, BOLT], &behind, 100), enemy(FEAR), "15 m from the target, but not in its way");
+        let beside = Crowd { unpulled: vec![Position { y: 8.0, ..at(10.0) }], ..alone.clone() };
+        assert_eq!(pick(&[FEAR, BOLT], &beside, 100), enemy(BOLT), "we would stand about till it is over");
+        let dying = Crowd { dying: true, ..alone.clone() };
+        assert_eq!((pick(&[FEAR, BOLT], &dying, 100), pick(&[FEAR, BOLT], &dying, 40)), (enemy(BOLT), enemy(BOLT)), "nearly dead: kill it");
         // overwhelmed
         assert_eq!(pick(&[FEAR, BOLT], &ahead, 49), enemy(FEAR));
         assert_eq!(pick(&[FEAR, BOLT], &ahead, 50), enemy(BOLT));
-        let foe = |id, x| Foe { id, at: at(x) };
+        let foe = |id, x| Foe { id, at: at(x), dying: false };
         let two = Crowd { on_us: vec![foe(7, 3.0)], ..ahead.clone() };
         assert_eq!(pick(&[FEAR, SHRIEK, BOLT], &two, 60), enemy(BOLT));
         assert_eq!(pick(&[FEAR, SHRIEK, BOLT], &two, 40), enemy(SHRIEK));
