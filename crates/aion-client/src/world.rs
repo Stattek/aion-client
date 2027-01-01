@@ -1649,7 +1649,7 @@ mod tests {
         use aion_proto::game::sm::KiskUpdate;
         let update = |object_id, revives, seconds| ServerPacket::KiskUpdate(KiskUpdate { object_id, creator: 5, use_mask: 4, members: 2, max_members: 6, revives, max_revives: 18, seconds });
         let bind = |kisk| ServerPacket::BindPoint { kind: 4, map_id: 400010000, position: Position::default(), kisk };
-        let gone = |msg_id| ServerPacket::SystemMessage { chat_type: 0, sender: 0, msg_id };
+        let gone = |msg_id| ServerPacket::SystemMessage { chat_type: 0, sender: 0, msg_id, params: Vec::new() };
         let mut w = World::new(1, 400010000, Position::default());
         w.bind_point = Some((110010000, Position::default()));
         assert!(matches!(w.apply(&update(9, 18, 7200)), Some(WorldEvent::KiskUpdated(9))));

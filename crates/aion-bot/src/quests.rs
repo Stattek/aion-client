@@ -3680,6 +3680,11 @@ impl Brain {
                     if let Some(npc) = self.nearest_npc(world, &[&open(&s.start_npcs), &open(&s.end_npcs), &open(&s.talk_npcs)], &tried) {
                         return Some(Task::Talk { quest, npc, accept: false });
                     }
+                    // no way to one of them from here, or not now (`stay`): that is no dead end (3076's
+                    // giver in Theobomos, from the Abyss: shelved as a GM's case by 6 bots, 2027-01-01)
+                    if open(&s.start_npcs).iter().chain(&open(&s.end_npcs)).chain(&open(&s.talk_npcs)).any(|n| !talked.contains(n)) {
+                        return None;
+                    }
                 }
                 // (`quest_past_its_end` gives those up and takes them again)
                 if s.kind == "report_to_many" && !t.cannot_giveup {
@@ -5374,6 +5379,29 @@ mod tests {
         assert!(matches!(brain.active_task(&world, &nine), Some(Task::Kill { quest: 2947, .. })));
         // the Elyos arena quest counts the same way
         assert_eq!(data.quests.get(1922).unwrap().script.kill_counters, vec![(4, 10)]);
+    }
+
+    /// Against the server data: 3076 one step past its last is handed in to its giver, and only waits
+    /// while we have to stay on another map.
+    #[test]
+    fn the_giver_takes_it_past_the_last_step() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        let mut brain = Brain::new(data, QuestFocus::Fastest, Race::Elyos, 11);
+        let q = QuestEntry { quest_id: 3076, status: quest_status::START, vars: 2 };
+        let mut world = World::new(1, 400010000, Position::default());
+        world.stats.level = 48;
+        world.quests.insert(3076, q);
+        brain.set_stay(Some(400010000));
+        assert_eq!(brain.active_task(&world, &q), None);
+        assert!(!brain.shelved(3076), "it only waits");
+        brain.set_stay(None);
+        world.world_id = 210060000;
+        assert_eq!(brain.active_task(&world, &q), Some(Task::Talk { quest: 3076, npc: 798155, accept: false }));
+        // (asked, and nothing came of it)
+        brain.attempts_of(&world, 3076).tried_npcs.push(798155);
+        assert_eq!(brain.active_task(&world, &q), None);
+        assert!(brain.shelved(3076));
     }
 
     /// Against the server data: the monster that counts once the other kills are made, quest items whose

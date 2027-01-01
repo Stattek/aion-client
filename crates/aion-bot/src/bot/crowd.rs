@@ -1,6 +1,7 @@
-//! A Spiritmaster's fears and area skills (TODO 80): who stands around the fight, and leaving a feared
-//! monster alone that would bring others. What to cast is `SkillBook::choose`'s (`Context::crowd`).
-//! Other classes know nothing of this, nor do fights with the fortress's own NPCs on a siege.
+//! Fears and area skills (TODO 80; every class since 2027-01-01, before that only Spiritmasters): who stands
+//! around the fight, and leaving a feared monster alone that would bring others. What to cast is
+//! `SkillBook::choose`'s (`Context::crowd`).
+//! It isn't asked in fights with the fortress's own NPCs on a siege.
 
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,6 @@ use tracing::debug;
 
 use super::{aggro, Bot, State, FIGHT_FRESH};
 
-const SPIRITMASTER: u32 = 8;
 /// `AbnormalState.FEAR`.
 const FEARED: u32 = 1 << 9;
 /// Who stands farther from us than this doesn't matter: 25 m to the target, 60 m of its way.
@@ -64,7 +64,7 @@ fn look(world: &World, target: u32, held: &[u32], on_us: &dyn Fn(u32) -> bool, o
 impl Bot<'_> {
     /// Whether the rules here are for us, against `target`.
     fn minds_crowd(&self, target: &Npc) -> bool {
-        self.class_now() == SPIRITMASTER && (target.info.player || !self.on_a_siege() || !self.siege_npc(target))
+        target.info.player || !self.on_a_siege() || !self.siege_npc(target)
     }
 
     /// The fight with `target` and who stands around it; `None` when it is none of our business.

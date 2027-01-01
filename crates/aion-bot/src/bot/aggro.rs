@@ -10,21 +10,28 @@
 //!
 //! Monsters do help each other: one that is hit or turns on someone calls those of a friendly tribe within
 //! their aggro range + 2 m of it or of its enemy (`CREATURE_NEEDS_SUPPORT`, `AggroEventHandler.isInSupportRange`).
-//! `stand_point` and `too_many_at` don't count that yet (TODO 80): one pulled from where its neighbours'
-//! aggro ranges don't reach still brings its friends next to it.
+//! Nowhere to stand keeps those next to it away, so they count as coming along (`friends_called`; 2026-12-31 and
+//! 2027-01-01: of the ten best Elyos bots' 996 extra attackers 547 turned on them within 6 s of their first hit on
+//! another, most of them in Adma Stronghold, whose monsters all help each other).
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use aion_client::world::Npc;
 use aion_data::NpcTemplate;
 use aion_proto::game::types::Position;
 
+use super::pulls::Toughness;
 use super::Bot;
 
 /// Aggro range when the template isn't known.
 const DEFAULT_REACH: f32 = 10.0;
 /// A monster that turned on us counts as at us this long (SM_LOOKATOBJECT comes once per change).
 pub(super) const TARGETED_FRESH: Duration = Duration::from_secs(20);
+/// A friend comes from this much farther than it sees us (`AggroEventHandler.SUPPORT_RANGE_OFFSET`).
+const CALL_MARGIN: f32 = 2.0;
+/// A friend farther above or below doesn't see the fight.
+const SAME_FLOOR: f32 = 6.0;
 /// Kept clear of a neighbour's aggro range when pulling one out of a pack.
 const CLEAR_OF: f32 = 2.0;
 /// A `wary` bot alone leaves a target be when at least this many others would come along (three
@@ -77,6 +84,11 @@ pub(super) fn would_aggro(npc: &Position, npc_level: u8, reach: f32, angle: f32,
         diff = 360.0 - diff;
     }
     diff <= angle / 2.0
+}
+
+/// Whether a friend at `at` that sees `range` far comes when `hurt` is hit from `by`.
+fn hears(at: &Position, range: f32, hurt: &Position, by: &Position) -> bool {
+    [hurt, by].iter().any(|p| at.distance(p) <= range + CALL_MARGIN && (at.z - p.z).abs() <= SAME_FLOOR)
 }
 
 /// How many of `monsters` (position, level, reach) someone of `level` standing at `at` has in aggro
@@ -153,6 +165,32 @@ impl Bot<'_> {
             .collect()
     }
 
+    /// The monsters not in the fight yet that come when `id` is hit by someone at `stand`: its friends
+    /// near it or near whoever hits it (`AggroEventHandler.isInSupportRange`).
+    pub(super) fn friends_called(&self, id: u32, stand: &Position) -> Vec<u32> {
+        let Some(data) = self.travel.as_ref().map(|t| &t.data.quests) else { return Vec::new() };
+        let Some(target) = self.world.npcs.get(&id).filter(|n| !n.info.player) else { return Vec::new() };
+        let Some(hurt) = data.npc(target.info.template_id) else { return Vec::new() };
+        self.world
+            .npcs
+            .values()
+            .filter(|n| n.info.object_id != id && n.info.is_attackable() && !n.info.player && n.info.creator == 0 && !n.dead && n.hp_percent > 0)
+            .filter(|n| data.npc(n.info.template_id).is_some_and(|t| hears(&n.position, t.aggro_range as f32, &target.position, stand) && data.helps(&t.tribe, &hurt.tribe)))
+            .map(|n| n.info.object_id)
+            .collect()
+    }
+
+    /// How much `ids` are to take on: an elite counts for two, a boss for three.
+    fn weight_of(&self, ids: impl IntoIterator<Item = u32>) -> usize {
+        ids.into_iter()
+            .map(|id| match self.toughness_of(id) {
+                Toughness::Normal => 1,
+                Toughness::Elite => 2,
+                Toughness::Boss => 3,
+            })
+            .sum()
+    }
+
     /// `stand_point` on our navmesh.
     fn clear_point(&self, target: Position, neighbours: &[(&Npc, f32)], engage: f32) -> Option<Position> {
         let nav = self.nav_map()?;
@@ -199,9 +237,14 @@ impl Bot<'_> {
         let level = self.world.stats.level.clamp(1, 255) as u8;
         let engage = self.engage_range_for(id);
         let neighbours = self.neighbours_of(id, target.position);
-        let monsters: Vec<(Position, u8, f32)> = neighbours.iter().map(|(n, reach)| (n.position, n.info.level, *reach)).collect();
         let plain = approach(target.position, self.world.position, engage);
-        too_many(attackers_at(&monsters, &plain, level), helpers) && self.clear_point(target.position, &neighbours, engage).is_none()
+        let mut others: HashSet<u32> = neighbours.iter().filter(|(n, reach)| attackers_at(&[(n.position, n.info.level, *reach)], &plain, level) > 0).map(|(n, _)| n.info.object_id).collect();
+        others.extend(self.friends_called(id, &plain));
+        if !too_many(self.weight_of(others), helpers) {
+            return false;
+        }
+        // (from a clear point those who would see us stay; the friends next to it come all the same)
+        self.clear_point(target.position, &neighbours, engage).is_none_or(|p| too_many(self.weight_of(self.friends_called(id, &p)), helpers))
     }
 }
 
@@ -242,6 +285,15 @@ mod tests {
         assert_eq!(attackers_at(&pack, &here, 40), 2, "out of range, blind and ten levels below don't count");
         assert_eq!(attackers_at(&pack, &here, 39), 3);
         assert_eq!(attackers_at(&[], &here, 40), 0);
+    }
+
+    /// A friend comes from its aggro range + 2 m, of the one hit or of who hits it, on the same floor.
+    #[test]
+    fn friends_hear_the_fight() {
+        let (hurt, by) = (at(0.0, 0.0, 0), at(20.0, 0.0, 0));
+        assert!(hears(&at(-9.9, 0.0, 0), 8.0, &hurt, &by) && !hears(&at(-10.1, 0.0, 0), 8.0, &hurt, &by));
+        assert!(hears(&at(29.0, 0.0, 0), 8.0, &hurt, &by), "next to the one who hits it");
+        assert!(!hears(&Position { z: 7.0, ..at(1.0, 0.0, 0) }, 8.0, &hurt, &by), "the floor above");
     }
 
     /// A bot far from its group is on its own; members near make up for one more monster each.

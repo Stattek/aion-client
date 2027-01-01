@@ -29,6 +29,9 @@ pub struct VersionCheck {
     /// Minimum ms between CM_CASTSPELL packets (`DAT_10e9d2ec` in the client).
     pub skill_packet_delay_ms: u16,
     pub channel_chat_level: u8,
+    /// The server's local time minus UTC, in seconds, daylight saving included: its day, and the
+    /// daily limits with it, starts at that midnight.
+    pub utc_offset_secs: i32,
     pub chat_servers: Vec<([u8; 4], u16)>,
 }
 
@@ -517,7 +520,8 @@ pub enum ServerPacket {
     /// skill and the u32 after it.
     Resurrect { name: String, skill_id: u16 },
     /// System message by id (`SM_SYSTEM_MESSAGE` static factories in the server name them).
-    SystemMessage { chat_type: u8, sender: u32, msg_id: u32 },
+    /// `params`: what the client fills into the message's text (names, numbers), in order.
+    SystemMessage { chat_type: u8, sender: u32, msg_id: u32, params: Vec<String> },
     /// NPC dialog page to show (0 closes the window, 10 is the NPC's quest/function list).
     DialogWindow { object_id: u32, page: u16, quest_id: u32 },
     /// All quests in progress (sent on entering the world).
@@ -1099,7 +1103,10 @@ impl ServerPacket {
             sm::SYSTEM_MESSAGE => {
                 let chat_type = r.u8()?;
                 r.skip(1)?;
-                ServerPacket::SystemMessage { chat_type, sender: r.u32()?, msg_id: r.u32()? }
+                let (sender, msg_id) = (r.u32()?, r.u32()?);
+                let n = r.u8().unwrap_or(0);
+                let params = (0..n).map_while(|_| r.str_z().ok()).collect();
+                ServerPacket::SystemMessage { chat_type, sender, msg_id, params }
             }
             sm::DIALOG_WINDOW => ServerPacket::DialogWindow { object_id: r.u32()?, page: r.u16()?, quest_id: r.u32()? },
             sm::QUEST_LIST => {
@@ -1567,7 +1574,12 @@ fn version_check(r: &mut Reader) -> Result<VersionCheck> {
     v.skill_packet_delay_ms = r.u16()?;
     r.skip(4)?; // pet, mail, whisper, mail levels
     v.channel_chat_level = r.u8()?;
-    r.skip(3 + 2 + 1 + 4 + 1 + 4 + 1 + 4 + 1 + 4 + 4 + 2 + 2 + 1 + 1 + 4 + 1 + 1 + 4 + 8 + 4 + 11 * 4 + 1 + 4)?;
+    r.skip(3 + 2 + 1 + 4 + 1)?; // trial chat levels, matching cool time, reentry time, scene, fatigue
+    let standard = r.u32()? as i32; // both written negated
+    r.skip(1 + 4 + 1 + 4 + 4 + 2 + 2 + 1 + 1)?;
+    let daylight = r.u32()? as i32;
+    v.utc_offset_secs = standard.saturating_add(daylight).saturating_neg();
+    r.skip(1 + 1 + 4 + 8 + 4 + 11 * 4 + 1 + 4)?;
     let count = r.i16()?;
     for _ in 0..count.max(0) {
         r.skip(1)?;
@@ -1617,6 +1629,19 @@ fn character_info(r: &mut Reader) -> Result<CharacterInfo> {
 mod tests {
     use super::*;
     use crate::codec::Writer;
+
+    /// The daily sell limit's message carries what is left; one without parameters still decodes.
+    #[test]
+    fn system_message_params() {
+        let mut w = Writer::new();
+        w.u8(25).u8(0).u32(0).u32(1400938).u8(1).str_z("5300").u8(0);
+        let p = ServerPacket::decode(sm::SYSTEM_MESSAGE, &w.into_inner()).unwrap();
+        assert!(matches!(&p, ServerPacket::SystemMessage { msg_id: 1400938, params, .. } if *params == ["5300"]), "{p:?}");
+        let mut w = Writer::new();
+        w.u8(25).u8(0).u32(0).u32(1400133);
+        let p = ServerPacket::decode(sm::SYSTEM_MESSAGE, &w.into_inner()).unwrap();
+        assert!(matches!(&p, ServerPacket::SystemMessage { msg_id: 1400133, params, .. } if params.is_empty()), "{p:?}");
+    }
 
     #[test]
     fn summon_packets() {

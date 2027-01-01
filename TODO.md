@@ -1691,6 +1691,19 @@ Bot behaviour still to build, in order.
        15 m Fear Shriek before that (never cast until now: `TARGETORME`).
     3. **A feared monster** is left alone, by the spirit too, while it or the way to it is within 12 m of others; another one on us or the group meanwhile.
     4. **Players** are feared first, and chased.
-    5. Open: monsters call friends of their tribe within their aggro range + 2 m when hit (`AggroEventHandler`), which `pull_point` and `too_many_at` (`aggro.rs`) don't know: for every class.
-       Needs the tribes' `<support>` from `tribe_relations.xml`.
+    5. Monsters that call friends of their tribe when hit: see 81.
     Live checks: `cast` lines have `unpulled` for area skills (always 0) and `why` and `on_us` for fears; Fear Shriek goes out; `fear on the one we fight` with `waits`; the 16-17 % down to the others'.
+81. **What held back level 45-49** (the user). Built, NOT live-tested. logs/aion-bots-20270101-024410.log (12 h, 107 bots): 0.35 quests handed in per bot-hour at 45-49 against 1.13 at 35-39;
+    Botuk (530) handed in 3, Botty (518) 2.
+    1. **The daily sell limit** (`bags.rs`): the server buys 12,050,047 kinah a day from an account at level 41-55, until its midnight. Botuk, Botty, Bottt and Botut had sold 11.8 to 12.0M before this
+       run began. 1094 of 1265 sales at 45+ freed nothing, and the next merchant was tried each time (Botut 3.4 h, Botty 3.2 h). Message 1400938 names what is left: only what fits is sold, no trip for
+       fewer than 5 stacks, and room is made by throwing away until the reset, ordinary gear too. Potions are still bought within 100 m.
+    2. **Hand-in NPCs** (`aion-data` `branch_end`, `encloses`): the REWARD branch was read past its end, so 109 Java quests had the wrong hand-in NPC or none (3035, 3076, 3081, 3091, 3095, ...).
+    3. **3076** was called a GM's case when its giver was only out of reach for the moment (the stay on the leader's map): now it waits.
+    4. **Friends called** (`aggro.rs` `friends_called`, `QuestData::helps`): 547 of the 996 extra attackers of the ten best Elyos turned on them within 6 s of their first hit on another monster. They count for
+       `too_many_at` (an elite for two, a boss for three). In a party from level 40, three or more at once are pulled like an elite: gathered, rested, a member for every two (`pulls.rs` `CROWD`).
+    5. **Area skills** that would hit someone not in the fight: no class uses them now (80.1 was for Spiritmasters only).
+    Looked at and left: 3094 (the walk is fine, sales and group errands broke it off until its 30 min were over); the dangerous ways of 14054, 2671, 2647 and 2649 (all 289 refusals with two companions or
+    fewer). Open: backing off from a fight that gets too big; all 21 Adma runs given up ran into the 45 min, with two wipes at most (watch whether gathering makes them slower).
+    Live checks: `the daily sell limit` with `left`, once or twice a day per bot, and hardly any `sale over sold=false`; 3076 handed in to 798155; `a tough monster: waiting for the party` in Adma, attackers per death
+    down (168 of 213 deaths had two or more, 111 three or more); `cast` lines with `unpulled` 0 for area skills.

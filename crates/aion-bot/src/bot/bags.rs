@@ -17,11 +17,16 @@
 //! a merchant or the broker, and are thrown away only when nothing else is left and no sale is
 //! possible.
 //!
+//! The server buys only so much from an account each day (`SellLimit`: 12 million kinah at level
+//! 41-55, until its midnight; `PlayerLimitService`). It names what is left (`MSG_SELL_LIMIT`) and
+//! stops at the first row that is too dear. From then on only what fits is sold, no trips are made
+//! for a few stacks, and room is made by throwing away, ordinary gear too (the user, 2027-01-01).
+//!
 //! Items for the broker (`market::broker_worthy`) are held back from the merchant, the
 //! `BROKER_HOLD` most valuable ones, until a broker visit lists them.
 
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aion_client::{ClientError, Session};
 use aion_data::{is_magical_class, Buff, Consumable, ItemTemplate, QuestRace};
@@ -81,6 +86,15 @@ const TRIP_DEATH_WINDOW: Duration = Duration::from_secs(30 * 60);
 const NO_TRIPS_FOR: Duration = Duration::from_secs(60 * 60);
 /// STR_MSG_FULL_INVENTORY (`TradeService.buyFromShop`: fewer free cube slots than the items need).
 pub(super) const MSG_FULL_INVENTORY: u32 = 1300762;
+/// STR_MSG_DAY_CANNOT_SELL_NPC: the next row is dearer than what is left of the daily sell limit (%0).
+const MSG_SELL_LIMIT: u32 = 1400938;
+/// What merchants pay of an item's price, in percent (`gameserver.prices.vendor.sellmod`).
+const SELL_PERCENT: u64 = 20;
+/// With the sell limit reached, a trip is made only for this many stacks that still fit in it (for one
+/// when we need the fare).
+const LIMITED_STACKS: usize = 5;
+/// The rows the limit let through are gone this long after its message.
+const LIMIT_SETTLE: Duration = Duration::from_secs(1);
 /// After the server said the cube is full, it counts as full (and kept items are fewer) until a
 /// sale or discard frees a slot, or this long.
 const SERVER_FULL_FOR: Duration = Duration::from_secs(15 * 60);
@@ -113,6 +127,10 @@ pub(super) struct BagPlan {
     failed: HashMap<(u32, (i32, i32)), Instant>,
     /// Sales in a row that freed nothing.
     failed_sales: u32,
+    /// The server's daily sell limit, once it said so: kinah left, and when it starts anew.
+    sell_limit: Option<(u64, Instant)>,
+    /// It said so during this sale: what still fits is offered once more.
+    limit_hit: bool,
     /// Testing (`--sell-first`): sell at the nearest merchant right away.
     test: bool,
     /// What we are buying at the merchant (item id, count).
@@ -165,6 +183,18 @@ impl BagPlan {
     /// A sale ended within `within`: the warehouse keeper next door is worth a look (`warehouse`).
     pub(super) fn just_sold(&self, within: Duration) -> bool {
         self.last_sale.is_some_and(|t| t.elapsed() < within)
+    }
+
+    /// What merchants still buy from us today; `None`: no limit met since the last reset.
+    fn limit_left(&self, now: Instant) -> Option<u64> {
+        self.sell_limit.filter(|(_, until)| now < *until).map(|(left, _)| left)
+    }
+
+    /// Rows worth `reward` go to the merchant: that much less is left.
+    fn spend_limit(&mut self, reward: u64) {
+        if let Some((left, _)) = &mut self.sell_limit {
+            *left = left.saturating_sub(reward);
+        }
     }
 
     /// A slot was freed (an item stored): what the server said about a full cube is over.
@@ -431,6 +461,33 @@ fn to_sell(stacks: &[Stack], hold: usize) -> Vec<(u32, u64)> {
     let mut rows: Vec<&Stack> = stacks.iter().filter(|s| !s.keep && s.sellable && s.price > 0 && !hold.contains(&s.object_id)).collect();
     rows.sort_by_key(|s| std::cmp::Reverse(s.price * s.count));
     rows.into_iter().take(36).map(|s| (s.object_id, s.count)).collect()
+}
+
+/// What a merchant pays for `count` of an item (`PricesService.getSellReward`, rounded per piece).
+fn sell_reward(price: u64, count: u64) -> u64 {
+    (price * SELL_PERCENT / 100).saturating_mul(count)
+}
+
+/// Of the rows to sell, those that fit together in what is left of the daily limit, and what they
+/// bring. The server stops at the first one that doesn't, whatever comes after it.
+fn within_limit(stacks: &[Stack], rows: Vec<(u32, u64)>, left: u64) -> (Vec<(u32, u64)>, u64) {
+    let mut sum = 0u64;
+    let rows = rows
+        .into_iter()
+        .filter(|&(object_id, count)| {
+            let reward = stacks.iter().find(|s| s.object_id == object_id).map_or(0, |s| sell_reward(s.price, count));
+            let fits = reward <= left - sum;
+            sum += if fits { reward } else { 0 };
+            fits
+        })
+        .collect();
+    (rows, sum)
+}
+
+/// Seconds until the next midnight of a clock `offset` seconds ahead of UTC.
+fn secs_to_midnight(unix: u64, offset: i32) -> u64 {
+    const DAY: i64 = 24 * 60 * 60;
+    (DAY - (unix as i64 + i64::from(offset)).rem_euclid(DAY)) as u64
 }
 
 /// What may be thrown away (not kept, breakable), in the order it goes: gear last, before it what
@@ -720,19 +777,33 @@ impl Bot<'_> {
         let fare = self.needs_fare().is_some();
         // every way to a merchant is too dangerous: junk goes meanwhile, gear is kept
         let mut cut_off = false;
+        // the daily sell limit is used up, or nearly: what we carry doesn't sell before its reset
+        let now = Instant::now();
+        let limit = self.bags.limit_left(now);
+        let limited = limit.is_some_and(|left| {
+            let stacks = self.stacks();
+            within_limit(&stacks, to_sell(&stacks, self.hold_for_broker()), left).0.len() < if fare { 1 } else { LIMITED_STACKS }
+        });
+        if limited && self.bags.pending.is_none() {
+            self.jobs.done(JobKind::Sell);
+        }
         if self.bags.pending.is_none() && (test || ((fare || free <= NEAR_FREE) && self.bags.failed_sales < 2)) {
             let stacks = self.stacks();
             // what the sale would take, not just anything sellable: stacks held for the broker
             // and price-less ones stay (2026-11-29: 141 trips sold nothing, 507 tried 3 merchants
             // in a row)
-            let sell = !to_sell(&stacks, self.hold_for_broker()).is_empty();
+            let sell = !limited && !to_sell(&stacks, self.hold_for_broker()).is_empty();
             let stuck = to_drop_on_the_way(&stacks, 1).is_empty();
             // (any merchant at hand sets it off, even if the one with the potions is a bit farther)
             let near = |b: &Self, m: &Merchant| m.spot.distance(&b.world.position) <= NEAR && b.bags.last_sale.is_none_or(|t| t.elapsed() > NEAR_AGAIN_AFTER);
             // (one who sold just now doesn't turn round for it)
             let along = sell && !on_quest && self.bags.last_sale.is_none_or(|t| t.elapsed() > NEAR_AGAIN_AFTER);
             let along = if along { self.merchant_with_member() } else { None };
-            let wanted = (sell || test) && self.nearest_merchant().is_some_and(|m| fare || sell_wanted(test, free, near(self, &m), stuck));
+            // (nothing sells, but potions are still bought where a merchant is at hand)
+            let shopping = limited
+                && self.bags.last_sale.is_none_or(|t| t.elapsed() > NEAR_AGAIN_AFTER)
+                && self.nearest_merchant().is_some_and(|m| m.spot.distance(&self.world.position) <= ERRAND_DETOUR && !self.restock(m.npc).is_empty());
+            let wanted = shopping || (sell || test) && self.nearest_merchant().is_some_and(|m| fare || sell_wanted(test, free, near(self, &m), stuck));
             let picked = match along {
                 Some(m) => Some(m),
                 // (stranded without the fare, a test, or a full cube with nothing but gear and the
@@ -768,7 +839,7 @@ impl Bot<'_> {
                 // gear only with the cube full and nobody to sell it to (a sale that waits for its
                 // turn is still to come)
                 // (nor for a dangerous way alone: gear is what sells)
-                let no_sale = !cut_off && (self.bags.failed_sales >= 2 || self.nearest_merchant().is_none());
+                let no_sale = limited || (!cut_off && (self.bags.failed_sales >= 2 || self.nearest_merchant().is_none()));
                 return self.discard(s, DISCARD_TO - free, free == 0 && no_sale, no_sale || cut_off);
             }
             return Ok(false);
@@ -909,11 +980,22 @@ impl Bot<'_> {
 
     /// SM_SELL_ITEM: sell; SM_TRADELIST: buy the potions planned.
     pub(super) fn on_bag_packet(&mut self, s: &Session, packet: &ServerPacket) -> Result<(), ClientError> {
+        if let ServerPacket::SystemMessage { msg_id: MSG_SELL_LIMIT, params, .. } = packet {
+            let left = params.first().and_then(|p| p.parse().ok()).unwrap_or(0);
+            let unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let reset_s = secs_to_midnight(unix, s.version.utc_offset_secs);
+            info!(left, reset_s, "the daily sell limit: no more sales than that until it starts anew");
+            // (a minute more: the clocks may differ)
+            self.bags.sell_limit = Some((left, Instant::now() + Duration::from_secs(reset_s + 60)));
+            self.bags.limit_hit = true;
+            return Ok(());
+        }
         let ServerPacket::Other { index } = packet else { return Ok(()) };
         let State::Selling { object_id, stage, .. } = self.state else { return Ok(()) };
         match (*index, stage) {
             (sm::SELL_ITEM, SellStage::List) => {
-                let rows = to_sell(&self.stacks(), self.hold_for_broker());
+                self.bags.limit_hit = false;
+                let rows = self.rows_to_sell();
                 info!(stacks = rows.len(), free = self.free_slots(), kinah = self.world.item_count(KINAH), "selling");
                 if !rows.is_empty() {
                     s.send(cm::sell_items(object_id, &rows))?;
@@ -932,6 +1014,16 @@ impl Bot<'_> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// What to sell now, within what the daily limit leaves (which is counted down here).
+    fn rows_to_sell(&mut self) -> Vec<(u32, u64)> {
+        let stacks = self.stacks();
+        let rows = to_sell(&stacks, self.hold_for_broker());
+        let Some(left) = self.bags.limit_left(Instant::now()) else { return rows };
+        let (rows, reward) = within_limit(&stacks, rows, left);
+        self.bags.spend_limit(reward);
+        rows
     }
 
     fn set_sell_stage(&mut self, next: SellStage) {
@@ -1017,13 +1109,29 @@ impl Bot<'_> {
                 self.end_sale(s, object_id, false)?;
             }
             SellStage::Sold => {
+                if self.bags.limit_hit {
+                    // (the rows before the one it stopped at are sold: they have to be gone first)
+                    if since.elapsed() < LIMIT_SETTLE {
+                        return Ok(());
+                    }
+                    self.bags.limit_hit = false;
+                    let rows = self.rows_to_sell();
+                    if !rows.is_empty() {
+                        info!(stacks = rows.len(), "selling what still fits in the daily limit");
+                        s.send(cm::sell_items(object_id, &rows))?;
+                        self.set_sell_stage(SellStage::Sold);
+                        return Ok(());
+                    }
+                }
+                let limited = self.bags.limit_left(Instant::now()).is_some();
                 // a sale has to free slots: kinah alone may be the sell limit selling one of a stack
                 let sold = self.free_slots() > free_before;
-                if sold || since.elapsed() > ANSWER_TIMEOUT {
+                if sold || since.elapsed() > if limited { LIMIT_SETTLE } else { ANSWER_TIMEOUT } {
                     self.bags.last_sale = Some(Instant::now());
                     info!(sold, free = self.free_slots(), kinah = self.world.item_count(KINAH), gained = self.world.item_count(KINAH).saturating_sub(kinah_before), "sale over");
                     if !sold {
-                        self.bags.failed_sales += 1;
+                        // (the limit is no merchant's fault)
+                        self.bags.failed_sales += u32::from(!limited);
                     } else {
                         self.bags.failed_sales = 0;
                         self.bags.server_full = None;
@@ -1031,7 +1139,7 @@ impl Bot<'_> {
                     let npc = self.bags.pending.map(|(m, _)| m.npc).unwrap_or(0);
                     let rows = self.restock(npc);
                     if rows.is_empty() {
-                        self.end_sale(s, object_id, sold)?;
+                        self.end_sale(s, object_id, sold || limited)?;
                     } else {
                         self.bags.buying = rows;
                         s.send(cm::dialog_select(object_id, dialog_action::BUY, 0, 0, 0))?;
@@ -1258,6 +1366,35 @@ mod tests {
         assert_eq!(to_discard(&stacks, 10, true, true), vec![5, 4, 1, 2]);
         let many: Vec<Stack> = (0..50).map(|i| stack(i, 10, true, true, false)).collect();
         assert_eq!(to_sell(&many, BROKER_HOLD).len(), 36);
+    }
+
+    /// The server stops at the first row dearer than what is left of the limit: only what fits is
+    /// offered, a dear piece doesn't hold back the cheap ones behind it.
+    #[test]
+    fn sales_within_the_daily_limit() {
+        let stacks = [stack(1, 1_000_000, true, true, false), stack(2, 100_000, true, true, false), Stack { count: 10, ..stack(3, 999, true, true, false) }];
+        let rows = to_sell(&stacks, BROKER_HOLD);
+        assert_eq!(rows, vec![(1, 1), (2, 1), (3, 10)]);
+        // 200,000, 20,000 and 10 x 199 (rounded down per piece)
+        assert_eq!(within_limit(&stacks, rows.clone(), 1_000_000), (rows.clone(), 221_990));
+        assert_eq!(within_limit(&stacks, rows.clone(), 150_000), (vec![(2, 1), (3, 10)], 21_990));
+        assert_eq!(within_limit(&stacks, rows.clone(), 21_000), (vec![(2, 1)], 20_000));
+        assert_eq!(within_limit(&stacks, rows, 0), (vec![], 0));
+    }
+
+    /// The limit ends at the server's midnight, not ours.
+    #[test]
+    fn the_limit_ends_at_the_servers_midnight() {
+        let day = 86_400;
+        assert_eq!(secs_to_midnight(day * 100, 0), day, "midnight itself: a whole day");
+        assert_eq!(secs_to_midnight(day * 100 + 3600, 0), day - 3600);
+        assert_eq!(secs_to_midnight(day * 100, -5 * 3600), 5 * 3600);
+        assert_eq!(secs_to_midnight(day * 100, 3600), day - 3600);
+        let t0 = Instant::now();
+        let mut b = BagPlan { sell_limit: Some((500, t0 + Duration::from_secs(60))), ..Default::default() };
+        b.spend_limit(200);
+        assert_eq!(b.limit_left(t0), Some(300));
+        assert_eq!(b.limit_left(t0 + Duration::from_secs(60)), None);
     }
 
     /// Two deaths on the way within the window end the trips on that map, for a while.

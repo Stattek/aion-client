@@ -27,6 +27,10 @@
 //! A pack is one pull: the monster and the aggressive ones standing with it (`pack_of`) come
 //! together, so the toughest of them decides, and each tough one asks for one more member.
 //!
+//! A crowd of ordinary monsters that come together (`CROWD`: the target and the friends it calls,
+//! `aggro::friends_called`) is pulled like an elite from `CROWD_LEVEL` on: with the party gathered and
+//! rested, a member for every two of them (2027-01-01: three or more attackers in half of the deaths).
+//!
 //! Healers (priests, clerics, artists, bards) stay `HEALER_RANGE` back in a tough fight and keep their mana
 //! for heals below `HEALER_MANA` %. Waiting members sit (`rest`), and so do the others of the
 //! party who are there when a pull is called, until they are rested.
@@ -56,6 +60,9 @@ const PULLER_GRACE: Duration = Duration::from_secs(15);
 /// The most monsters counted as one pack, and the most members a pack asks for.
 const PACK_MAX: usize = 6;
 const PACK_PARTY_MAX: usize = 4;
+/// This many ordinary monsters at once are a party's pull, from this level.
+const CROWD: usize = 3;
+const CROWD_LEVEL: u8 = 40;
 /// How far healers stay from a tough monster.
 const HEALER_RANGE: f32 = 20.0;
 /// Below this much mana (%) a healer in a tough fight only heals.
@@ -175,6 +182,11 @@ pub(super) struct PartyNow {
     pub my_hp: u32,
     pub my_mp: u32,
     pub player_led: bool,
+}
+
+/// A crowd of ordinary monsters: how many elites it counts for; `None`: no crowd, or below `CROWD_LEVEL`.
+fn crowd_count(tough: Toughness, pack: usize, level: u8) -> Option<usize> {
+    (tough == Toughness::Normal && pack >= CROWD && level >= CROWD_LEVEL).then_some(pack / 2)
 }
 
 /// How long the party is waited for.
@@ -323,8 +335,14 @@ impl Bot<'_> {
 
     /// Asked by `engage` before a fight starts.
     pub(super) fn pull_gate(&mut self, id: u32, at: Position) -> Pull {
-        let pack = pack_of(&self.world, id);
-        let (tough, count) = self.pack_toughness(&pack);
+        let mut pack = pack_of(&self.world, id);
+        let friends = self.friends_called(id, &at);
+        pack.extend(friends.into_iter().filter(|f| !pack.contains(f)).collect::<Vec<_>>());
+        let (mut tough, mut count) = self.pack_toughness(&pack);
+        let in_party = self.world.group.is_some() && !self.player_led() && !self.siege_fighter(id);
+        if let Some(n) = crowd_count(tough, pack.len(), self.my_level()).filter(|_| in_party) {
+            (tough, count) = (Toughness::Elite, n);
+        }
         let key = pack.iter().copied().min().unwrap_or(id);
         if tough == Toughness::Normal || pack.iter().any(|&m| self.fight_is_on(m)) {
             self.pulls.waiting = None;
@@ -335,7 +353,10 @@ impl Bot<'_> {
             }
             return Pull::Go;
         }
-        let toughs: Vec<u32> = pack.iter().copied().filter(|&m| self.toughness_of(m) != Toughness::Normal).collect();
+        let mut toughs: Vec<u32> = pack.iter().copied().filter(|&m| self.toughness_of(m) != Toughness::Normal).collect();
+        if toughs.is_empty() {
+            toughs.clone_from(&pack);
+        }
         if self.guide_wants(id, &toughs) {
             info!(target = id, ?tough, pack = pack.len(), "pulling: a step of the guide");
             self.pulls.waiting = None;
@@ -586,6 +607,18 @@ mod tests {
         assert_eq!(caller_decision(Toughness::Elite, 1, ready, ELITE_WAIT + PULLER_GRACE), Pull::Go);
         assert_eq!(caller_decision(Toughness::Elite, 1, party(2, 0, 100, 100, 100), ELITE_WAIT + PULLER_GRACE), Pull::Skip);
         assert_eq!(caller_decision(Toughness::Boss, 1, ready, ELITE_WAIT + PULLER_GRACE), Pull::Wait);
+    }
+
+    /// Three ordinary monsters at once want two of us, four to five three, six and more four.
+    #[test]
+    fn crowds_are_a_partys_pull() {
+        assert_eq!([2, 3, 4, 6].map(|n| crowd_count(Toughness::Normal, n, 48)), [None, Some(1), Some(2), Some(3)]);
+        assert_eq!(crowd_count(Toughness::Normal, 5, 39), None);
+        assert_eq!(crowd_count(Toughness::Elite, 5, 48), None, "elites have their own rule");
+        let party = |near| Some(PartyNow { expected: 5, near, lowest_hp: 90, my_hp: 90, my_mp: 90, player_led: false });
+        let waited = ELITE_WAIT;
+        assert_eq!(pull_decision(Toughness::Elite, crowd_count(Toughness::Normal, 6, 48).unwrap(), party(3), waited), Pull::Go);
+        assert_eq!(pull_decision(Toughness::Elite, crowd_count(Toughness::Normal, 6, 48).unwrap(), party(2), waited), Pull::Skip);
     }
 
     #[test]

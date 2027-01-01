@@ -596,6 +596,13 @@ pub struct GatherLimits {
     pub req_item: u32,
 }
 
+/// See `QuestData::tribes`.
+#[derive(Debug, Clone, Default)]
+pub struct Tribe {
+    pub base: String,
+    pub support: Vec<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct QuestData {
     pub quests: HashMap<u32, QuestTemplate>,
@@ -622,6 +629,8 @@ pub struct QuestData {
     /// Items made by crafting (`recipe/recipe_templates.xml` products).
     pub crafted: std::collections::HashSet<u32>,
     pub npcs: HashMap<u32, NpcTemplate>,
+    /// Tribe → its base and the tribes it helps (`tribe_relations.xml`, `helps`).
+    pub tribes: HashMap<String, Tribe>,
     pub zones: HashMap<String, ZoneCenter>,
 }
 
@@ -668,6 +677,7 @@ impl QuestData {
             coin_sold_by,
             crafted: load_crafted(&static_data.join("recipe/recipe_templates.xml"))?,
             npcs,
+            tribes: load_tribes(&static_data.join("tribe/tribe_relations.xml"))?,
             zones: load_zones(&static_data.join("zones"))?,
         })
     }
@@ -682,6 +692,13 @@ impl QuestData {
 
     pub fn npc(&self, npc_id: u32) -> Option<&NpcTemplate> {
         self.npcs.get(&npc_id)
+    }
+
+    /// Whether a monster of tribe `friend` joins in when one of tribe `hurt` is attacked
+    /// (`TribeRelationsData.canSupport`).
+    pub fn helps(&self, friend: &str, hurt: &str) -> bool {
+        let (Some(f), Some(h)) = (self.tribes.get(friend), self.tribes.get(hurt)) else { return false };
+        f.support.iter().any(|t| t == hurt || *t == h.base)
     }
 }
 
@@ -1104,6 +1121,45 @@ static RE_COUNTER_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
 static RE_STEP_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:case\s+(\w+(?:\[\d+\])?)\s*:|(?:targetId|npcId|getNpcId\(\))\s*==\s*(\w+(?:\[\d+\])?)|(?:\bvar\w*|getQuestVarById\(\s*0\s*\))\s*(?:==|>=|>)\s*(\d+)|(?:defaultCloseDialog|checkQuestItems|changeQuestStep|checkItemExistence|useQuestObject)\(env,\s*(\d+))").unwrap()
 });
+
+/// Where the branch of an `if` ends, `text` starting inside its condition: at the brace that closes
+/// its block, or the `;` of its only statement.
+fn branch_end(text: &str) -> usize {
+    let mut depth = 0i32;
+    for (i, c) in text.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' if depth <= 1 => return i,
+            '}' => depth -= 1,
+            ';' if depth == 0 => return i,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// Whether the block that opens after an NPC check is still open at the end of `between`, the text
+/// from that check on. `case`: a `case X:`, whose block is the `switch`'s own.
+fn encloses(between: &str, case: bool) -> bool {
+    let mut depth = i32::from(case);
+    let mut opened = case;
+    for c in between.chars() {
+        match c {
+            '{' => {
+                depth += 1;
+                opened = true;
+            }
+            '}' => {
+                depth -= 1;
+                if depth <= 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    opened && depth > 0
+}
 
 /// A method call in a handler and the conditions of the `if`s around it, the outermost first. (An
 /// `else` branch only adds its own `if`, not that the ones before it failed.)
@@ -1686,13 +1742,18 @@ fn load_handlers(dir: &Path, quests: &mut HashMap<u32, QuestTemplate>) -> Result
             let dialog = &text[start..];
             for m in RE_REWARD_CHECK.find_iter(dialog) {
                 let branch = &dialog[m.end()..];
-                let end = RE_STATUS_CHECK.find(branch).map_or(branch.len(), |e| e.start()).min(1500);
-                for c in RE_STEP_TOKEN.captures_iter(&branch[..end]) {
-                    if let Some(t) = c.get(1).or(c.get(2)) {
-                        let npcs: Vec<u32> = resolve(t.as_str(), &consts, &arrays, &loops).into_iter().filter(|n| talk.contains(n)).collect();
-                        push_unique(&mut s.reward_npcs, npcs);
-                    }
+                let end = RE_STATUS_CHECK.find(branch).map_or(branch.len(), |e| e.start()).min(1500).min(branch_end(branch));
+                let npcs_of = |c: &regex::Captures| -> Vec<u32> {
+                    let t = c.get(1).or(c.get(2)).map_or("", |t| t.as_str());
+                    resolve(t, &consts, &arrays, &loops).into_iter().filter(|n| talk.contains(n)).collect()
+                };
+                let mut named: Vec<u32> = RE_STEP_TOKEN.captures_iter(&branch[..end]).flat_map(|c| npcs_of(&c)).collect();
+                if named.is_empty() {
+                    // (the branch is inside the NPC's own: 3076)
+                    let around = RE_STEP_TOKEN.captures_iter(&dialog[..m.start()]).filter(|c| !npcs_of(c).is_empty() && encloses(&dialog[c.get(0).unwrap().end()..m.start()], c.get(1).is_some()));
+                    named = around.last().map(|c| npcs_of(&c)).unwrap_or_default();
                 }
+                push_unique(&mut s.reward_npcs, named);
             }
         }
     }
@@ -1851,6 +1912,34 @@ const RANKS: [&str; 6] = ["NOVICE", "DISCIPLINED", "SEASONED", "EXPERT", "VETERA
 
 /// `BoundRadius.DEFAULT`.
 const DEFAULT_BOUND: f32 = 0.25;
+
+/// `<tribe name base><support>TRIBE …</support></tribe>`; without a base a tribe is its own.
+fn load_tribes(path: &Path) -> Result<HashMap<String, Tribe>> {
+    let text = read(path)?;
+    let mut reader = Reader::from_str(&text);
+    let mut tribes: HashMap<String, Tribe> = HashMap::new();
+    let (mut current, mut support) = (String::new(), false);
+    loop {
+        match reader.read_event().map_err(|e| xml_error(path, e))? {
+            Event::Eof => break,
+            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == b"tribe" => {
+                current = attr(&e, b"name").unwrap_or_default();
+                let base = attr(&e, b"base").filter(|b| b != "NONE").unwrap_or_else(|| current.clone());
+                tribes.insert(current.clone(), Tribe { base, support: Vec::new() });
+            }
+            Event::Start(e) if e.name().as_ref() == b"support" => support = true,
+            Event::End(e) if e.name().as_ref() == b"support" => support = false,
+            Event::Text(t) if support => {
+                let t = t.unescape().map_err(|e| xml_error(path, e))?;
+                if let Some(tribe) = tribes.get_mut(&current) {
+                    tribe.support.extend(t.split_whitespace().map(String::from));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(tribes)
+}
 
 fn load_npcs(path: &Path) -> Result<HashMap<u32, NpcTemplate>> {
     let text = read(path)?;
@@ -2066,6 +2155,40 @@ mod tests {
         assert_eq!(a.reward_item_ids("fighter").collect::<Vec<_>>(), vec![10, 11, 7]);
         assert_eq!(b.reward_item_ids("fighter").collect::<Vec<_>>(), vec![8]);
         assert!(a.is_dark_blue() && !b.is_dark_blue());
+    }
+
+    /// The REWARD branch ends with its block: the next NPC's check is no part of it (3076's hand-in
+    /// went to 278503, 109 quests were like that, 2027-01-01).
+    #[test]
+    fn reward_branches() {
+        let branch = ") { return sendQuestEndDialog(env); } } else if (targetId == 278503) {";
+        assert_eq!(&branch[branch_end(branch)..][..1], "}");
+        assert!(!branch[..branch_end(branch)].contains("278503"));
+        let single = ") return end(env); if (targetId == 5) {}";
+        assert!(!single[..branch_end(single)].contains("targetId"));
+        let nested = ") { if (targetId == 7) { a(); } else { b(); } c(); } d();";
+        assert!(nested[..branch_end(nested)].ends_with("c(); "));
+        assert!(encloses(") { if (a) { b(); } else if (", false) && !encloses(") { a(); } else if (", false));
+        assert!(encloses(": if (a) { b(); } if (", true) && !encloses(": a(); } } else if (", true));
+        // against the server's handlers: inside the giver's block, and named in the branch itself
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = crate::GameData::load(std::path::Path::new(&dir)).unwrap();
+        let reward = |q| data.quests.get(q).unwrap().script.reward_npcs.clone();
+        assert_eq!((reward(3076), reward(1422), reward(14045), reward(14023)), (vec![798155], vec![203912], vec![279023], vec![203965]));
+        // (its branch asks for nobody)
+        assert!(reward(1319).is_empty());
+    }
+
+    /// Against the server data: Adma's undead call each other, Theobomos' lone hunters don't.
+    #[test]
+    fn who_helps_whom() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = crate::GameData::load(std::path::Path::new(&dir)).unwrap();
+        let tribe = |npc| data.quests.npc(npc).unwrap().tribe.as_str();
+        let helps = |a, b| data.quests.helps(tribe(a), tribe(b));
+        assert!(helps(214671, 214689) && helps(214718, 214690));
+        assert!(!helps(214546, 214548) && !helps(214546, 214671));
+        assert!(!data.quests.helps("", "AGGRESSIVESUPPORTMONSTER"));
     }
 
     #[test]
