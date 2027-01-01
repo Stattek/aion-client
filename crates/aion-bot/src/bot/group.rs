@@ -1794,7 +1794,10 @@ impl Bot<'_> {
                 return Ok(GroupTurn::Free);
             }
         };
-        self.group_plan.held_since = None;
+        // (waiting for our turn to search for the way to them, we may not get there either)
+        if !self.waits_for_turn() {
+            self.group_plan.held_since = None;
+        }
         self.set_unlock(Vec::new());
         Ok(turn)
     }
@@ -2740,7 +2743,10 @@ impl Bot<'_> {
             self.move_to(s, to, FOLLOW_DIST / 2.0, goal)?;
             self.own_quests_if_refused();
             if self.on_the_way() {
-                self.group_plan.no_way = NoWay::default();
+                // (waiting for our turn to search says nothing yet)
+                if !self.waits_for_turn() {
+                    self.group_plan.no_way = NoWay::default();
+                }
                 return Ok(FollowerTurn::Busy);
             }
             if !waits || self.group_plan.chase.own.is_some() {

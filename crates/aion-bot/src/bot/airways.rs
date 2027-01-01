@@ -422,6 +422,8 @@ pub(super) enum AirStep {
     Fly(Position, AirRoute),
     /// Take this teleport or flight transport first.
     Ride(Flight),
+    /// Not looked for yet: others search (`Bot::wait_for_turn`).
+    Wait,
 }
 
 /// The trip we are on: its goal and the landings still ahead.
@@ -494,9 +496,14 @@ impl Bot<'_> {
         let joined = |a: Position, b: Position| nav.find_path(xyz(a), xyz(b)).is_some();
         let shut = SHUT.lock().unwrap_or_else(|e| e.into_inner()).has(&here, Instant::now(), joined);
         if shut {
-            self.trap.shut_in(Instant::now());
+            self.trap.shut_in(Instant::now(), here.sky, from);
         }
         shut
+    }
+
+    /// Whether we are still where we were shut in (`Trap::shut_in`): what was in the way is, and one can walk back.
+    pub(super) fn still_shut_in(&self, sky: u64, at: Position) -> bool {
+        self.sky_key() == sky && self.nav_map().is_some_and(|nav| nav.find_path(xyz(self.world.position), xyz(at)).is_some())
     }
 
     /// After every search for a way from here to a goal failed: whether that is so for any goal, and if so, all of
@@ -508,7 +515,7 @@ impl Bot<'_> {
         info!(map = self.world.world_id, at = ?from, "no way out of here by foot, leap or flight, wherever to");
         let here = self.shut_here(from);
         SHUT.lock().unwrap_or_else(|e| e.into_inner()).add(here, Instant::now());
-        self.trap.shut_in(Instant::now());
+        self.trap.shut_in(Instant::now(), here.sky, from);
     }
 
     /// The gates on this map that stand, as far as our bots know: of the fortresses under siege (at peace
@@ -624,6 +631,9 @@ impl Bot<'_> {
         if self.air_plan.in_vain.has(Search::Flights, sky_key, from, to, Instant::now()) {
             return None;
         }
+        if !self.turn.ask() {
+            return Some(AirStep::Wait);
+        }
         searching("flights", || self.new_air_hop(nav, &travel, from, to, sky_key))
     }
 
@@ -686,9 +696,10 @@ impl Bot<'_> {
             Err(why) => {
                 info!(?from, ?to, ?why, max_fp, speed, rides = rides.len(), "no way through the air");
                 self.air_plan.in_vain.add(Search::Flights, sky_key, from, to, Instant::now());
-                // (a ride refused lately is a way out all the same, later on)
+                // (a ride refused lately is a way out all the same, later on; one we have no kinah or quest for is one
+                // for others of our race, who will hear of this place)
                 let ride = |f: &Flight| nav.find_path(xyz(from), xyz(f.start)).is_some();
-                self.air_plan.nowhere = (why.nowhere() && rides.is_empty() && !travel.flights(&self.world).any(ride)).then_some(from);
+                self.air_plan.nowhere = (why.nowhere() && rides.is_empty() && !travel.flights_of_race(&self.world).any(ride)).then_some(from);
                 if why.about_here() {
                     self.trap.no_air_way(Instant::now());
                 }

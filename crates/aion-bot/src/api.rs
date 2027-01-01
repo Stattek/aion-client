@@ -81,10 +81,13 @@ fn terrain_view(map_id: u32, t: &aion_nav::Terrain) -> TerrainView {
     TerrainView { map_id, origin: t.origin, cell: t.cell, rows: t.rows, cols: t.cols, heights }
 }
 
+/// The API's threads besides its own: the one that draws a map, and one to spare.
+pub const BLOCKING_THREADS: usize = 2;
+
 /// Serves on a thread of its own for as long as the process runs: `make watch` gets its answers however busy the
 /// bots keep theirs (2026-12-31: none for a minute).
 pub fn spawn(addr: String, board: &'static StatusBoard, stats: Arc<Stats>, nav: Option<Arc<NavRegistry>>) -> std::io::Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().max_blocking_threads(BLOCKING_THREADS).enable_all().build()?;
     std::thread::Builder::new().name("status-api".into()).spawn(move || {
         if let Err(e) = runtime.block_on(serve(&addr, board, stats, nav)) {
             tracing::error!("status API stopped: {e}");

@@ -3819,16 +3819,22 @@ impl Travel {
     pub fn flights<'a>(&'a self, world: &'a World) -> impl Iterator<Item = &'a Flight> {
         usable_flights(&self.flights, world, self.race)
     }
+
+    /// The same whatever quests are done and kinah there is: what somebody of our race may take.
+    pub fn flights_of_race<'a>(&'a self, world: &'a World) -> impl Iterator<Item = &'a Flight> {
+        open_flights(&self.flights, world, self.race)
+    }
 }
 
 fn usable_flights<'a>(flights: &'a HashMap<u32, Vec<Flight>>, world: &'a World, race: QuestRace) -> impl Iterator<Item = &'a Flight> {
     let kinah = world.item_count(KINAH);
+    open_flights(flights, world, race).filter(move |f| f.required_quest.is_none_or(|q| world.is_completed(q)) && kinah >= world.service_price(f.price as u64))
+}
+
+/// Those that go, for a fortress's landing: our race holds it and it takes teleports.
+fn open_flights<'a>(flights: &'a HashMap<u32, Vec<Flight>>, world: &'a World, race: QuestRace) -> impl Iterator<Item = &'a Flight> {
     let race_id = if race == QuestRace::Asmodians { 1 } else { 0 };
-    flights.get(&world.world_id).into_iter().flatten().filter(move |f| {
-        f.required_quest.is_none_or(|q| world.is_completed(q))
-            && kinah >= world.service_price(f.price as u64)
-            && f.fortress.is_none_or(|id| world.sieges.get(&id).is_some_and(|l| l.can_teleport && l.race == race_id))
-    })
+    flights.get(&world.world_id).into_iter().flatten().filter(move |f| f.fortress.is_none_or(|id| world.sieges.get(&id).is_some_and(|l| l.can_teleport && l.race == race_id)))
 }
 
 /// Flight transports by map, starting at each spawn of their teleporter.
@@ -5566,6 +5572,8 @@ mod tests {
         };
         let mut world = World::new(1, 4, Position::default());
         assert!(usable(&world, QuestRace::Elyos).is_empty(), "no kinah");
+        let race = |world: &World| open_flights(&all, world, QuestRace::Elyos).map(|f| f.loc_id).collect::<Vec<_>>();
+        assert_eq!(race(&world), vec![42], "one with kinah may take it");
         world.inventory.insert(7, (KINAH, 2000));
         assert_eq!(usable(&world, QuestRace::Elyos), vec![42], "the fortress costs more, and isn't ours");
         world.inventory.insert(7, (KINAH, 50_000));

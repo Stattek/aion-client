@@ -29,6 +29,7 @@ use gear::GearPlan;
 use market::{MarketPlan, MarketStage};
 pub(crate) use market::{load_listings, save_listings};
 use search::{searching, Search};
+pub(crate) use search::set_most_searches;
 use stigma::StigmaPlan;
 use group::{GroupPlan, GroupTurn};
 use instance::{InstancePlan, Rally};
@@ -1023,6 +1024,9 @@ struct Bot<'a> {
     fly_base: Option<f32>,
     /// The chain of flights we are on (island hopping).
     air_plan: airways::AirPlan,
+    /// Our turn to search for a way that is hard to find, and until when we stand idle for it.
+    turn: search::Turn,
+    turn_wait: Option<Instant>,
     /// Where we last took off (somewhere to fly down to when there is no ground below).
     took_off_at: Option<Position>,
     /// `landing_spot` for a position (recomputed after moving `LANDING_RECHECK` meters).
@@ -1236,6 +1240,8 @@ async fn play(
         fly_then: None,
         fly_base: None,
         air_plan: airways::AirPlan::default(),
+        turn: search::Turn::new(),
+        turn_wait: None,
         took_off_at: None,
         landing_cache: std::cell::Cell::new(None),
         last_threat_check: Instant::now(),
@@ -1326,12 +1332,7 @@ async fn play(
                     let _ = s.send(cm::disconnect());
                     return Err(ClientError::Timeout("server packets (300 s silence)"));
                 }
-                let (started, before) = (Instant::now(), bot.state.doing());
-                bot.step(s).await?;
-                let took = started.elapsed();
-                if took >= SLOW_TURN {
-                    warn!(ms = took.as_millis() as u64, before, after = bot.state.doing(), "a slow turn");
-                }
+                bot.timed_step(s).await?;
                 if bot.status_at.elapsed() >= STATUS_EVERY {
                     bot.publish_status();
                 }
@@ -1351,8 +1352,14 @@ async fn play(
                     return Err(ClientError::Unexpected(format!("{QUEST_RELOG} {quest}")));
                 }
             }
+            _ = bot.turn.comes(), if bot.turn.waits() => {
+                if bot.wants_turn() {
+                    bot.timed_step(s).await?;
+                }
+            }
             _ = stop.changed() => return Ok(()),
         }
+        bot.turn.over(matches!(bot.state, State::Idle { .. }));
     }
 }
 
@@ -2742,7 +2749,13 @@ impl Bot<'_> {
                     let sky = self.sky_key();
                     // (to the player leading us as to a quest goal, island by island)
                     if let Some(quest) = goal.fly_quest().or(led.then_some(0)).filter(|_| limit.is_none()) {
-                        match self.flight_to_goal(&nav, from, to) {
+                        // (whether only a way through a wall is left takes a search as well)
+                        let looks = self.can_take_off() && self.through_walls_here() && self.air_route(from, to).is_none();
+                        if looks && !self.air_plan.in_vain.has(Search::TakeOff, sky, from, to, Instant::now()) && !self.turn.ask() {
+                            return self.wait_for_turn(s, &goal);
+                        }
+                        let route = if looks { searching("a clear flight", || self.flight_to_goal(&nav, from, to)) } else { self.flight_to_goal(&nav, from, to) };
+                        match route {
                             Some(AirRoute::Go(corners)) => {
                                 info!(quest, ?to, "no path: flying");
                                 // the object we fly to is used up there, not landed under
@@ -2783,6 +2796,7 @@ impl Bot<'_> {
                                         self.fly_wait_until = Some(Instant::now() + wait);
                                         return Ok(());
                                     }
+                                    Some(airways::AirStep::Wait) => return self.wait_for_turn(s, &goal),
                                     Some(airways::AirStep::Ride(flight)) => {
                                         info!(quest, npc = flight.npc, loc = flight.loc_id, ?to, "no path: a teleport or flight transport towards it first");
                                         let at = self.world.nearest_with_template(&[flight.npc], 150.0, &|_| true).map(|n| n.position).unwrap_or(flight.start);
@@ -2800,6 +2814,9 @@ impl Bot<'_> {
                                         return Ok(());
                                     }
                                 } else if !shut && !self.air_plan.in_vain.has(Search::TakeOff, sky, from, to, Instant::now()) {
+                                    if !self.turn.ask() {
+                                        return self.wait_for_turn(s, &goal);
+                                    }
                                     // (through walls when nothing else does)
                                     for anyhow in [false, true] {
                                         if anyhow && !self.through_walls_here() {
@@ -2839,36 +2856,45 @@ impl Bot<'_> {
                     let far = shut && from.distance(&to) > search::SHUT_REACH;
                     if !far && (goal.leaps(from.distance(&to)) || (matches!(goal, Goal::Wander) && self.stuck())) {
                         let glide = (self.is_daeva() && self.world.can_glide() && Instant::now() >= self.fly_ready_at).then_some(GLIDE_LIMITS);
-                        let find = |what, limits| {
-                            if remembers && self.air_plan.in_vain.has(what, sky, from, to, Instant::now()) {
-                                return None;
-                            }
-                            searching("leap", || nav.find_leap([from.x, from.y, from.z], [to.x, to.y, to.z], &limits))
-                        };
-                        if let Some((path, leap)) = find(Search::Leap, LeapLimits { glide, ..Default::default() }).filter(|(p, l)| !self.leap_refused(l) && !self.leap_blocked(from, p, l)) {
+                        let known = remembers && self.air_plan.in_vain.has(Search::Leap, sky, from, to, Instant::now());
+                        if !known && !self.turn.ask() {
+                            return self.wait_for_turn(s, &goal);
+                        }
+                        // (one that is there, but blocked by a shut door or refused just now, isn't in vain for long)
+                        let limits = LeapLimits { glide, ..Default::default() };
+                        let found = if known { None } else { searching("leap", || nav.find_leap([from.x, from.y, from.z], [to.x, to.y, to.z], &limits)) };
+                        let none = found.is_none();
+                        if let Some((path, leap)) = found.filter(|(p, l)| !self.leap_refused(l) && !self.leap_blocked(from, p, l)) {
                             info!(kind = ?leap.kind, from = ?leap.from, to = ?leap.to, ?goal, "no path: leaping");
                             let quest = goal.fly_quest();
                             return self.walk_then_leap(s, &nav, from, path, leap, quest);
                         }
                         // (wings back in a moment: another look then)
-                        if glide.is_some() || !self.is_daeva() {
+                        if none && (glide.is_some() || !self.is_daeva()) {
                             self.air_plan.in_vain.add(Search::Leap, sky, from, to, Instant::now());
                         }
                         // stuck where nothing joins: most likely ground the navmesh builder missed (a
                         // slope players walk down); walk straight across a gap of up to STUCK_GAP
                         if self.stuck() {
                             let wide = LeapLimits { gap: STUCK_GAP, ..Default::default() };
-                            let found = if remembers && self.air_plan.in_vain.has(Search::WideLeap, sky, from, to, Instant::now()) {
+                            let known = remembers && self.air_plan.in_vain.has(Search::WideLeap, sky, from, to, Instant::now());
+                            if !known && !self.turn.ask() {
+                                return self.wait_for_turn(s, &goal);
+                            }
+                            let found = if known {
                                 None
                             } else {
                                 searching("wide leap", || nav.find_leap([from.x, from.y, from.z], [to.x, to.y, to.z], &wide))
                             };
+                            let none = found.is_none();
                             if let Some((path, leap)) = found.filter(|(p, l)| !self.leap_refused(l) && !self.leap_blocked(from, p, l)) {
                                 info!(from = ?leap.from, to = ?leap.to, ?goal, "stuck: walking straight off this piece");
                                 let leap = Leap { kind: LeapKind::Drop, ..leap };
                                 return self.walk_then_leap(s, &nav, from, path, leap, goal.fly_quest());
                             }
-                            self.air_plan.in_vain.add(Search::WideLeap, sky, from, to, Instant::now());
+                            if none {
+                                self.air_plan.in_vain.add(Search::WideLeap, sky, from, to, Instant::now());
+                            }
                             // nothing joins towards the goal: off this piece wherever that leads,
                             // when it leads nowhere itself (a ledge we were teleported onto)
                             if !shut && self.way_off(s, &nav, "stuck")? {
@@ -2881,17 +2907,26 @@ impl Bot<'_> {
                     // (errands too: a flight is taken where only the last bit is missing, `flight_detour`;
                     // without this they landed next to merchant 203108 and flew back, 2026-12-28)
                     if (goal.detour_quest().is_some() || goal.errand_npc()) && !self.air_plan.in_vain.has(Search::Stretch, sky, from, to, Instant::now()) {
+                        if !self.turn.ask() {
+                            return self.wait_for_turn(s, &goal);
+                        }
+                        let mut blocked = false;
+                        let mut open = |r: &Vec<[f32; 3]>| {
+                            let shut = self.route_blocked(from, r);
+                            blocked |= shut;
+                            !shut
+                        };
                         stretch = searching("last stretch", || {
-                            if let Some(route) = last_stretch(&nav, from, to).filter(|r| !self.route_blocked(from, r)) {
+                            if let Some(route) = last_stretch(&nav, from, to).filter(&mut open) {
                                 Some((route, "no path: walking the last stretch straight"))
-                            } else if let Some(route) = first_stretch(&nav, from, to).filter(|r| !self.route_blocked(from, r)) {
+                            } else if let Some(route) = first_stretch(&nav, from, to).filter(&mut open) {
                                 Some((route, "no path: walking straight off this piece first"))
                             } else {
-                                let route = both_stretches(&nav, from, to).filter(|r| !self.route_blocked(from, r))?;
+                                let route = both_stretches(&nav, from, to).filter(&mut open)?;
                                 Some((route, "no path: straight off this piece and the last stretch straight"))
                             }
                         });
-                        if stretch.is_none() {
+                        if stretch.is_none() && !blocked {
                             self.air_plan.in_vain.add(Search::Stretch, sky, from, to, Instant::now());
                         }
                     }
@@ -4125,6 +4160,10 @@ impl Bot<'_> {
                     debug!(quest, target = id, ?at, "a target seen in here may still be about: going where it was");
                     self.move_to(s, at, 3.0, Goal::Reach { quest, npc: None })?;
                     if self.on_the_way() {
+                        // (not looked at yet)
+                        if self.waits_for_turn() {
+                            self.seen_targets.entry(id).and_modify(|e| e.2 = false);
+                        }
                         return Ok(true);
                     }
                 }
@@ -4220,6 +4259,57 @@ impl Bot<'_> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// `step`, and a line in the log when it took long.
+    async fn timed_step(&mut self, s: &mut Session) -> Result<(), ClientError> {
+        let (started, before) = (Instant::now(), self.state.doing());
+        self.step(s).await?;
+        let took = started.elapsed();
+        if took >= SLOW_TURN {
+            warn!(ms = took.as_millis() as u64, before, after = self.state.doing(), "a slow turn");
+        }
+        Ok(())
+    }
+
+    /// Others search for a way just now: idle until it is our turn, when the next step asks for the same way again. Counts
+    /// as on the way (`on_the_way`), the goal isn't out of reach.
+    fn wait_for_turn(&mut self, s: &Session, goal: &Goal) -> Result<(), ClientError> {
+        self.stop_moving(s)?;
+        // (a node by the way isn't worth a wait: as good as out of reach)
+        if matches!(goal, Goal::Gather { quest: 0, .. }) {
+            self.turn.over(false);
+            self.state = State::Idle { until: Instant::now() };
+            return Ok(());
+        }
+        self.idle_for_turn();
+        Ok(())
+    }
+
+    fn idle_for_turn(&mut self) {
+        let until = Instant::now() + search::ASK_AGAIN;
+        self.state = State::Idle { until };
+        self.fly_wait_until = Some(until);
+        self.turn_wait = Some(until);
+    }
+
+    /// Whether we stand idle until it is our turn to search. What asked for the way hears nothing about it yet: neither
+    /// a try nor a success.
+    pub(super) fn waits_for_turn(&self) -> bool {
+        matches!(self.state, State::Idle { until } if self.turn_wait == Some(until) && Instant::now() < until)
+    }
+
+    /// It is our turn to search: whether we still stand idle for that. Then the wait is over.
+    fn wants_turn(&mut self) -> bool {
+        let waited = self.turn_wait.take();
+        let State::Idle { until } = &mut self.state else { return false };
+        // (idle for something else by now, a heal say: it isn't cut short)
+        if self.world.respawned || waited != Some(*until) {
+            return false;
+        }
+        *until = Instant::now();
+        self.fly_wait_until = None;
+        true
     }
 
     async fn step(&mut self, s: &mut Session) -> Result<(), ClientError> {
@@ -4399,6 +4489,11 @@ impl Bot<'_> {
         };
         let looks = matches!(self.state, State::Moving { .. }) && self.last_threat_check.elapsed() >= THREAT_CHECK_EVERY;
         let left_alone = if looks { self.left_alone() } else { Vec::new() };
+        // (waiting for our turn to search we fight back at once, `choose_turn`)
+        let hit_waiting = self.waits_for_turn() && {
+            let held = self.skills.as_ref().map(|b| b.held()).unwrap_or_default();
+            next_threat(&self.world, &held, &self.blacklist, 0, &[]).is_some()
+        };
         match &mut self.state {
             State::Dead { since, revive_sent, res_taken } => {
                 // give a cleric time to resurrect us first (and a resurrection we took time to land)
@@ -4421,7 +4516,7 @@ impl Bot<'_> {
                 }
             }
             State::Idle { until } => {
-                if now >= *until {
+                if now >= *until || hit_waiting {
                     self.choose_next(s)?;
                 }
                 if matches!(self.state, State::Idle { .. } | State::Moving { goal: Goal::Wander, .. }) {
@@ -4680,6 +4775,7 @@ impl Bot<'_> {
                                     self.trap.cleared();
                                     self.taking_off(s, corners, Goal::FlyTo { quest })?
                                 }
+                                Some(airways::AirStep::Wait) => return Ok(self.idle_for_turn()),
                                 // (the next step waits for the flight time, or takes the teleport)
                                 Some(_) => State::Idle { until: now + Duration::from_millis(500) },
                                 None => {

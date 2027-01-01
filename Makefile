@@ -54,6 +54,10 @@ PVP         ?= 1
 # async runtime worker threads (TOKIO_WORKER_THREADS); bots are tasks shared by all workers,
 # and path queries run on them, so more threads than cores adds no CPU
 THREADS     ?= $(shell nproc)
+# how many bots search for a difficult way at the same time (--search-threads), each on a thread
+# besides those; the others wait in a queue, without a thread. Empty = half of THREADS;
+# more = shorter waits, but more CPU use
+SEARCH_THREADS ?=
 # the status API for `make watch` (aion-botctl): plain HTTP, read-only, keep it on this machine;
 # empty = off
 API         ?= 127.0.0.1:7878
@@ -89,6 +93,7 @@ INSTANCE_FLAG := $(if $(filter 1,$(INSTANCES)),--instances,--no-instances)
 PVP_FLAG := --pvp $(if $(filter 1,$(PVP)),defend,$(if $(filter-out 0,$(PVP)),$(PVP),off))
 FIRST_FLAGS := $(patsubst %,--%-first,$(FIRST))
 API_FLAG := $(if $(API),--api $(API),)
+SEARCH_FLAG := $(if $(SEARCH_THREADS),--search-threads $(SEARCH_THREADS),)
 BOT = ./target/release/aion-bot
 BOTCTL = ./target/release/aion-botctl
 export AION_STATIC_DATA = $(STATIC_DATA)
@@ -117,7 +122,7 @@ run: build
 	@mkdir -p $(LOG_DIR)
 	RUST_LOG=$(RUST_LOG) TOKIO_WORKER_THREADS=$(THREADS) prlimit --as=$(AS_LIMIT) $(BOT) --login $(LOGIN) --bots $(BOTS) \
 		--behavior $(BEHAVIOR) --quests $(QUESTS) --nav $(NAV) --data $(STATIC_DATA) \
-		--duration $(DURATION) --max-rss-mb $(MAX_RSS_MB) --stagger-ms $(STAGGER_MS) \
+		--duration $(DURATION) --max-rss-mb $(MAX_RSS_MB) $(SEARCH_FLAG) --stagger-ms $(STAGGER_MS) \
 		--broker-price-factor $(BROKER_PRICE_FACTOR) --broker-relist-hours $(BROKER_RELIST_HOURS) --broker-relist-percent $(BROKER_RELIST_PERCENT) $(CHAT_FLAG) $(PROFESSION_FLAGS) $(INSTANCE_FLAG) $(PVP_FLAG) $(API_FLAG) --player-loot $(PLAYER_LOOT) $(FIRST_FLAGS) $(EXTRA) 2>&1 | tee "$(LOG_DIR)/$(LOG)"
 
 watch:

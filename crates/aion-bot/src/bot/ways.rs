@@ -74,6 +74,13 @@ impl Ways {
             }
         }
     }
+
+    /// The try just counted only waited for its turn to search for a way: no try.
+    fn waited(&mut self) {
+        if let Some(st) = self.stall.as_mut() {
+            st.tries = st.tries.saturating_sub(1);
+        }
+    }
 }
 
 /// What came of `Bot::travel_towards`.
@@ -105,6 +112,9 @@ impl Bot<'_> {
             if !self.ways.stalled((npc, hop), self.world.position, now) {
                 debug!(map, npc, ?hop, from = self.world.world_id, "travelling to another map");
                 if self.go(s, brain, 0, npc, Location::Travel { npc, hop }, |object_id| (Goal::Hop { object_id, hop, quest: 0 }, 1.5))? {
+                    if self.waits_for_turn() {
+                        self.ways.waited();
+                    }
                     return Ok(Trip::Going);
                 }
                 if self.dares.refused {
@@ -151,6 +161,12 @@ mod tests {
             assert!(!w.stalled(PORTAL, p(0.0), t + Duration::from_secs(10 * i)), "{i}");
         }
         assert!(w.stalled(PORTAL, p(5.0), t + Duration::from_secs(70)));
+        // waiting for our turn to search for the way there is no try
+        let mut w = Ways::default();
+        for i in 0..40 {
+            assert!(!w.stalled(PORTAL, p(0.0), t + Duration::from_secs(5 * i)), "{i}");
+            w.waited();
+        }
         // on a long walk to it, stopped by fights: getting on
         let mut w = Ways::default();
         for i in 0..20 {

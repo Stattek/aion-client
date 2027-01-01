@@ -233,6 +233,11 @@ pub struct Args {
     /// way goes for all; with a player leading, bots defend and help against whoever the player attacks.
     #[arg(long, value_enum, num_args = 0..=1, default_value_t = PvpFlag::Off, default_missing_value = "defend")]
     pub pvp: PvpFlag,
+    /// How many bots search for a difficult way at the same time, each on a thread besides the workers
+    /// (TOKIO_WORKER_THREADS). The others wait in a queue, without a thread. More: shorter waits, but more CPU use.
+    /// Not given (or 0): half as many as there are workers, at least 1.
+    #[arg(long)]
+    pub search_threads: Option<usize>,
     /// Stop the whole run when the process uses more memory than this (MB), instead of letting a
     /// runaway allocation freeze the machine.
     #[arg(long, default_value_t = 4096)]
@@ -291,23 +296,52 @@ fn parse_indices(s: &str) -> Result<BotIndices, String> {
     Ok(BotIndices(out))
 }
 
-/// Threads beyond the workers: one for each bot that searches for a way or waits for its turn to (`bot::search`).
-/// (Not tokio's 512: each takes address space, which `make run` caps.)
-const MAX_SEARCH_THREADS: usize = 48;
+/// Threads beyond the workers and the searches, for whatever else blocks (name lookups and the like).
+const SPARE_THREADS: usize = 4;
+/// Threads outside the bots' runtime: main, the memory watchdog and the status API.
+const OTHER_THREADS: usize = 3;
 /// The summary this much late: the bots don't get their turns in time either.
 const LATE: Duration = Duration::from_secs(2);
 
-fn main() -> anyhow::Result<()> {
-    // (as many workers as TOKIO_WORKER_THREADS says)
-    tokio::runtime::Builder::new_multi_thread().max_blocking_threads(MAX_SEARCH_THREADS).enable_all().build()?.block_on(run())
+/// The runtime's workers: what TOKIO_WORKER_THREADS says, else one per core. (As tokio counts them itself, but the
+/// searches go by this number, so it has to be known before there is a runtime.)
+fn worker_threads() -> anyhow::Result<usize> {
+    match std::env::var("TOKIO_WORKER_THREADS") {
+        Ok(s) => match s.parse::<usize>() {
+            Ok(n) if n > 0 => Ok(n),
+            _ => anyhow::bail!("TOKIO_WORKER_THREADS must be a positive number, not {s:?}"),
+        },
+        Err(std::env::VarError::NotPresent) => Ok(std::thread::available_parallelism().map_or(1, |n| n.get())),
+        Err(e) => anyhow::bail!("TOKIO_WORKER_THREADS: {e}"),
+    }
 }
 
-async fn run() -> anyhow::Result<()> {
+/// How many bots search for a way at the same time: as `--search-threads` says, else half of the workers.
+fn most_searches(told: Option<usize>, workers: usize) -> usize {
+    told.filter(|&n| n > 0).unwrap_or((workers / 2).max(1))
+}
+
+fn main() -> anyhow::Result<()> {
+    let args = Arc::new(Args::parse());
+    let workers = worker_threads()?;
+    let searches = most_searches(args.search_threads, workers);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(searches + SPARE_THREADS)
+        .enable_all()
+        .build()?
+        .block_on(run(args, workers, searches))
+}
+
+async fn run(args: Arc<Args>, workers: usize, searches: usize) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with_target(false)
         .init();
-    let args = Arc::new(Args::parse());
+    // (before any bot starts)
+    bot::set_most_searches(searches);
+    let most_threads = workers + searches + SPARE_THREADS + OTHER_THREADS + api::BLOCKING_THREADS;
+    info!(workers, searches, most_threads, "threads, however many bots there are");
     let stats = Arc::new(stats::Stats::default());
     let data = match &args.data {
         Some(dir) => {
@@ -461,6 +495,18 @@ mod tests {
         assert!(parse_indices("").is_err() && parse_indices("4x").is_err());
         let args = Args::try_parse_from(["aion-bot", "--bots", "1-2,7"]).unwrap();
         assert_eq!(args.bots.unwrap().0, vec![1, 2, 7]);
+    }
+
+    #[test]
+    fn searches_by_workers_unless_told() {
+        let most = |args: &[&str], workers| most_searches(Args::try_parse_from(["aion-bot"].iter().chain(args)).unwrap().search_threads, workers);
+        assert_eq!(most(&[], 8), 4);
+        assert_eq!(most(&["--search-threads", "0"], 8), 4);
+        assert_eq!(most(&["--search-threads", "12"], 8), 12);
+        // (never none, or no bot would find a difficult way)
+        assert_eq!(most(&[], 1), 1);
+        // (however many bots)
+        assert_eq!(most(&["--bots", "1-200"], 8), 4);
     }
 
     #[test]

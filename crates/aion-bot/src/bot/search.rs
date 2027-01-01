@@ -7,17 +7,20 @@
 //!
 //! 1. [`InVain`]: what a bot looked for in vain, for `NO_WAY_FOR`, for each of its goals.
 //! 2. [`Shut`]: places nothing leads out of, whatever the goal, known to all bots of a race.
-//! 3. [`searching`]: the search runs apart from the other bots' work, `slots` of them at once.
+//! 3. [`Turn`] and [`searching`]: a few bots search at once, apart from the other bots' work. The rest wait in a queue, idle
+//!    and without a thread, however many they are.
 //!
 //! What stands in the way changes with a siege (gates, shields): both memories hold for one `sky` only
 //! (`Bot::sky_key`).
 
-use std::cell::Cell;
-use std::sync::{Condvar, LazyLock, Mutex};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use aion_nav::{LeapLimits, NavMap};
 use aion_proto::game::types::{Position, Race};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::debug;
 
 /// No way from here to there: not looked for again so soon.
@@ -29,7 +32,7 @@ const SAME_PLACE: f32 = 10.0;
 /// No ground this far away can be walked to from a place that is shut (`NavMap::confined`); a goal nearer than
 /// that may still be a leap away.
 pub(super) const SHUT_REACH: f32 = 100.0;
-/// A search (the wait for its turn included) that takes this long is logged.
+/// A search, or a wait for the turn to, that takes this long is logged.
 const LONG_SEARCH: Duration = Duration::from_secs(1);
 
 /// What was looked for.
@@ -120,71 +123,93 @@ pub(super) fn shut_on_foot(nav: &NavMap, from: [f32; 3], glide: (f32, f32)) -> b
     nav.confined(from, SHUT_REACH) && nav.find_way_off(from, &LeapLimits { glide: Some(glide), ..Default::default() }).is_none()
 }
 
-/// Turns for so many at once.
-struct Slots {
-    taken: Mutex<usize>,
-    freed: Condvar,
+/// So many bots search at once (`set_most_searches`).
+static TURNS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+/// Before the first bot starts: how many of them search at once, each on a thread besides the workers.
+pub(crate) fn set_most_searches(most: usize) {
+    let _ = TURNS.set(Arc::new(Semaphore::new(most.max(1))));
 }
 
-static SLOTS: Slots = Slots { taken: Mutex::new(0), freed: Condvar::new() };
+/// Until its turn to search comes a bot asks again for what it wants this often: something else may have come up.
+pub(super) const ASK_AGAIN: Duration = Duration::from_secs(5);
 
-struct Slot<'a>(&'a Slots);
+type Place = Pin<Box<dyn Future<Output = OwnedSemaphorePermit> + Send>>;
 
-impl Slots {
-    fn take(&self, most: usize) -> Slot<'_> {
-        let taken = self.taken.lock().unwrap_or_else(|e| e.into_inner());
-        let mut taken = self.freed.wait_while(taken, |n| *n >= most).unwrap_or_else(|e| e.into_inner());
-        *taken += 1;
-        Slot(self)
+/// A bot's turn to search. It waits for it without a thread, going on with its packets and steps: the bot loop looks
+/// whether it `comes`, and after each step it is `over`.
+pub(super) struct Turn {
+    turns: Arc<Semaphore>,
+    /// Our place among those who wait, and since when.
+    place: Option<(Place, Instant)>,
+    mine: Option<OwnedSemaphorePermit>,
+}
+
+impl Turn {
+    pub(super) fn new() -> Self {
+        Self::of(TURNS.get_or_init(|| Arc::new(Semaphore::new(1))).clone())
     }
-}
 
-impl Drop for Slot<'_> {
-    fn drop(&mut self) {
-        *self.0.taken.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-        self.0.freed.notify_one();
+    fn of(turns: Arc<Semaphore>) -> Self {
+        Self { turns, place: None, mine: None }
     }
-}
 
-thread_local! {
-    /// In a search already: one within it has its turn.
-    static SEARCHING: Cell<bool> = const { Cell::new(false) };
+    /// Whether we may search in this step. If not, we have our place now (or had it already).
+    pub(super) fn ask(&mut self) -> bool {
+        if self.mine.is_none() && self.place.is_none() {
+            // (nobody gets past those who wait: what is given back goes to them first)
+            self.mine = self.turns.clone().try_acquire_owned().ok();
+            if self.mine.is_none() {
+                let turns = self.turns.clone();
+                self.place = Some((Box::pin(async move { turns.acquire_owned().await.expect("never closed") }), Instant::now()));
+            }
+        }
+        self.mine.is_some()
+    }
+
+    pub(super) fn waits(&self) -> bool {
+        self.place.is_some()
+    }
+
+    /// Our turn has come. (Given up half way, as by `select!`, our place stays.)
+    pub(super) async fn comes(&mut self) {
+        let Some((place, since)) = self.place.as_mut() else { return std::future::pending().await };
+        let mine = place.await;
+        let waited = since.elapsed();
+        self.place = None;
+        self.mine = Some(mine);
+        if waited >= LONG_SEARCH {
+            debug!(waited_ms = waited.as_millis() as u64, "our turn to search");
+        }
+    }
+
+    /// The step is done: the turn goes to the next one, used or not. `idle`: a fight or a walk took us away from
+    /// what we wanted it for, and our place goes too.
+    pub(super) fn over(&mut self, idle: bool) {
+        self.mine = None;
+        if !idle {
+            self.place = None;
+        }
+    }
 }
 
 /// Runs `search` so that the other bots go on meanwhile: this thread is no worker for as long as it takes (tokio
-/// starts another), and half as many as there are workers search at once. Don't hold a lock another search takes.
+/// starts another). Only in one's `Turn`: that is what keeps the threads few.
 pub(super) fn searching<T>(what: &'static str, search: impl FnOnce() -> T) -> T {
-    let workers = tokio::runtime::Handle::try_current()
-        .ok()
-        .filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-        .map(|h| h.metrics().num_workers());
+    let started = Instant::now();
     // (in tests there is no runtime)
-    let Some(workers) = workers.filter(|_| !SEARCHING.get()) else { return search() };
-    struct Done;
-    impl Drop for Done {
-        fn drop(&mut self) {
-            SEARCHING.set(false);
-        }
+    let workers = tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    let found = if workers { tokio::task::block_in_place(search) } else { search() };
+    if started.elapsed() >= LONG_SEARCH {
+        debug!(what, ms = started.elapsed().as_millis() as u64, "a long search");
     }
-    tokio::task::block_in_place(|| {
-        let asked = Instant::now();
-        let _slot = SLOTS.take((workers / 2).max(1));
-        let started = Instant::now();
-        SEARCHING.set(true);
-        let _done = Done;
-        let found = search();
-        if asked.elapsed() >= LONG_SEARCH {
-            debug!(what, ms = started.elapsed().as_millis() as u64, waited_ms = (started - asked).as_millis() as u64, "a long search");
-        }
-        found
-    })
+    found
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
 
     fn p(x: f32, z: f32) -> Position {
         Position { x, y: 0.0, z, heading: 0 }
@@ -237,40 +262,105 @@ mod tests {
         assert!(!has(found, 60));
     }
 
-    /// More bots searching than there are workers: half the workers' number at once, and the rest of the bots go on.
+    /// 500 bots that all want to search, on 4 workers: two at once, no more threads than for ten, each gets its turn, and
+    /// the others go on.
     #[test]
-    fn searches_leave_room_for_the_others() {
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).max_blocking_threads(32).enable_all().build().unwrap();
-        let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    fn hundreds_wait_without_a_thread() {
+        const SEARCHES: usize = 2;
+        const SPARE: usize = 1;
+        let count = || Arc::new(AtomicUsize::new(0));
+        let (threads, most_threads, now, most, done) = (count(), count(), count(), count(), count());
+        let rt = {
+            let (up, high, down) = (threads.clone(), most_threads.clone(), threads.clone());
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .max_blocking_threads(SEARCHES + SPARE)
+                .on_thread_start(move || {
+                    high.fetch_max(up.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                })
+                .on_thread_stop(move || {
+                    down.fetch_sub(1, Ordering::SeqCst);
+                })
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let turns = Arc::new(Semaphore::new(SEARCHES));
         rt.block_on(async {
-            let bots: Vec<_> = (0..12)
+            let bots: Vec<_> = (0..500)
                 .map(|_| {
-                    let (now, most) = (now.clone(), most.clone());
+                    let (turns, now, most, done) = (turns.clone(), now.clone(), most.clone(), done.clone());
+                    // (the bot loop in short)
                     tokio::spawn(async move {
-                        searching("test", || {
-                            most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                            // (one within it: no second turn to wait for)
-                            searching("within", || std::thread::sleep(Duration::from_millis(100)));
-                            now.fetch_sub(1, Ordering::SeqCst);
-                        })
+                        let mut turn = Turn::of(turns);
+                        let mut tick = tokio::time::interval(Duration::from_millis(100));
+                        loop {
+                            tokio::select! {
+                                _ = turn.comes(), if turn.waits() => {}
+                                _ = tick.tick() => {}
+                            }
+                            if turn.ask() {
+                                searching("test", || {
+                                    most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                                    std::thread::sleep(Duration::from_millis(5));
+                                    now.fetch_sub(1, Ordering::SeqCst);
+                                });
+                                turn.over(true);
+                                done.fetch_add(1, Ordering::SeqCst);
+                                return;
+                            }
+                            turn.over(true);
+                        }
                     })
                 })
                 .collect();
-            let other = tokio::spawn(async {
-                let mut latest = Duration::ZERO;
-                for _ in 0..20 {
-                    let asked = Instant::now();
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    latest = latest.max(asked.elapsed());
-                }
-                latest
-            });
-            let latest = other.await.unwrap();
-            assert!(latest < Duration::from_millis(90), "another bot waited {latest:?}");
+            let mut latest = Duration::ZERO;
+            for _ in 0..50 {
+                latest = latest.max(
+                    tokio::spawn(async {
+                        let asked = Instant::now();
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        asked.elapsed()
+                    })
+                    .await
+                    .unwrap(),
+                );
+            }
+            assert!(done.load(Ordering::SeqCst) < 500, "they were done before");
+            assert!(latest < Duration::from_millis(100), "another bot waited {latest:?}");
             for b in bots {
-                b.await.unwrap();
+                tokio::time::timeout(Duration::from_secs(30), b).await.expect("everyone gets a turn").unwrap();
             }
         });
-        assert_eq!(most.load(Ordering::SeqCst), 2);
+        assert_eq!((most.load(Ordering::SeqCst), done.load(Ordering::SeqCst)), (SEARCHES, 500));
+        let threads = most_threads.load(Ordering::SeqCst);
+        assert!(threads <= 4 + SEARCHES + SPARE, "{threads} threads");
+    }
+
+    /// First come, first served; who fights or walks meanwhile gives up its place, and a turn not used goes on.
+    #[tokio::test]
+    async fn places_are_kept_or_given_up() {
+        let turns = Arc::new(Semaphore::new(1));
+        let [mut a, mut b, mut c] = [(); 3].map(|_| Turn::of(turns.clone()));
+        let comes = async |t: &mut Turn| tokio::time::timeout(Duration::from_millis(20), t.comes()).await.is_ok();
+        assert!(a.ask() && a.ask() && !a.waits(), "free: at once");
+        assert!(!b.ask() && b.waits() && !comes(&mut b).await);
+        assert!(!c.ask() && !comes(&mut c).await);
+        b.over(true); // a step without it: still waiting
+        assert!(b.waits());
+        // `b` is attacked: `c` is next
+        b.over(false);
+        assert!(!b.waits());
+        a.over(true);
+        assert!(!a.ask(), "not past the one who waits");
+        assert!(!comes(&mut a).await && comes(&mut c).await && c.ask());
+        // never used
+        c.over(true);
+        assert!(comes(&mut a).await && a.ask());
+        // a bot that is gone holds nobody up
+        assert!(!b.ask() && !comes(&mut b).await && !c.ask() && !comes(&mut c).await);
+        drop(b);
+        drop(a);
+        assert!(comes(&mut c).await);
     }
 }

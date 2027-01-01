@@ -1588,9 +1588,26 @@ Bot behaviour still to build, in order.
     got a turn, nor did the status API.
     1. **Shut places** (`Shut`): no flight leaves, nor a teleport, walk (100 m), leap or glide: true for any goal, so the bots of a race there don't search again for 60 s.
     2. **Every goal's failed searches** are remembered for 60 s (`InVain`), each of the searches by itself. Gates or shields changed (`sky_key`): both forgotten.
-    3. **Shut in for 30 s** (`SHUT_IN_FOR`): Return or Escape. Not on a siege, nor behind a player.
-    4. **`searching`**: `block_in_place`, half as many at once as there are workers. The status API has its own thread.
-    Live checks, after a siege of 1141: `no way out of here by foot, leap or flight`, then `casting` Return within a minute; few `a slow turn` and `a long search`; no
+    3. **Shut in for 30 s** (`SHUT_IN_FOR`): Return or Escape. Not on a siege, nor behind a player, nor once out after all (`still_shut_in`).
+    4. **A few search at once** (`Turn`, `searching`): half as many as there are workers (`SEARCH_THREADS`), each on a thread of its own (`block_in_place`). The others
+       wait in a queue, idle and without a thread: about 20 threads in all with 8 workers, for 10 bots or 1,000. Every 5 s, and when its turn comes, a waiting bot asks
+       for its way again; until then `on_the_way` is true (`waits_for_turn`: neither a try nor a success). Hit, it fights back at once and gives up its place.
+       The status API has its own thread.
+    Live checks, after a siege of 1141: `threads, however many bots there are`; `no way out of here by foot, leap or flight`, then `casting` Return within a minute; few `a slow turn` and `a long search`, `our turn to search` (`waited_ms`); no
     `the threads are too busy`; `make watch` without errors.
-    Open: searches outside `move_to` still run on the workers, some with a lock held (`APPROACHES`, `WAITING`, artifact `DRAWS`): `a slow turn` will show whether they matter.
-    Long flight searches that do lead somewhere take up to 3 s in Reshanta (`MAX_FLIGHTS`); collecting take-off points could be much cheaper (`fly_points`, a snap every 12 m of height).
+    Open: right after a landing `air_hop` forgets that no flight leaves (`nowhere`) before `note_shut` asks: that place is found shut with a later goal only.
+    A turn that comes while a bot heals or buffs is lost, it queues again at the end; a wait of 20 s uses up
+    most of the time a group meeting gives its members to get nearer.
+    Searches outside `move_to` still run on the workers, some with a lock held (`APPROACHES`, `WAITING`, artifact `DRAWS`): `a slow turn` will show whether they matter.
+    Long flight searches that do lead somewhere take up to 3 s in Reshanta (`MAX_FLIGHTS`). Cheaper take-off points: 74.
+74. **Cheaper take-off and landing points** (`fly_points`). Not built: first see in a live run how long bots wait for their turn (`our turn to search`, `waited_ms`).
+    Why: threads no longer grow with the bots, but the queue can. A failed search takes about 0.8 s, so with 100 bots waiting and 4 at once the last one waits 20 s. In the
+    room under 1141 two calls of `fly_points` took 0.75 s of it, the search for flights 25 ms.
+    Cause: for about 150 points round a place (rings up to 190 m) it snaps to the navmesh every 12 m of height, from 60 m under the lower end of the trip to the upper end. In
+    Reshanta that can be over 100 heights a point, nearly all of them empty air, and it is done twice a goal (`take_off_point`, `landing_point`).
+    1. **Ask once a point**: a query in `aion-nav` that gives all ground at (x, y) between two heights, from the polygons of the tile there, instead of a snap a height. Then the
+       fly area check (`can_fly_at`) as now.
+    2. **Keep the points** found round a place for all bots, by map and place (say a 10 m grid) with all its heights: they depend on the map alone. The heights of the trip, the
+       reach and the order (nearest first) are applied to what is kept. Limit how many places are kept.
+    3. **Check**: a test over places in Reshanta and a map with fly zones compares old and new points, so that none gets lost (new ones between the 12 m steps are fine),
+       and prints the times. `a_flight_to_the_roof_in_morheim` and `nothing_leads_out_of_the_room_under_1141` still pass.

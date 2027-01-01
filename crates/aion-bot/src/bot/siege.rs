@@ -1132,6 +1132,9 @@ impl Bot<'_> {
 
     /// Sets out for ground out of notice of the guards. False: no way there, or none any more.
     fn run_from_lost(&mut self, s: &Session, loc: u32) -> Result<bool, ClientError> {
+        if self.waits_for_turn() {
+            return Ok(true);
+        }
         while self.siege.lost.as_ref().is_some_and(|l| l.moves < LOST_MOVES) {
             let known = self.siege.lost.as_ref().and_then(|l| l.to);
             let Some((to, on_foot)) = known.or_else(|| self.way_from_lost()) else { break };
@@ -1147,6 +1150,11 @@ impl Bot<'_> {
             let goal = if on_foot { Goal::Flee { from: 0 } } else { Goal::Siege { loc, on_foot: false } };
             self.move_to(s, to, 0.0, goal)?;
             if self.on_the_way() {
+                // (no try yet)
+                let waits = self.waits_for_turn();
+                if let Some(l) = self.siege.lost.as_mut().filter(|_| waits) {
+                    l.moves -= 1;
+                }
                 return Ok(true);
             }
             if let Some(l) = self.siege.lost.as_mut() {

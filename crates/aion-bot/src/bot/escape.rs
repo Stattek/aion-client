@@ -132,7 +132,8 @@ pub(super) struct Trap {
     /// Stuck right after arriving (a broken instance exit, say): due after `LANDED_TRAPPED_FOR`.
     landed: bool,
     /// Since when we know that nothing leads out of where we are, whatever the goal: due after `SHUT_IN_FOR`.
-    shut_in: Option<Instant>,
+    /// With what was in the way then (`Bot::sky_key`), and where we were.
+    shut_in: Option<(Instant, u64, Position)>,
     /// Testing (`--escape-first`): due at once (after `RETRY_AFTER` between tries) until a cast
     /// has taken us away.
     test: bool,
@@ -172,8 +173,15 @@ impl Trap {
     }
 
     /// Nothing leads out of where we are, by foot, leap or flight.
-    pub(super) fn shut_in(&mut self, now: Instant) {
-        self.shut_in.get_or_insert(now);
+    pub(super) fn shut_in(&mut self, now: Instant, sky: u64, at: Position) {
+        if self.shut_in.is_none_or(|(_, s, _)| s != sky) {
+            self.shut_in = Some((now, sky, at));
+        }
+    }
+
+    /// Shut in for long enough to leave.
+    fn shut_in_due(&self, now: Instant) -> bool {
+        self.shut_in.is_some_and(|(t, ..)| now.duration_since(t) >= SHUT_IN_FOR)
     }
 
     /// Again no way through the air to where we want. `TRAPPED_FOR` after the first time we are trapped, however
@@ -239,7 +247,7 @@ impl Trap {
             return false;
         }
         let wait = if self.landed || self.dead_end { LANDED_TRAPPED_FOR } else { TRAPPED_FOR };
-        self.test || self.abroad || self.broke || self.since.is_some_and(|t| now.duration_since(t) >= wait) || self.shut_in.is_some_and(|t| now.duration_since(t) >= SHUT_IN_FOR)
+        self.test || self.abroad || self.broke || self.since.is_some_and(|t| now.duration_since(t) >= wait) || self.shut_in_due(now)
     }
 
     fn tried(&mut self, now: Instant) {
@@ -370,6 +378,10 @@ impl Bot<'_> {
         self.trap.moved_on(self.world.position, now);
         // (the gates of a siege may break, and a player may have us stay: the clock starts once that is over)
         if self.on_a_siege() || self.player_led() {
+            self.trap.shut_in = None;
+        }
+        // (out after all: a leap, or a gate that broke. A fight or a corpse outside is no sign of that for `Trap`)
+        if self.trap.shut_in_due(now) && !self.trap.tried_lately(now) && !self.trap.shut_in.is_some_and(|(_, sky, at)| self.still_shut_in(sky, at)) {
             self.trap.shut_in = None;
         }
         if !self.trap.due(now) {
@@ -553,9 +565,15 @@ mod tests {
         let t0 = Instant::now();
         let at = |s| t0 + Duration::from_secs(s);
         let mut trap = Trap::new(false);
-        trap.shut_in(t0);
-        trap.shut_in(at(20)); // the clock keeps its start
+        let here = Position { x: 1354.0, y: 1172.0, z: 1507.6, heading: 0 };
+        trap.shut_in(t0, 1, here);
+        trap.shut_in(at(20), 1, here); // the clock keeps its start
         assert!(!trap.due(at(29)) && trap.due(at(30)));
+        // something else in the way than before: it starts anew
+        trap.shut_in(at(20), 2, here);
+        assert!(!trap.due(at(49)) && trap.due(at(50)));
+        trap.shut_in = None;
+        trap.shut_in(t0, 1, here);
         // a cast broken off: again a while later
         trap.tried(at(30));
         assert!(!trap.due(at(60)) && trap.due(at(30) + RETRY_AFTER));
@@ -564,7 +582,7 @@ mod tests {
         assert!(!trap.due(at(200)));
         // out after all, or taken elsewhere
         for out in [Trap::cleared, Trap::arrived, Trap::progress] {
-            trap.shut_in(at(200));
+            trap.shut_in(at(200), 1, here);
             out(&mut trap);
             assert!(!trap.due(at(300)));
         }
