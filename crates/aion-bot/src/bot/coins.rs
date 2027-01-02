@@ -142,7 +142,8 @@ impl Bot<'_> {
                 if self.world.item_count(coin) < count as u64 || quest_items.contains(&coin) {
                     return None;
                 }
-                let (_, score, current) = self.gear_gain(t)?;
+                // (no weapon that only stands in for our kind)
+                let (_, score, current) = self.gear_gain(t).filter(|_| !self.stands_in(t))?;
                 Some(Offer { item, price: (coin, count), score, current })
             })
             .collect();

@@ -1727,3 +1727,17 @@ Bot behaviour still to build, in order.
     Open: no stigma slot is filled for Incite Rage or Stability (`would_use`), so they only go out if worn already; Gunslingers' Memory Manipulation wants two pistols, which the skill book can't tell (never
     cast); healers below 40 % mana at a tough foe don't shed (they only heal then); hate toggles (Defense Preparation, Mounting Frustration), Aethertechs as tanks, Emnity Swap.
     Live checks: `taunt` and `shed` lines (`was_on`, `turned`, `after_ms`), most of them `turned=true`; none from bots without a party; healers' deaths in groups down.
+84. **The right weapons and armour for each class** (the user). Built, NOT live-tested. Two one-handers counted as the sum of both, so a Gladiator's two daggers beat any greatsword; Chanters were scored as
+    casters, Gunslingers and Aethertechs as fighters.
+    1. **One table** (`aion-data` `loadout.rs`): first choice, stand-ins and armour kind per class. Gladiators a greatsword or polearm (then swords and maces, daggers only with nothing else), Templars
+       sword or mace with a shield (then a greatsword), Assassins two daggers, Rangers a bow, Clerics only mace and shield, Chanters only a staff (the mace until they have one), Gunslingers two pistols,
+       Aethertechs the cipher-blade, Songweavers the harp, Sorcerers and Spiritmasters orb or spellbook by score.
+    2. **Whole sets** (`bot/hands.rs`) out of all we own, worn or not. A stand-in wins only when ten levels newer than the first choice; never for Gladiators, Rangers, Clerics, Chanters, Aethertechs and
+       Songweavers. Parts of a first choice are kept and bought until it is complete; stand-ins are worn and taken as rewards, never bought.
+    3. **Armour**: the class's own kind before a lighter one, until the piece is ten levels behind ours.
+    4. **Scores**: damage per hit and per second, with the mastery's percent; magical or physical as the server has it, for buff scrolls too. Gunslingers and Aethertechs now drink mana potions like the other
+       magical classes; Chanters still do.
+    5. **Shield and two-weapon skills** (`<lefthandweapon>`) are cast, when the off-hand holds what they need: ten of the Templars', 36 of the Gunslingers' (Memory Manipulation of 83 too).
+    Open: a Templar with a greatsword or a Gladiator with daggers counts as under-geared from level 20, so it does gear quests first. An off-hand weapon we no longer want stays until something else goes there.
+    Live checks: `equipping` lines settle within a minute of the start and don't alternate; no daggers on Gladiators who own a two-hander, no staff on Clerics; Shield Bash, Shield Counter and the two-pistol skills
+    in `cast` lines, without refusals; `broker search` with `behind` finds greatswords, staves and shields.

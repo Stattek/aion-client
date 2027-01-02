@@ -60,6 +60,7 @@ mod market;
 mod stigma;
 mod group;
 mod guide;
+mod hands;
 mod hate;
 mod instance;
 mod jobs;

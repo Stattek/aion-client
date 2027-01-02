@@ -2,10 +2,13 @@
 //!
 //! What may be worn follows the server's `Equipment.equipItem`: the class's level in `restrict`
 //! (0 = never), `restrict_max`, race, and a mastery passive for weapon groups, armour types and
-//! shields (`SkillData.getMasterySkills`). Weapons stay in the class's starting group, which the
-//! skill book's weapon checks and hit times assume. Classes with a dual-wield passive (`wpndual`:
+//! shields (`SkillData.getMasterySkills`). Classes with a dual-wield passive (`wpndual`:
 //! scouts, gunners, gladiators) also hold a one-handed weapon in the off-hand
-//! (`Equipment.checkDualWieldRestriction`); the skill book follows the main hand.
+//! (`Equipment.checkDualWieldRestriction`); the skill book follows both hands.
+//!
+//! Weapons and shields are chosen as whole sets out of all we own (`hands.rs`), by the class's table
+//! (`aion_data::loadout`): worn or not plays no part in which set is best, so two sets never take turns. Armour of
+//! the class's own kind goes before lighter kinds (`Wearer::armor_rank`).
 //! CM_EQUIP_ITEM → SM_INVENTORY_UPDATE_ITEM (EQUIP_UNEQUIP, the new slot); a refusal is a
 //! system message only.
 //!
@@ -23,13 +26,14 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use aion_client::combat::starting_weapon_group;
+use aion_client::combat::OffHand;
 use aion_client::{ClientError, Session};
-use aion_data::{is_magical_class, mask, slot, Gear, ItemTemplate, Mastery};
+use aion_data::{is_magical_class, loadout, mask, slot, Gear, ItemTemplate, Mastery};
 use aion_proto::game::cm;
 use aion_proto::game::types::Race;
 use tracing::{debug, info, warn};
 
+use super::hands::Hand;
 use super::{Bot, State};
 
 const CHECK_EVERY: Duration = Duration::from_secs(15);
@@ -113,24 +117,9 @@ fn pick_slot(slots: u64, worn: impl Fn(u64) -> Option<f32>) -> (u64, Option<f32>
         .unwrap_or((slots, None))
 }
 
-/// Slots a one-handed weapon may go in: the main hand, and the off-hand too for a dual wielder
-/// unless the main hand holds a two-hander (equipping the off-hand would take it off).
-fn weapon_slots(dual: bool, main_hand: Option<Gear>) -> u64 {
-    if dual && main_hand != Some(Gear::Weapon { two_hand: true }) {
-        slot::MAIN_HAND | slot::SUB_HAND
-    } else {
-        slot::MAIN_HAND
-    }
-}
-
-const RANGER: u32 = 5;
-const BOW: &str = "BOW";
-
 /// Who would wear an item: what deciding where it goes, and whether it beats what is worn, needs
 /// (`Bot::with_wearer` builds one), so the choice can be tested without a bot.
 pub(super) struct Wearer<'a> {
-    /// (a `RANGER` is all bow: 2026-12-26, all nine fought with two daggers, together better than any
-    /// bow by the numbers, and without a single bow skill)
     pub class: u32,
     pub level: u8,
     pub asmodian: bool,
@@ -138,8 +127,10 @@ pub(super) struct Wearer<'a> {
     pub knows: &'a dyn Fn(&Mastery) -> bool,
     /// A dual-wield passive is learned.
     pub dual: bool,
-    /// Whether a weapon keeps our skills (the skill book's weapon checks).
-    pub weapon_ok: &'a dyn Fn(&ItemTemplate) -> bool,
+    /// The percent a weapon group's mastery adds to our damage; `None` without the mastery.
+    pub training: &'a dyn Fn(&str) -> Option<f32>,
+    /// The weapons and shields we own, worn or in the cube.
+    pub hands: &'a [Hand<'a>],
     /// What is worn in a slot (one bit).
     pub worn: &'a dyn Fn(u64) -> Option<&'a ItemTemplate>,
 }
@@ -161,15 +152,10 @@ impl Wearer<'_> {
         if !t.wearable_by(self.class, self.level, self.asmodian) {
             return None;
         }
-        let main = || (self.worn)(slot::MAIN_HAND).and_then(|w| w.gear()).map(|(_, g)| g);
         let (mask, gear) = t.gear()?;
-        let mask = match gear {
-            Gear::Weapon { two_hand: false } => weapon_slots(self.dual, main()),
-            _ => mask,
-        };
         let ok = match gear {
-            Gear::Weapon { .. } => (self.weapon_ok)(t),
-            Gear::Shield => (self.knows)(&Mastery::Shield) && main() != Some(Gear::Weapon { two_hand: true }),
+            Gear::Weapon { .. } => (self.training)(&t.group).is_some(),
+            Gear::Shield => (self.knows)(&Mastery::Shield),
             Gear::Armor { armor: Some(kind) } => (self.knows)(&Mastery::Armor(kind.to_string())),
             Gear::Armor { armor: None } | Gear::Accessory => true,
             Gear::Wings => t.flight_time() > 0,
@@ -178,52 +164,46 @@ impl Wearer<'_> {
     }
 
     /// For an item we could wear: the slot to put it in (a free one of two, else the weaker),
-    /// and (its score, the score of what it replaces).
+    /// and (its score, the score of what it replaces). Weapons and shields: `hand_gain`.
     pub(super) fn gain(&self, t: &ItemTemplate) -> Option<(u64, f32, Option<f32>)> {
-        let magical = is_magical_class(self.class);
         let slots = self.wear_slots(t)?;
-        // a weapon going to the off-hand counts a shield there as nothing (dual wielders), and the
-        // other way round a shield never takes a dual wielder's off-hand weapon: one-sided, the two
-        // took turns every 15 s (TODO 34.19)
-        let gear = t.gear().map(|(_, g)| g);
-        let weapon = matches!(gear, Some(Gear::Weapon { .. }));
-        let sub_is_weapon = (self.worn)(slot::SUB_HAND).and_then(|w| w.gear()).is_some_and(|(_, g)| matches!(g, Gear::Weapon { .. }));
-        if gear == Some(Gear::Shield) && self.dual && sub_is_weapon {
-            return None;
+        if is_hand(t) {
+            return self.hand_gain(t);
         }
-        let (bit, mut current) = pick_slot(slots, |b| {
-            (self.worn)(b).filter(|w| !(weapon && b == slot::SUB_HAND && w.gear().is_some_and(|(_, g)| g == Gear::Shield))).map(|w| w.score(magical))
-        });
-        // a two-hander takes the off-hand's item off too: it has to beat both (TODO 34.19)
-        // (a worn two-hander is in both slots: counted twice, only one twice as good replaced it)
-        if gear == Some(Gear::Weapon { two_hand: true }) {
-            let sub = (self.worn)(slot::SUB_HAND).filter(|w| w.gear().map(|(_, g)| g) != Some(Gear::Weapon { two_hand: true }));
-            if let Some(sub) = sub.map(|w| w.score(magical)) {
-                current = Some(current.unwrap_or(0.0) + sub);
-            }
-        }
-        if self.class == RANGER && weapon {
-            let has_bow = (self.worn)(slot::MAIN_HAND).is_some_and(|w| w.group == BOW);
-            if has_bow && self.stopgap(t) {
-                return None;
-            }
-            if !has_bow && t.group == BOW {
+        let magical = is_magical_class(self.class);
+        let (bit, mut current) = pick_slot(slots, |b| (self.worn)(b).map(|w| w.score(magical)));
+        // our own kind of armour goes before a lighter one until it is far behind our level; then the score decides
+        if let (Some(new), Some((old, worn))) = (self.armor_rank(t), (self.worn)(bit).and_then(|w| Some((self.armor_rank(w)?, w)))) {
+            let current_kind = |t: &ItemTemplate| !outdated(self.level, Some(t.level));
+            if new && !old && current_kind(t) {
                 current = None;
+            } else if !new && old && current_kind(worn) {
+                return None;
             }
         }
         Some((bit, t.score(magical), current))
     }
 
-    /// A weapon a Ranger holds only for want of a bow.
-    fn stopgap(&self, t: &ItemTemplate) -> bool {
-        self.class == RANGER && t.group != BOW && matches!(t.gear(), Some((_, Gear::Weapon { .. })))
+    /// Whether a piece of armour is of our class's own kind; `None` when no kind counts (accessories, starting
+    /// classes, before the mastery).
+    fn armor_rank(&self, t: &ItemTemplate) -> Option<bool> {
+        let Some((_, Gear::Armor { armor: Some(kind) })) = t.gear() else { return None };
+        let own = loadout(self.class).armor;
+        own.iter().any(|k| (self.knows)(&Mastery::Armor(k.to_string()))).then(|| own.contains(&kind))
     }
 
     /// Of the owned items not worn `(object id, template)`, the one that improves its slot most,
-    /// if any is worth the swap (`worth_it`).
+    /// if any is worth the swap (`worth_it`). Weapons and shields come from `hands`.
     pub(super) fn best<'t>(&self, owned: impl IntoIterator<Item = (u32, &'t ItemTemplate)>) -> Option<Equip<'t>> {
-        let mut best: Option<Equip<'t>> = None;
+        let owned: Vec<(u32, &'t ItemTemplate)> = owned.into_iter().collect();
+        let mut best = self.next_hand().and_then(|(object_id, slot, score, current)| {
+            let (_, t) = owned.iter().find(|(o, _)| *o == object_id)?;
+            Some(Equip { object_id, slot, score, current, name: &t.name })
+        });
         for (object_id, t) in owned {
+            if is_hand(t) {
+                continue;
+            }
             let Some((slot, score, current)) = self.gain(t) else { continue };
             if !worth_wearing(t, score, current) {
                 continue;
@@ -251,6 +231,11 @@ impl Wearer<'_> {
         }
         later.filter(|(secs, _)| *secs > now).map(|(_, object_id)| object_id)
     }
+}
+
+/// A weapon or a shield.
+pub(super) fn is_hand(t: &ItemTemplate) -> bool {
+    matches!(t.gear(), Some((_, Gear::Weapon { .. } | Gear::Shield)))
 }
 
 pub(super) fn is_wings(t: &ItemTemplate) -> bool {
@@ -344,7 +329,7 @@ fn upgrades_for<'t>(w: &Wearer, items: impl IntoIterator<Item = &'t ItemTemplate
 }
 
 /// Which of the rewards `(index, wings, gain)` to take: the biggest gain, wings only when nothing else helps.
-fn pick_reward(gains: impl Iterator<Item = (u16, bool, f32)>) -> u16 {
+pub(super) fn pick_reward(gains: impl Iterator<Item = (u16, bool, f32)>) -> u16 {
     let better = gains.filter(|(_, _, gain)| *gain > 0.0);
     // (of equals the first)
     better.min_by(|a, b| a.1.cmp(&b.1).then(b.2.total_cmp(&a.2)).then(a.0.cmp(&b.0))).map_or(0, |(i, ..)| i)
@@ -458,10 +443,20 @@ impl Bot<'_> {
         Ok(())
     }
 
-    fn knows_mastery(&self, m: &Mastery) -> bool {
-        let Some(brain) = self.brain.as_ref() else { return false };
+    /// The mastery passives learned, each with the percent its best rank adds to our kind of damage.
+    fn masteries(&self, magical: bool) -> Vec<(&Mastery, f32)> {
+        let Some(brain) = self.brain.as_ref() else { return Vec::new() };
         let skills = &brain.data().skills;
-        self.world.known_skills.iter().any(|id| skills.get(*id).and_then(|s| s.mastery.as_ref()) == Some(m))
+        let mut out: Vec<(&Mastery, f32)> = Vec::new();
+        for s in self.world.known_skills.iter().filter_map(|id| skills.get(*id)) {
+            let Some(m) = &s.mastery else { continue };
+            let percent = if s.mastery_bonus.1 == magical { s.mastery_bonus.0 } else { 0.0 };
+            match out.iter_mut().find(|(o, _)| *o == m) {
+                Some((_, p)) => *p = p.max(percent),
+                None => out.push((m, percent)),
+            }
+        }
+        out
     }
 
     /// A dual-wield passive is learned.
@@ -496,17 +491,18 @@ impl Bot<'_> {
         Some(MAIN_SLOTS.map(|bit| {
             let (obj, _) = self.world.equipped.iter().find(|(_, s)| **s & bit != 0)?;
             let (item_id, _) = self.world.inventory.get(obj)?;
-            // (a Ranger without a bow looks for one, whatever it holds)
-            let no_bow = |t: &ItemTemplate| bit == slot::MAIN_HAND && self.class_now() == RANGER && t.group != BOW;
-            travel.data.items.get(*item_id).filter(|t| !no_bow(t)).map(|t| t.level)
+            // (without our kind of weapon we look for one, whatever we hold)
+            let wrong = |t: &ItemTemplate| bit == slot::MAIN_HAND && !loadout(self.class_now()).main.contains(&t.group.as_str());
+            travel.data.items.get(*item_id).filter(|t| !wrong(t)).map(|t| t.level)
         }))
     }
 
-    /// The main slots far behind our level (bits).
+    /// The main slots far behind our level (bits), and the off-hand when we own nothing for it.
     pub(super) fn slots_behind(&self) -> u64 {
         let level = self.world.stats.level.clamp(1, 255) as u8;
         let Some(worn) = self.main_slot_levels().filter(|_| level >= UNDER_GEARED_FROM) else { return 0 };
-        MAIN_SLOTS.iter().zip(worn).filter(|(_, item)| outdated(level, *item)).fold(0u64, |mask, (slot, _)| mask | slot)
+        let off = if self.with_wearer(|w| w.lacks_off_hand()) { slot::SUB_HAND } else { 0 };
+        MAIN_SLOTS.iter().zip(worn).filter(|(_, item)| outdated(level, *item)).fold(off, |mask, (slot, _)| mask | slot)
     }
 
     /// Of `items`, the pieces worth buying: better than what we wear, than what waits in the cube, and
@@ -520,11 +516,14 @@ impl Bot<'_> {
         let behind = self.slots_behind();
         self.with_wearer(|w| {
             let mut coming: HashMap<u64, f32> = HashMap::new();
-            for (slot, score, _) in owned.chain(rewards).filter_map(|i| self.template(i)).filter(|t| !w.stopgap(t)).filter_map(|t| w.gain(t)) {
+            // (`gain` looks at the weapons and shields in the cube itself)
+            let owned = owned.filter_map(|i| self.template(i)).filter(|t| !is_hand(t));
+            let rewards = rewards.into_iter().filter_map(|i| self.template(i)).filter(|t| !w.stands_in(t));
+            for (slot, score, _) in owned.chain(rewards).filter_map(|t| w.gain(t)) {
                 let best = coming.entry(slot).or_insert(score);
                 *best = best.max(score);
             }
-            upgrades_for(w, items.into_iter().filter(|t| !refused.contains(&t.id) && !w.stopgap(t)), &coming, behind)
+            upgrades_for(w, items.into_iter().filter(|t| !refused.contains(&t.id) && !w.stands_in(t)), &coming, behind)
         })
     }
 
@@ -533,7 +532,8 @@ impl Bot<'_> {
     /// shop gear is plain and costs twice what bots ask on the broker. And wings (the capitals' shops), out of the
     /// share for what isn't urgent.
     pub(super) fn merchant_gear(&self, npc: u32, spent: u64) -> Vec<(u32, u64)> {
-        let wanted = MAIN_SLOTS.iter().filter(|s| self.slots_behind() & **s != 0 && self.broker_lacks(**s)).fold(0u64, |mask, s| mask | s);
+        let behind = self.slots_behind();
+        let wanted = MAIN_SLOTS.iter().chain(&[slot::SUB_HAND]).filter(|s| behind & **s != 0 && self.broker_lacks(**s)).fold(0u64, |mask, s| mask | s);
         let level = self.world.stats.level;
         let budget = gear_budget(self.world.item_count(super::bags::KINAH).saturating_sub(spent), level);
         let Some(brain) = self.brain.as_ref().filter(|_| budget.0 > 0) else { return Vec::new() };
@@ -561,16 +561,18 @@ impl Bot<'_> {
         // the current class (the server's `getRequiredLevel` uses it; `isClassSpecific` falls
         // back to the starting class, which `restrict` lists always cover too)
         let class = self.class_now();
-        let knows = |m: &Mastery| self.knows_mastery(m);
-        // the skill book's weapon, or another group we have mastery for that keeps most skills
-        let weapon_ok = |t: &ItemTemplate| {
-            let current = self.skills.as_ref().map_or(starting_weapon_group(class), |b| b.weapon_group());
-            t.group == current
-                || t.group == starting_weapon_group(class)
-                || (class == RANGER && t.group == BOW && self.knows_mastery(&Mastery::Weapon(BOW.into())))
-                || (self.knows_mastery(&Mastery::Weapon(t.group.clone()))
-                    && self.skills.as_ref().is_some_and(|b| b.skills_for_weapon(&t.group) * 5 >= b.skills_for_weapon(current) * 4))
-        };
+        // (gathered once: a broker visit compares thousands of items)
+        let masteries = self.masteries(is_magical_class(class));
+        let knows = |m: &Mastery| masteries.iter().any(|(o, _)| *o == m);
+        let training = |group: &str| masteries.iter().find(|(m, _)| matches!(m, Mastery::Weapon(g) if g == group)).map(|(_, p)| *p);
+        let hands: Vec<Hand> = self
+            .world
+            .inventory
+            .iter()
+            .filter_map(|(&object, (item, _))| Some((object, self.template(*item).filter(|t| is_hand(t))?)))
+            .map(|(object, t)| Hand { object, t, worn: self.world.equipped.get(&object).copied().unwrap_or(0) })
+            .filter(|h| h.worn != 0 || !self.gear.refused.contains_key(&h.object))
+            .collect();
         let worn = |b: u64| self.worn(b);
         let w = Wearer {
             class,
@@ -578,7 +580,8 @@ impl Bot<'_> {
             asmodian: self.race == Race::Asmodian,
             knows: &knows,
             dual: self.can_dual_wield(),
-            weapon_ok: &weapon_ok,
+            training: &training,
+            hands: &hands,
             worn: &worn,
         };
         f(&w)
@@ -598,6 +601,21 @@ impl Bot<'_> {
         self.with_wearer(|w| w.gain(t)).is_some_and(|(_, new, current)| worth_wearing(t, new, current))
     }
 
+    /// Whether the cube's item `object` is one to wear (`would_wear`): of weapons and shields, a part of the best set,
+    /// or of our own kind's while that isn't complete.
+    pub(super) fn keeps_gear(&self, object: u32, t: &ItemTemplate) -> bool {
+        if is_hand(t) {
+            self.with_wearer(|w| w.keeps(object))
+        } else {
+            self.would_wear(t)
+        }
+    }
+
+    /// A weapon that only stands in for our class's kind: worn and taken as a reward, never bought.
+    pub(super) fn stands_in(&self, t: &ItemTemplate) -> bool {
+        self.with_wearer(|w| w.stands_in(t))
+    }
+
     /// The pair of wings in the cube to keep for a higher level (`Wearer::wings_for_later`).
     pub(super) fn wings_for_later(&self) -> Option<u32> {
         let owned = self.cube_stacks().filter_map(|(obj, item, _)| Some((obj, self.template(item)?)));
@@ -611,6 +629,14 @@ impl Bot<'_> {
         if let Some(group) = self.worn(slot::MAIN_HAND).map(|t| t.group.clone()) {
             if let Some(book) = self.skills.as_mut() {
                 book.set_weapon(&group);
+            }
+            let off = match self.worn(slot::SUB_HAND).and_then(|t| t.gear()) {
+                Some((_, Gear::Shield)) => OffHand::Shield,
+                Some((_, Gear::Weapon { two_hand: false })) => OffHand::Weapon,
+                _ => OffHand::Empty,
+            };
+            if let Some(book) = self.skills.as_mut() {
+                book.set_off_hand(off);
             }
         }
         if let Some((kind, obj, bit, since)) = self.gear.using {
@@ -699,7 +725,7 @@ impl Bot<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -816,9 +842,9 @@ mod tests {
         let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
         let data = aion_data::GameData::load(std::path::Path::new(&dir)).unwrap();
         let knows = |m: &Mastery| matches!(m, Mastery::Armor(k) if k == "LEATHER");
-        let weapon_ok = |t: &ItemTemplate| t.group == "BOW";
+        let training = |g: &str| (g == "BOW").then_some(0.0);
         let worn = |_: u64| None;
-        let w = Wearer { class: 5, level: 40, asmodian: true, knows: &knows, dual: false, weapon_ok: &weapon_ok, worn: &worn };
+        let w = Wearer { class: 5, level: 40, asmodian: true, knows: &knows, dual: false, training: &training, hands: &[], worn: &worn };
         let n = upgrades_for(&w, data.items.items.values().filter(|t| t.tradeable() && t.price > 0 && t.level >= 20), &HashMap::new(), 0).len();
         let one = aion_proto::game::cm::BROKER_SEARCH_MAX_IDS;
         assert!(n > 3 * one && n < super::super::market::MAX_SEARCHES * one, "{n}");
@@ -826,7 +852,7 @@ mod tests {
 
     /// A test item: `group` (`EARRING`, `CH_TORSO`, …) wearable from `level` by every class,
     /// with `mods` (`MAGICAL_RESIST`, `PHYSICAL_DEFENSE`, …).
-    fn item(id: u32, group: &str, level: u8, mods: &[(&str, f32)]) -> ItemTemplate {
+    pub(crate) fn item(id: u32, group: &str, level: u8, mods: &[(&str, f32)]) -> ItemTemplate {
         ItemTemplate {
             id,
             name: format!("{group} {id}"),
@@ -857,9 +883,9 @@ mod tests {
     fn wearing<R>(level: u8, armor: &[&str], worn: &[(u64, &ItemTemplate)], f: impl FnOnce(&Wearer) -> R) -> R {
         let worn: HashMap<u64, &ItemTemplate> = worn.iter().copied().collect();
         let knows = |m: &Mastery| matches!(m, Mastery::Armor(k) if armor.contains(&k.as_str()));
-        let weapon_ok = |_: &ItemTemplate| true;
+        let training = |_: &str| Some(0.0);
         let worn_in = |b: u64| worn.get(&b).copied();
-        f(&Wearer { class: 0, level, asmodian: false, knows: &knows, dual: false, weapon_ok: &weapon_ok, worn: &worn_in })
+        f(&Wearer { class: 0, level, asmodian: false, knows: &knows, dual: false, training: &training, hands: &[], worn: &worn_in })
     }
 
     /// The owned item put on first: (its object id, the slot).
@@ -921,6 +947,21 @@ mod tests {
         assert_eq!(wearing(26, &["CHAIN"], worn, |w| first_pick(w, &[(10, &old)])), None);
     }
 
+    /// Our class's kind of armour over a better lighter one, until it is ten levels behind; and never back.
+    #[test]
+    fn own_kind_of_armour_first() {
+        let piece = |id, group, level, def| item(id, group, level, &[("PHYSICAL_DEFENSE", def)]);
+        let (chain, leather) = (piece(1, "CH_TORSO", 30, 90.0), piece(2, "LT_TORSO", 36, 150.0));
+        let knows = |_: &Mastery| true;
+        let training = |_: &str| Some(0.0);
+        let goes_on = |level, on: &ItemTemplate, new: &ItemTemplate| {
+            let worn = |b: u64| (b == slot::TORSO).then_some(on);
+            first_pick(&Wearer { class: 10, level, asmodian: false, knows: &knows, dual: false, training: &training, hands: &[], worn: &worn }, &[(9, new)]).is_some()
+        };
+        assert!(!goes_on(39, &chain, &leather) && goes_on(39, &leather, &chain));
+        assert!(goes_on(40, &chain, &leather) && !goes_on(40, &leather, &chain));
+    }
+
     /// Not before its level, not of the other race; with several, the biggest gain first.
     #[test]
     fn level_race_and_the_biggest_gain() {
@@ -947,63 +988,5 @@ mod tests {
         assert_eq!(wearing(26, &[], &[], |w| first_pick(w, &[(10, earrings)])), Some((10, slot::EARRING_LEFT)));
         assert_eq!(wearing(41, &[], &[(slot::EARRING_LEFT, earrings)], |w| first_pick(w, &[(10, earrings), (11, necklace)])), Some((11, slot::NECKLACE)));
         assert_eq!(wearing(40, &[], &[], |w| first_pick(w, &[(11, necklace)])), None, "level 41");
-    }
-
-    #[test]
-    fn shield_and_off_hand_weapon_dont_take_turns() {
-        let sword = item(1, "SWORD", 10, &[("PHYSICAL_ATTACK", 20.0)]);
-        let spare = item(2, "SWORD", 10, &[("PHYSICAL_ATTACK", 20.0)]);
-        let shield = item(3, "SHIELD", 10, &[("PHYSICAL_DEFENSE", 50.0), ("BLOCK", 300.0)]);
-        let great = item(4, "GREATSWORD", 10, &[("PHYSICAL_ATTACK", 22.0)]);
-        let knows = |_: &Mastery| true;
-        let weapon_ok = |_: &ItemTemplate| true;
-        // a dual wielder with two swords: the shield stays in the cube (TODO 34.19)
-        let two = |b: u64| match b {
-            slot::MAIN_HAND => Some(&sword),
-            slot::SUB_HAND => Some(&spare),
-            _ => None,
-        };
-        let w = Wearer { class: 0, level: 20, asmodian: false, knows: &knows, dual: true, weapon_ok: &weapon_ok, worn: &two };
-        assert_eq!(w.gain(&shield), None);
-        // sword and shield: a greatsword a bit better than the sword alone doesn't beat both
-        let with_shield = |b: u64| match b {
-            slot::MAIN_HAND => Some(&sword),
-            slot::SUB_HAND => Some(&shield),
-            _ => None,
-        };
-        let w = Wearer { dual: false, worn: &with_shield, ..w };
-        assert_eq!(first_pick(&w, &[(4, &great)]), None);
-    }
-
-    /// A bow over two better daggers for a Ranger, never back; and a worn two-hander counts once.
-    #[test]
-    fn a_ranger_wears_a_bow() {
-        let bow = |id, attack| item(id, "BOW", 20, &[("PHYSICAL_ATTACK", attack)]);
-        let dagger = |id, attack| item(id, "DAGGER", 20, &[("PHYSICAL_ATTACK", attack)]);
-        let (poor, better, held, great) = (bow(1, 50.0), bow(2, 60.0), dagger(3, 60.0), dagger(4, 500.0));
-        let knows = |_: &Mastery| true;
-        let weapon_ok = |_: &ItemTemplate| true;
-        let daggers = |b: u64| (b & (slot::MAIN_HAND | slot::SUB_HAND) != 0).then_some(&held);
-        let bows = |b: u64| (b & (slot::MAIN_HAND | slot::SUB_HAND) != 0).then_some(&poor);
-        let w = Wearer { class: RANGER, level: 20, asmodian: false, knows: &knows, dual: true, weapon_ok: &weapon_ok, worn: &daggers };
-        assert_eq!(first_pick(&w, &[(1, &poor)]), Some((1, slot::MAIN_HAND)));
-        assert_eq!(first_pick(&Wearer { class: 4, ..w }, &[(1, &poor)]), None);
-        let w = Wearer { class: RANGER, level: 20, asmodian: false, knows: &knows, dual: true, weapon_ok: &weapon_ok, worn: &bows };
-        assert!(w.gain(&great).is_none());
-        assert_eq!(w.gain(&better).unwrap().2, Some(poor.score(false)));
-        assert_eq!(first_pick(&w, &[(2, &better)]), Some((2, slot::MAIN_HAND)));
-    }
-
-    #[test]
-    fn off_hand_for_dual_wielders() {
-        let one = Some(Gear::Weapon { two_hand: false });
-        assert_eq!(weapon_slots(false, one), slot::MAIN_HAND);
-        assert_eq!(weapon_slots(true, one), slot::MAIN_HAND | slot::SUB_HAND);
-        assert_eq!(weapon_slots(true, None), slot::MAIN_HAND | slot::SUB_HAND);
-        // a two-hander in the main hand: the off-hand stays empty
-        assert_eq!(weapon_slots(true, Some(Gear::Weapon { two_hand: true })), slot::MAIN_HAND);
-        // a second dagger goes to the empty off-hand, not over the main hand's sword
-        let both = slot::MAIN_HAND | slot::SUB_HAND;
-        assert_eq!(pick_slot(both, |b| (b == slot::MAIN_HAND).then_some(40.0)), (slot::SUB_HAND, None));
     }
 }

@@ -11,6 +11,7 @@ pub mod decompose;
 pub mod doors;
 pub mod guide;
 pub mod items;
+pub mod loadout;
 pub mod kisks;
 pub mod motion;
 pub mod professions;
@@ -33,9 +34,10 @@ pub use siege::{Artifact, Fortress, SiegeData, SiegeRace, SiegeSet, SiegeSpawn};
 pub use decompose::{Decomposable, DecomposableData};
 pub use doors::{DoorData, DoorTemplate, Unlock};
 pub use recipes::{Recipe, RecipeData, WorkOrder};
-pub use items::{group_gear, is_magical_class, mask, slot, Buff, Consumable, Gear, ItemData, ItemTemplate, StigmaInfo, WeaponStats};
+pub use items::{group_gear, is_magical_class, mask, slot, uses_mana, Buff, Consumable, Gear, ItemData, ItemTemplate, StigmaInfo, WeaponStats};
+pub use loadout::{loadout, Loadout, Off};
 pub use xp::XpTable;
-pub use skills::{Activation, AreaShape, Centre, Chain, Counter, HealOverTime, HitKind, Mantra, Mastery, SkillData, SkillMotion, SkillTemplate, Spirit, LONG_BUFF_MS};
+pub use skills::{Activation, AreaShape, Centre, Chain, Counter, HealOverTime, HitKind, Mantra, Mastery, OffHandNeed, SkillData, SkillMotion, SkillTemplate, Spirit, LONG_BUFF_MS};
 
 #[cfg(test)]
 mod tests {

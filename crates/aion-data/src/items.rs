@@ -239,9 +239,15 @@ pub fn group_gear(group: &str) -> Option<(u64, Gear)> {
     })
 }
 
-/// Classes whose skills scale with magic (mage, priest and artist lines).
+/// Classes whose attacks are magical: all but what the server's `PlayerClass.isPhysicalClass` lists (the warrior and
+/// scout lines and Chanters).
 pub fn is_magical_class(class_id: u32) -> bool {
-    matches!(class_id, 6..=11 | 15 | 16)
+    !matches!(class_id, 0..=5 | 11)
+}
+
+/// Classes that drink mana potions: the magical ones, and Chanters, who heal.
+pub fn uses_mana(class_id: u32) -> bool {
+    class_id == 11 || is_magical_class(class_id)
 }
 
 impl ItemTemplate {
@@ -318,9 +324,14 @@ impl ItemTemplate {
         self.modifier("FLY_TIME").max(0.0) as u32
     }
 
-    /// How good the item is for a class (`magical`: mage, priest, artist lines); comparable only
+    /// How good the item is for a class (`magical`: `is_magical_class`); comparable only
     /// within one slot. For wings the flight time, whatever else they give.
     pub fn score(&self, magical: bool) -> f32 {
+        self.score_trained(magical, 0.0)
+    }
+
+    /// `score` for a wearer whose mastery of this weapon raises its damage by `percent`.
+    pub fn score_trained(&self, magical: bool, percent: f32) -> f32 {
         if matches!(self.gear(), Some((_, Gear::Wings))) {
             return self.flight_time() as f32;
         }
@@ -334,11 +345,13 @@ impl ItemTemplate {
             3.0 * self.modifier("PHYSICAL_ATTACK") + 0.5 * self.modifier("PHYSICAL_CRITICAL") + 0.5 * self.modifier("PHYSICAL_ACCURACY")
         };
         let weapon = self.weapon.map_or(0.0, |w| {
-            let dps = (w.min_damage + w.max_damage) / 2.0 / (w.attack_speed_ms.max(100.0) / 1000.0);
+            // (skills use the damage per hit, auto-attacks the damage per second: half and half at a sword's 1.4 s)
+            let hit = (w.min_damage + w.max_damage) / 2.0 * (1.0 + percent / 100.0);
+            let dps = hit / (w.attack_speed_ms.max(100.0) / 1000.0);
             if magical {
-                dps + w.boost_magical_skill / 2.0 + w.magical_accuracy / 3.0
+                dps / 2.0 + hit / 4.0 + w.boost_magical_skill / 2.0 + w.magical_accuracy / 3.0
             } else {
-                dps * 3.0
+                dps * 1.5 + hit
             }
         });
         defence + offence + weapon

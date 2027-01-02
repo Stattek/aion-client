@@ -76,6 +76,10 @@ pub struct SkillTemplate {
     pub motion: Option<SkillMotion>,
     /// Passive that lets the player equip a weapon group, an armour type or shields.
     pub mastery: Option<Mastery>,
+    /// The percent a weapon mastery adds to the damage, and whether to magical (`MAGICAL_ATTACK`) damage.
+    pub mastery_bonus: (f32, bool),
+    /// What the skill needs in the off-hand (`<lefthandweapon>`).
+    pub off_hand: Option<OffHandNeed>,
     /// Passive that lets the player hold a one-handed weapon in the off-hand (`<wpndual>`,
     /// `WeaponDualEffect`).
     pub dual_wield: bool,
@@ -401,6 +405,8 @@ impl SkillTemplate {
             move_casting: true,
             motion: None,
             mastery: None,
+            mastery_bonus: (0.0, false),
+            off_hand: None,
             dual_wield: false,
             counter: None,
             ride_robot: false,
@@ -742,6 +748,14 @@ pub struct Aura {
 /// Buffs lasting this long (ms) or more are kept up; shorter ones go out in fights.
 pub const LONG_BUFF_MS: u32 = 5 * 60 * 1000;
 
+/// A skill's `<lefthandweapon>` (`LeftHandCondition`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OffHandNeed {
+    Shield,
+    /// A second weapon, or a two-hander.
+    Dual,
+}
+
 /// What a mastery passive allows (`wpnmastery weapon=…`, `armormastery armor=…`, `shieldmastery`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mastery {
@@ -759,7 +773,7 @@ pub struct SkillData {
     groups: HashMap<String, Vec<u16>>,
 }
 
-const SUPPORTED_START_CONDITIONS: &[&[u8]] = &[b"chain", b"weapon", b"mp", b"hp", b"dp"];
+const SUPPORTED_START_CONDITIONS: &[&[u8]] = &[b"chain", b"weapon", b"mp", b"hp", b"dp", b"lefthandweapon"];
 
 impl SkillData {
     pub fn load(path: &Path) -> Result<Self> {
@@ -836,6 +850,9 @@ impl SkillData {
                                 let stat = attr(&e, b"stat").unwrap_or_default();
                                 let value = attr(&e, b"value").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
                                 let up = value > 0;
+                                if matches!(s.mastery, Some(Mastery::Weapon(_))) && attr(&e, b"func").as_deref() == Some("PERCENT") {
+                                    s.mastery_bonus = (value as f32, stat == "MAGICAL_ATTACK");
+                                }
                                 if up && attr(&e, b"func").as_deref() == Some("ADD") {
                                     match stat.as_str() {
                                         "EVASION" => s.guard.evasion += value as u32,
@@ -889,6 +906,7 @@ impl SkillData {
                                         time_ms: attr(&e, b"time").and_then(|v| v.parse().ok()).unwrap_or(0),
                                     })
                                 }
+                                b"lefthandweapon" => s.off_hand = attr(&e, b"type").map(|t| if t == "SHIELD" { OffHandNeed::Shield } else { OffHandNeed::Dual }),
                                 b"weapon" => s.weapons = attr(&e, b"weapon").map(|w| w.split_whitespace().map(str::to_string).collect()),
                                 // what the skill needs to start (DP skills: `<dp value="2000"/>`,
                                 // the server refuses them silently below it); costs come from the

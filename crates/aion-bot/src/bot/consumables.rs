@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use aion_client::world::{Effect, World, DISEASE, HELD};
 use aion_client::{ClientError, Session};
-use aion_data::{is_magical_class, Buff, Consumable, SkillData};
+use aion_data::{is_magical_class, uses_mana, Buff, Consumable, SkillData};
 use aion_proto::game::cm;
 use tracing::{debug, info, warn};
 
@@ -61,13 +61,13 @@ fn hp_limit(attackers: usize) -> u32 {
 }
 
 /// What to use now, given our state: the most urgent need first, each with the kinds that serve it.
-fn wanted(hp: u32, mp: u32, magical: bool, hard_fight: bool, attackers: usize) -> Vec<Vec<Consumable>> {
+fn wanted(hp: u32, mp: u32, mana: bool, magical: bool, hard_fight: bool, attackers: usize) -> Vec<Vec<Consumable>> {
     let mut out = Vec::new();
     let limit = hp_limit(attackers);
     if hp < limit {
         out.push(vec![Consumable::Hp, Consumable::HpMp]);
     }
-    if magical && mp < MP_BELOW && hp >= limit + HP_FIRST {
+    if mana && mp < MP_BELOW && hp >= limit + HP_FIRST {
         out.push(vec![Consumable::Mp, Consumable::HpMp]);
     }
     if hard_fight {
@@ -247,7 +247,7 @@ impl Bot<'_> {
         let p = &self.consumables;
         // (diseased: a potion heals nothing)
         let hp = if self.world.abnormals & DISEASE as u64 != 0 { 100 } else { self.world.hp_percent() };
-        for kinds in wanted(hp, mp, is_magical_class(self.class_now()), hard_fight, attackers) {
+        for kinds in wanted(hp, mp, uses_mana(self.class_now()), is_magical_class(self.class_now()), hard_fight, attackers) {
             if let [Consumable::Buff(b)] = kinds[..] {
                 if p.buffed.get(&b).is_some_and(|t| t.elapsed() < BUFF_EVERY) {
                     continue;
@@ -308,23 +308,23 @@ mod tests {
     fn what_to_use() {
         let hp = vec![Consumable::Hp, Consumable::HpMp];
         let mp = vec![Consumable::Mp, Consumable::HpMp];
-        assert!(wanted(80, 80, false, false, 1).is_empty());
-        assert_eq!(wanted(20, 80, false, false, 1), vec![hp.clone()]);
+        assert!(wanted(80, 80, false, false, false, 1).is_empty());
+        assert_eq!(wanted(20, 80, false, false, false, 1), vec![hp.clone()]);
         // melee bots don't drink mana
-        assert!(wanted(80, 10, false, false, 1).is_empty());
-        assert_eq!(wanted(80, 10, true, false, 1), vec![mp]);
-        assert_eq!(wanted(80, 80, false, true, 1)[0], vec![Consumable::Buff(Buff::AttackSpeed)]);
-        assert_eq!(wanted(80, 80, true, true, 1)[0], vec![Consumable::Buff(Buff::CastSpeed)]);
+        assert!(wanted(80, 10, false, false, false, 1).is_empty());
+        assert_eq!(wanted(80, 10, true, true, false, 1), vec![mp]);
+        assert_eq!(wanted(80, 80, false, false, true, 1)[0], vec![Consumable::Buff(Buff::AttackSpeed)]);
+        assert_eq!(wanted(80, 80, true, true, true, 1)[0], vec![Consumable::Buff(Buff::CastSpeed)]);
         // the shared cooldown is kept for HP when that is low, or soon will be
-        assert_eq!(wanted(20, 10, true, false, 1), vec![hp]);
-        assert!(wanted(50, 10, true, false, 1).is_empty());
-        assert!(wanted(80, 10, true, false, 3).is_empty());
+        assert_eq!(wanted(20, 10, true, true, false, 1), vec![hp]);
+        assert!(wanted(50, 10, true, true, false, 1).is_empty());
+        assert!(wanted(80, 10, true, true, false, 3).is_empty());
     }
 
     #[test]
     fn running_scrolls_are_for_walks() {
         for magical in [false, true] {
-            assert!(!wanted(80, 80, magical, true, 1).contains(&vec![Consumable::Buff(Buff::RunSpeed)]));
+            assert!(!wanted(80, 80, magical, magical, true, 1).contains(&vec![Consumable::Buff(Buff::RunSpeed)]));
         }
         let world = || World::new(1, 210010000, Position::default());
         assert!(run_scroll_due(&world(), RUN_SCROLL_WALK));
@@ -357,9 +357,9 @@ mod tests {
     #[test]
     fn drink_earlier_with_more_attackers() {
         assert_eq!([0, 1, 2, 3, 6].map(hp_limit), [40, 40, 55, 70, 70]);
-        assert!(wanted(50, 80, false, false, 1).is_empty());
-        assert!(!wanted(50, 80, false, false, 2).is_empty());
-        assert!(wanted(65, 80, false, false, 2).is_empty());
-        assert!(!wanted(65, 80, false, false, 3).is_empty());
+        assert!(wanted(50, 80, false, false, false, 1).is_empty());
+        assert!(!wanted(50, 80, false, false, false, 2).is_empty());
+        assert!(wanted(65, 80, false, false, false, 2).is_empty());
+        assert!(!wanted(65, 80, false, false, false, 3).is_empty());
     }
 }

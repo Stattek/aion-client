@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::crowd::{Crowd, Foe, AREA_MARGIN};
 use aion_data::skills::{cant_act, Attack, Centre};
-use aion_data::{weapon_key, Activation, BodyType, Counter, GameData, Mantra, SkillTemplate, Spirit};
+use aion_data::{weapon_key, Activation, BodyType, Counter, GameData, Mantra, OffHandNeed, SkillTemplate, Spirit};
 use tracing::debug;
 
 use crate::world::DISEASE;
@@ -495,12 +495,21 @@ struct Held {
     until: Instant,
 }
 
+/// What the off-hand holds besides a two-hander.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OffHand {
+    Empty,
+    Shield,
+    Weapon,
+}
+
 #[derive(Debug)]
 pub struct SkillBook {
     data: Arc<GameData>,
     body: BodyType,
     weapon_group: &'static str,
     weapon_key: &'static str,
+    off_hand: OffHand,
     /// Every skill learned (id, level), as SM_SKILL_LIST gives them.
     learned: Vec<(u16, u8)>,
     /// The usable active ones with the current weapon.
@@ -544,6 +553,7 @@ impl SkillBook {
             body: BodyType::new(asmodian, female),
             weapon_group,
             weapon_key: weapon_key(weapon_group),
+            off_hand: OffHand::Empty,
             learned: Vec::new(),
             known: Vec::new(),
             cooldown_until: HashMap::new(),
@@ -643,23 +653,28 @@ impl SkillBook {
     }
 
     fn usable(&self, t: &SkillTemplate) -> bool {
-        self.usable_with(t, self.weapon_group)
-    }
-
-    fn usable_with(&self, t: &SkillTemplate, weapon_group: &str) -> bool {
         // (`<target value="PC">` of Word of Instigation, Elemental Screen and Block Curtain: always met by a
         // skill that starts from us, `TargetCondition`)
         // (`<target value="NPC">` of Boon of Peace and Stability: always met by an area skill)
         let condition_ok = t.unsupported_condition.as_deref().is_none_or(|c| c == "target" && (is_group_word(t) || (t.shed && t.area)));
         t.activation == Activation::Active
             && condition_ok
-            && t.weapons.as_ref().is_none_or(|w| w.iter().any(|g| g == weapon_group))
+            && t.weapons.as_ref().is_none_or(|w| w.iter().any(|g| g == self.weapon_group))
+            && t.off_hand.is_none_or(|need| self.off_hand_ok(need))
             && (t.is_offensive() || t.is_fear_shriek() || t.is_self_heal() || t.is_self_buff() || t.is_friend_heal() || t.is_mana_song() || t.is_spirit_command() || t.is_pet_heal() || t.is_pet_buff() || t.taunt || t.shed)
             // (giving the spirit up for an effect, or using it up: never; summons have their own
             // way, `summon_choice`)
             && !t.unsummons
             && !t.pet_release
             && t.summon.is_none()
+    }
+
+    /// `LeftHandCondition`: a two-hander fills the off-hand too.
+    fn off_hand_ok(&self, need: OffHandNeed) -> bool {
+        match need {
+            OffHandNeed::Shield => self.off_hand == OffHand::Shield,
+            OffHandNeed::Dual => self.off_hand == OffHand::Weapon || matches!(aion_data::group_gear(self.weapon_group), Some((_, aion_data::Gear::Weapon { two_hand: true }))),
+        }
     }
 
     /// What we would cast a skill for with the weapon in hand, if anything.
@@ -695,11 +710,6 @@ impl SkillBook {
         self.weapon_group
     }
 
-    /// How many learned skills work with a weapon of this group.
-    pub fn skills_for_weapon(&self, group: &str) -> usize {
-        self.learned.iter().filter_map(|&(id, _)| self.data.skills.get(id)).filter(|t| self.usable_with(t, group)).count()
-    }
-
     /// The equipped weapon changed group: skills and hit times follow it.
     pub fn set_weapon(&mut self, group: &str) {
         let Some(g) = static_weapon_group(group) else { return };
@@ -710,6 +720,15 @@ impl SkillBook {
         self.weapon_group = g;
         self.weapon_key = weapon_key(g);
         self.refresh_known();
+    }
+
+    /// The off-hand changed: shield and two-weapon skills follow it.
+    pub fn set_off_hand(&mut self, off: OffHand) {
+        if off != self.off_hand {
+            debug!(from = ?self.off_hand, to = ?off, "off-hand");
+            self.off_hand = off;
+            self.refresh_known();
+        }
     }
 
     fn refresh_known(&mut self) {

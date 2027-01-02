@@ -29,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aion_client::{ClientError, Session};
-use aion_data::{is_magical_class, Buff, Consumable, ItemTemplate, QuestRace};
+use aion_data::{is_magical_class, uses_mana, Buff, Consumable, ItemTemplate, QuestRace};
 use aion_proto::game::cm::{self, dialog_action};
 use aion_proto::game::opcodes::sm;
 use aion_proto::game::sm::{quest_status, ServerPacket};
@@ -657,8 +657,8 @@ impl Bot<'_> {
         let Some(brain) = self.brain.as_ref() else { return Vec::new() };
         let items = &brain.data().items;
         let quest = self.quest_items();
-        let magical = is_magical_class(self.class_now());
-        let buffs = buffs_for(magical);
+        let mana = uses_mana(self.class_now());
+        let buffs = buffs_for(is_magical_class(self.class_now()));
         // cube full by the server's count: keep only what we can't do without
         let tight = self.server_full();
         let level = self.world.stats.level.min(255) as u8;
@@ -703,13 +703,13 @@ impl Bot<'_> {
                 } else {
                     t.and_then(|t| match t.consumable() {
                         Some(Consumable::Buff(b)) => (!tight && buffs.contains(&b)).then_some("buff"),
-                        Some(Consumable::Mp) if tight => (magical && potions.contains(&t.id)).then_some("potion"),
+                        Some(Consumable::Mp) if tight => (mana && potions.contains(&t.id)).then_some("potion"),
                         Some(Consumable::FlightTime) => serums.contains(&t.id).then_some("serum"),
                         Some(_) => potions.contains(&t.id).then_some("potion"),
                         None if later == Some(object_id) => Some("wings"),
                         // (what `gear_tick` would put on, not every small gain it never swaps for)
                         // (nor one the server keeps refusing: it held a slot for good, TODO 34.32)
-                        None => (!self.gear.refused.contains_key(&object_id) && self.would_wear(t)).then_some("upgrade"),
+                        None => (!self.gear.refused.contains_key(&object_id) && self.keeps_gear(object_id, t)).then_some("upgrade"),
                     })
                 };
                 let keep = why.is_some();
@@ -1100,7 +1100,7 @@ impl Bot<'_> {
     /// The potion sorts we restock: HP, and MP for casters.
     fn potion_sorts(&self) -> Vec<Consumable> {
         let mut sorts = vec![Consumable::Hp];
-        if is_magical_class(self.class_now()) {
+        if uses_mana(self.class_now()) {
             sorts.push(Consumable::Mp);
         }
         sorts
