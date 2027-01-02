@@ -40,6 +40,7 @@ const RAISED_WAIT: Duration = Duration::from_secs(60);
 /// After a refusal.
 const REFUSED_WAIT: Duration = Duration::from_secs(15);
 const REFUSED_WAIT_SHORT: Duration = Duration::from_secs(3);
+const REFUSED_WAIT_REBIRTH: Duration = Duration::from_secs(60);
 /// A rebirth takes us up once the death animation is over …
 const RISE_FROM: Duration = Duration::from_secs(7);
 /// … and nothing is near, or this long before we would go to where we are bound.
@@ -127,6 +128,16 @@ fn leaves_it(tries: Option<&(u32, Instant)>, now: Instant) -> bool {
 /// Classes that have to stand next to what they fight.
 fn fights_close(class_id: u32) -> bool {
     matches!(class_id, 0..=4 | 11)
+}
+
+/// How long to leave somebody alone after a refusal. `nearer`: we go nearer to it first.
+fn refused_wait(kind: Kind, nearer: bool, reason: Option<Refusal>) -> Duration {
+    match kind {
+        // (no hurry, it lasts 30 min: 2027-01-02 Cleric 537 tried it at somebody behind a wall every 3 s)
+        Kind::Rebirth => REFUSED_WAIT_REBIRTH,
+        Kind::Raise if !nearer && matches!(reason, Some(Refusal::InvalidTarget | Refusal::Obstacle)) => REFUSED_WAIT,
+        _ => REFUSED_WAIT_SHORT,
+    }
 }
 
 fn aid_of(kind: Kind) -> Aid {
@@ -416,8 +427,7 @@ impl Bot<'_> {
             if let Some(near) = hidden {
                 self.rescue.hidden.insert(id, near);
             }
-            let wait = if raise && hidden.is_none() && matches!(reason, Some(Refusal::InvalidTarget | Refusal::Obstacle)) { REFUSED_WAIT } else { REFUSED_WAIT_SHORT };
-            self.rescue.leave.insert((sent.kind, id), Instant::now() + wait);
+            self.rescue.leave.insert((sent.kind, id), Instant::now() + refused_wait(sent.kind, hidden.is_some(), reason));
             debug!(who = %BotName(self.name_of(id)), kind = ?sent.kind, ?reason, "no help for it");
         }
     }
@@ -613,6 +623,14 @@ mod tests {
         assert!(!rises(S(5), S(30), 0), "still falling");
         assert!(rises(S(7), S(30), 0) && !rises(S(20), S(30), 2));
         assert!(rises(S(28), S(30), 2), "better than where we are bound");
+    }
+
+    #[test]
+    fn refused() {
+        assert_eq!(refused_wait(Kind::Rebirth, false, Some(Refusal::Obstacle)), S(60));
+        assert_eq!(refused_wait(Kind::Raise, false, Some(Refusal::Obstacle)), S(15));
+        assert_eq!(refused_wait(Kind::Raise, true, Some(Refusal::Obstacle)), S(3));
+        assert_eq!(refused_wait(Kind::Cleanse, false, None), S(3));
     }
 
     #[test]
