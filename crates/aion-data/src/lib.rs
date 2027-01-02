@@ -37,7 +37,7 @@ pub use recipes::{Recipe, RecipeData, WorkOrder};
 pub use items::{group_gear, is_magical_class, mask, slot, uses_mana, Buff, Consumable, Gear, ItemData, ItemTemplate, StigmaInfo, WeaponStats};
 pub use loadout::{loadout, Loadout, Off};
 pub use xp::XpTable;
-pub use skills::{Activation, AreaShape, Centre, Chain, Counter, HealOverTime, HitKind, Mantra, Mastery, OffHandNeed, SkillData, SkillMotion, SkillTemplate, Spirit, LONG_BUFF_MS};
+pub use skills::{Activation, AreaShape, Centre, Chain, Charge, ChargeData, Cleanse, Counter, Dispel, HealOverTime, HitKind, Mantra, Mastery, Need, OffHandNeed, Placed, PlacedKind, SkillData, SkillMotion, SkillTemplate, Spirit, LONG_BUFF_MS};
 
 #[cfg(test)]
 mod tests {
@@ -96,7 +96,7 @@ impl GameData {
         let group_quests = group_quests(&quests, &travel, &solo_quests);
         let siege = SiegeData::load(static_data, &quests.npcs)?;
         Ok(Self {
-            skills: SkillData::load(&static_data.join("skills/skill_templates.xml"))?,
+            skills: SkillData::load(&static_data.join("skills/skill_templates.xml"))?.with_charges(ChargeData::load(&static_data.join("skills/skill_charge.xml")).unwrap_or_default()),
             motions: MotionData::load(&static_data.join("skills/motion_times.xml"))?,
             quests,
             travel,

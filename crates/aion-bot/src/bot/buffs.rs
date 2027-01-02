@@ -52,7 +52,7 @@ const REFUSED_WITHIN: Duration = Duration::from_millis(1500);
 const BUFFER_FRESH: Duration = Duration::from_secs(3);
 /// `unbuffed_near` was asked this recently: they still gather.
 const GATHER_FRESH: Duration = Duration::from_secs(5);
-/// Hand of Reincarnation (a resurrection in advance, 10 min cooldown): not for passers-by.
+/// Hand of Reincarnation (a resurrection in advance, 10 min cooldown): not for passers-by (`rescue` casts it on members).
 const HAND_OF_REINCARNATION: u16 = 4005;
 
 /// `(effectid, basiclvl)`, as `SkillTemplate::conflicts`.
@@ -357,6 +357,11 @@ impl Bot<'_> {
                 self.buffs.sent.push(sent);
             }
         }
+    }
+
+    /// No fight, nowhere to hurry and no rest to take: time for a buff for somebody.
+    pub(super) fn calm_enough(&self) -> bool {
+        may_buff(&self.buff_calm())
     }
 
     fn buff_calm(&self) -> Calm {

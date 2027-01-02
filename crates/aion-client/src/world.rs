@@ -95,6 +95,9 @@ pub struct Npc {
     pub lootable: bool,
     /// Its `AbnormalState` bits (SM_ABNORMAL_EFFECT): stunned, stumbled, airborne, …
     pub abnormals: u32,
+    /// Its buffs and debuffs, from the same packet, runes included. Who cast them the server doesn't say for monsters
+    /// (`effector` 0).
+    pub effects: Vec<Effect>,
     /// Whom it is on and when we last saw that: SM_LOOKATOBJECT (`None` when it looks at nothing) and
     /// its attacks.
     pub target: Option<(u32, Instant)>,
@@ -223,6 +226,8 @@ pub struct World {
     /// Experience gained since entering the world (sum of the bar's rises, level-ups included).
     pub exp_gained: u64,
     pub dead: bool,
+    /// Dead, we may rise where we fell, by a rebirth that was on us (SM_DIE; CM_REVIVE `REBIRTH`).
+    pub can_rise: bool,
     pub npcs: HashMap<u32, Npc>,
     /// Our race (0 Elyos, 1 Asmodians), from the SM_PLAYER_INFO about us.
     race: Option<u8>,
@@ -1109,7 +1114,7 @@ impl World {
                     self.friends.remove(object_id);
                     let info = NpcInfo { object_id: *object_id, template_id: 0, creature_type: 0, state: d.state, position: *position, hp_percent: d.hp_percent, max_hp: 0, level: d.level, player: true, creator: 0, speed: 0.0, attack_speed: 0 };
                     let dead = d.dead() || d.hp_percent == 0;
-                    self.npcs.insert(*object_id, Npc { info, position: *position, destination: None, hp_percent: d.hp_percent, dead, lootable: false, abnormals: 0, target: None, moved: Instant::now(), seen: Instant::now() });
+                    self.npcs.insert(*object_id, Npc { info, position: *position, destination: None, hp_percent: d.hp_percent, dead, lootable: false, abnormals: 0, effects: Vec::new(), target: None, moved: Instant::now(), seen: Instant::now() });
                     return None;
                 }
                 if self.npcs.get(object_id).is_some_and(|n| n.info.player) {
@@ -1160,6 +1165,7 @@ impl World {
                         dead: info.hp_percent == 0,
                         lootable: false,
                         abnormals: 0,
+                        effects: Vec::new(),
                         target: None,
                         seen: Instant::now(),
                         moved: Instant::now(),
@@ -1298,6 +1304,7 @@ impl World {
             ServerPacket::CreatureState { object_id, abnormals, slots, effects } => {
                 if let Some(n) = self.npcs.get_mut(object_id) {
                     n.abnormals = *abnormals;
+                    apply_effects(&mut n.effects, *slots, effects, Instant::now());
                 } else if let Some(f) = self.friends.get_mut(object_id) {
                     f.abnormals = *abnormals;
                     apply_effects(&mut f.effects, *slots, effects, Instant::now());
@@ -1454,8 +1461,9 @@ impl World {
                     return Some(WorldEvent::NpcDied(*sender));
                 }
             }
-            ServerPacket::Die { kisk_seconds, .. } => {
+            ServerPacket::Die { kisk_seconds, revive_by_skill, .. } => {
                 self.kisk_revive = *kisk_seconds;
+                self.can_rise = *revive_by_skill;
                 self.dead = true;
                 self.toggles.clear();
                 self.flying = false;
@@ -1627,7 +1635,7 @@ mod tests {
     fn monsters_turning_on_us() {
         let mut w = World::new(1, 1, Position::default());
         let info = NpcInfo { object_id: 70, template_id: 0, creature_type: 8, state: 0, position: Position::default(), hp_percent: 100, max_hp: 0, level: 20, player: false, creator: 0, speed: 0.0, attack_speed: 0 };
-        w.npcs.insert(70, Npc { info, position: Position::default(), destination: None, hp_percent: 100, dead: false, lootable: false, abnormals: 0, target: None, moved: Instant::now(), seen: Instant::now() });
+        w.npcs.insert(70, Npc { info, position: Position::default(), destination: None, hp_percent: 100, dead: false, lootable: false, abnormals: 0, effects: Vec::new(), target: None, moved: Instant::now(), seen: Instant::now() });
         let look = |target| ServerPacket::LookAt { object_id: 70, target, heading: 45 };
         assert!(matches!(w.apply(&look(1)), Some(WorldEvent::TargetedBy(70))));
         assert!(w.apply(&look(1)).is_none(), "once");

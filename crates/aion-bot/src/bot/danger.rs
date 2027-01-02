@@ -36,13 +36,14 @@ use tracing::{debug, info};
 
 use super::aggro::aggro_reach;
 use super::jobs::{JobKind, ERRAND_DETOUR};
+use super::stealth::sees_through;
 use super::{within_reach, Bot, Goal, NPC_REACH};
 
 /// Monsters that notice us within this much of the way are on us together.
 const STRETCH: f32 = 20.0;
 /// The first metres don't count: we stand there already, among what we hunt (they made up 1 of the 3
 /// refusals of routes that went well).
-const START: f32 = 30.0;
+pub(super) const START: f32 = 30.0;
 /// The worst spot a bot alone walks into: about two monsters of its level at once. One more for each
 /// member coming along (as `aggro::too_many`; not measured: no errand was shared in those runs).
 const LIMIT: f32 = 2.0;
@@ -50,7 +51,7 @@ const LIMIT: f32 = 2.0;
 /// which ended in a death on the way, once led round: 2 refuses 20 of those and 50 of the others, 3 10 and
 /// 43, 3.5 8 and 27. It tells them apart badly and costs the quest, so only the worst; the rest is up to
 /// the ways round and the deadly places.)
-const WALK_LIMIT: f32 = 3.5;
+pub(super) const WALK_LIMIT: f32 = 3.5;
 /// Walks shorter than this are neither led round nor refused, and the last metres of a quest walk don't
 /// count for refusing it: its targets live there.
 const LONG_WALK: f32 = 100.0;
@@ -148,6 +149,8 @@ pub(super) struct Foe {
     reach: f32,
     level: u8,
     elite: bool,
+    /// The highest hide it sees through (`stealth::sees_through`).
+    sees: u8,
     /// A deadly place, not a monster: its weight, whatever our level.
     fixed: Option<f32>,
 }
@@ -156,7 +159,17 @@ impl Foe {
     /// Someone of template `t` (`npc`) that attacks us on sight.
     pub(super) fn new(npc: u32, t: Option<&NpcTemplate>, at: [f32; 3]) -> Self {
         let elite = t.is_some_and(|t| !matches!(t.rating.as_str(), "" | "NORMAL" | "JUNK"));
-        Self { npc, at, reach: aggro_reach(t).min(REACH_MAX), level: t.map_or(40, |t| t.level), elite, fixed: None }
+        Self { npc, at, reach: aggro_reach(t).min(REACH_MAX), level: t.map_or(40, |t| t.level), elite, sees: sees_through(t), fixed: None }
+    }
+
+    /// Whether it sees someone hidden in `state`. Where we keep dying we count as seen: we don't know by whom.
+    pub(super) fn sees(&self, state: u8) -> bool {
+        self.fixed.is_some() || self.sees >= state
+    }
+
+    /// Whether it notices someone walking past `p`.
+    pub(super) fn notices(&self, p: &[f32; 3]) -> bool {
+        (p[2] - self.at[2]).abs() <= HEIGHT && (p[0] - self.at[0]).hypot(p[1] - self.at[1]) <= self.reach + MARGIN
     }
 
     pub(super) fn reach(&self) -> f32 {
@@ -165,7 +178,7 @@ impl Foe {
 
     fn place((at, deaths): ([f32; 3], usize)) -> Self {
         let weight = (DEADLY_WEIGHT + deaths.saturating_sub(2) as f32).min(DEADLY_MOST);
-        Self { npc: 0, at, reach: REACH_MAX, level: 0, elite: false, fixed: Some(weight) }
+        Self { npc: 0, at, reach: REACH_MAX, level: 0, elite: false, sees: u8::MAX, fixed: Some(weight) }
     }
 }
 
@@ -192,7 +205,7 @@ type FoesByMap = HashMap<(u32, bool), Arc<Vec<Foe>>>;
 static FOES: LazyLock<Mutex<FoesByMap>> = LazyLock::new(Mutex::default);
 
 /// The way as points `STEP` apart: how far along, where.
-fn points(route: &[[f32; 3]]) -> Vec<(f32, [f32; 3])> {
+pub(super) fn points(route: &[[f32; 3]]) -> Vec<(f32, [f32; 3])> {
     let mut out = Vec::new();
     let mut along = 0.0;
     for leg in route.windows(2) {
@@ -606,8 +619,14 @@ impl Bot<'_> {
         let max_hp = self.world.stats.max_hp;
         let Some(w) = worst_spot(&foes, level, START, &route).filter(|w| w.weight * frailty(level, max_hp) >= WALK_LIMIT + companions as f32) else {
             self.dares.passed();
+            self.walk_is_safe();
             return Some(path);
         };
+        // (unseen past them; not with the group, which they would see)
+        if companions == 0 && !matches!(goal, Goal::Follow | Goal::Rally) && self.plan_hiding(&foes, level, &route, WALK_LIMIT / frailty(level, max_hp)) {
+            self.dares.passed();
+            return Some(path);
+        }
         // (nobody tries elite guards without the group: 2 of them weigh 6.8 at level 46)
         let elites = goal.detour_quest().is_some_and(|q| q != 0) && w.elites > 0;
         let well = self.world.hp_percent() >= DARE_HP && !self.soul_sick() && !elites;
@@ -727,7 +746,7 @@ mod tests {
             assert!(danger < WALK_LIMIT + n as f32 && danger >= WALK_LIMIT + n as f32 - 1.0, "{danger}: {n}");
         }
         assert_eq!((members_needed(3.4), members_needed(6.8), members_needed(7.6)), (0, 4, 5));
-        let foe = |x: f32| Foe { npc: 1, at: [x, 0.0, 0.0], reach: 10.0, level: 44, elite: true, fixed: None };
+        let foe = |x: f32| Foe { npc: 1, at: [x, 0.0, 0.0], reach: 10.0, level: 44, elite: true, sees: 1, fixed: None };
         let way = points(&[[0.0, 0.0, 0.0], [300.0, 0.0, 0.0]]);
         // noticed from 190 on: 40 m before that, and out of reach of one that stands there
         assert_eq!(stage_before(&way, 190.0, &[foe(200.0)]), Some([150.0, 0.0, 0.0]));

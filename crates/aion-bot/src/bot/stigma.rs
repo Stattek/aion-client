@@ -30,9 +30,9 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use aion_client::combat::SkillUse;
+use aion_client::combat::{Kind, SkillUse};
 use aion_client::{ClientError, Session};
-use aion_data::{slot, GameData, ItemTemplate};
+use aion_data::{slot, GameData, HitKind, ItemTemplate, SkillTemplate};
 use aion_proto::game::cm;
 use aion_proto::game::sm::{quest_status, ServerPacket};
 use aion_proto::game::types::Race;
@@ -163,9 +163,31 @@ pub(super) fn affordable(kinah: u64, fee: u64) -> bool {
     kinah >= fee + fee / 5 + FEE_RESERVE
 }
 
+/// What an attack is worth on top of its use: the damage it can do in a minute for a skill of its level, by what it says
+/// it does (1.5 at most). Until 2027-01-02 all attacks counted the same.
+fn strength(t: &SkillTemplate) -> f32 {
+    let (percent, flat) = match t.hit {
+        HitKind::None => (0, if t.damages { 20 * t.level as u32 } else { 0 }),
+        HitKind::Weapon { percent, flat } => (percent + 100, flat),
+        HitKind::Magic { percent, flat } => (percent, flat),
+    };
+    let damage = flat as f32 + percent as f32 * 3.0;
+    let many = if t.area { 1.5 } else { 1.0 };
+    let every_secs = (t.cooldown as f32 / 10.0).max(t.cast_ms as f32 / 1000.0).max(4.0);
+    (damage * many / every_secs / 40.0).min(1.5)
+}
+
 /// How much a skill use is worth in a stigma.
 fn use_value(u: SkillUse) -> f32 {
     match u {
+        SkillUse::Special(kind) => match kind {
+            Kind::Around | Kind::Charged | Kind::Ground | Kind::Servant => 3.0,
+            Kind::Toggle | Kind::SpiritOrder | Kind::Reset | Kind::Trap => 2.5,
+            Kind::Mana => 2.0,
+            Kind::Protect | Kind::Cleanse => 1.5,
+            Kind::Raise | Kind::Rebirth | Kind::Leap => 1.0,
+            Kind::Speed | Kind::Wings | Kind::Stealth => 0.5,
+        },
         SkillUse::Attack => 3.0,
         SkillUse::SelfHeal => 2.0,
         SkillUse::FriendHeal => 1.5,
@@ -221,7 +243,7 @@ impl Bot<'_> {
             return 0.0;
         }
         let skills = &brain.data().skills;
-        let best = info.groups.iter().flat_map(|g| skills.in_group(g)).filter_map(|s| book.would_use(s)).map(use_value).fold(0.0, f32::max);
+        let best = info.groups.iter().flat_map(|g| skills.in_group(g)).filter_map(|s| Some((s, book.would_use(s)?))).map(|(s, u)| use_value(u) + if s.target_relation == "ENEMY" { strength(s) } else { 0.0 }).fold(0.0, f32::max);
         if best == 0.0 {
             0.0
         } else {

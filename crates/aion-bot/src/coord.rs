@@ -362,6 +362,24 @@ impl HealAsk {
     }
 }
 
+/// What one of us does for somebody, so that the others needn't (`Coordinator::claim_aid`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Aid {
+    /// Bringing it back to life.
+    Raise,
+    /// Hand of Reincarnation.
+    Rebirth,
+    Cleanse,
+    Protect,
+}
+
+/// A dead bot says so every step while it waits for somebody to raise it; after this long without it waits no more.
+const FALLEN_STALE: Duration = Duration::from_secs(3);
+/// It waits this long in all for somebody who is on the way (`help_comes`).
+pub const HELP_MOST: Duration = Duration::from_secs(60);
+/// A bot that runs from something says so every step.
+const FLEES_STALE: Duration = Duration::from_secs(2);
+
 #[derive(Debug, Default)]
 pub struct Coordinator {
     groups: Mutex<HashMap<u32, GroupCoord>>,
@@ -380,6 +398,12 @@ pub struct Coordinator {
     heals: Mutex<HashMap<u32, Vec<HealClaim>>>,
     /// Healers sitting for mana in a fight, and when they last said so.
     healers_resting: Mutex<HashMap<u32, Instant>>,
+    /// Who does what for whom, and until when.
+    aids: Mutex<HashMap<(Aid, u32), (u32, Instant)>>,
+    /// Dead bots that wait to be raised: since when they are dead, and when they last said so.
+    fallen: Mutex<HashMap<u32, (Instant, Instant)>>,
+    /// Bots that run from something, and when they last said so.
+    fleeing: Mutex<HashMap<u32, Instant>>,
 }
 
 /// A character name in a log line: one of our bots shows its index too (`Bottt(n=513)`, as
@@ -554,6 +578,66 @@ impl Coordinator {
         let until = now + (ask.cast + HEAL_CLAIM_AFTER).max(HEAL_CLAIM_LEAST);
         heals.entry(ask.target).or_default().push(HealClaim { healer: ask.healer, amount: ask.amount, lands, until });
         true
+    }
+
+    /// `by` does this for `whom`, for so long. False when somebody else is at it.
+    pub fn claim_aid(&self, aid: Aid, whom: u32, by: u32, lasts: Duration) -> bool {
+        self.claim_aid_at(aid, whom, by, lasts, Instant::now())
+    }
+
+    fn claim_aid_at(&self, aid: Aid, whom: u32, by: u32, lasts: Duration, now: Instant) -> bool {
+        let mut aids = self.aids.lock().unwrap();
+        aids.retain(|_, (_, until)| now < *until);
+        if aids.get(&(aid, whom)).is_some_and(|(other, _)| *other != by) {
+            return false;
+        }
+        aids.insert((aid, whom), (by, now + lasts));
+        true
+    }
+
+    /// Whether nobody but `by` does this for `whom` now.
+    pub fn aid_free(&self, aid: Aid, whom: u32, by: u32) -> bool {
+        let now = Instant::now();
+        self.aids.lock().unwrap().get(&(aid, whom)).is_none_or(|(other, until)| *other == by || now >= *until)
+    }
+
+    /// `by` gives this up, whomever it was for.
+    pub fn drop_aid(&self, aid: Aid, by: u32) {
+        self.aids.lock().unwrap().retain(|(a, _), (who, _)| *a != aid || *who != by);
+    }
+
+    /// The bot `me`, dead since then, waits for somebody to raise it.
+    pub fn fell(&self, me: u32, since: Instant) {
+        self.fallen.lock().unwrap().insert(me, (since, Instant::now()));
+    }
+
+    /// … no more: it is up, or on its way to where it is bound.
+    pub fn rose(&self, me: u32) {
+        self.fallen.lock().unwrap().remove(&me);
+    }
+
+    /// For how long that bot has been dead; `None` when it doesn't wait for anybody.
+    pub fn dead_for(&self, who: u32) -> Option<Duration> {
+        let (since, said) = *self.fallen.lock().unwrap().get(&who)?;
+        (said.elapsed() < FALLEN_STALE).then(|| since.elapsed())
+    }
+
+    /// Whether somebody is about to raise `me`, dead since then: worth waiting for, up to `HELP_MOST`.
+    pub fn help_comes(&self, me: u32, since: Instant) -> bool {
+        self.help_comes_at(me, since, Instant::now())
+    }
+
+    fn help_comes_at(&self, me: u32, since: Instant, now: Instant) -> bool {
+        now.saturating_duration_since(since) < HELP_MOST && self.aids.lock().unwrap().get(&(Aid::Raise, me)).is_some_and(|(_, until)| now < *until)
+    }
+
+    /// The bot `me` runs from something.
+    pub fn flees(&self, me: u32) {
+        self.fleeing.lock().unwrap().insert(me, Instant::now());
+    }
+
+    pub fn is_fleeing(&self, who: u32) -> bool {
+        self.fleeing.lock().unwrap().get(&who).is_some_and(|t| t.elapsed() < FLEES_STALE)
     }
 
     /// `healer`'s heal won't land (refused, broken off, dead).
@@ -1560,6 +1644,37 @@ mod tests {
         assert_eq!(granted(HealAsk { tank: true, ..heal(0, 9, 35) }), 2);
         // the first heal is all it takes
         assert_eq!(granted(HealAsk { amount: 3000, tank: true, ..heal(0, 9, 30) }), 1);
+    }
+
+    #[test]
+    fn one_raiser_for_each_body() {
+        let c = Coordinator::default();
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        assert!(c.claim_aid_at(Aid::Raise, 9, 1, s(9), t0));
+        assert!(!c.claim_aid_at(Aid::Raise, 9, 2, s(9), t0 + s(8)), "1 is at it");
+        assert!(c.claim_aid_at(Aid::Cleanse, 9, 2, s(1), t0) && c.claim_aid_at(Aid::Raise, 8, 2, s(9), t0));
+        assert!(c.claim_aid_at(Aid::Raise, 9, 1, s(9), t0 + s(8)), "it takes longer");
+        assert!(!c.claim_aid_at(Aid::Raise, 9, 2, s(9), t0 + s(16)));
+        assert!(c.claim_aid_at(Aid::Raise, 9, 2, s(9), t0 + s(17)), "it never came");
+        c.drop_aid(Aid::Raise, 2);
+        assert!(c.claim_aid_at(Aid::Raise, 9, 3, s(9), t0 + s(18)));
+    }
+
+    #[test]
+    fn the_dead_wait_for_who_is_on_the_way() {
+        let c = Coordinator::default();
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        assert!(!c.help_comes_at(9, t0, t0 + s(20)), "nobody comes");
+        assert!(c.claim_aid_at(Aid::Raise, 9, 1, s(12), t0 + s(25)));
+        assert!(c.help_comes_at(9, t0, t0 + s(36)) && !c.help_comes_at(9, t0, t0 + s(37)));
+        assert!(c.claim_aid_at(Aid::Raise, 9, 1, s(60), t0 + s(37)));
+        assert!(c.help_comes_at(9, t0, t0 + s(59)) && !c.help_comes_at(9, t0, t0 + HELP_MOST), "not for ever");
+        c.fell(9, t0);
+        assert!(c.dead_for(9).is_some() && c.dead_for(8).is_none());
+        c.rose(9);
+        assert!(c.dead_for(9).is_none());
     }
 
     #[test]

@@ -791,6 +791,14 @@ impl Bot<'_> {
                 Ok(true)
             }
             None => {
+                // (a leap takes us farther than we can run by then)
+                let areas: Vec<Area> = dangers.iter().filter(|d| !d.on_us).map(|d| d.area).collect();
+                if let Some(goal) = self.leap_out(s, here, left, |p| !areas.iter().any(|a| a.hits(p, CLEAR)))? {
+                    self.decide(d.caster, "leaping out");
+                    self.dodge.run = Some(Run { goal, ..run });
+                    self.state = State::Idle { until: run.until };
+                    return Ok(true);
+                }
                 self.decide(d.caster, "no time to get out");
                 if let Some(t) = self.tracked_mut(d.caster) {
                     t.looked = Some((now, d.area.centre, here));
@@ -950,10 +958,10 @@ impl Bot<'_> {
     }
 
     /// Whether going from `here` to `goal` brings us near an aggressive monster that has no fight yet.
-    fn wakes_others(&self, here: &Position, goal: &Position) -> bool {
+    pub(super) fn wakes_others(&self, here: &Position, goal: &Position) -> bool {
         self.world.npcs.values().any(|n| {
             let id = n.info.object_id;
-            n.info.creature_type == 8 && !n.dead && n.position.distance(goal) <= 40.0 && {
+            n.info.creature_type == 8 && !n.dead && n.position.distance(goal) <= 40.0 && !self.unnoticed_by(n) && {
                 let near = self.reach_of(n) + CLEAR;
                 n.position.distance(goal) <= near && n.position.distance(here) > near && self.foe_target(id).is_none() && !self.fighting_us(id)
             }

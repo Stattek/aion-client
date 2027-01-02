@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use aion_client::combat::{auto_attack_hit_ms, Attacks, Context, Other, Refusal, SkillBook, SkillTarget, Hate};
+use aion_client::combat::{auto_attack_hit_ms, Attacks, Context, Other, Refusal, Scene, SkillBook, SkillTarget, Hate};
 use aion_client::movement::{approach_point, Mover, RUN_SPEED};
 use aion_client::world::Dialog;
 use aion_client::{ClientError, Identity, Session, World, WorldEvent};
@@ -54,6 +54,17 @@ mod escape;
 mod gathering;
 mod siege;
 mod soul_heal;
+// the kinds of skills with their own rules (TODO 85)
+mod areas;
+mod charge;
+mod getaway;
+mod mana;
+mod rescue;
+mod servants;
+mod special;
+mod stealth;
+mod toggles;
+mod traps;
 mod stance;
 mod gear;
 mod market;
@@ -989,6 +1000,13 @@ struct Bot<'a> {
     heal_skip: HashMap<u32, Instant>,
     /// The one we fight is feared, since when (`note_fear`).
     feared_since: Option<(u32, Instant)>,
+    /// What each kind of special skill keeps in mind (`special`).
+    toggles: toggles::TogglesPlan,
+    rescue: rescue::RescuePlan,
+    charge: charge::ChargePlan,
+    servants: servants::ServantsPlan,
+    getaway: getaway::GetawayPlan,
+    stealth: stealth::StealthPlan,
     /// The fight going on, across re-approaches (`fight_clock`).
     fight: Option<FightClock>,
     /// Cutscene being "watched" and when to send CM_PLAY_MOVIE_END.
@@ -1212,6 +1230,12 @@ async fn play(
         lift_rides: Vec::new(),
         lift_errand: None,
         feared_since: None,
+        toggles: Default::default(),
+        rescue: Default::default(),
+        charge: Default::default(),
+        servants: Default::default(),
+        getaway: Default::default(),
+        stealth: Default::default(),
         heal_watch: HashMap::new(),
         heal_skip: HashMap::new(),
         fight: None,
@@ -1534,6 +1558,8 @@ impl Bot<'_> {
         }
         match packet {
             ServerPacket::SkillList { skills } => book.learn(skills),
+            // (how long a charge takes at our speed)
+            ServerPacket::CastSpell { effector, skill_id, cast_ms, .. } if *effector == me => book.on_charge_start(*skill_id, *cast_ms),
             ServerPacket::CastSpellResult { effector, skill_id, cooldown, chain_success, target, .. } if *effector == me => {
                 if self.retarget.is_some() {
                     debug!(skill = skill_id, ?target, "heal or hold landed");
@@ -1622,6 +1648,10 @@ impl Bot<'_> {
         let now = Instant::now();
         let effects = &self.world.effects;
         let on_me: Vec<u16> = effects.iter().map(|e| e.skill).collect();
+        let foe = target.and_then(|(id, _)| self.world.npcs.get(&id));
+        let on_target: Vec<u16> = foe.map(|n| n.effects.iter().map(|e| e.skill).collect()).unwrap_or_default();
+        let foes = self.foes_in_fight(target.map(|(id, _)| id));
+        let toggles: Vec<u16> = self.world.toggles.iter().copied().collect();
         let hate = target.map_or(Hate::Any, |(id, _)| self.hate_for(id));
         let (take, shed) = (self.to_take(target.map(|(id, _)| id)), self.to_shed());
         let buff_left = |skill: u16| effects.iter().find(|e| e.skill == skill && !e.is_debuff()).map(|e| e.left(now).unwrap_or(Duration::MAX));
@@ -1652,9 +1682,25 @@ impl Bot<'_> {
             rage: self.wants_rage(),
             keep_for_heals: self.keeps_mp_for_heals(),
             crowd: crowd.as_ref(),
+            scene: Scene {
+                mp_percent: self.mp_percent(),
+                max_hp: self.world.stats.max_hp,
+                target_hp: foe.map_or(100, |n| n.hp_percent as u32),
+                target_effects: &on_target,
+                pvp: foe.is_some_and(|n| n.info.is_enemy_player()),
+                flying: self.world.flying,
+                flight_percent: if self.world.max_fp == 0 { 100 } else { self.world.fp * 100 / self.world.max_fp },
+                in_party: self.in_party(),
+                level: self.my_level(),
+                foes: &foes,
+                since_fight: Some(self.last_fight.elapsed().min(self.world.attacked_by.map_or(Duration::MAX, |(_, t)| t.elapsed()))),
+                toggles: &toggles,
+            },
         };
         let reach = self.attack_range() + 1.0;
-        let Some(mut choice) = self.skills.as_ref().and_then(|b| b.choose(&ctx)) else { return Ok(false) };
+        let urgent = self.urgent_special(&ctx, target);
+        let choice = urgent.or_else(|| self.skills.as_ref().and_then(|b| b.choose_with(&ctx, |follow_up| self.special_choice(&ctx, target, follow_up))));
+        let Some(mut choice) = choice else { return Ok(false) };
         // (a taunt or shed names its monster, which may be the one we fight)
         if target.is_some_and(|(id, _)| choice.target == SkillTarget::Other(id)) {
             choice.target = SkillTarget::Enemy;
@@ -1665,10 +1711,12 @@ impl Bot<'_> {
             SkillTarget::Enemy => target.map(|(id, _)| id).unwrap_or(self.world.me),
             SkillTarget::Friend => self.world.me,
             SkillTarget::Pet => self.world.summon.map_or(self.world.me, |s| s.object_id),
-            SkillTarget::Other(id) => id,
+            SkillTarget::Other(id) | SkillTarget::Player(id) => id,
+            SkillTarget::Place(_) => self.world.me,
         };
         // (a fear or an area skill: how many not in the fight it may bring, and why the fear goes out)
-        let template = self.skills.as_ref().and_then(|b| b.known().find(|t| t.id == choice.skill_id));
+        let template = self.skills.as_ref().and_then(|b| b.known().chain(b.special()).find(|t| t.id == choice.skill_id));
+        let kind = template.and_then(aion_client::combat::kind);
         let (unpulled, why) = crowd.as_ref().zip(template).map_or((None, None), |(c, t)| match &t.shape {
             _ if t.fears && c.player => (Some(c.in_its_way()), Some("a player")),
             shape if t.fears && c.overwhelmed(ctx.hp_percent) => (Some(shape.as_ref().map_or(c.in_its_way(), |s| c.in_area(s))), Some("overwhelmed")),
@@ -1678,7 +1726,7 @@ impl Bot<'_> {
         });
         let changes_hate = template.filter(|t| t.taunt || t.shed).map(|t| (t.taunt, t.shape.map_or(0.0, |s| s.radius)));
         let on_us = why.and(crowd.as_ref()).map(|c| c.on_us.len() + usize::from(c.target_on_us));
-        debug!(skill = choice.skill_id, name = choice.name, hit = choice.hit_time_ms, cast = choice.cast_ms, ?choice.target, distance = target.map(|(_, d)| d), mp = self.world.stats.mp, dp = self.world.dp, unpulled, why, on_us, "cast");
+        debug!(skill = choice.skill_id, name = choice.name, hit = choice.hit_time_ms, cast = choice.cast_ms, ?choice.target, distance = target.map(|(_, d)| d), mp = self.world.stats.mp, dp = self.world.dp, unpulled, why, on_us, ?kind, "cast");
         self.stand_up(s)?;
         // the server casts at the selected target; `retarget` selects the enemy again afterwards
         if let SkillTarget::Other(id) = choice.target {
@@ -1689,15 +1737,29 @@ impl Bot<'_> {
             self.world.target = Some(id);
             self.retarget = target.map(|(t, _)| t);
         }
+        if let SkillTarget::Player(id) = choice.target {
+            s.send(cm::target_select(id, false))?;
+            self.world.target = Some(id);
+            self.retarget = target.map(|(t, _)| t);
+        }
         // a blessing for us goes to whoever is selected, if they are friendly: us then
         if choice.target == SkillTarget::Me && self.world.target.is_some_and(|t| t != me && self.world.npcs.get(&t).is_none_or(|n| !n.info.is_attackable() && !n.info.is_enemy_player())) {
             s.send(cm::target_select(me, false))?;
             self.world.target = Some(me);
             self.retarget = target.map(|(t, _)| t);
         }
-        s.send(cm::cast_spell(choice.skill_id, choice.level, target_id, choice.hit_time_ms))?;
+        if kind == Some(aion_client::combat::Kind::Leap) {
+            self.turn_to_leap(s)?;
+        }
+        s.send(match choice.target {
+            SkillTarget::Place(at) => cm::cast_spell_at(choice.skill_id, choice.level, &at, choice.hit_time_ms),
+            _ => cm::cast_spell(choice.skill_id, choice.level, target_id, choice.hit_time_ms),
+        })?;
         if let Some(book) = self.skills.as_mut() {
             book.on_sent(&choice);
+        }
+        if let Some(kind) = kind {
+            self.special_sent(kind, &choice, target);
         }
         if let Some((taunt, radius)) = changes_hate {
             // (one around us: all it was for)
@@ -1808,8 +1870,8 @@ impl Bot<'_> {
     /// does before swinging.
     fn face(&mut self, s: &Session, target: &Position) -> Result<(), ClientError> {
         let heading = self.world.position.heading_towards(target);
-        // (held, we can't turn either)
-        if heading != self.world.position.heading && !self.world.held() {
+        // (held, we can't turn either; nor in the middle of a leap, which that would undo)
+        if heading != self.world.position.heading && !self.world.held() && !self.getaway.leaping(&self.world.position) {
             self.world.position.heading = heading;
             s.send(cm::move_packet(&self.world.position, move_type::STOP, None))?;
         }
@@ -2141,7 +2203,8 @@ impl Bot<'_> {
     /// The speed we move at now, on the ground or in the air; 0 while we are held. Other players' clients
     /// walk us at the server's speed: at any other they see us jump.
     fn speed_now(&self) -> f32 {
-        if self.world.held() {
+        // (a move sent before we know where a leap took us would take us back)
+        if self.world.held() || self.getaway.leaping(&self.world.position) {
             0.0
         } else if self.world.flying {
             self.world.fly_speed.unwrap_or_else(|| self.fly_speed())
@@ -4582,6 +4645,8 @@ impl Bot<'_> {
         if self.kisk_casting() && !matches!(self.state, State::Dead { .. }) {
             return Ok(());
         }
+        // (before we dodge: that waits for a heal under way, which may be one that has to be let go)
+        self.charge_tick(s)?;
         // an area attack about to land on us: out of its way before anything else
         if !matches!(self.state, State::Dead { .. }) && self.dodge_tick(s)? {
             return Ok(());
@@ -4612,6 +4677,7 @@ impl Bot<'_> {
         // the one we go for runs in fear, to others: not after it
         self.note_fear();
         self.hate_tick();
+        self.special_tick(s)?;
         if let State::Moving { goal: Goal::Attack(t), .. } = &self.state {
             let t = *t;
             if self.waits_out_fear(t, &self.world.position) {
@@ -4629,7 +4695,8 @@ impl Bot<'_> {
             }
         }
         // a node by the way that raises a gathering skill: gather it, the walk resumes afterwards
-        if let Some((object_id, pos)) = self.node_on_the_way() {
+        // (not while hidden: gathering would use up the time we have past them)
+        if let Some((object_id, pos)) = self.node_on_the_way().filter(|_| !self.stealth.unseen()) {
             debug!(object_id, "a node on the way: gathering for the skill");
             self.stop_moving(s)?;
             self.move_to(s, pos, 1.0, Goal::Gather { object_id, quest: 0 })?;
@@ -4648,6 +4715,8 @@ impl Bot<'_> {
         self.match_speed(s)?;
         let in_group_instance = self.in_group_instance();
         let at_kisk = matches!(self.state, State::Dead { .. }) && self.revives_at_kisk();
+        // (dead, and somebody is on the way to raise us: we wait longer, `rescue`)
+        let help = matches!(&self.state, State::Dead { since, .. } if crate::coord::COORD.help_comes(self.world.me, *since));
         // (healers keep their distance from elites and bosses)
         let attack_engage = match &self.state {
             State::Moving { goal: Goal::Attack(t), .. } => self.engage_range_for(*t),
@@ -4669,7 +4738,7 @@ impl Bot<'_> {
                 // work, at the bind point)
                 let at_kisk = at_kisk && revive_sent.is_none();
                 let wait = if at_kisk { kisk::REVIVE_WAIT } else { RES_WAIT };
-                if since.elapsed() > wait && !res_pending && revive_sent.is_none_or(|t| t.elapsed() > REVIVE_RETRY) {
+                if since.elapsed() > wait && !res_pending && !help && revive_sent.is_none_or(|t| t.elapsed() > REVIVE_RETRY) {
                     // in a group's instance: back at its start, where the party gathers again
                     s.send(cm::revive(match (in_group_instance, at_kisk) {
                         (true, _) => cm::revive_type::INSTANCE,
@@ -4718,7 +4787,8 @@ impl Bot<'_> {
                 if goal.on_foot() && self.last_threat_check.elapsed() >= THREAT_CHECK_EVERY {
                     self.last_threat_check = now;
                     // group members leave pulling to the leader (they assist it), but fight what hits them
-                    let follower = self.guide.is_some() && self.world.group.is_some();
+                    // (nor does anyone unseen, who goes past them)
+                    let follower = (self.guide.is_some() && self.world.group.is_some()) || self.stealth.unseen();
                     let ahead: Vec<Position> =
                         if follower { Vec::new() } else { THREAT_LOOKAHEAD.iter().map(|&d| mover.ahead(d)).collect() };
                     // (with the force inside a fortress: guards of any level, and those that killed us)
@@ -5414,6 +5484,9 @@ impl Bot<'_> {
             if let Some((id, pos)) = next_threat(&self.world, &held, &self.blacklist, 0, &[]) {
                 debug!(target = id, "attacked: fighting back");
                 return self.engage(s, id, pos);
+            }
+            if self.raise_step(s)? {
+                return Ok(());
             }
             // a Spiritmaster's spirit, before anything else out of a fight
             if self.summon_step(s)? {
@@ -6542,6 +6615,7 @@ mod tests {
             dead: false,
             lootable: false,
             abnormals: 0,
+            effects: Vec::new(),
             moved: Instant::now(),
             seen: Instant::now(),
         };

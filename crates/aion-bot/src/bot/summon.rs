@@ -12,7 +12,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use aion_client::combat::auto_attack_hit_ms;
+use aion_client::combat::{auto_attack_hit_ms, Choice};
 use aion_client::movement::{Mover, RUN_SPEED};
 use aion_client::{ClientError, Session};
 use aion_data::Spirit;
@@ -88,7 +88,12 @@ impl Bot<'_> {
 
     /// The spirit we want out now, if we can summon any.
     fn spirit_wanted(&self) -> Option<Spirit> {
-        let known = self.skills.as_ref()?.spirits();
+        let book = self.skills.as_ref()?;
+        // (the Lava and Tempest Spirit take divine power, which attacks spend too: wanted once they can come, or while
+        // they are out. Until 2027-01-02 the other one was let go for them, and none came)
+        let now = book.spirits_now(self.world.dp);
+        let out = self.spirit_out();
+        let known: Vec<Spirit> = book.spirits().into_iter().filter(|s| !matches!(s, Spirit::Magma | Spirit::Tempest) || out == Some(*s) || now.contains(s)).collect();
         if known.is_empty() {
             return None;
         }
@@ -137,18 +142,57 @@ impl Bot<'_> {
         if self.summons.failed_at.is_some_and(|t| t.elapsed() < SUMMON_RETRY) {
             return Ok(false);
         }
-        let mp = self.world.stats.mp;
-        let Some(choice) = self.skills.as_ref().and_then(|b| b.summon_choice(want, mp)) else { return Ok(false) };
-        info!(spirit = ?want, skill = choice.skill_id, name = choice.name, "summoning a spirit");
-        self.stand_up(s)?;
-        s.send(cm::cast_spell(choice.skill_id, choice.level, self.world.me, 0))?;
-        if let Some(book) = self.skills.as_mut() {
-            book.on_sent(&choice);
-        }
-        self.summons.summon_sent = Some(now);
+        let (mp, dp) = (self.world.stats.mp, self.world.dp);
+        let Some(choice) = self.skills.as_ref().and_then(|b| b.summon_choice(want, mp, dp)) else { return Ok(false) };
+        self.send_summon(s, want, &choice)?;
         // (it is a 4.5 s cast: standing still until it is through)
         self.state = State::Idle { until: now + Duration::from_millis(choice.cast_ms as u64 + 800) };
         Ok(true)
+    }
+
+    fn send_summon(&mut self, s: &Session, want: Spirit, choice: &Choice) -> Result<(), ClientError> {
+        info!(spirit = ?want, skill = choice.skill_id, name = choice.name, cast = choice.cast_ms, "summoning a spirit");
+        self.stand_up(s)?;
+        s.send(cm::cast_spell(choice.skill_id, choice.level, self.world.me, 0))?;
+        if let Some(book) = self.skills.as_mut() {
+            book.on_sent(choice);
+        }
+        self.summons.summon_sent = Some(Instant::now());
+        Ok(())
+    }
+
+    /// The spirit to summon in the middle of a fight, when ours died: only with Summoning Alacrity, which
+    /// leaves no cast time (4.5 s otherwise, and every blow may end it).
+    pub(super) fn summon_for_fight(&self) -> Option<(Spirit, Choice)> {
+        if self.world.summon.is_some() || self.summons.summon_sent.is_some_and(|t| t.elapsed() < SUMMON_WAIT) {
+            return None;
+        }
+        let want = self.spirit_wanted()?;
+        let choice = self.skills.as_ref()?.summon_choice(want, self.world.stats.mp, self.world.dp)?;
+        Some((want, Choice { cast_ms: 0, ..choice }))
+    }
+
+    /// Every step: that summon, once Summoning Alacrity (`spirit_order`) is on us.
+    pub(super) fn summon_in_fight(&mut self, s: &Session) -> Result<(), ClientError> {
+        let hurried = || self.skills.as_ref().is_some_and(|b| b.alacrity_on(self.world.effects.iter().map(|e| e.skill)));
+        if self.world.summon.is_some() || !matches!(self.state, State::Attacking { .. }) || !hurried() {
+            return Ok(());
+        }
+        match self.summon_for_fight() {
+            Some((want, choice)) => self.send_summon(s, want, &choice),
+            None => Ok(()),
+        }
+    }
+
+    /// Where our spirit is.
+    pub(super) fn spirit_at(&self) -> Option<Position> {
+        let id = self.world.summon?.object_id;
+        self.summons.pos.or_else(|| self.world.npcs.get(&id).map(|n| n.position))
+    }
+
+    /// Whether the spirit has an order it hasn't carried out.
+    pub(super) fn orders_waiting(&self) -> bool {
+        self.summons.orders.iter().any(|o| o.3.elapsed() < ORDER_TTL)
     }
 
     /// The spirit for the live view: "Earth 85 % HP, attacking 1234 (2 orders queued)".
@@ -228,7 +272,8 @@ impl Bot<'_> {
         // spirit commands: the skill once in its range
         self.summons.orders.retain(|o| o.3.elapsed() < ORDER_TTL);
         if let Some(&(skill, level, target, _)) = self.summons.orders.front() {
-            let at = if target == id { Some(pos) } else { self.world.npcs.get(&target).map(|n| n.position) };
+            // (at itself, at a monster, or at us or a member: what guards or shields us)
+            let at = if target == id { Some(pos) } else { self.world.position_of(target) };
             let range = self.spirit_data().and_then(|d| d.skills.get(skill)).and_then(|t| t.range).unwrap_or(ORDER_RANGE);
             if let Some(at) = at {
                 if at.distance(&pos) <= range + 1.0 {

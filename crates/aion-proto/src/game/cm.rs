@@ -337,6 +337,19 @@ pub fn cast_spell(skill_id: u16, level: u8, target: u32, hit_time_ms: u16) -> Ve
     w.into_inner()
 }
 
+/// CM_CASTSPELL at a place instead of a target (`targetType` 1): 3 × f32 where the target's id would be. For skills
+/// with `first_target="POINT"` (Flaming Meteor).
+pub fn cast_spell_at(skill_id: u16, level: u8, at: &Position, hit_time_ms: u16) -> Vec<u8> {
+    let mut w = client_packet(cm::CASTSPELL);
+    w.u16(skill_id).u8(level).u8(1).f32(at.x).f32(at.y).f32(at.z).u16(hit_time_ms).u32(0);
+    w.into_inner()
+}
+
+/// CM_USE_CHARGE_SKILL (234), no body: lets the charged skill go that we are casting.
+pub fn use_charge_skill() -> Vec<u8> {
+    client_packet(cm::USE_CHARGE_SKILL).into_inner()
+}
+
 /// CM_TOGGLE_SKILL_DEACTIVATE (34): u16 skill, 2 × u16 the server skips. Ends one of our toggles
 /// (a mantra, a stance); SM_SKILL_ACTIVATION is the answer.
 pub fn toggle_off(skill_id: u16) -> Vec<u8> {
@@ -743,6 +756,8 @@ pub fn delete_quest(quest_id: u32) -> Vec<u8> {
 /// Revive types (server `ReviveType`).
 pub mod revive_type {
     pub const BIND_POINT: u8 = 0;
+    /// Where we fell, by a rebirth on us (Hand of Reincarnation): SM_DIE says when.
+    pub const REBIRTH: u8 = 1;
     /// Accept a resurrection someone cast on us (SM_RESURRECT).
     pub const SKILL: u8 = 3;
     /// The instance's start point (`PlayerReviveService.instanceRevive`: a quarter of HP and MP;

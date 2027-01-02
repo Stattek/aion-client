@@ -102,8 +102,13 @@ pub(crate) fn attr(e: &quick_xml::events::BytesStart, key: &[u8]) -> Option<Stri
 }
 
 /// Motion-time weapon key for a weapon item group (`MotionTime.parseTimesFrom`).
-pub fn weapon_key(item_group: &str) -> &'static str {
+///
+/// `dual`: a second weapon in the off-hand: those animations have times of their own (`WeaponTypeWrapper`).
+/// (Until 2027-01-02 two pistols went by the times for one, and the next skill was sent too early.)
+pub fn weapon_key(item_group: &str, dual: bool) -> &'static str {
     match item_group {
+        "GUN" if dual => "2gun",
+        "SWORD" | "DAGGER" | "MACE" if dual => "2weapon",
         "SWORD" => "1hand",
         "GREATSWORD" => "2hand",
         "KEYBLADE" => "keyblade",

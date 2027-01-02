@@ -28,6 +28,10 @@ pub struct Chain {
     pub precategory: Option<String>,
     /// Window in ms after the previous skill.
     pub time_ms: u32,
+    /// So often in a row (`selfcount`, 1 as a rule), its own cooldown notwithstanding.
+    pub repeats: u32,
+    /// So often the previous skill must have landed (`precount`, 1 as a rule).
+    pub after: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -180,6 +184,147 @@ pub struct SkillTemplate {
     /// Which mantra it is, if one (a toggle).
     pub mantra: Option<Mantra>,
     pub aura: Option<Aura>,
+    /// `stack`: of two effects with one only the newer stays.
+    pub stack: String,
+    /// The conditions to start it that only some situations meet (`unsupported_condition` is the first).
+    pub needs: Vec<Need>,
+    /// How many an area skill hits at most (`target_maxcount`; 0 = not given).
+    pub max_targets: u32,
+    /// Leaves runes on its target (`<carvesignet>`).
+    pub carves: Option<Carve>,
+    /// Does its damage by the runes on the target and takes them off: the kind (`SIGNET1`) and how many count.
+    pub bursts: Option<(String, u8)>,
+    /// `<skillcharge value>`: cast, then let go at a later step (`ChargeData`).
+    pub charge: Option<u32>,
+    /// What it puts out there (a trap, a servant, a totem, an area): its NPC and how many seconds it stays.
+    pub places: Option<Placed>,
+    /// Takes debuffs off its target.
+    pub cleanses: Vec<Cleanse>,
+    /// How its own effect is taken off: `dispel_category`, `req_dispel_level` and `req_dispel_count`.
+    pub dispelled_by: (Dispel, u8, u32),
+    /// `AbnormalState` bits of what it does to its target (`ailments`), by the effects' names.
+    pub ailments: u64,
+    /// Brings the dead back (`<resurrect>`).
+    pub resurrects: bool,
+    /// Whoever has it may rise where they fell (`<rebirth>`), and with how many percent of their HP.
+    pub rebirth: Option<u32>,
+    /// Percent of the target's max MP it gives in all.
+    pub mana_percent: u32,
+    /// Swaps our HP and MP (`<switchhpmp>`).
+    pub swaps_hp_mp: bool,
+    /// Percent of its HP a healing skill takes from its target (Spirit Absorption: `value="-10"`).
+    pub drains_percent: u32,
+    /// The cooldown ids it ends (`<skillcooltimereset>`), from, to.
+    pub resets: Option<(u16, u16)>,
+    /// Takes the caster `distance` metres ahead or back (`<randommoveloc>`).
+    pub leap: Option<Leap>,
+    /// Makes us unseen (`<hide>`) …
+    pub hides: bool,
+    /// … or those who hide seen (`<search>`).
+    pub reveals: bool,
+    /// Flight time it gives back (`<fphealinstant>`, `<fpheal>`: seconds, or percent for some).
+    pub flight_time: u32,
+    /// What a toggle costs while it is on.
+    pub upkeep: Option<Upkeep>,
+    /// Takes its target's hits on itself (`<protect>`): within so many metres.
+    pub protects: Option<f32>,
+    /// A provoked effect or a second skill the caster gets with it (`penalty_skill_id`).
+    pub penalty: Option<u16>,
+    /// The stats it changes: name, by how much, in percent or not.
+    pub changes: Vec<(String, i32, bool)>,
+    /// The tags of its effects, in order: what nothing else here tells.
+    pub effects: Vec<String>,
+}
+
+/// A start condition of a skill that only some situations meet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Need {
+    /// The selected target is a player (`<target value="PC">`) …
+    Player,
+    /// … or a monster.
+    Monster,
+    /// 10 s since the last fight (`<combatcheck>`).
+    Calm,
+    TargetFlying,
+    TargetOnGround,
+    /// We fly …
+    Flying,
+    /// … or don't.
+    OnGround,
+    /// Transformed.
+    Form,
+}
+
+/// `<carvesignet>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Carve {
+    /// The kind, `SIGNET1`: the `stack` of the effects.
+    pub kind: String,
+    pub adds: u8,
+    /// It leaves the runes as they are from so many on.
+    pub up_to: u8,
+}
+
+/// What `<summontrap>`, `<summonservant>`, `<summontotem>` and `<summonskillarea>` put out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placed {
+    pub what: PlacedKind,
+    pub npc: u32,
+    pub secs: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlacedKind {
+    Trap,
+    Servant,
+    Totem,
+    Area,
+}
+
+/// `dispel_category` (`DispelCategoryType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Dispel {
+    /// Nothing takes it off.
+    #[default]
+    Never,
+    Buff,
+    /// Whatever takes buffs or debuffs off, and what feeds on them (Ignite Aether).
+    All,
+    /// Any debuff cleansing does.
+    Debuff,
+    Physical,
+    Mental,
+    Stun,
+    Other,
+}
+
+/// What a skill takes off its target (`<dispeldebuff…>`, `<dispel dispeltype="EFFECTTYPE">`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cleanse {
+    /// `Debuff`: any, `Physical`, `Mental`, or `Other`: those whose effects are in `ailments`.
+    pub what: Dispel,
+    pub ailments: u64,
+    /// Only effects with a `req_dispel_level` no higher.
+    pub level: u8,
+    /// What it takes of an effect's `req_dispel_count` with each cast.
+    pub power: u32,
+    /// So many effects at most.
+    pub count: u32,
+}
+
+/// `<randommoveloc>`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Leap {
+    pub back: bool,
+    pub distance: f32,
+}
+
+/// `<periodicactions>` of a toggle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Upkeep {
+    pub every_ms: u32,
+    pub mp: u32,
+    pub hp: u32,
 }
 
 /// Whom an area skill's circle is around.
@@ -273,6 +418,13 @@ pub struct Guard {
     pub shield: Option<Shield>,
 }
 
+impl Guard {
+    /// It keeps something off at all.
+    pub fn any(&self) -> bool {
+        *self != Guard::default()
+    }
+}
+
 /// `<shield>`: takes `per_hit` (percent or HP) of each hit, `total` HP in all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shield {
@@ -326,6 +478,34 @@ fn abnormal_bit(name: &str) -> u64 {
         "OPENAERIAL" => 1 << 16,
         "SPIN" => 1 << 19,
         "BIND" => 1 << 20,
+        _ => 0,
+    }
+}
+
+/// The `AbnormalState` bit of an effect, by its tag or its `EffectType` (case aside); 0 for one without.
+fn ailment(name: &[u8]) -> u64 {
+    match name.to_ascii_lowercase().as_slice() {
+        b"buffbind" | b"bind" => BIND,
+        b"buffsilence" | b"silence" => SILENCE,
+        b"poison" => 1 << 0,
+        b"bleed" => 1 << 1,
+        b"paralyze" => 1 << 2,
+        b"sleep" => 1 << 3,
+        b"root" | b"simpleroot" => 1 << 4,
+        b"blind" => 1 << 5,
+        b"disease" => 1 << 7,
+        b"fear" => 1 << 9,
+        b"curse" => 1 << 10,
+        b"stun" => 1 << 12,
+        b"petrification" => 1 << 13,
+        b"stumble" => 1 << 14,
+        b"stagger" => 1 << 15,
+        b"openaerial" => 1 << 16,
+        b"snare" => 1 << 17,
+        b"slow" => 1 << 18,
+        b"spin" => 1 << 19,
+        b"confuse" => 1 << 11,
+        b"deform" => 1 << 21,
         _ => 0,
     }
 }
@@ -449,6 +629,31 @@ impl SkillTemplate {
             subeffects: Vec::new(),
             mantra: None,
             aura: None,
+            stack: String::new(),
+            needs: Vec::new(),
+            max_targets: 0,
+            carves: None,
+            bursts: None,
+            charge: None,
+            places: None,
+            cleanses: Vec::new(),
+            dispelled_by: (Dispel::Never, 0, 0),
+            ailments: 0,
+            resurrects: false,
+            rebirth: None,
+            mana_percent: 0,
+            swaps_hp_mp: false,
+            drains_percent: 0,
+            resets: None,
+            leap: None,
+            hides: false,
+            reveals: false,
+            flight_time: 0,
+            upkeep: None,
+            protects: None,
+            penalty: None,
+            changes: Vec::new(),
+            effects: Vec::new(),
         }
     }
 
@@ -464,6 +669,39 @@ impl SkillTemplate {
         let id = num(b"effectid");
         if id > 0 {
             self.conflicts.push((id as u32, num(b"basiclvl").clamp(0, u16::MAX as i32) as u16));
+        }
+        self.effects.push(String::from_utf8_lossy(tag).into_owned());
+        self.ailments |= ailment(tag);
+        let small = |key: &[u8]| num(key).clamp(0, u8::MAX as i32) as u8;
+        let placed = |what| Some(Placed { what, npc: num(b"npc_id").max(0) as u32, secs: num(b"time").max(0) as u32 });
+        let cleanse = |what| Cleanse { what, ailments: 0, level: small(b"dispel_level"), power: num(b"power").saturating_add(num(b"dpower").saturating_mul(level)).max(0) as u32, count: amount };
+        match tag {
+            b"carvesignet" => self.carves = attr(e, b"signet").map(|kind| Carve { kind, adds: small(b"signet_increment").max(1), up_to: small(b"signet_cap") }),
+            b"signetburst" => self.bursts = attr(e, b"signet").map(|kind| (kind, small(b"signetlvl"))),
+            b"summontrap" => self.places = placed(PlacedKind::Trap),
+            b"summonservant" => self.places = placed(PlacedKind::Servant),
+            b"summontotem" => self.places = placed(PlacedKind::Totem),
+            b"summonskillarea" => self.places = placed(PlacedKind::Area),
+            b"dispeldebuff" => self.cleanses.push(cleanse(Dispel::Debuff)),
+            b"dispeldebuffphysical" => self.cleanses.push(cleanse(Dispel::Physical)),
+            b"dispeldebuffmental" => self.cleanses.push(cleanse(Dispel::Mental)),
+            // (its `<effecttype>`s follow)
+            b"dispel" if attr(e, b"dispeltype").as_deref() == Some("EFFECTTYPE") => {
+                self.cleanses.push(Cleanse { what: Dispel::Other, ailments: 0, level: small(b"dispel_level"), power: num(b"power").max(0) as u32, count: num(b"count").max(0) as u32 })
+            }
+            b"resurrect" | b"resurrectpos" => self.resurrects = true,
+            b"rebirth" => self.rebirth = Some(num(b"resurrect_percent").max(0) as u32),
+            b"mphealinstant" | b"procmphealinstant" if percent => self.mana_percent += amount,
+            b"mpheal" if percent => self.mana_percent += amount * (num(b"duration2").max(0) / num(b"checktime").max(1)) as u32,
+            b"switchhpmp" => self.swaps_hp_mp = true,
+            b"healinstant" if percent && value < 0 => self.drains_percent = value.unsigned_abs(),
+            b"skillcooltimereset" => self.resets = Some((num(b"first_cd").clamp(0, u16::MAX as i32) as u16, num(b"last_cd").clamp(0, u16::MAX as i32) as u16)),
+            b"randommoveloc" => self.leap = Some(Leap { back: num(b"direction") == 1, distance: num(b"distance") as f32 }),
+            b"hide" => self.hides = true,
+            b"search" => self.reveals = true,
+            b"fphealinstant" | b"fpheal" => self.flight_time += amount,
+            b"protect" => self.protects = Some(num(b"radius") as f32),
+            _ => {}
         }
         self.shared_damage |= is(b"shared");
         self.controls |= CONTROLS.contains(&tag);
@@ -549,7 +787,9 @@ impl SkillTemplate {
 
     pub fn is_offensive(&self) -> bool {
         // (SUMMONHOMING: Wind/Cyclone Servant, servants the server runs that go for the target)
-        self.target_relation == "ENEMY" && self.first_target == "TARGET" && matches!(self.sub_type.as_str(), "ATTACK" | "DEBUFF" | "SUMMONHOMING")
+        // (NONE: Aether's Hold, Magic Fist, Aegis Breaker, … do damage all the same)
+        let strikes = self.sub_type == "NONE" && self.hit != HitKind::None;
+        self.target_relation == "ENEMY" && self.first_target == "TARGET" && (strikes || matches!(self.sub_type.as_str(), "ATTACK" | "DEBUFF" | "SUMMONHOMING"))
     }
 
     /// Only holds an enemy (sleep, root) and does no damage: wasted on the one being fought, since
@@ -692,7 +932,15 @@ impl SkillTemplate {
     }
 
     pub fn is_self_buff(&self) -> bool {
-        self.sub_type == "BUFF" && matches!(self.first_target.as_str(), "ME" | "TARGETORME")
+        // (Empyrean Blessing has no subtype; Spend Success and Nature's Favor are called heals)
+        let by_stats = matches!(self.sub_type.as_str(), "NONE" | "HEAL") && self.first_target == "ME" && self.target_relation != "ENEMY" && !self.changes.is_empty() && !self.heals();
+        (self.sub_type == "BUFF" || by_stats) && matches!(self.first_target.as_str(), "ME" | "TARGETORME")
+    }
+
+    /// A toggle that doesn't show as an effect (`tslot="NOSHOW"`), mantras aside: only one or two of these are on at
+    /// once, by class (`EffectController.addEffect`).
+    pub fn takes_toggle_slot(&self) -> bool {
+        self.activation == Activation::Toggle && self.slot == "NOSHOW" && self.sub_type != "CHANT"
     }
 
     /// Key of the cooldown timer this skill uses.
@@ -766,11 +1014,64 @@ pub enum Mastery {
     Shield,
 }
 
+/// `skills/skill_charge.xml`: a charged skill is cast, held, and let go (CM_USE_CHARGE_SKILL): the longer, the later
+/// the step that goes off (`CreatureController.useChargeSkill`). Times are at a cast speed of 1.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Charge {
+    /// Not let go before this.
+    pub min_ms: u32,
+    /// How long each step takes, and the skill that goes off in it. The last one does from the end of the one
+    /// before on.
+    pub steps: Vec<(u32, u16)>,
+}
+
+#[derive(Debug, Default)]
+pub struct ChargeData {
+    charges: HashMap<u32, Charge>,
+}
+
+impl ChargeData {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = read(path)?;
+        let mut reader = Reader::from_str(&text);
+        let mut data = ChargeData::default();
+        let mut id = 0;
+        loop {
+            let ev = reader.read_event().map_err(|e| DataError::Xml { path: path.into(), message: e.to_string() })?;
+            match ev {
+                Event::Start(e) | Event::Empty(e) => {
+                    let num = |key: &[u8]| attr(&e, key).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+                    match e.name().as_ref() {
+                        b"charge" => {
+                            id = num(b"id");
+                            data.charges.insert(id, Charge { min_ms: num(b"min_time"), steps: Vec::new() });
+                        }
+                        b"skill" => {
+                            if let Some(c) = data.charges.get_mut(&id) {
+                                c.steps.push((num(b"time"), num(b"id") as u16));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Event::Eof => return Ok(data),
+                _ => {}
+            }
+        }
+    }
+
+    /// The charge of a skill (`SkillTemplate::charge`).
+    pub fn of(&self, t: &SkillTemplate) -> Option<&Charge> {
+        self.charges.get(&t.charge?)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SkillData {
     skills: HashMap<u16, SkillTemplate>,
     /// Skill ids per `group`.
     groups: HashMap<String, Vec<u16>>,
+    charges: ChargeData,
 }
 
 const SUPPORTED_START_CONDITIONS: &[&[u8]] = &[b"chain", b"weapon", b"mp", b"hp", b"dp", b"lefthandweapon"];
@@ -786,6 +1087,8 @@ impl SkillData {
         let mut any_status = false;
         // it does damage over time
         let mut dot = false;
+        // within an `<effecttype>`
+        let mut in_type = false;
         loop {
             let ev = reader.read_event().map_err(|e| DataError::Xml { path: path.into(), message: e.to_string() })?;
             let is_start = matches!(ev, Event::Start(_));
@@ -810,6 +1113,22 @@ impl SkillData {
                         s.sub_type = attr(&e, b"skillsubtype").unwrap_or_default();
                         s.mantra = Mantra::from_group(&s.group).filter(|_| s.activation == Activation::Toggle);
                         s.slot = attr(&e, b"tslot").unwrap_or_default();
+                        s.stack = attr(&e, b"stack").unwrap_or_default();
+                        s.penalty = attr(&e, b"penalty_skill_id").and_then(|v| v.parse().ok());
+                        s.dispelled_by = (
+                            match attr(&e, b"dispel_category").as_deref() {
+                                None | Some("NONE" | "NEVER") => Dispel::Never,
+                                Some("BUFF") => Dispel::Buff,
+                                Some("ALL") => Dispel::All,
+                                Some("DEBUFF") => Dispel::Debuff,
+                                Some("DEBUFF_PHYSICAL") => Dispel::Physical,
+                                Some("DEBUFF_MENTAL") => Dispel::Mental,
+                                Some("STUN") => Dispel::Stun,
+                                Some(_) => Dispel::Other,
+                            },
+                            attr(&e, b"req_dispel_level").and_then(|v| v.parse().ok()).unwrap_or(0),
+                            attr(&e, b"req_dispel_count").and_then(|v| v.parse().ok()).unwrap_or(0),
+                        );
                         s.physical = attr(&e, b"skilltype").as_deref() == Some("PHYSICAL");
                         s.magical = attr(&e, b"skilltype").as_deref() == Some("MAGICAL");
                         dot = false;
@@ -850,6 +1169,7 @@ impl SkillData {
                                 let stat = attr(&e, b"stat").unwrap_or_default();
                                 let value = attr(&e, b"value").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
                                 let up = value > 0;
+                                s.changes.push((stat.clone(), value, attr(&e, b"func").as_deref() == Some("PERCENT")));
                                 if matches!(s.mastery, Some(Mastery::Weapon(_))) && attr(&e, b"func").as_deref() == Some("PERCENT") {
                                     s.mastery_bonus = (value as f32, stat == "MAGICAL_ATTACK");
                                 }
@@ -867,13 +1187,18 @@ impl SkillData {
                             _ => {}
                         }
                     }
+                    if tag == b"periodicactions" {
+                        s.upkeep = Some(Upkeep { every_ms: attr(&e, b"checktime").and_then(|v| v.parse().ok()).unwrap_or(0), ..Default::default() });
+                    }
                     match tag.as_slice() {
-                        b"startconditions" | b"useconditions" | b"endconditions" | b"effects" | b"actions" if is_start => section = tag.clone(),
+                        b"startconditions" | b"useconditions" | b"endconditions" | b"effects" | b"actions" | b"periodicactions" if is_start => section = tag.clone(),
+                        b"effecttype" if section == b"effects" => in_type = is_start,
                         b"properties" => {
                             s.first_target = attr(&e, b"first_target").unwrap_or_default();
                             s.target_relation = attr(&e, b"target_relation").unwrap_or_default();
                             s.range = attr(&e, b"first_target_range").and_then(|v| v.parse().ok());
                             s.add_weapon_range = attr(&e, b"awr").as_deref() == Some("true");
+                            s.max_targets = attr(&e, b"target_maxcount").and_then(|v| v.parse().ok()).unwrap_or(0);
                             s.area = attr(&e, b"target_type").as_deref() == Some("AREA");
                             let metres = |key: &[u8]| attr(&e, key).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
                             s.shape = s.area.then(|| AreaShape {
@@ -904,9 +1229,21 @@ impl SkillData {
                                         category: attr(&e, b"category").unwrap_or_default(),
                                         precategory: attr(&e, b"precategory"),
                                         time_ms: attr(&e, b"time").and_then(|v| v.parse().ok()).unwrap_or(0),
+                                        repeats: attr(&e, b"selfcount").and_then(|v| v.parse().ok()).unwrap_or(1),
+                                        after: attr(&e, b"precount").and_then(|v| v.parse().ok()).unwrap_or(1),
                                     })
                                 }
                                 b"lefthandweapon" => s.off_hand = attr(&e, b"type").map(|t| if t == "SHIELD" { OffHandNeed::Shield } else { OffHandNeed::Dual }),
+                                b"skillcharge" => s.charge = attr(&e, b"value").and_then(|v| v.parse().ok()),
+                                b"combatcheck" => s.needs.push(Need::Calm),
+                                b"targetflying" => s.needs.push(if attr(&e, b"restriction").as_deref() == Some("GROUND") { Need::TargetOnGround } else { Need::TargetFlying }),
+                                b"selfflying" => s.needs.push(if attr(&e, b"restriction").as_deref() == Some("GROUND") { Need::OnGround } else { Need::Flying }),
+                                b"form" => s.needs.push(Need::Form),
+                                b"target" => match attr(&e, b"value").as_deref() {
+                                    Some("PC") => s.needs.push(Need::Player),
+                                    Some("NPC") => s.needs.push(Need::Monster),
+                                    _ => {}
+                                },
                                 b"weapon" => s.weapons = attr(&e, b"weapon").map(|w| w.split_whitespace().map(str::to_string).collect()),
                                 // what the skill needs to start (DP skills: `<dp value="2000"/>`,
                                 // the server refuses them silently below it); costs come from the
@@ -924,6 +1261,15 @@ impl SkillData {
                             }
                             if !SUPPORTED_START_CONDITIONS.contains(&tag.as_slice()) && s.unsupported_condition.is_none() {
                                 s.unsupported_condition = Some(String::from_utf8_lossy(&tag).into_owned());
+                            }
+                        }
+                        b"mpuse" | b"hpuse" if section == b"periodicactions" => {
+                            let cost = attr(&e, b"value").and_then(|v| v.parse().ok()).unwrap_or(0);
+                            let up = s.upkeep.get_or_insert_default();
+                            if tag == b"mpuse" {
+                                up.mp += cost;
+                            } else {
+                                up.hp += cost;
                             }
                         }
                         b"wpnmastery" if section == b"effects" => s.mastery = attr(&e, b"weapon").map(Mastery::Weapon),
@@ -966,14 +1312,20 @@ impl SkillData {
                         _ => {}
                     }
                 }
+                Event::Text(text) if in_type => {
+                    if let Some(c) = cur.as_mut().and_then(|s| s.cleanses.last_mut()).filter(|c| c.what == Dispel::Other) {
+                        c.ailments |= ailment(text.as_ref().trim_ascii());
+                    }
+                }
                 Event::End(e) => match e.name().as_ref() {
+                    b"effecttype" => in_type = false,
                     b"skill_template" => {
                         if let Some(mut s) = cur.take() {
                             s.finish(dot);
                             data.skills.insert(s.id, s);
                         }
                     }
-                    b"startconditions" | b"useconditions" | b"endconditions" | b"effects" | b"actions" => section.clear(),
+                    b"startconditions" | b"useconditions" | b"endconditions" | b"effects" | b"actions" | b"periodicactions" => section.clear(),
                     _ => {}
                 },
                 Event::Eof => break,
@@ -994,6 +1346,15 @@ impl SkillData {
             ids.sort_unstable();
         }
         Ok(data)
+    }
+
+    pub fn with_charges(self, charges: ChargeData) -> Self {
+        Self { charges, ..self }
+    }
+
+    /// The steps of a charged skill.
+    pub fn charge(&self, t: &SkillTemplate) -> Option<&Charge> {
+        self.charges.of(t)
     }
 
     /// The skills of a group (`SkillData.getSkillTemplatesByGroup`).

@@ -68,18 +68,29 @@ impl Crowd {
     /// target).
     pub fn in_area(&self, shape: &AreaShape) -> usize {
         let centre = if shape.centre == Centre::Caster { self.me } else { self.target };
-        let hit = |p: &Position| if shape.dist > 0.0 { self.in_front(shape, p) } else { flat(p, &centre) <= shape.radius + AREA_MARGIN };
+        let hit = |p: &Position| if shape.dist > 0.0 { self.in_front(shape, p, AREA_MARGIN) } else { flat(p, &centre) <= shape.radius + AREA_MARGIN };
         self.unpulled.iter().filter(|p| hit(p) && (p.z - centre.z).abs() <= shape.altitude + AREA_MARGIN).count()
     }
 
+    /// How many of those on us, the target among them, a cone or lane from us towards the target hits.
+    pub fn hits_in_front(&self, shape: &AreaShape) -> usize {
+        let fighting = self.on_us.iter().map(|f| f.at).chain([self.target]);
+        fighting.filter(|p| self.in_front(shape, p, 0.0) && (p.z - self.me.z).abs() <= shape.altitude).count()
+    }
+
+    /// How many not in the fight stand within `radius` of a place on the ground, or nearly.
+    pub fn near(&self, at: &Position, radius: f32, altitude: f32) -> usize {
+        self.unpulled.iter().filter(|p| flat(p, at) <= radius + AREA_MARGIN && (p.z - at.z).abs() <= altitude + AREA_MARGIN).count()
+    }
+
     /// Whether `p` is in a cone or lane from us towards the target (`back`: away from it), or within
-    /// `AREA_MARGIN` of it.
-    fn in_front(&self, shape: &AreaShape, p: &Position) -> bool {
+    /// `margin` of it.
+    fn in_front(&self, shape: &AreaShape, p: &Position, margin: f32) -> bool {
         let (dx, dy) = (self.target.x - self.me.x, self.target.y - self.me.y);
         let way = dx.hypot(dy);
         let (x, y) = (p.x - self.me.x, p.y - self.me.y);
         let far = x.hypot(y);
-        let length = shape.dist + AREA_MARGIN;
+        let length = shape.dist + margin;
         // (on top of the target: no telling where we look)
         if far > length || way < 0.1 {
             return far <= length;
@@ -87,11 +98,11 @@ impl Crowd {
         let side = if shape.back { -1.0 } else { 1.0 };
         let (along, across) = (side * (x * dx + y * dy) / way, (x * dy - y * dx).abs() / way);
         if shape.angle <= 0.0 {
-            return along >= -AREA_MARGIN && across <= shape.radius / 2.0 + AREA_MARGIN;
+            return along >= -margin && across <= shape.radius / 2.0 + margin;
         }
         // how far past the edge of the cone
         let past = across.atan2(along) - (shape.angle / 2.0).to_radians();
-        past <= 0.0 || (if past < std::f32::consts::FRAC_PI_2 { far * past.sin() } else { far }) <= AREA_MARGIN
+        past <= 0.0 || (if past < std::f32::consts::FRAC_PI_2 { far * past.sin() } else { far }) <= margin
     }
 
     /// How many the target would run into, feared.
@@ -199,6 +210,25 @@ mod tests {
         assert!(brings(&all_round, -10.0, 0.0) && brings(&all_round, 0.0, 10.0));
         let lane = AreaShape { dist: 20.0, angle: 0.0, radius: 4.0, ..shape(Centre::Target) };
         assert!(brings(&lane, 18.0, 3.5) && !brings(&lane, 18.0, 4.5) && !brings(&lane, -5.0, 0.0), "4 m wide in all");
+    }
+
+    /// Who is hit for certain: no margin, and nobody who isn't in the fight.
+    #[test]
+    fn whom_a_cone_hits() {
+        let cone = AreaShape { dist: 15.0, angle: 120.0, ..shape(Centre::Caster) };
+        let mut c = crowd(&[(5.0, 0.0)]);
+        assert_eq!(c.hits_in_front(&cone), 1, "the target");
+        c.on_us = [(5.0, 8.0), (-3.0, 0.0), (5.0, 9.5), (14.0, 1.0)].iter().map(|&(x, y)| Foe { id: 1, at: at(x, y), dying: false }).collect();
+        assert_eq!(c.hits_in_front(&cone), 3, "58° aside, not 62°, nor behind us");
+        c.target = at(16.0, 0.0);
+        assert_eq!(c.hits_in_front(&cone), 2, "too far");
+    }
+
+    #[test]
+    fn who_stands_near_a_place() {
+        let c = crowd(&[(20.0, 0.0), (20.0, 6.9), (20.0, 7.1)]);
+        assert_eq!(c.near(&at(20.0, 0.0), 5.0, 4.0), 2);
+        assert_eq!(c.near(&Position { z: 7.0, ..at(20.0, 0.0) }, 5.0, 4.0), 0, "on a ledge");
     }
 
     #[test]

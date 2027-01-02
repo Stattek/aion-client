@@ -14,7 +14,30 @@ use aion_data::skills::{cant_act, Attack, Centre};
 use aion_data::{weapon_key, Activation, BodyType, Counter, GameData, Mantra, OffHandNeed, SkillTemplate, Spirit};
 use tracing::debug;
 
+use aion_proto::game::types::Position;
+
 use crate::world::DISEASE;
+pub use areas::Mark;
+pub use charge::{hits, let_go, Charging, Grip, LetGo};
+pub use getaway::{Means, Way, ROOTED, SNARED};
+pub use kinds::{kind, Kind};
+pub use rescue::{Ailment, Body, Heir, Plight, Purse, Relief, Sufferer, Ward};
+pub use servants::{SpiritAround, BURN_REACH, PIQUE_REACH};
+pub use stealth::{hide_of, Hide};
+pub use toggles::Moment;
+
+// each kind's own rules (TODO 85)
+mod areas;
+mod charge;
+mod getaway;
+mod kinds;
+mod mana;
+mod purpose;
+mod rescue;
+mod servants;
+mod stealth;
+mod toggles;
+mod traps;
 
 /// Starting weapon group per class (`player_initial_data.xml`); specializations inherit it.
 /// The static name of a weapon item group.
@@ -115,6 +138,8 @@ pub enum SkillUse {
     Attack,
     /// A spirit command, or a heal or buff for the spirit (Spiritmasters).
     Spirit,
+    /// One with its own rules.
+    Special(Kind),
 }
 
 /// Whether a buff should go out now. `left`: how long it still runs on its target (`None`: not on,
@@ -136,7 +161,7 @@ fn buff_due(t: &SkillTemplate, left: Option<Duration>, since: Option<Duration>, 
 }
 
 /// What a chosen skill is aimed at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SkillTarget {
     Me,
     Enemy,
@@ -144,6 +169,10 @@ pub enum SkillTarget {
     Friend,
     /// Our summon (`first_target="MYPET"`: a spirit's heal or buff).
     Pet,
+    /// A certain player: dead to be brought back, a member to protect or cleanse. Selected first like `Other`.
+    Player(u32),
+    /// A place on the ground (`first_target="POINT"`): CM_CASTSPELL goes at it.
+    Place(Position),
     /// Another monster on us (its object id, from `Context::others`): put to sleep or rooted while
     /// we finish the target. The server casts at the selected target: select it first, and the
     /// enemy again once the cast is out.
@@ -362,6 +391,11 @@ fn is_word_of_life(t: &SkillTemplate) -> bool {
     is_group_word(t) && t.is_self_heal() && t.guard.shield.is_none()
 }
 
+/// Heals for players only (`<target value="PC">`: Sympathetic Heal, Ripple of Purification), and that is all we heal.
+fn for_players(t: &SkillTemplate) -> bool {
+    t.is_friend_heal() || (t.is_self_heal() && t.target_relation == "MYPARTY")
+}
+
 /// Protective Ward: a Chanter's short shield for itself.
 fn is_ward(t: &SkillTemplate) -> bool {
     is_chanter_skill(t) && is_own_shield(t)
@@ -450,6 +484,41 @@ pub struct Context<'a> {
     pub keep_for_heals: bool,
     /// Who stands around the fight: fears and area skills go by it. `None`: they go out like any other attack.
     pub crowd: Option<&'a Crowd>,
+    pub scene: Scene<'a>,
+}
+
+/// More of the situation: what the kinds of skills that came with TODO 85 go by.
+#[derive(Debug, Clone, Copy)]
+pub struct Scene<'a> {
+    pub mp_percent: u32,
+    /// The most HP we can have (0: not known).
+    pub max_hp: u32,
+    /// The target's HP percent.
+    pub target_hp: u32,
+    /// The skills in effect on the target, runes among them.
+    pub target_effects: &'a [u16],
+    /// The target is an enemy player.
+    pub pvp: bool,
+    pub flying: bool,
+    /// Flight time left, percent.
+    pub flight_percent: u32,
+    /// In a group or alliance, near or not.
+    pub in_party: bool,
+    /// Our level (0: not known).
+    pub level: u8,
+    /// The living monsters in this fight (on us or the group, the target among them), wherever they are, and
+    /// enemy players who fight us.
+    pub foes: &'a [Other],
+    /// When we last fought or were hit (`None`: not since we came in).
+    pub since_fight: Option<Duration>,
+    /// Our toggles that are on (`World.toggles`).
+    pub toggles: &'a [u16],
+}
+
+impl Default for Scene<'_> {
+    fn default() -> Self {
+        Scene { mp_percent: 100, max_hp: 0, target_hp: 100, target_effects: &[], pvp: false, flying: false, flight_percent: 100, in_party: false, level: 0, foes: &[], since_fight: None, toggles: &[] }
+    }
 }
 
 /// Whether an attack brings nobody along who isn't in the fight yet: an area skill hits nobody else, and one
@@ -477,6 +546,15 @@ const SPIRIT_WAIT: Duration = Duration::from_secs(5);
 /// … and after so many in a row it is out of reach.
 const SPIRIT_REFUSALS: u32 = 3;
 
+/// The chain as the server counts it (`ChainSkills`).
+#[derive(Debug, Clone)]
+struct LastChain {
+    category: String,
+    /// How often in a row.
+    times: u32,
+    at: Instant,
+}
+
 #[derive(Debug)]
 struct Pending {
     skill_id: u16,
@@ -486,6 +564,8 @@ struct Pending {
     hold: Option<(u32, u32, u32)>,
     /// At our spirit.
     pet: bool,
+    /// A charged skill: `cast_ms` is how long we mean to hold it.
+    charge: Option<charge::Hold>,
 }
 
 /// A monster we put to sleep or rooted.
@@ -514,13 +594,15 @@ pub struct SkillBook {
     learned: Vec<(u16, u8)>,
     /// The usable active ones with the current weapon.
     known: Vec<(u16, u8)>,
+    /// Those of a `Kind` that has its own rules: never in `known`.
+    special: Vec<(u16, u8)>,
     cooldown_until: HashMap<u32, Instant>,
     disabled_until: HashMap<u16, Instant>,
     next_skill_at: Instant,
     /// The server refused a skill for our abnormal state: until then only what works in it (`ABNORMAL_WAIT`).
     unable_until: Instant,
     pending: Option<Pending>,
-    last_chain: Option<(String, Instant)>,
+    last_chain: Option<LastChain>,
     last_buff: HashMap<u16, Instant>,
     /// Consecutive unanswered casts per skill.
     failures: HashMap<u16, u32>,
@@ -552,10 +634,11 @@ impl SkillBook {
             data,
             body: BodyType::new(asmodian, female),
             weapon_group,
-            weapon_key: weapon_key(weapon_group),
+            weapon_key: weapon_key(weapon_group, false),
             off_hand: OffHand::Empty,
             learned: Vec::new(),
             known: Vec::new(),
+            special: Vec::new(),
             cooldown_until: HashMap::new(),
             disabled_until: HashMap::new(),
             next_skill_at: Instant::now(),
@@ -656,9 +739,10 @@ impl SkillBook {
         // (`<target value="PC">` of Word of Instigation, Elemental Screen and Block Curtain: always met by a
         // skill that starts from us, `TargetCondition`)
         // (`<target value="NPC">` of Boon of Peace and Stability: always met by an area skill)
-        let condition_ok = t.unsupported_condition.as_deref().is_none_or(|c| c == "target" && (is_group_word(t) || (t.shed && t.area)));
+        let condition_ok = t.unsupported_condition.as_deref().is_none_or(|c| c == "target" && (is_group_word(t) || (t.shed && t.area) || for_players(t)));
         t.activation == Activation::Active
             && condition_ok
+            && kinds::kind(t).is_none()
             && t.weapons.as_ref().is_none_or(|w| w.iter().any(|g| g == self.weapon_group))
             && t.off_hand.is_none_or(|need| self.off_hand_ok(need))
             && (t.is_offensive() || t.is_fear_shriek() || t.is_self_heal() || t.is_self_buff() || t.is_friend_heal() || t.is_mana_song() || t.is_spirit_command() || t.is_pet_heal() || t.is_pet_buff() || t.taunt || t.shed)
@@ -680,6 +764,9 @@ impl SkillBook {
     /// What we would cast a skill for with the weapon in hand, if anything.
     pub fn would_use(&self, t: &SkillTemplate) -> Option<SkillUse> {
         // (taunts and the like only work in a party: no stigma slot for them)
+        if let Some(kind) = kinds::kind(t).filter(|_| self.special_usable(t)) {
+            return Some(SkillUse::Special(kind));
+        }
         if !self.usable(t) || t.taunt || t.shed {
             return None;
         }
@@ -700,6 +787,7 @@ impl SkillBook {
     pub fn forget(&mut self, skill_id: u16) {
         self.learned.retain(|&(id, _)| id != skill_id);
         self.known.retain(|&(id, _)| id != skill_id);
+        self.special.retain(|&(id, _)| id != skill_id);
         if self.pending.as_ref().is_some_and(|p| p.skill_id == skill_id) {
             self.pending = None;
         }
@@ -718,7 +806,7 @@ impl SkillBook {
         }
         debug!(from = self.weapon_group, to = g, "weapon group");
         self.weapon_group = g;
-        self.weapon_key = weapon_key(g);
+        self.weapon_key = weapon_key(g, self.off_hand == OffHand::Weapon);
         self.refresh_known();
     }
 
@@ -727,26 +815,31 @@ impl SkillBook {
         if off != self.off_hand {
             debug!(from = ?self.off_hand, to = ?off, "off-hand");
             self.off_hand = off;
+            self.weapon_key = weapon_key(self.weapon_group, off == OffHand::Weapon);
             self.refresh_known();
         }
     }
 
     fn refresh_known(&mut self) {
-        let learned = std::mem::take(&mut self.learned);
-        let usable: Vec<(u16, u8)> = learned.iter().copied().filter(|&(id, _)| self.data.skills.get(id).is_some_and(|t| self.usable(t))).collect();
+        self.known = self.highest(|t| self.usable(t));
+        self.special = self.highest(|t| self.special_usable(t));
+    }
+
+    /// The learned skills that are `usable`, each in its highest rank.
+    fn highest(&self, usable: impl Fn(&SkillTemplate) -> bool) -> Vec<(u16, u8)> {
+        let usable: Vec<(u16, u8)> = self.learned.iter().copied().filter(|&(id, _)| self.data.skills.get(id).is_some_and(&usable)).collect();
         // only the highest rank of each skill (same name and group: Healing Light I-VI), the one
         // the retail client casts. With every rank known they tie everywhere: heals took rank I
         // (110 HP for a level-40 Chanter, 2026-11-27) and buffs went out once per rank.
         let rank = |id: u16| self.data.skills.get(id).map(|t| (t.name.as_str(), t.group.as_str(), t.level));
-        self.known = usable
+        usable
             .iter()
             .copied()
             .filter(|&(id, _)| {
                 let Some((name, group, level)) = rank(id) else { return true };
                 !usable.iter().any(|&(other, _)| other != id && rank(other).is_some_and(|(n, g, l)| n == name && g == group && (l, other) > (level, id)))
             })
-            .collect();
-        self.learned = learned;
+            .collect()
     }
 
     /// Applies SM_SKILL_LIST (full list or additions).
@@ -768,6 +861,28 @@ impl SkillBook {
 
     pub fn known(&self) -> impl Iterator<Item = &SkillTemplate> {
         self.known.iter().filter_map(|&(id, _)| self.data.skills.get(id))
+    }
+
+    /// The skills of the kinds with their own rules (`kinds::kind`), each in its highest rank.
+    pub fn special(&self) -> impl Iterator<Item = &SkillTemplate> {
+        self.special.iter().filter_map(|&(id, _)| self.data.skills.get(id))
+    }
+
+    /// Whether a skill, known or special, could go out at once: nothing under way, off cooldown, in its chain, in the
+    /// mech if it takes one, paid for, and allowed with what is on us. (No distance, no target, no `Need`.)
+    pub fn can_cast(&self, t: &SkillTemplate, ctx: &Context) -> bool {
+        let now = Instant::now();
+        !self.busy()
+            && now >= self.unable_until
+            && now >= self.quiet_until
+            && self.ready(t, now)
+            && self.mech_ok(t)
+            && self.chain_ok(t, now)
+            && self.counter_ok(t, now)
+            && t.works_in(ctx.abnormals)
+            && t.mp_cost <= ctx.mp
+            && t.dp_cost <= ctx.dp
+            && has_items(t, ctx.inventory)
     }
 
     /// Casting or still inside the previous skill's animation.
@@ -817,7 +932,7 @@ impl SkillBook {
     }
 
     fn ready(&self, t: &SkillTemplate, now: Instant) -> bool {
-        self.cooldown_until.get(&t.cooldown_key()).is_none_or(|&u| now >= u)
+        (self.cooldown_until.get(&t.cooldown_key()).is_none_or(|&u| now >= u) || self.repeats(t, now))
             && self.disabled_until.get(&t.id).is_none_or(|&u| now >= u)
     }
 
@@ -832,16 +947,34 @@ impl SkillBook {
         self.data.skills.get(skill_id).map(|t| t.cast_ms)
     }
 
-    fn chain_ok(&self, t: &SkillTemplate, now: Instant) -> bool {
+    /// The chain skill we cast last, if `t` can still follow it up: how long ago is within its window.
+    fn chain_before(&self, t: &SkillTemplate, now: Instant) -> Option<&LastChain> {
+        let c = t.chain.as_ref()?;
         // (the server gives 1.5 s more than the data says, and 3 s where it says nothing,
         // `ChainCondition.getActivationWindow`; less some for the way there)
-        let window = |ms: u32| if ms == 0 { 2500 } else { ms + 1000 };
-        match t.chain.as_ref().and_then(|c| c.precategory.as_ref().map(|p| (p, window(c.time_ms)))) {
-            None => true,
-            Some((pre, window)) => self
-                .last_chain
-                .as_ref()
-                .is_some_and(|(cat, at)| cat == pre && now.duration_since(*at) < Duration::from_millis(window as u64)),
+        let window = if c.time_ms == 0 { 2500 } else { c.time_ms + 1000 };
+        self.last_chain.as_ref().filter(|l| now.duration_since(l.at) < Duration::from_millis(window as u64))
+    }
+
+    /// Whether `t` can go off once more right after itself, its cooldown notwithstanding (`selfcount`: Rapidfire,
+    /// Steady Fire, …).
+    fn repeats(&self, t: &SkillTemplate, now: Instant) -> bool {
+        t.chain.as_ref().is_some_and(|c| c.repeats > 1 && self.chain_before(t, now).is_some_and(|l| l.category == c.category && l.times < c.repeats))
+    }
+
+    fn chain_ok(&self, t: &SkillTemplate, now: Instant) -> bool {
+        let Some(c) = t.chain.as_ref() else { return true };
+        let Some(pre) = c.precategory.as_ref() else { return true };
+        self.repeats(t, now) || self.chain_before(t, now).is_some_and(|l| l.category == *pre && l.times >= c.after)
+    }
+
+    /// Whether `t` only goes off now, as the next step of a chain or once more: 2 for a repeat (it costs no cooldown, and
+    /// the chain goes on after the last), 1 for a follow-up, 0 for neither.
+    fn follows_up(&self, t: &SkillTemplate, now: Instant) -> u8 {
+        if self.repeats(t, now) {
+            2
+        } else {
+            t.chain.as_ref().is_some_and(|c| c.precategory.is_some()) as u8
         }
     }
 
@@ -948,6 +1081,12 @@ impl SkillBook {
 
     /// Picks the next skill, or `None` to keep auto-attacking.
     pub fn choose(&self, ctx: &Context) -> Option<Choice> {
+        self.choose_with(ctx, |_| None)
+    }
+
+    /// The same, with `special` asked for a skill of a `Kind` after our heals and buffs and before the attacks, in a fight
+    /// or not. It is told whether the next step of a chain is ready among the attacks: that one is lost if it waits.
+    pub fn choose_with(&self, ctx: &Context, special: impl FnOnce(bool) -> Option<Choice>) -> Option<Choice> {
         if self.busy() {
             return None;
         }
@@ -1048,8 +1187,10 @@ impl SkillBook {
         let due = |t: &&&SkillTemplate| t.target_status == 0 && !self.buff_wasted(t, ctx.on_me) && buff_due(t, (ctx.buff_left)(t.id), self.since_buff(t.id, now), ctx.in_fight);
         // (a Chanter's Words by whom they reach; its shield, 10 s every 2 min, once something hits us, and then
         // before the rest)
-        let worth_it = |t: &SkillTemplate| (!is_group_word(t) || wants_word(t, &ctx.party, ctx.tough || several)) && (!is_ward(t) || ctx.hit_lately) && (!is_rage_spell(t) || (ctx.rage && !ctx.in_fight));
-        let buffs = candidates.iter().filter(|t| buff_turn && t.is_self_buff() && !self.saved(t) && worth_it(t));
+        // (the next step of a chain goes out now or never: no pause before it)
+        let turn = |t: &SkillTemplate| buff_turn || t.chain.as_ref().is_some_and(|c| c.precategory.is_some());
+        let worth_it = |t: &SkillTemplate| self.serves(t, ctx, &candidates) && (!is_group_word(t) || wants_word(t, &ctx.party, ctx.tough || several)) && (!is_ward(t) || ctx.hit_lately) && (!is_rage_spell(t) || (ctx.rage && !ctx.in_fight));
+        let buffs = candidates.iter().filter(|t| turn(t) && t.is_self_buff() && !self.saved(t) && worth_it(t));
         if let Some(t) = buffs.filter(due).min_by_key(|t| (!is_ward(t), several && !t.defensive)) {
             return Some(make(t, SkillTarget::Me, 0.0));
         }
@@ -1066,6 +1207,14 @@ impl SkillBook {
                 return Some(make(t, SkillTarget::Pet, 0.0));
             }
         }
+        let attack = self.attack_choice(ctx, &candidates, holding);
+        let follows = attack.as_ref().and_then(|c| self.data.skills.get(c.skill_id)).is_some_and(|t| self.follows_up(t, now) > 0);
+        special(follows).or(attack)
+    }
+
+    /// An attack at the target out of the `candidates`. `holding`: a monster we hold is near.
+    fn attack_choice(&self, ctx: &Context, candidates: &[&SkillTemplate], holding: bool) -> Option<Choice> {
+        let now = Instant::now();
         let dist = ctx.target_distance?;
         let in_range = |t: &SkillTemplate| dist <= skill_reach(t, ctx.attack_range);
         let allowed = |t: &SkillTemplate| match ctx.attacks {
@@ -1099,10 +1248,11 @@ impl SkillBook {
         // last: the server drops it without a word otherwise and we waited 3 s; 2026-12-22: Springing
         // Slice 324 of 421 times, Crashing Blow 211 of 315)
         let state_ok = |t: &SkillTemplate| t.target_status == 0 || t.target_status & ctx.target_abnormals != 0;
-        let offensive = candidates.iter().filter(|t| attack(t) && in_range(t) && state_ok(t) && allowed(t));
+        let offensive = candidates.iter().filter(|t| attack(t) && in_range(t) && state_ok(t) && allowed(t) && self.strikes_now(t, ctx, candidates));
         let short = |t: &SkillTemplate| !ctx.hit_lately || t.cast_ms <= SHORT_CAST_MS;
-        let best = offensive.max_by_key(|t| (wanted(t), t.target_status != 0 || t.chain.as_ref().is_some_and(|c| c.precategory.is_some()), short(t), t.cooldown, t.id))?;
-        Some(make(best, SkillTarget::Enemy, ctx.target_max_distance.unwrap_or(dist).max(dist)))
+        let best = offensive.max_by_key(|t| (wanted(t), self.follows_up(t, now).max((t.target_status != 0) as u8), short(t), t.cooldown, t.id))?;
+        let choice = self.choice_of(best, SkillTarget::Enemy, ctx.target_max_distance.unwrap_or(dist).max(dist));
+        Some(Choice { range: best.range.unwrap_or(ctx.attack_range), ..choice })
     }
 
     /// Whether a buff would be lost on someone with the skills `on` in effect, or take the place of
@@ -1277,7 +1427,7 @@ impl SkillBook {
         let (hit, _) = self.data.skill_hit_times(t, self.body, self.weapon_key, 1.0, distance).unwrap_or((0, 0));
         Choice {
             skill_id: t.id,
-            level: self.known.iter().find(|&&(id, _)| id == t.id).map(|&(_, l)| l).unwrap_or(1),
+            level: self.learned.iter().find(|&&(id, _)| id == t.id).map(|&(_, l)| l).unwrap_or(1),
             name: t.name.clone(),
             target,
             hit_time_ms: hit.min(u16::MAX as u32) as u16,
@@ -1298,9 +1448,17 @@ impl SkillBook {
         v
     }
 
+    /// Those of them that `dp` divine power is enough for (the Lava and Tempest Spirit take 2,000, every 30 min),
+    /// off cooldown.
+    pub fn spirits_now(&self, dp: u32) -> Vec<Spirit> {
+        let now = Instant::now();
+        let summons = || self.learned.iter().filter_map(|&(id, _)| self.data.skills.get(id));
+        self.spirits().into_iter().filter(|s| summons().any(|t| t.summon.is_some_and(|(_, o)| o == *s) && t.dp_cost <= dp && self.ready(t, now))).collect()
+    }
+
     /// The highest rank of `spirit`'s summon, when learned, ready and paid for (4.5 s cast: out of
     /// fights). Call [`Self::on_sent`] after sending it.
-    pub fn summon_choice(&self, spirit: Spirit, mp: u32) -> Option<Choice> {
+    pub fn summon_choice(&self, spirit: Spirit, mp: u32, dp: u32) -> Option<Choice> {
         if self.busy() {
             return None;
         }
@@ -1310,7 +1468,7 @@ impl SkillBook {
             .iter()
             .filter_map(|&(id, level)| self.data.skills.get(id).map(|t| (t, level)))
             .filter(|(t, _)| t.summon.is_some_and(|(_, s)| s == spirit))
-            .filter(|(t, _)| self.ready(t, now) && t.mp_cost <= mp)
+            .filter(|(t, _)| self.ready(t, now) && t.mp_cost <= mp && t.dp_cost <= dp)
             .max_by_key(|(t, _)| (t.level, t.id))?;
         Some(Choice { skill_id: t.id, level, name: t.name.clone(), target: SkillTarget::Me, hit_time_ms: 0, cast_ms: t.cast_ms, range: 0.0 })
     }
@@ -1425,13 +1583,13 @@ impl SkillBook {
             SkillTarget::Other(id) => self.data.skills.get(choice.skill_id).map(|t| (id, choice.hit_time_ms as u32, t.sleep_ms.max(t.root_ms))),
             _ => None,
         };
-        self.pending = Some(Pending { skill_id: choice.skill_id, sent: now, cast_ms: choice.cast_ms, hold, pet: choice.target == SkillTarget::Pet });
-        if matches!(choice.target, SkillTarget::Enemy | SkillTarget::Other(_)) {
+        self.pending = Some(Pending { skill_id: choice.skill_id, sent: now, cast_ms: choice.cast_ms, hold, pet: choice.target == SkillTarget::Pet, charge: charge::Hold::of(&self.data, choice) });
+        if matches!(choice.target, SkillTarget::Enemy | SkillTarget::Other(_) | SkillTarget::Place(_)) {
             self.buff_sent = None;
         }
         if let Some(t) = self.data.skills.get(choice.skill_id) {
             // (one for someone else says nothing about ours)
-            if (t.is_self_buff() || t.is_pet_buff()) && choice.target != SkillTarget::Friend {
+            if (t.is_self_buff() || t.is_pet_buff()) && !matches!(choice.target, SkillTarget::Friend | SkillTarget::Player(_)) {
                 self.last_buff.insert(t.id, now);
                 self.buff_sent = Some(now);
             }
@@ -1445,7 +1603,9 @@ impl SkillBook {
     pub fn on_result(&mut self, skill_id: u16, cooldown_100ms: u32, chain_success: bool) {
         let now = Instant::now();
         let mut next = now;
-        if let Some(p) = self.pending.take_if(|p| p.skill_id == skill_id) {
+        // (a charge is answered with the id of the step it was let go at)
+        if let Some(p) = self.pending.take_if(|p| p.answered_by(skill_id)) {
+            self.failures.remove(&p.skill_id);
             next = p.sent + SKILL_INTERVAL;
             if p.pet {
                 self.spirit_refusals = 0;
@@ -1460,17 +1620,30 @@ impl SkillBook {
             }
         }
         self.failures.remove(&skill_id);
-        let Some(t) = self.data.skills.get(skill_id) else { return };
-        let cd = if cooldown_100ms > 0 { cooldown_100ms } else { t.cooldown };
-        self.cooldown_until.insert(t.cooldown_key(), now + Duration::from_millis(cd as u64 * 100));
+        let data = self.data.clone();
+        let Some(t) = data.skills.get(skill_id) else { return };
+        // (`Skill.endCast`: once more in a chain starts no new cooldown)
+        let repeat = self.repeats(t, now);
+        if !repeat {
+            let cd = if cooldown_100ms > 0 { cooldown_100ms } else { t.cooldown };
+            self.cooldown_until.insert(t.cooldown_key(), now + Duration::from_millis(cd as u64 * 100));
+        }
         let last_hit = self.data.skill_hit_times(t, self.body, self.weapon_key, 1.0, 0.0).map(|(_, l)| l).unwrap_or(500);
         self.next_skill_at = next.max(now + Duration::from_millis(last_hit as u64 + 150));
         // like the server (`Skill.endCast`): what landed is the new chain, a skill without a
         // category ends the one before; a follow-up used it up either way
         if chain_success {
-            self.last_chain = t.chain.as_ref().map(|c| (c.category.clone(), now));
-        } else if t.chain.as_ref().is_some_and(|c| c.precategory.is_some()) {
+            self.last_chain = t.chain.as_ref().map(|c| {
+                // (`ChainCondition.validate`: a follow-up starts the count anew, and so does a repeating one that is through)
+                let anew = !repeat && (c.precategory.is_some() || c.repeats > 1);
+                let times = self.last_chain.take().filter(|l| l.category == c.category && !anew).map_or(0, |l| l.times);
+                LastChain { category: c.category.clone(), times: times + 1, at: now }
+            });
+        } else if !repeat && t.chain.as_ref().is_some_and(|c| c.precategory.is_some()) {
             self.last_chain = None;
+        }
+        if let Some((from, to)) = t.resets {
+            self.cooldown_until.retain(|key, _| !(from..=to).any(|id| *key == (0x1_0000 | id as u32)));
         }
     }
 
@@ -1528,6 +1701,8 @@ impl SkillBook {
     /// Own SM_SKILL_CANCEL (interrupted cast, e.g. by a hit): that skill waits a while, so a
     /// heal isn't restarted under every blow.
     pub fn on_cancel(&mut self, skill_id: u16) {
+        // (a charge let go out of reach: the step's id)
+        let skill_id = self.pending.as_ref().filter(|p| p.answered_by(skill_id)).map_or(skill_id, |p| p.skill_id);
         if self.broken_off.take_if(|id| *id == skill_id).is_some() {
             return;
         }
@@ -1652,6 +1827,7 @@ mod tests {
             rage: false,
             keep_for_heals: false,
             crowd: None,
+            scene: Scene::default(),
         };
         assert!(book.choose(&hurt(0)).is_some());
         assert!(book.choose(&hurt(DISEASE as u64)).is_none());
@@ -1727,6 +1903,7 @@ mod tests {
             rage: false,
             keep_for_heals: false,
             crowd: None,
+            scene: Scene::default(),
         };
         assert!(book.choose(&ctx(None)).is_none_or(|c| c.skill_id != 3643));
         assert_eq!(book.choose(&ctx(Some(100))).map(|c| c.skill_id), Some(3643));
@@ -1745,8 +1922,8 @@ mod tests {
         assert!(!book.spirit_out_of_reach());
         assert_eq!(book.choose(&ctx(Some(30))).map(|c| c.skill_id), Some(3630), "a new one");
         assert_eq!(book.spirits(), vec![Spirit::Earth, Spirit::Fire]);
-        assert_eq!(book.summon_choice(Spirit::Fire, 10_000).map(|c| c.skill_id), Some(3709));
-        assert!(book.summon_choice(Spirit::Water, 10_000).is_none());
+        assert_eq!(book.summon_choice(Spirit::Fire, 10_000, 0).map(|c| c.skill_id), Some(3709));
+        assert!(book.summon_choice(Spirit::Water, 10_000, 0).is_none());
     }
 
     /// A group member with `hp` of 2000 HP.
@@ -1863,7 +2040,41 @@ mod tests {
     }
 
     /// A fight at 10 m from the target, full HP, all the MP and nothing else going on.
-    fn fight<'a>(inventory: &'a HashMap<u32, (u32, u64)>, buff_left: &'a dyn Fn(u16) -> Option<Duration>, others: &'a [Other]) -> Context<'a> {
+    /// A skill book with every rank of the class's own skills (not of other classes) of these `names`.
+    pub(super) fn book(class: u32, weapon: &str, off: OffHand, names: &[&str]) -> Option<SkillBook> {
+        static DATA: std::sync::OnceLock<Option<Arc<GameData>>> = std::sync::OnceLock::new();
+        let load = || Some(Arc::new(GameData::load(std::path::Path::new(&std::env::var_os("AION_STATIC_DATA")?)).unwrap()));
+        let data = DATA.get_or_init(load).clone()?;
+        let prefixes: &[&str] = match class {
+            1 => &["FI_", "WA_"],
+            2 => &["KN_", "WA_"],
+            4 => &["AS_", "SC_"],
+            5 => &["RA_", "SC_"],
+            7 => &["WI_", "MA_"],
+            8 => &["EL_", "MA_"],
+            10 => &["PR_", "CL_"],
+            11 => &["CH_", "PR_", "CL_"],
+            13 => &["RI_", "EN_"],
+            14 => &["GU_", "EN_"],
+            _ => &["BA_", "AR_"],
+        };
+        let mine = |t: &SkillTemplate| prefixes.iter().any(|p| t.group.starts_with(p));
+        let bare = |name: &str| name.trim().trim_end_matches(['I', 'V', 'X']).trim().to_string();
+        // (what a charged skill turns into is never learned)
+        let steps: Vec<u16> = data.skills.iter().filter_map(|t| data.skills.charge(t)).flat_map(|c| c.steps.iter().map(|(_, id)| *id)).filter(|id| data.skills.get(*id).is_some_and(|t| t.activation != Activation::Charge)).collect();
+        let skills: Vec<(u16, u16)> = data.skills.iter().filter(|t| mine(t) && !steps.contains(&t.id) && names.iter().any(|n| t.name.trim() == *n || bare(&t.name) == *n)).map(|t| (t.id, t.level as u16)).collect();
+        for name in names {
+            assert!(skills.iter().any(|(id, _)| data.skills.get(*id).is_some_and(|t| t.name.trim() == *name || bare(&t.name) == *name)), "no {name}");
+        }
+        let mut b = SkillBook::new(data, class == 8, false, class);
+        b.set_weapon(weapon);
+        b.set_off_hand(off);
+        b.set_riding(class == 13);
+        b.learn(&skills);
+        Some(b)
+    }
+
+    pub(super) fn fight<'a>(inventory: &'a HashMap<u32, (u32, u64)>, buff_left: &'a dyn Fn(u16) -> Option<Duration>, others: &'a [Other]) -> Context<'a> {
         Context {
             hp_percent: 100,
             mp: 10_000,
@@ -1891,6 +2102,7 @@ mod tests {
             rage: false,
             keep_for_heals: false,
             crowd: None,
+            scene: Scene::default(),
         }
     }
 
@@ -1990,8 +2202,14 @@ mod tests {
     }
 
     /// Lets the next skill go out at once (no animation or answer to wait for).
-    fn answered(book: &mut SkillBook, id: u16) {
+    pub(super) fn answered(book: &mut SkillBook, id: u16) {
         book.on_result(id, 0, false);
+        book.next_skill_at = Instant::now();
+    }
+
+    /// The same, and it opens up the next step of its chain.
+    pub(super) fn landed(book: &mut SkillBook, id: u16) {
+        book.on_result(id, 0, true);
         book.next_skill_at = Instant::now();
     }
 

@@ -1741,3 +1741,35 @@ Bot behaviour still to build, in order.
     Open: a Templar with a greatsword or a Gladiator with daggers counts as under-geared from level 20, so it does gear quests first. An off-hand weapon we no longer want stays until something else goes there.
     Live checks: `equipping` lines settle within a minute of the start and don't alternate; no daggers on Gladiators who own a two-hander, no staff on Clerics; Shield Bash, Shield Counter and the two-pistol skills
     in `cast` lines, without refusals; `broker search` with `behind` finds greatswords, staves and shields.
+85. **The rest of each class's skills** (the user). Built, NOT live-tested. About a third of what each class learns never went out: skills around ourselves, toggles, resurrections, cleansing, charged skills,
+    servants, traps, leaps, hides. Each has a `Kind` now (`aion-client` `combat/kinds.rs`), its rules in `combat/<kind>.rs` and `bot/<kind>.rs`; what goes first is in `bot/special.rs`. The numbers
+    (HP, mana, how many foes) are estimates, to be set by a run.
+    1. **What was there, better** (`combat/purpose.rs`): animation times for two pistols and two weapons; chain steps that repeat (`selfcount`) or need the one before twice (`precount`); Assassins burst at
+       5 runes, at 3 when nothing adds more or the target is dying; Robust Blow before Rage; Ignite Aether with two of our effects on the target; buffs only when they serve (hurt, hit, flying, a
+       player, a tough one); divine power is saved for a skill of 4,000 that is nearly ready. The Lava and Tempest Spirit only with their 2,000. Attack stigmas count by damage, not all the same.
+    2. **Toggles**: Slaughter, for a Gladiator that tanks Defense Preparation; Breath of Nature and Sharpen Arrows; Stable Stance in fights; Kinetic Battery when hit, Kinetic Bulwark below 75 % HP or at a tough
+       one, Stability Thrusters in long fights (mana from 40 %, off at 25 %); Benevolence and Exultation in a party, Sacrificial Power and Impassion alone; Sprinting, Mobility Thrusters and Power
+       Sprint on long walks. One at a time (two for Rangers and Aethertechs, the mech counted), mantras apart.
+    3. **Mana and cooldowns**: Gain Mana and Spirit Absorption below 60 %, Recharge and Power Flux below 30 %; Exchange Vitality and Reverse Condition below 25 % HP; Reload and Autoload when Gunshot has over
+       5 s left.
+    4. **Around ourselves**, never with a bystander, a held monster or (outside PvP) a player in reach: Absorbing Fury, Pressure Wave, Roiling Hack, Seismic Billow, Severe Precision Cut, Whirling Advance, Chilling
+       Wave, Riplash on cooldown; Piercing Rupture, Earthquake Wave, Exhausting and Revival Wave, Punishing Wave, Winter Binding, Illusion Storm, Blinding Burst, Requiem for two or when hurt; Meteorite,
+       Tremor, Annihilation Barrage for three, Wrathful Wave for four; Howl and Battle Call only for a tank in a party.
+    5. **On the ground**: Flaming Meteor, Ice Sheet, Mounting Explosion where two will stand, or a tough one that stands still. Aether's Hold, Aether Flame, then Magic Fist.
+    6. **Traps** when the target is or soon will be within 5 m, two at most: Blazing, Poisoning, Sandstorm, Spike Bite, Skybound, then the rest. Nimble Fingers with two ready.
+    7. **The dead are raised** by Clerics, Chanters and Songweavers (Loci for two or more): nothing on us, nobody below 50 % HP; healers first, then tanks; one raiser each; a walk of 30 m at most. A dead bot
+       waits up to 60 s while somebody is on the way. Hand of Reincarnation on tank, healer, others; who has it rises once the monsters are gone.
+    8. **Cleansing**: disease, silence, sleep, root on someone who has to move, heavy damage over time; three casts at an effect, then it stays.
+    9. **Protecting**: Panoply below 60 % HP, Bodyguard for a healer, Prayer of Victory as a boss or siege fight begins, Noble Grace with two hurt. Acquittal and Brilliant Protection with three below 50 %.
+    10. **Charged skills** (empty CM 234): held to the step we want, let go at the second once hit, or when the target is dying or leaves. Kinetic Slam, Ravager Cannon, Steel Storm, Aether Recharge, Particle
+       Whip, Fiery Descant, Dragon Song, Harpist's Pod, Fiery Requiem; heals: Flash of Healing, Healing Splendor, Soothing Hymn.
+    11. **Servants and spirits**: Holy Servant and Noble Energy at what lives 8 s more, Healing Servant in big fights; Wrath Position, Wall of Protection, Preserve (shields us), Bodyguard, Absorb Wounds, Burn-to-Ashes, Pique;
+       Summoning Alacrity when the spirit dies in a fight.
+    12. **Getting away**: casters leap off melee below 60 % HP or rooted, all leap from players and out of areas they can't run from; only onto walkable ground that wakes nobody (`lands_well`). Charge only after one
+       that runs or shoots, or to flee (it was an ordinary buff: 2,500 casts each for Gladiators and Templars). Heal Wings and Fuel Reserves below half the flight time.
+    13. **Stealth**: an Assassin or Ranger alone hides past what `safe_way` would refuse, when the hide lasts long enough. Shadow Illusion and Night Haze out of a lost fight.
+    Left out: cannon skills, linked stigmas, Kamikaze, Summon Rift, Sonicportation, Cloaking Word, Trap of Clairvoyance, Stubborn Spirit and Barricade of Steel (any cast ends them), Mounting Frustration, Half-Stop,
+    Emnity Swap. Open: single raises of a body among idle monsters; errands don't hide; on a siege areas have no crowd check; `walk_off` breaks a charge off instead of letting it go.
+    Live checks: `cast` lines with `kind` for every kind, `cast refused` no more frequent than before, per skill; `let the charge go`, hardly any `again=true`; `offered a resurrection` then `resurrected where we
+    died`; `rising where we fell`; `toggle off` not within seconds of the cast; `leapt` with `metres` over 5, no `took us nowhere`; `past them: out of hiding` more often than `no longer hidden`;
+    `unpulled` 0 for `kind=Some(Around)`; no second death right after rising.

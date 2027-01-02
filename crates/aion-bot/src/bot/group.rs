@@ -200,6 +200,8 @@ const HEAL_URGENT: u32 = 35;
 /// boss), and a healer hit by one or by a player heals itself under `HEAL_SELF_HIT`.
 const HEAL_URGENT_HIT: u32 = 50;
 const HEAL_SELF_HIT: u32 = 45;
+/// Members below this HP percent count for the heals kept for when several are low (`SkillBook::party_rescue`).
+const RESCUE_BELOW: u32 = 50;
 /// What an area attack about to land may cost (%): it could kill whoever has no more than
 /// `AREA_KILLS`, and the others are healed as if it had hit them already.
 const AREA_COSTS: u32 = 30;
@@ -389,7 +391,7 @@ fn ring(foe: Position, me: Position, range: f32) -> impl Iterator<Item = Positio
 
 /// Points a metre apart on the way from `from` along `corners`, the last one included, with how far
 /// it is to each.
-fn along(from: &Position, corners: &[[f32; 3]]) -> Vec<(Position, f32)> {
+pub(super) fn along(from: &Position, corners: &[[f32; 3]]) -> Vec<(Position, f32)> {
     let mut points = Vec::new();
     let (mut last, mut walked) = (*from, 0.0);
     for &[x, y, z] in corners {
@@ -756,7 +758,7 @@ pub(super) enum FollowerTurn {
 }
 
 /// Whether a class heals others: priest, cleric, chanter, artist, bard (`quests::class_name`'s order).
-fn heals(class_id: u32) -> bool {
+pub(super) fn heals(class_id: u32) -> bool {
     matches!(class_id, 9..=11 | 15 | 16)
 }
 
@@ -3084,6 +3086,7 @@ impl Bot<'_> {
             return false;
         };
         COORD.release_heal(self.world.me);
+        self.aid_failed(Some(reason));
         debug!(target = h.target, name = %BotName(self.name_of(h.target)), ?reason, urgent = h.urgent, "heal refused");
         self.group_plan.heal.given = None;
         if h.target == self.world.me || !matches!(reason, Refusal::Obstacle | Refusal::TooFar | Refusal::InvalidTarget) {
@@ -3103,6 +3106,7 @@ impl Bot<'_> {
     pub(super) fn heal_unanswered(&mut self) -> bool {
         let Some(h) = self.group_plan.heal.last.take() else { return false };
         COORD.release_heal(self.world.me);
+        self.aid_failed(None);
         self.group_plan.heal.given = None;
         if h.target != self.world.me {
             self.skip_heals_for(h.target);
@@ -3113,9 +3117,28 @@ impl Bot<'_> {
     /// Our cast was broken off (a hit, a dodge, our death): if it was a heal, it won't land.
     pub(super) fn heal_broken_off(&mut self) {
         if self.group_plan.heal.last.take().is_some() {
+            self.aid_failed(None);
             self.group_plan.heal.given = None;
             COORD.release_heal(self.world.me);
         }
+    }
+
+    /// A cast for somebody that is no heal (`rescue`): what the server says to it says nothing about the enemy we fight
+    /// either.
+    pub(super) fn note_aid(&mut self, target: u32, cast: Duration) {
+        self.group_plan.heal.given = None;
+        self.group_plan.heal.last = Some(SentHeal { target, hp: 100, sent: Instant::now(), cast, urgent: false, counts: false });
+    }
+
+    /// … and it was answered.
+    pub(super) fn aid_answered(&mut self) {
+        self.group_plan.heal.last = None;
+    }
+
+    /// Casts something of `rescue` for `target` (ourselves for what goes out around us).
+    pub(super) fn cast_aid_on(&mut self, s: &Session, choice: &Choice, target: u32) -> Result<(), ClientError> {
+        let sent = SentHeal { target, hp: 100, sent: Instant::now(), cast: Duration::from_millis(choice.cast_ms as u64), urgent: false, counts: false };
+        self.cast_on_friend(s, choice, sent)
     }
 
     fn skip_heals_for(&mut self, target: u32) {
@@ -3229,7 +3252,7 @@ impl Bot<'_> {
     }
 
     /// The others of our group that are alive and with us: object id, class, how far away.
-    fn members_here(&self) -> impl Iterator<Item = (u32, u32, f32)> + '_ {
+    pub(super) fn members_here(&self) -> impl Iterator<Item = (u32, u32, f32)> + '_ {
         let w = &self.world;
         let members = w.group.iter().flat_map(|g| g.members.values());
         members.filter(move |m| m.info.object_id != w.me && m.online && m.info.hp > 0 && w.is_here(&m.info)).map(move |m| {
@@ -3382,6 +3405,13 @@ impl Bot<'_> {
                 return Ok(true);
             }
         }
+        // (a disease, silence or sleep off somebody, or a body raised, before the next heal: there is always someone
+        // to heal in a long fight)
+        let dying = turns.iter().any(|p| p.dying() && !self.is_diseased(p.id));
+        if !dying && !resting && self.aid_before_heals(s)? {
+            self.end_fight_rest(now);
+            return Ok(true);
+        }
         // the most needy one our heals reach and nobody else is healing: one out of range (heals
         // reach 25 m, members count to 40 m) doesn't stop every heal, ours included (TODO 34.8)
         let Some((p, choice, amount)) = self.next_heal(&open) else {
@@ -3436,9 +3466,14 @@ impl Bot<'_> {
             + self.world.group.as_ref().map_or(0, |g| {
                 g.members.values().filter(|m| m.online && m.info.map_id == self.world.world_id && hurt(m.hp_percent(), m.info.position.distance(&self.world.position))).count()
             });
+        // (and how many are low enough for what is kept for that, `SkillBook::party_rescue`)
+        let low = |hp: u32, d: f32| hp > 0 && hp < RESCUE_BELOW && d <= PARTY_HEAL_RANGE;
+        let team_low = low(self.world.hp_percent(), 0.0) as usize + self.members_here().filter(|(id, _, d)| low(self.hp_of(*id), *d)).count();
+        let we_lack = self.world.stats.max_hp.saturating_sub(self.world.stats.hp);
         let now = Instant::now();
         let chanter = self.class_now() == CHANTER;
         let alone = self.party_near().members == 0;
+        let hit = self.world.attacked_by.is_some_and(|(_, at)| at.elapsed() < FIGHT_FRESH);
         turns.iter().find_map(|p| {
             let friend = self.world.friends.get(&p.id);
             // (no heal works on it now)
@@ -3473,8 +3508,19 @@ impl Bot<'_> {
                 coming,
                 losing: p.damage,
             };
-            let choice = book.choose_heal(self.world.stats.mp, &wound, &self.world.inventory)?;
-            let amount = self.heal_amount(choice.skill_id, p.max_hp);
+            let (mp, bag) = (self.world.stats.mp, &self.world.inventory);
+            let counted = |c: Choice| {
+                let gives = self.heal_amount(c.skill_id, p.max_hp);
+                (c, gives)
+            };
+            let charged = || book.choose_charged_heal(mp, &wound, hit, bag);
+            let plain = || book.choose_heal(mp, &wound, bag).map(counted);
+            // (a charged heal gives more for its mana, but takes seconds)
+            let (choice, amount) = book
+                .party_rescue(mp, self.world.dp, team_low, &wound, bag)
+                .or_else(|| book.heal_for_two(mp, we_lack, &wound, bag))
+                .map(counted)
+                .or_else(|| if wound.urgent { plain().or_else(charged) } else { charged().or_else(plain) })?;
             let area = if p.area.is_some() { AREA_COSTS } else { 0 };
             let ask = HealAsk {
                 healer: self.world.me,
@@ -3523,7 +3569,7 @@ impl Bot<'_> {
     }
 
     /// Whether going to `p` brings us near an aggressive monster that has no fight yet.
-    fn wakes_monsters(&self, p: &Position) -> bool {
+    pub(super) fn wakes_monsters(&self, p: &Position) -> bool {
         self.world.npcs.values().any(|n| {
             let near = || self.reach_of(n) + 1.0;
             n.info.creature_type == 8
@@ -3683,6 +3729,8 @@ impl Bot<'_> {
 
     /// Casts a heal or mana song.
     fn cast_on_friend(&mut self, s: &Session, choice: &Choice, sent: SentHeal) -> Result<(), ClientError> {
+        // (what we did for somebody before this was answered)
+        self.aid_landed();
         if choice.cast_ms > 0 {
             // moving cancels a cast
             self.stop_moving(s)?;
@@ -3718,6 +3766,7 @@ impl Bot<'_> {
         if let Some(book) = self.skills.as_mut() {
             book.on_sent(choice);
         }
+        self.charge_sent(choice, None);
         self.group_plan.heal.given = Some((sent.target, choice.skill_id, sent.sent + sent.cast));
         self.group_plan.heal.last = Some(sent);
         crate::stats::Stats::inc(&self.stats.casts);
