@@ -1716,3 +1716,14 @@ Bot behaviour still to build, in order.
     4. **Cones and lanes** (`aion-client` `crowd.rs`): only who stands in them counts, not everyone around us.
     Open: after a sale for the fare off a map, half of the kinah above 1,000 still goes on potions (`restock`), as before 81.
     Live checks: `selling what still fits in the daily limit` at most once per `selling`; no `a tough monster: waiting` with `expected: 0` for ordinary monsters; `quest stuck past its last step` not for 3076.
+83. **Taunts that go out** (the user). Built, NOT live-tested. logs/aion-bots-20270101-024410.log (12 h, 107 bots): not one Taunt, Incite Rage or Provoking Roar, and none of the skills that lower
+    hate: `SkillBook` only knew attacks (subtype ATTACK, DEBUFF), and these have subtype NONE or BUFF or start from the caster.
+    1. **Tanks in a party** (`bot/hate.rs`, `SkillBook::hate_choice`) taunt their elite, boss or siege guard while it isn't on them, and any monster on a member who isn't a tank: tough ones first, then
+       those on healers, then by HP. The nearest tank of our bots does it. Provoking Roar for two or more within 8 m; Incite Rage only for a tough one on somebody else. No second taunt at the same monster
+       within 3 s.
+    2. **The others in a party** lower the hate of what is on them with a tank of the party within 30 m: tough ones always, ordinary ones below 60 % HP.
+    3. **Never** without a party, nor at players and their spirits; no Roar with an enemy player in reach, or with a monster in it that isn't in the fight. Attacks that raise hate too (Empyrean Chastisement,
+       Ripclaw Strike) go out as before.
+    Open: no stigma slot is filled for Incite Rage or Stability (`would_use`), so they only go out if worn already; Gunslingers' Memory Manipulation wants two pistols, which the skill book can't tell (never
+    cast); healers below 40 % mana at a tough foe don't shed (they only heal then); hate toggles (Defense Preparation, Mounting Frustration), Aethertechs as tanks, Emnity Swap.
+    Live checks: `taunt` and `shed` lines (`was_on`, `turned`, `after_ms`), most of them `turned=true`; none from bots without a party; healers' deaths in groups down.

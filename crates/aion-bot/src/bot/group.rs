@@ -3060,7 +3060,7 @@ impl Bot<'_> {
     }
 
     /// The name of a player of our race (ours, a member's, or one in sight).
-    fn name_of(&self, id: u32) -> &str {
+    pub(super) fn name_of(&self, id: u32) -> &str {
         if id == self.world.me {
             return &self.group_plan.name;
         }

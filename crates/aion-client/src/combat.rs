@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::crowd::{Crowd, Foe};
-use aion_data::skills::{cant_act, Attack};
+use crate::crowd::{Crowd, Foe, AREA_MARGIN};
+use aion_data::skills::{cant_act, Attack, Centre};
 use aion_data::{weapon_key, Activation, BodyType, Counter, GameData, Mantra, SkillTemplate, Spirit};
 use tracing::debug;
 
@@ -151,18 +151,31 @@ pub enum SkillTarget {
 }
 
 /// How we want the target to feel about us (tanks hold elites and bosses, the others don't take
-/// them from the tank).
+/// them from the tank): which attacks go first. What does nothing but taunt or shed hate goes by
+/// `Context::take` and `Context::shed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Hate {
     #[default]
     Any,
-    /// It should be on us and isn't: taunts first.
+    /// It should be on us: attacks that raise hate first.
     Take,
-    /// A tank has it: no taunts.
+    /// A tank has it, or is to.
     Leave,
-    /// It is on us and a tank is near: skills that lower its hate first, no taunts.
+    /// It is on us and a tank is near: attacks that lower its hate first, none that raise it.
     Shed,
 }
+
+/// A monster to taunt, or whose hate of us to lower.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HateFoe {
+    pub id: u32,
+    pub distance: f32,
+    /// Worth a taunt that is ready again only after a minute (`SkillTemplate::taunt_burst`).
+    pub burst: bool,
+}
+
+/// An area taunt goes out for so many, or for one worth a `burst`.
+const ROAR_FOR: usize = 2;
 
 /// Someone to heal (`SkillBook::choose_heal`).
 #[derive(Debug, Clone, Copy)]
@@ -420,6 +433,12 @@ pub struct Context<'a> {
     /// The skills whose effects are on us: a buff that a stronger one of them keeps off isn't cast.
     pub on_me: &'a [u16],
     pub hate: Hate,
+    /// Monsters to get off somebody, the most urgent first (only for a tank in a party; never players).
+    pub take: &'a [HateFoe],
+    /// Monsters to get off us, the same way (only for the others in a party).
+    pub shed: &'a [HateFoe],
+    /// How far off the nearest enemy player is: no area taunt that would hit them.
+    pub enemy_player: Option<f32>,
     pub attacks: Attacks,
     /// Who our group Words are for.
     pub party: PartyNear,
@@ -630,11 +649,12 @@ impl SkillBook {
     fn usable_with(&self, t: &SkillTemplate, weapon_group: &str) -> bool {
         // (`<target value="PC">` of Word of Instigation, Elemental Screen and Block Curtain: always met by a
         // skill that starts from us, `TargetCondition`)
-        let condition_ok = t.unsupported_condition.as_deref().is_none_or(|c| c == "target" && is_group_word(t));
+        // (`<target value="NPC">` of Boon of Peace and Stability: always met by an area skill)
+        let condition_ok = t.unsupported_condition.as_deref().is_none_or(|c| c == "target" && (is_group_word(t) || (t.shed && t.area)));
         t.activation == Activation::Active
             && condition_ok
             && t.weapons.as_ref().is_none_or(|w| w.iter().any(|g| g == weapon_group))
-            && (t.is_offensive() || t.is_fear_shriek() || t.is_self_heal() || t.is_self_buff() || t.is_friend_heal() || t.is_mana_song() || t.is_spirit_command() || t.is_pet_heal() || t.is_pet_buff())
+            && (t.is_offensive() || t.is_fear_shriek() || t.is_self_heal() || t.is_self_buff() || t.is_friend_heal() || t.is_mana_song() || t.is_spirit_command() || t.is_pet_heal() || t.is_pet_buff() || t.taunt || t.shed)
             // (giving the spirit up for an effect, or using it up: never; summons have their own
             // way, `summon_choice`)
             && !t.unsummons
@@ -644,7 +664,8 @@ impl SkillBook {
 
     /// What we would cast a skill for with the weapon in hand, if anything.
     pub fn would_use(&self, t: &SkillTemplate) -> Option<SkillUse> {
-        if !self.usable(t) {
+        // (taunts and the like only work in a party: no stigma slot for them)
+        if !self.usable(t) || t.taunt || t.shed {
             return None;
         }
         Some(if t.is_spirit_command() || t.is_pet_heal() || t.is_pet_buff() {
@@ -858,6 +879,39 @@ impl SkillBook {
         })
     }
 
+    /// A skill that does nothing but change hate, and for whom: a tank's taunts, the others' ways to get
+    /// rid of a monster. One around us (Provoking Roar, Boon of Peace) hits nobody outside the fight, and
+    /// wakes none we hold.
+    fn hate_choice<'t>(&self, candidates: &[&'t SkillTemplate], ctx: &Context, holding: bool) -> Option<(&'t SkillTemplate, HateFoe)> {
+        let plain = |t: &SkillTemplate| t.target_status == 0 && t.chain.as_ref().is_none_or(|c| c.precategory.is_none());
+        let quiet = |t: &SkillTemplate| {
+            t.shape.as_ref().is_none_or(|s| !holding && ctx.crowd.is_none_or(|c| c.in_area(s) == 0) && !(t.taunt && ctx.enemy_player.is_some_and(|d| d <= s.radius + AREA_MARGIN)))
+        };
+        let at_one = |t: &SkillTemplate, f: &HateFoe| t.first_target == "TARGET" && f.distance <= skill_reach(t, ctx.attack_range);
+        // (circles around us only, no cones: no telling whom those hit)
+        let around = |t: &SkillTemplate| t.shape.filter(|s| s.centre == Centre::Caster && s.dist == 0.0).map(|s| s.radius);
+        let in_it = |foes: &[HateFoe], r: f32| foes.iter().copied().filter(|f| f.distance <= r).collect::<Vec<_>>();
+
+        let taunts: Vec<&SkillTemplate> = candidates.iter().copied().filter(|t| t.taunt && plain(t) && quiet(t)).collect();
+        let roar = taunts.iter().find_map(|t| Some((*t, in_it(ctx.take, around(t)?))));
+        if let Some((t, foes)) = roar.as_ref().filter(|(_, foes)| foes.len() >= ROAR_FOR) {
+            return Some((t, foes[0]));
+        }
+        let single = ctx.take.iter().find_map(|f| {
+            let t = taunts.iter().copied().filter(|t| at_one(t, f) && (f.burst || !t.taunt_burst)).min_by_key(|t| (t.taunt_burst, t.id))?;
+            Some((t, *f))
+        });
+        // (the Roar for a single tough one when nothing else is ready)
+        let taunt = single.or_else(|| roar.and_then(|(t, foes)| Some((t, *foes.iter().find(|f| f.burst)?))));
+        taunt.or_else(|| {
+            ctx.shed.iter().find_map(|f| {
+                let works = |t: &SkillTemplate| at_one(t, f) || around(t).is_some_and(|r| f.distance <= r);
+                let t = candidates.iter().copied().find(|t| t.shed && plain(t) && quiet(t) && works(t))?;
+                Some((t, *f))
+            })
+        })
+    }
+
     /// A fear for one enemy and whom it is for: another on us before the target (`None`), which we go on
     /// killing then; none that is nearly dead. An instant one first while something hits us, else the one that is ready again soonest.
     fn fear_choice<'t>(&self, candidates: &[&'t SkillTemplate], ctx: &Context, c: &Crowd) -> Option<(&'t SkillTemplate, Option<Foe>)> {
@@ -928,6 +982,14 @@ impl SkillBook {
         // often at 26 to 30 % mana while healing); without a skill we go on hitting
         let reserve = if ctx.keep_for_heals { self.heal_reserve() } else { 0 };
         let candidates: Vec<&SkillTemplate> = candidates.into_iter().filter(|t| t.mp_cost == 0 || ctx.mp >= t.mp_cost.saturating_add(reserve)).collect();
+        // (held by us: an area skill would wake it)
+        let holding = self.held.values().any(|h| now < h.until);
+        // a monster off our healer, or off us (not ahead of the follow-up of an opener)
+        if ctx.target_distance.is_some() && ctx.attacks != Attacks::FollowUps {
+            if let Some((t, foe)) = self.hate_choice(&candidates, ctx, holding) {
+                return Some(make(t, SkillTarget::Other(foe.id), foe.distance));
+            }
+        }
         // a player: feared before anything else
         if let Some(c) = ctx.crowd.filter(|c| c.player && !c.feared && ctx.attacks != Attacks::FollowUps) {
             if let Some((t, None)) = self.fear_choice(&candidates, ctx, c) {
@@ -996,14 +1058,15 @@ impl SkillBook {
         // effect (`PetOrderUseUltraSkillEffect`)
         // no holds at the one we fight (the next hit ends them), no area skills while we hold
         // another (they would wake it)
-        let holding = self.held.values().any(|h| now < h.until);
-        // a tank takes the target, the others leave it to the tank
-        let sheds = |t: &SkillTemplate| t.threat < 0 && !t.damages;
-        let hate_ok = |t: &SkillTemplate| match ctx.hate {
-            Hate::Any => !sheds(t),
-            Hate::Take => !(t.threat < 0),
-            Hate::Leave => !t.taunt && !sheds(t),
-            Hate::Shed => !(t.threat > 0),
+        // a tank takes the target, the others leave it to the tank (what only changes hate: `hate_choice`)
+        let hate_ok = |t: &SkillTemplate| {
+            !t.taunt
+                && !t.shed
+                && match ctx.hate {
+                    Hate::Any | Hate::Leave => true,
+                    Hate::Take => t.threat >= 0,
+                    Hate::Shed => t.threat <= 0,
+                }
         };
         let wanted = |t: &SkillTemplate| match ctx.hate {
             Hate::Take => t.threat > 0,
@@ -1368,7 +1431,9 @@ impl SkillBook {
             if p.pet {
                 self.spirit_refusals = 0;
             }
-            if let Some((id, hit_ms, lasts_ms)) = p.hold {
+            // (a taunt at another monster holds nothing)
+            let holds = self.data.skills.get(skill_id).is_none_or(|t| !t.taunt && !t.shed);
+            if let Some((id, hit_ms, lasts_ms)) = p.hold.filter(|_| holds) {
                 // (300 ms for the way there and back)
                 let lands = now + Duration::from_millis(hit_ms as u64 + 300);
                 self.held.retain(|_, h| now < h.until);
@@ -1559,6 +1624,9 @@ mod tests {
             target_abnormals: 0,
             on_me: &[],
             hate: Hate::Any,
+            take: &[],
+            shed: &[],
+            enemy_player: None,
             attacks: Attacks::Any,
             party: PartyNear::default(),
             tough: false,
@@ -1631,6 +1699,9 @@ mod tests {
             target_abnormals: 0,
             on_me: &[],
             hate: Hate::Any,
+            take: &[],
+            shed: &[],
+            enemy_player: None,
             attacks: Attacks::Any,
             party: PartyNear::default(),
             tough: false,
@@ -1792,6 +1863,9 @@ mod tests {
             target_abnormals: 0,
             on_me: &[],
             hate: Hate::Any,
+            take: &[],
+            shed: &[],
+            enemy_player: None,
             attacks: Attacks::Any,
             party: PartyNear::default(),
             tough: false,
@@ -1900,6 +1974,66 @@ mod tests {
     fn answered(book: &mut SkillBook, id: u16) {
         book.on_result(id, 0, false);
         book.next_skill_at = Instant::now();
+    }
+
+    /// Against the server data: what only changes hate goes out for the monsters named, never by itself.
+    #[test]
+    fn taunts_and_sheds() {
+        let Some(dir) = std::env::var_os("AION_STATIC_DATA") else { return };
+        let data = Arc::new(GameData::load(std::path::Path::new(&dir)).unwrap());
+        const TAUNT: u16 = 2981;
+        const RAGE: u16 = 2945;
+        const ROAR: u16 = 3010;
+        let inv = HashMap::new();
+        let none = |_: u16| None;
+        let base = fight(&inv, &none, &[]);
+        let book = |class, skills: &[u16]| {
+            let mut b = SkillBook::new(data.clone(), false, false, class);
+            b.learn(&skills.iter().map(|&s| (s, 1)).collect::<Vec<_>>());
+            b
+        };
+        let pick = |b: &SkillBook, ctx: &Context| b.choose(ctx).map(|c| (c.skill_id, c.target));
+        let foe = |id, distance, burst| HateFoe { id, distance, burst };
+        let other = |skill, id| Some((skill, SkillTarget::Other(id)));
+        let tank = book(2, &[TAUNT, RAGE, ROAR]);
+        for hate in [Hate::Any, Hate::Take, Hate::Leave, Hate::Shed] {
+            assert_eq!(pick(&tank, &Context { hate, ..base }), None, "{hate:?}: nobody to taunt");
+        }
+        let one = [foe(7, 12.0, false)];
+        assert_eq!(pick(&tank, &Context { take: &one, ..base }), other(TAUNT, 7));
+        assert_eq!(pick(&tank, &Context { take: &one, target_distance: None, ..base }), None, "not in a fight");
+        assert_eq!(pick(&tank, &Context { take: &one, attacks: Attacks::FollowUps, ..base }), None);
+        assert_eq!(pick(&tank, &Context { take: &[foe(7, 17.0, true)], ..base }), None, "15 m + 1");
+        // the other kinds: for a tough one only, or several
+        let others = book(2, &[RAGE, ROAR]);
+        assert_eq!(pick(&others, &Context { take: &[foe(7, 5.0, false)], ..base }), None);
+        assert_eq!(pick(&others, &Context { take: &[foe(7, 5.0, true)], ..base }), other(RAGE, 7));
+        assert_eq!(pick(&book(2, &[ROAR]), &Context { take: &[foe(7, 5.0, true)], ..base }), other(ROAR, 7));
+        let two = [foe(7, 8.0, false), foe(8, 3.0, false)];
+        assert_eq!(pick(&tank, &Context { take: &two, ..base }), other(ROAR, 7));
+        assert_eq!(pick(&tank, &Context { take: &[two[0], foe(8, 8.5, false)], ..base }), other(TAUNT, 7), "one in its 8 m");
+        // not with one outside the fight, or an enemy player, in its area
+        let at = |x: f32| Position { x, y: 0.0, z: 0.0, heading: 0 };
+        let by = Crowd { target: at(3.0), unpulled: vec![at(-9.0)], ..Crowd::default() };
+        assert_eq!(pick(&tank, &Context { take: &two, crowd: Some(&by), ..base }), other(TAUNT, 7));
+        assert_eq!(pick(&tank, &Context { take: &two, enemy_player: Some(9.0), ..base }), other(TAUNT, 7));
+        assert_eq!(pick(&tank, &Context { take: &two, enemy_player: Some(11.0), ..base }), other(ROAR, 7));
+        // a taunt at another monster doesn't count as holding it
+        let mut b = book(2, &[TAUNT]);
+        let c = b.choose(&Context { take: &one, ..base }).unwrap();
+        b.on_sent(&c);
+        b.on_result(TAUNT, 0, false);
+        assert!(b.held().is_empty());
+        // sheds: Calming Whisper, Stability, Ode to Friendship, Boon of Peace (5 m around us)
+        for (class, skill) in [(4, 3273), (10, 3878), (7, 1477)] {
+            let b = book(class, &[skill]);
+            let near = [foe(7, 4.0, false)];
+            assert_eq!(pick(&b, &Context { hate: Hate::Shed, ..base }), None, "{skill}");
+            assert_eq!(pick(&b, &Context { take: &near, ..base }), None, "{skill} is no taunt");
+            assert_eq!(pick(&b, &Context { shed: &near, ..base }), other(skill, 7));
+        }
+        assert_eq!(pick(&book(7, &[1477]), &Context { shed: &[foe(7, 6.0, false)], ..base }), None);
+        assert!(data.skills.get(2945).is_some_and(|t| tank.would_use(t).is_none()), "no stigma slot for it");
     }
 
     /// Against the server data (TODO 38): the second monster is held, not the one we fight: Root

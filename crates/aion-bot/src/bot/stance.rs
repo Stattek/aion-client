@@ -1,6 +1,6 @@
 //! Where and when to fight tough foes from: elites, bosses, and the guards and bosses of a siege.
 //!
-//! A tank takes them and holds them (its taunts first), the others give it a moment, then fight
+//! A tank takes them and holds them (its taunts: `hate`), the others give it a moment, then fight
 //! from the edge of their range, apart from one another, so that an area attack hits few and
 //! leaves time to get out (`dodge`). At Sulfur's boss (2026-12-25) most died of its normal hits,
 //! one after another: nobody held it.
@@ -21,11 +21,11 @@ use super::pulls::{role_of, Role, Toughness};
 use super::{Bot, Goal, State};
 
 /// A tank this near a foe can hold it.
-const TANK_NEAR: f32 = 30.0;
+pub(super) const TANK_NEAR: f32 = 30.0;
 /// How long the others leave a tough foe to the tank before they start on it.
 const TANK_FIRST: Duration = Duration::from_secs(4);
 /// Whom a foe is on, seen longer ago than this: not known any more.
-const TARGET_FRESH: Duration = Duration::from_secs(10);
+pub(super) const TARGET_FRESH: Duration = Duration::from_secs(10);
 /// How far apart ranged bots stand, and melee ones around the foe.
 const APART: f32 = 6.0;
 const APART_MELEE: f32 = 2.5;
@@ -117,11 +117,18 @@ impl Bot<'_> {
         class.is_some_and(|c| role_of(c) == Role::Tank)
     }
 
-    /// What we want `id` to feel about us.
+    /// What we want `id` to feel about us. Only in a party do we take it or get rid of it, and never a player.
     pub(super) fn hate_for(&self, id: u32) -> Hate {
-        if !self.tough_foe(id) {
+        if !self.tough_foe(id) || self.world.npcs.get(&id).is_some_and(|n| n.info.player) {
             return Hate::Any;
         }
+        match self.hate_wanted(id) {
+            Hate::Take | Hate::Shed if !self.in_party() => Hate::Any,
+            hate => hate,
+        }
+    }
+
+    fn hate_wanted(&self, id: u32) -> Hate {
         let on = self.foe_target(id);
         if self.is_tank(self.world.me) {
             return match on {

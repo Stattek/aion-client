@@ -60,6 +60,7 @@ mod market;
 mod stigma;
 mod group;
 mod guide;
+mod hate;
 mod instance;
 mod jobs;
 mod kisk;
@@ -949,6 +950,8 @@ struct Bot<'a> {
     mantras: mantras::MantraPlan,
     /// Where and when to fight tough foes from (`stance`).
     stance: stance::Stance,
+    /// Taunts and sheds sent lately (`hate`).
+    hate_tries: Vec<hate::HateTry>,
     /// Quest targets seen alive in the solo instance we are in, by object id: map, where, and
     /// whether we went looking there already (`go_to_spawns` does before calling it cleared).
     seen_targets: HashMap<u32, (u32, Position, bool)>,
@@ -1194,6 +1197,7 @@ async fn play(
         buffs: Default::default(),
         mantras: Default::default(),
         stance: Default::default(),
+        hate_tries: Vec::new(),
         seen_targets: HashMap::new(),
         cant_gather: Default::default(),
         bad_flights: HashMap::new(),
@@ -1618,6 +1622,7 @@ impl Bot<'_> {
         let effects = &self.world.effects;
         let on_me: Vec<u16> = effects.iter().map(|e| e.skill).collect();
         let hate = target.map_or(Hate::Any, |(id, _)| self.hate_for(id));
+        let (take, shed) = (self.to_take(target.map(|(id, _)| id)), self.to_shed());
         let buff_left = |skill: u16| effects.iter().find(|e| e.skill == skill && !e.is_debuff()).map(|e| e.left(now).unwrap_or(Duration::MAX));
         let ctx = Context {
             hp_percent: self.world.hp_percent(),
@@ -1637,6 +1642,9 @@ impl Bot<'_> {
             target_abnormals: target.and_then(|(id, _)| self.world.npcs.get(&id)).map_or(0, |n| n.abnormals as u64),
             on_me: &on_me,
             hate,
+            take: &take,
+            shed: &shed,
+            enemy_player: self.enemy_player_near(),
             attacks: target.map_or(Attacks::Any, |(id, dist)| self.attacks_at(id, dist)),
             party: self.party_near(),
             tough: self.tough_fight(target.map(|(id, _)| id)),
@@ -1645,7 +1653,11 @@ impl Bot<'_> {
             crowd: crowd.as_ref(),
         };
         let reach = self.attack_range() + 1.0;
-        let Some(choice) = self.skills.as_ref().and_then(|b| b.choose(&ctx)) else { return Ok(false) };
+        let Some(mut choice) = self.skills.as_ref().and_then(|b| b.choose(&ctx)) else { return Ok(false) };
+        // (a taunt or shed names its monster, which may be the one we fight)
+        if target.is_some_and(|(id, _)| choice.target == SkillTarget::Other(id)) {
+            choice.target = SkillTarget::Enemy;
+        }
         let me = self.world.me;
         let target_id = match choice.target {
             SkillTarget::Me => self.world.me,
@@ -1663,12 +1675,15 @@ impl Bot<'_> {
             Some(s) => (Some(c.in_area(s)), None),
             None => (None, None),
         });
+        let changes_hate = template.filter(|t| t.taunt || t.shed).map(|t| (t.taunt, t.shape.map_or(0.0, |s| s.radius)));
         let on_us = why.and(crowd.as_ref()).map(|c| c.on_us.len() + usize::from(c.target_on_us));
         debug!(skill = choice.skill_id, name = choice.name, hit = choice.hit_time_ms, cast = choice.cast_ms, ?choice.target, distance = target.map(|(_, d)| d), mp = self.world.stats.mp, dp = self.world.dp, unpulled, why, on_us, "cast");
         self.stand_up(s)?;
         // the server casts at the selected target; `retarget` selects the enemy again afterwards
         if let SkillTarget::Other(id) = choice.target {
-            debug!(id, skill = choice.name, "holding another monster");
+            if changes_hate.is_none() {
+                debug!(id, skill = choice.name, "holding another monster");
+            }
             s.send(cm::target_select(id, false))?;
             self.world.target = Some(id);
             self.retarget = target.map(|(t, _)| t);
@@ -1682,6 +1697,14 @@ impl Bot<'_> {
         s.send(cm::cast_spell(choice.skill_id, choice.level, target_id, choice.hit_time_ms))?;
         if let Some(book) = self.skills.as_mut() {
             book.on_sent(&choice);
+        }
+        if let Some((taunt, radius)) = changes_hate {
+            // (one around us: all it was for)
+            let foes = if taunt { &take } else { &shed };
+            let hit = foes.iter().filter(|f| f.id == target_id || f.distance <= radius);
+            for f in hit {
+                self.note_hate_try(&choice, f.id, taunt);
+            }
         }
         if matches!(choice.target, SkillTarget::Enemy | SkillTarget::Other(_)) {
             self.last_fight = Instant::now();
@@ -4587,6 +4610,7 @@ impl Bot<'_> {
         }
         // the one we go for runs in fear, to others: not after it
         self.note_fear();
+        self.hate_tick();
         if let State::Moving { goal: Goal::Attack(t), .. } = &self.state {
             let t = *t;
             if self.waits_out_fear(t, &self.world.position) {

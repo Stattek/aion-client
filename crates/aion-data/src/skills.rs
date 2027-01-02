@@ -142,6 +142,10 @@ pub struct SkillTemplate {
     pub threat: i32,
     /// Only there to raise hate: Taunt, Incite Rage, …
     pub taunt: bool,
+    /// Only there to lower it: Calming Whisper, Boon of Peace, …
+    pub shed: bool,
+    /// A taunt whose hate is mostly gone again after 5 s (`temp_value`: Incite Rage): to get a foe back with.
+    pub taunt_burst: bool,
     /// What its instant damage is counted from.
     pub hit: HitKind,
     /// Percent of the target's max HP it takes (`<noreducespellatk percent="true">`; 0 = none), besides `hit`.
@@ -422,6 +426,8 @@ impl SkillTemplate {
             conflicts: Vec::new(),
             threat: 0,
             taunt: false,
+            shed: false,
+            taunt_burst: false,
             hit: HitKind::None,
             hit_max_hp: 0,
             attack: None,
@@ -500,7 +506,10 @@ impl SkillTemplate {
             b"mphealinstant" | b"procmphealinstant" if !percent => self.mana_now += amount,
             b"mpheal" if !percent => self.mana_now += amount * (num(b"duration2").max(0) / num(b"checktime").max(1)) as u32,
             // (Taunt: `value="1"`, the hate is in `hopb`)
-            b"hostileup" => self.threat = if value < 0 { -1 } else { 1 },
+            b"hostileup" => {
+                self.threat = if value < 0 { -1 } else { 1 };
+                self.taunt_burst = num(b"temp_value") > 0;
+            }
             b"evade" => self.evade = true,
             b"alwaysdodge" => self.guard.dodges += amount,
             b"alwaysresist" => self.guard.resists += amount,
@@ -526,7 +535,10 @@ impl SkillTemplate {
     /// The whole template is read.
     fn finish(&mut self, dot: bool) {
         let harmless = self.hit == HitKind::None && self.hit_max_hp == 0 && !dot && !self.damages;
-        self.taunt = self.target_relation == "ENEMY" && self.threat > 0 && harmless && self.sub_type != "ATTACK";
+        let only_hate = self.target_relation == "ENEMY" && harmless && self.sub_type != "ATTACK";
+        self.taunt = only_hate && self.threat > 0;
+        self.shed = only_hate && self.threat < 0;
+        self.taunt_burst &= self.taunt;
     }
 
     pub fn is_offensive(&self) -> bool {
@@ -1089,6 +1101,11 @@ mod tests {
         assert!(!s(517).taunt && s(517).threat == 1, "Mocking Blast hits too");
         assert!(!s(1477).taunt && s(1477).threat == -1, "Boon of Peace");
         assert_eq!(s(2864).threat, 0);
+        assert!(s(3010).taunt && s(3010).area && !s(3010).taunt_burst, "Provoking Roar");
+        assert!(s(2945).taunt_burst && !s(2981).taunt_burst && !s(517).taunt_burst);
+        // Boon of Peace, Memory Manipulation, Calming Whisper, Stability, Ode to Friendship
+        assert!([1477, 1984, 3273, 3878, 4450].into_iter().all(|id| s(id).shed && !s(id).taunt));
+        assert!(!s(2981).shed && !s(3369).shed && !s(3369).taunt, "Ripclaw Strike is an attack");
     }
 
     #[test]
